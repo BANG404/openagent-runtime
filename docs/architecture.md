@@ -18,9 +18,9 @@ not select Tauri commands, HTTP routes, or event sources.
 when a wire contract changes incompatibly. Additive optional fields do not
 require a version increase.
 
-The public host keeps only build and packaging metadata plus thin binary entry
-points. Its Cargo library target compiles `rust/openagent-app/src/lib.rs`
-directly, so backend implementation and history remain in this private
+The public host owns the Tauri Builder, plugins, command/event projection, and
+thin binary entry points. It consumes `rust/openagent-app` as a normal Cargo
+dependency, while backend implementation and history remain in this private
 repository.
 
 ## Transport capabilities

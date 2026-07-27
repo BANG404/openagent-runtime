@@ -31,8 +31,9 @@ touches the host application's transcript UI, read the host repository's
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
-- The public host's `src-tauri` package compiles `rust/openagent-app/src/lib.rs`
-  directly. Do not copy SDK implementation into the host repository.
+- The public host depends on the standalone `openagent-app` crate and owns only
+  the Tauri Builder, command/event adapters, desktop capabilities, and process
+  lifecycle. Do not copy runtime implementation into the host repository.
 
 ## Runtime and transport rules
 
@@ -60,8 +61,14 @@ cd typescript && bun test
 cd typescript && bun run check
 ```
 
-For `rust/openagent-app`, run checks through an authenticated host checkout,
-because the host manifest supplies the application package and dependencies:
+The SDK workspace supplies the application package and dependencies:
+
+```bash
+cargo fmt --workspace -- --check
+cargo test --workspace
+```
+
+For changes to the Tauri adapter, also run the authenticated host checkout:
 
 ```bash
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check

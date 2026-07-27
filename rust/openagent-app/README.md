@@ -4,18 +4,19 @@ This directory owns the complete private Rust backend used by the OpenAgent
 desktop host. It intentionally includes the full chat and flash-agent
 execution paths, Rig providers and tools, checkpoint persistence/projection,
 compaction, interrupts and approvals, Goal/Graph execution, MCP, terminal,
-memory, roles, configuration, and Tauri command adapters.
+memory, roles, configuration, and the temporary Tauri command adapters that
+remain while transport wrappers move to the host.
 
-The host repository keeps only its Cargo manifest, build script, configuration,
-and two thin binary entry points. Its `[lib]` target points to `src/lib.rs` in
-this directory, so the private source is compiled as the host's library without
-copying it into the host repository.
+The crate exposes `bootstrap_runtime` for transport-independent construction.
+The host owns its own `src-tauri/src/lib.rs`, Tauri Builder, plugins, windows,
+event projection, command registration, and process lifecycle.
 
-Run checks from an authenticated host checkout:
+Run standalone SDK checks from this repository:
 
 ```powershell
-cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+cargo fmt --workspace -- --check
+cargo test --workspace
 ```
 
+Run the host manifest checks as an additional integration gate after changing
+the Tauri command surface.

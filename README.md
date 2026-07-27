@@ -9,7 +9,7 @@ public application repository.
 ## Packages
 
 - `rust/openagent-runtime`: Tauri-independent input and runtime contracts.
-- `rust/openagent-app`: complete private Rust application backend, including
+- `rust/openagent-app`: standalone Rust application-runtime crate, including
   chat/flash agents, Rig integrations, checkpoints, interrupts, and Goal/Graph.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
 - `docs/architecture.md`: protocol boundary and transport invariants.
@@ -28,6 +28,6 @@ bun test
 bun run check
 ```
 
-The `rust/openagent-app` package is compiled and checked through the host
-application manifest; see `AGENTS.md` for those commands.
+The desktop host consumes `openagent-app` as a path dependency. The SDK
+workspace can compile and test the runtime without using the host manifest.
 

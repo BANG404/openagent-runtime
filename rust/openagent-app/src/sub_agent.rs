@@ -4,9 +4,7 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
-use crate::state::{
-    ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle,
-};
+use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{
     TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
     TerminalSessions, TerminalStartTool, TerminalWriteTool,
