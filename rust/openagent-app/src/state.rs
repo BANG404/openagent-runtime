@@ -21,6 +21,10 @@ pub type HtmlPreviewRoots = Arc<StdRwLock<HashMap<String, PathBuf>>>;
 /// Desktop integrations implement this trait outside the runtime boundary.
 pub trait RuntimeHost: Send + Sync + 'static {
     fn translate(&self, key: &str, fallback: &str) -> String;
+
+    fn open_path(&self, _path: &std::path::Path) -> Result<(), String> {
+        Err("The runtime host cannot open desktop paths".to_string())
+    }
 }
 
 /// Shared execution engine handle. Runtime tools retain only a weak reference,
@@ -52,6 +56,13 @@ impl OpenAgentRuntime {
             || fallback.to_string(),
             |host| host.translate(key, fallback),
         )
+    }
+
+    pub fn open_path(&self, path: &std::path::Path) -> Result<(), String> {
+        self.host
+            .get()
+            .ok_or_else(|| "No runtime host is attached".to_string())?
+            .open_path(path)
     }
 }
 

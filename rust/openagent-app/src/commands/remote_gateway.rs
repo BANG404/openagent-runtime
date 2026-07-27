@@ -57,7 +57,7 @@ static REMOTE_ACTIVE_CONVERSATIONS: OnceLock<Arc<Mutex<HashSet<String>>>> = Once
 
 #[derive(Clone)]
 struct GatewayState {
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     pairing_lock: Arc<Mutex<()>>,
     sessions: Arc<Mutex<HashMap<String, GatewaySession>>>,
     failed_pairings: Arc<Mutex<VecDeque<Instant>>>,
@@ -341,9 +341,9 @@ impl IntoResponse for GatewayError {
     }
 }
 
-pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
+pub fn start_remote_gateway(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
     let state = GatewayState {
-        app,
+        runtime,
         pairing_lock: Arc::new(Mutex::new(())),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         failed_pairings: Arc::new(Mutex::new(VecDeque::new())),
@@ -352,7 +352,7 @@ pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
     GATEWAY
         .set(state.clone())
         .map_err(|_| "Remote gateway is already initialized".to_string())?;
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(("0.0.0.0", GATEWAY_PORT)).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -450,7 +450,6 @@ pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
 pub async fn get_remote_gateway_status() -> Result<RemoteGatewayStatus, String> {
     let config = load_remote_gateway_config().await?;
     Ok(RemoteGatewayStatus {
@@ -490,7 +489,6 @@ async fn discover_lan_url() -> Option<String> {
         .then(|| format!("http://{}:{GATEWAY_PORT}/remote", address.ip()))
 }
 
-#[tauri::command]
 pub async fn rotate_remote_gateway_pairing_code() -> Result<String, String> {
     let code = new_secret(8);
     save_pairing_code(&code).await?;
@@ -812,7 +810,7 @@ async fn remote_preferences(
     headers: HeaderMap,
 ) -> Result<Json<RemotePreferences>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let config = app_state.config.lock().await;
     Ok(Json(RemotePreferences {
         theme: config.theme.clone(),
@@ -851,7 +849,7 @@ async fn roles(
 ) -> Result<Json<Vec<AgentRole>>, GatewayError> {
     authorize_read(&state, &headers).await?;
     let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let db_path = app_state
         .conversation_memory
         .lock()
@@ -871,7 +869,7 @@ async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteModel>>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    let config = state.app.state::<AppState>().config.lock().await.clone();
+    let config = state.runtime.state().config.lock().await.clone();
     let values = config
         .providers
         .iter()
@@ -896,7 +894,7 @@ async fn conversations(
 ) -> Result<Json<Vec<RemoteConversationMeta>>, GatewayError> {
     authorize_read(&state, &headers).await?;
     let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let values = memory
         .as_ref()
@@ -954,7 +952,7 @@ async fn remote_attachment_preview(
             "Invalid attachment preview request",
         ));
     }
-    read_attachment_preview(state.app.state::<AppState>().inner(), blob_id, query.name)
+    read_attachment_preview(state.runtime.state(), blob_id, query.name)
         .await
         .map(Json)
         .map_err(GatewayError::bad_request)
@@ -974,7 +972,7 @@ async fn repair_remote_attachment(
         ));
     }
     repair_attachment_blob_content(
-        state.app.state::<AppState>().inner(),
+        state.runtime.state(),
         blob_id,
         name.to_string(),
         request.content_base64,
@@ -995,7 +993,7 @@ async fn create_conversation(
     let conv_id = uuid::Uuid::new_v4().to_string();
     let branch_id = uuid::Uuid::new_v4().to_string();
     let now = now_secs();
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
         .as_ref()
@@ -1054,7 +1052,7 @@ async fn update_conversation_remote(
     if title.is_none() && request.patch.pinned.is_none() {
         return Err(GatewayError::bad_request("Conversation patch is empty"));
     }
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     memory
         .as_ref()
@@ -1125,7 +1123,7 @@ async fn run(
             "A run can contain at most 8 attachments",
         ));
     }
-    validate_remote_attachment_paths(&state.app, &request.attachments).await?;
+    validate_remote_attachment_paths(&request.attachments).await?;
     if let Some(binding) = request.model_binding.as_ref() {
         validate_model_binding(&state, binding).await?;
     }
@@ -1176,7 +1174,7 @@ async fn fork_run(
             "A run can contain at most 8 attachments",
         ));
     }
-    validate_remote_attachment_inputs(&state.app, &request.attachments).await?;
+    validate_remote_attachment_inputs(&request.attachments).await?;
     if let Some(binding) = request.model_binding.as_ref() {
         validate_model_binding(&state, binding).await?;
     }
@@ -1218,7 +1216,9 @@ async fn conversation_state(
 ) -> Result<Json<RemoteConversationState>, GatewayError> {
     authorize_read(&state, &headers).await?;
     conversation_route(&state, &conv_id).await?;
-    Ok(Json(load_conversation_state(&state.app, &conv_id).await))
+    Ok(Json(
+        load_conversation_state(state.runtime.state(), &conv_id).await,
+    ))
 }
 
 async fn conversation_history(
@@ -1228,7 +1228,7 @@ async fn conversation_history(
 ) -> Result<Json<RemoteConversationHistory>, GatewayError> {
     authorize_read(&state, &headers).await?;
     conversation_route(&state, &conv_id).await?;
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
         .as_ref()
@@ -1710,7 +1710,7 @@ async fn resume_interrupt(
 ) -> Result<StatusCode, GatewayError> {
     authorize_write(&state, &headers).await?;
     let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
-    let snapshot = load_conversation_state(&state.app, &conv_id).await;
+    let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
     let interrupt = snapshot
         .interrupts
         .iter()
@@ -1741,7 +1741,7 @@ async fn submit_remote_interrupt_response(
 ) -> Result<StatusCode, GatewayError> {
     authorize_write(&state, &headers).await?;
     let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
-    let snapshot = load_conversation_state(&state.app, &conv_id).await;
+    let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
     let interrupt = snapshot
         .interrupts
         .iter()
@@ -1768,10 +1768,10 @@ async fn submit_remote_interrupt_response(
 }
 
 pub(super) async fn handle_workspace_action(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     action: RemoteWorkspaceAction,
 ) -> Result<Option<serde_json::Value>, String> {
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     match action {
         RemoteWorkspaceAction::Submit {
             conv_id,
@@ -1787,7 +1787,7 @@ pub(super) async fn handle_workspace_action(
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
             if await_outcome {
-                let outcome = OpenAgentFacade::new(runtime_from_app(&app))
+                let outcome = OpenAgentFacade::new(runtime.clone())
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
                         text,
@@ -1806,9 +1806,9 @@ pub(super) async fn handle_workspace_action(
                         .map_err(|error| error.to_string())
                 });
             }
-            let run_app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
+            let run_runtime = runtime.clone();
+            tokio::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_runtime);
                 if let Err(error) = sdk
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
@@ -1836,9 +1836,9 @@ pub(super) async fn handle_workspace_action(
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
-            let run_app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
+            let run_runtime = runtime.clone();
+            tokio::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_runtime);
                 if let Err(error) = sdk
                     .resume_interrupt(ResumeInterruptRequest {
                         conv_id: conv_id.clone(),
@@ -1856,18 +1856,14 @@ pub(super) async fn handle_workspace_action(
         }
         RemoteWorkspaceAction::Cancel { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
-            cancel_chat_message(state.inner(), conv_id)
-                .await
-                .map(|_| None)
+            cancel_chat_message(state, conv_id).await.map(|_| None)
         }
         RemoteWorkspaceAction::Delete { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             if is_remote_conversation_active(&conv_id).await {
                 return Err("Cancel the active run before deleting this conversation".to_string());
             }
-            delete_conversation(state.inner(), conv_id)
-                .await
-                .map(|_| None)
+            delete_conversation(state, conv_id).await.map(|_| None)
         }
         RemoteWorkspaceAction::SwitchBranch {
             conv_id,
@@ -1890,9 +1886,7 @@ pub(super) async fn handle_workspace_action(
             if change.conv_id != conv_id {
                 return Err("File change does not belong to this conversation".to_string());
             }
-            revert_file_change(state.inner(), change_id)
-                .await
-                .map(|_| None)
+            revert_file_change(state, change_id).await.map(|_| None)
         }
         RemoteWorkspaceAction::ForkSubmit {
             conv_id,
@@ -1912,12 +1906,8 @@ pub(super) async fn handle_workspace_action(
                 let mut paths = Vec::with_capacity(attachments.len());
                 for attachment in attachments {
                     let path = if attachment.locator.starts_with("sha256:") {
-                        materialize_attachment_blob(
-                            app.state::<AppState>().inner(),
-                            attachment.locator,
-                            attachment.name,
-                        )
-                        .await?
+                        materialize_attachment_blob(state, attachment.locator, attachment.name)
+                            .await?
                     } else {
                         attachment.locator
                     };
@@ -1958,9 +1948,9 @@ pub(super) async fn handle_workspace_action(
                     return Err(error);
                 }
             };
-            let run_app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
+            let run_runtime = runtime.clone();
+            tokio::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_runtime);
                 if let Err(error) = sdk
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
@@ -1986,7 +1976,7 @@ pub(super) async fn handle_workspace_action(
             response,
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
-            OpenAgentFacade::new(runtime_from_app(&app))
+            OpenAgentFacade::new(runtime.clone())
                 .submit_interrupt_response(openagent_runtime::SubmitInterruptResponseRequest {
                     interrupt_id,
                     response,
@@ -1995,8 +1985,6 @@ pub(super) async fn handle_workspace_action(
                 .map(|_| None)
         }
         RemoteWorkspaceAction::OpenPath { conv_id, path } => {
-            use tauri_plugin_opener::OpenerExt;
-
             validate_local_conversation_workspace(&state, &conv_id).await?;
             let workspace = state
                 .current_workspace
@@ -2014,16 +2002,13 @@ pub(super) async fn handle_workspace_action(
             if !resolved.starts_with(&root) {
                 return Err("Open path escapes the active workspace".to_string());
             }
-            app.opener()
-                .open_path(resolved.to_string_lossy().to_string(), None::<&str>)
-                .map_err(|error| error.to_string())
-                .map(|_| None)
+            runtime.open_path(&resolved).map(|_| None)
         }
     }
 }
 
 async fn switch_local_conversation_branch(
-    state: &State<'_, AppState>,
+    state: &AppState,
     conv_id: &str,
     checkpoint_id: &str,
 ) -> Result<(), String> {
@@ -2031,7 +2016,7 @@ async fn switch_local_conversation_branch(
 }
 
 async fn restore_local_conversation_branch(
-    state: &State<'_, AppState>,
+    state: &AppState,
     conv_id: &str,
     checkpoint_id: Option<&str>,
     update_active_tip: bool,
@@ -2161,7 +2146,7 @@ async fn is_remote_conversation_active(conv_id: &str) -> bool {
 }
 
 async fn validate_local_conversation_workspace(
-    state: &State<'_, AppState>,
+    state: &AppState,
     conv_id: &str,
 ) -> Result<(), String> {
     let current = state
@@ -2190,7 +2175,7 @@ async fn conversation_route(
     state: &GatewayState,
     conv_id: &str,
 ) -> Result<(String, String, Option<String>), GatewayError> {
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
         .as_ref()
@@ -2202,7 +2187,7 @@ async fn conversation_route(
         .ok_or_else(|| GatewayError::bad_request("Conversation not found"))?;
     let workspace =
         canonical_workspace(&conversation.workspace).map_err(GatewayError::bad_request)?;
-    ensure_workspace_allowed(&state.app, &workspace).await?;
+    ensure_workspace_allowed(&workspace).await?;
     let branches = memory
         .get_branches(conv_id.to_string())
         .await
@@ -2224,12 +2209,12 @@ async fn conversation_route(
 }
 
 pub(super) async fn stream_local_conversation_states(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     conv_id: String,
     mut stream: tokio::net::TcpStream,
 ) {
-    let state = app.state::<AppState>();
-    if validate_local_conversation_workspace(&state, &conv_id)
+    let state = runtime.state();
+    if validate_local_conversation_workspace(state, &conv_id)
         .await
         .is_err()
     {
@@ -2237,7 +2222,7 @@ pub(super) async fn stream_local_conversation_states(
     }
     let mut previous = String::new();
     loop {
-        let snapshot = load_conversation_state(&app, &conv_id).await;
+        let snapshot = load_conversation_state(state, &conv_id).await;
         let Ok(json) = serde_json::to_string(&snapshot) else {
             return;
         };
@@ -2254,8 +2239,7 @@ pub(super) async fn stream_local_conversation_states(
     }
 }
 
-async fn load_conversation_state(app: &AppHandle, conv_id: &str) -> RemoteConversationState {
-    let state = app.state::<AppState>();
+async fn load_conversation_state(state: &AppState, conv_id: &str) -> RemoteConversationState {
     let durable = {
         let memory = state.conversation_memory.lock().await;
         match memory.as_ref() {
@@ -2315,7 +2299,7 @@ async fn validate_model_binding(
     state: &GatewayState,
     binding: &ChatModelBinding,
 ) -> Result<(), GatewayError> {
-    let config = state.app.state::<AppState>().config.lock().await.clone();
+    let config = state.runtime.state().config.lock().await.clone();
     crate::config::agent_for_binding(
         &config,
         &crate::config::DefaultModelBinding {
@@ -2327,18 +2311,11 @@ async fn validate_model_binding(
     .map_err(GatewayError::bad_request)
 }
 
-async fn validate_remote_attachment_paths(
-    app: &AppHandle,
-    paths: &[String],
-) -> Result<(), GatewayError> {
+async fn validate_remote_attachment_paths(paths: &[String]) -> Result<(), GatewayError> {
     if paths.is_empty() {
         return Ok(());
     }
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| GatewayError::unavailable(error.to_string()))?
-        .join("pasted-attachments");
+    let root = config::config_dir().join("pasted-attachments");
     let root = tokio::fs::canonicalize(root)
         .await
         .map_err(|_| GatewayError::bad_request("Remote attachment storage is unavailable"))?;
@@ -2360,7 +2337,6 @@ async fn validate_remote_attachment_paths(
 }
 
 async fn validate_remote_attachment_inputs(
-    app: &AppHandle,
     attachments: &[RemoteAttachmentInput],
 ) -> Result<(), GatewayError> {
     let mut paths = Vec::new();
@@ -2377,7 +2353,7 @@ async fn validate_remote_attachment_inputs(
             paths.push(attachment.locator.clone());
         }
     }
-    validate_remote_attachment_paths(app, &paths).await
+    validate_remote_attachment_paths(&paths).await
 }
 
 fn validate_message_id(value: &str) -> Result<(), GatewayError> {
@@ -2395,7 +2371,7 @@ async fn validate_fork_point(
 ) -> Result<(), GatewayError> {
     let active_tip = active_tip
         .ok_or_else(|| GatewayError::bad_request("Conversation has no active checkpoint"))?;
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
         .as_ref()
@@ -2535,7 +2511,7 @@ async fn validate_role(
     let Some(role_id) = role_id else {
         return Ok(());
     };
-    let app_state = state.app.state::<AppState>();
+    let app_state = state.runtime.state();
     let db_path = app_state
         .conversation_memory
         .lock()
@@ -2650,8 +2626,7 @@ async fn resolve_allowed_workspace(state: &GatewayState, id: &str) -> Result<Str
         .ok_or_else(|| GatewayError::forbidden("Workspace is not allowed"))
 }
 
-async fn ensure_workspace_allowed(app: &AppHandle, workspace: &str) -> Result<(), GatewayError> {
-    let _ = app;
+async fn ensure_workspace_allowed(workspace: &str) -> Result<(), GatewayError> {
     let config = load_remote_gateway_config()
         .await
         .map_err(GatewayError::unavailable)?;

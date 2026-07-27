@@ -657,8 +657,11 @@ async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) 
                             value: None,
                         }
                     } else {
-                        match super::remote_gateway::handle_workspace_action(app.clone(), action)
-                            .await
+                        match super::remote_gateway::handle_workspace_action(
+                            runtime_from_app(&app),
+                            action,
+                        )
+                        .await
                         {
                             Ok(value) => WorkspaceWindowResponse {
                                 ok: true,
@@ -685,7 +688,7 @@ async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) 
                         }
                     } else {
                         super::remote_gateway::stream_local_conversation_states(
-                            app.clone(),
+                            runtime_from_app(&app),
                             conv_id,
                             stream,
                         )
