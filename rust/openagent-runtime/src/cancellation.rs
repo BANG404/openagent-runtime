@@ -1,0 +1,137 @@
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::watch;
+
+/// Cancellation and transport-disconnect state for one active Agent turn.
+///
+/// This state belongs to the runtime rather than any UI transport. A model
+/// request wakes immediately when cancellation or a debug disconnect arrives,
+/// even when the provider has not yielded another stream item.
+pub struct ChatCancellation {
+    cancelled: AtomicBool,
+    sender: watch::Sender<bool>,
+    queued_message_pending: AtomicBool,
+    disconnect_generation: AtomicU64,
+    disconnect_sender: watch::Sender<u64>,
+    active_model_requests: AtomicUsize,
+}
+
+pub struct ActiveModelRequestGuard {
+    cancellation: Arc<ChatCancellation>,
+}
+
+impl Drop for ActiveModelRequestGuard {
+    fn drop(&mut self) {
+        self.cancellation
+            .active_model_requests
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Default for ChatCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatCancellation {
+    pub fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        let (disconnect_sender, _) = watch::channel(0);
+        Self {
+            cancelled: AtomicBool::new(false),
+            sender,
+            queued_message_pending: AtomicBool::new(false),
+            disconnect_generation: AtomicU64::new(0),
+            disconnect_sender,
+            active_model_requests: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.sender.send_replace(false);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.sender.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.sender.subscribe()
+    }
+
+    pub fn set_queued_message_pending(&self, pending: bool) {
+        self.queued_message_pending.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn has_queued_message_pending(&self) -> bool {
+        self.queued_message_pending.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_model_request(self: &Arc<Self>) -> ActiveModelRequestGuard {
+        self.active_model_requests.fetch_add(1, Ordering::SeqCst);
+        ActiveModelRequestGuard {
+            cancellation: self.clone(),
+        }
+    }
+
+    pub fn is_model_request_active(&self) -> bool {
+        self.active_model_requests.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn disconnect_model_request(&self) {
+        let generation = self
+            .disconnect_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.disconnect_sender.send_replace(generation);
+    }
+
+    pub fn subscribe_disconnect(&self) -> watch::Receiver<u64> {
+        self.disconnect_sender.subscribe()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatCancellation;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn debug_disconnect_wakes_model_request_without_cancelling_chat() {
+        let cancellation = Arc::new(ChatCancellation::new());
+        let mut disconnect_rx = cancellation.subscribe_disconnect();
+
+        assert!(!cancellation.is_model_request_active());
+        let guard = cancellation.begin_model_request();
+        assert!(cancellation.is_model_request_active());
+
+        cancellation.disconnect_model_request();
+        disconnect_rx.changed().await.unwrap();
+        assert_eq!(*disconnect_rx.borrow(), 1);
+        assert!(!cancellation.is_cancelled());
+
+        drop(guard);
+        assert!(!cancellation.is_model_request_active());
+    }
+
+    #[test]
+    fn reset_preserves_frontend_queue_state_for_the_next_turn() {
+        let cancellation = ChatCancellation::new();
+        cancellation.set_queued_message_pending(true);
+        cancellation.cancel();
+
+        cancellation.reset();
+
+        assert!(!cancellation.is_cancelled());
+        assert!(cancellation.has_queued_message_pending());
+    }
+}

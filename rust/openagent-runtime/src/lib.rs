@@ -8,8 +8,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+mod cancellation;
 mod events;
 
+pub use cancellation::{ActiveModelRequestGuard, ChatCancellation};
 pub use events::{
     EventSink, EventSinkError, RuntimeEvent, RuntimeEventBus, RuntimeEventEmitter,
     RuntimeEventReceiver,

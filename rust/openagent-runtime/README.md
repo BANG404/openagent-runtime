@@ -1,8 +1,9 @@
 # OpenAgent Runtime
 
-This crate contains Tauri-independent Agent input contracts. It is the seed of
-the embeddable OpenAgent SDK and is safe to compile and test without the
-desktop application.
+This crate contains Tauri-independent Agent contracts and execution
+primitives. It currently owns input routing, structured runtime events, and
+per-turn cancellation/disconnect control, and is safe to compile and test
+without the desktop application.
 
 Run its unit tests:
 
@@ -24,8 +25,8 @@ The server prints its selected address as JSON and exposes:
 - `POST /v1/input/resolve` with `{"text": "/goal ship it"}`
 
 The test API is intentionally deterministic and side-effect free. Provider,
-tool, persistence, and streaming adapters will move behind the same runtime
-boundary incrementally.
+tool, persistence, and streaming execution continue moving behind the same
+runtime boundary incrementally.
 
 The application-facing SDK architecture and transport contract are documented
 in [`../../docs/architecture.md`](../../docs/architecture.md).
