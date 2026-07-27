@@ -1,0 +1,15 @@
+[package]
+name = "openagent-server"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Standalone OpenAgent HTTP runtime for non-Rust clients"
+
+[[bin]]
+name = "openagent-server"
+path = "src/main.rs"
+
+[dependencies]
+openagent-app = { path = "../openagent-app" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }

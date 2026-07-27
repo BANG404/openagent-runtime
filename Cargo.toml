@@ -1,4 +1,4 @@
 [workspace]
-members = ["rust/openagent-runtime", "rust/openagent-app"]
+members = ["rust/openagent-runtime", "rust/openagent-app", "rust/openagent-server"]
 resolver = "2"
 
