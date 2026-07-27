@@ -21,7 +21,7 @@ use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 #[derive(Clone)]
 struct DevApiState {
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     token: Arc<str>,
 }
 
@@ -202,14 +202,14 @@ impl IntoResponse for ApiError {
 /// Start the agent-facing debug API and publish its ephemeral discovery record.
 /// The process lifetime is the server lifetime, so a stale record is harmless:
 /// clients must pass the health check before using it.
-pub fn start_dev_api(app: AppHandle) -> Result<(), String> {
+pub fn start_dev_api(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
     let token = uuid::Uuid::new_v4().to_string();
     let state = DevApiState {
-        app,
+        runtime,
         token: Arc::from(token.as_str()),
     };
 
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -343,13 +343,13 @@ async fn chat(
         .conv_id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let branch_id = ensure_dev_conversation_branch(
-        &api.app,
+        &api.runtime,
         &conv_id,
         "Debug API chat",
         request.parent_checkpoint_id.as_deref(),
     )
     .await?;
-    OpenAgentFacade::new(runtime_from_app(&api.app))
+    OpenAgentFacade::new(api.runtime.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: request.text,
@@ -362,7 +362,7 @@ async fn chat(
         })
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(run_result(&api.app, conv_id).await))
+    Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
 async fn goal(
@@ -378,13 +378,13 @@ async fn goal(
         .conv_id
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let branch_id = ensure_dev_conversation_branch(
-        &api.app,
+        &api.runtime,
         &conv_id,
         "Debug API goal",
         request.parent_checkpoint_id.as_deref(),
     )
     .await?;
-    OpenAgentFacade::new(runtime_from_app(&api.app))
+    OpenAgentFacade::new(api.runtime.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: format!("/goal {}", request.objective),
@@ -397,8 +397,8 @@ async fn goal(
         })
         .await
         .map_err(ApiError::bad_request)?;
-    set_branch_head_to_active_tip(&api.app, &conv_id, &branch_id).await?;
-    Ok(Json(run_result(&api.app, conv_id).await))
+    set_branch_head_to_active_tip(&api.runtime, &conv_id, &branch_id).await?;
+    Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
 /// Seed a complete, isolated checkpoint at the configured compaction size,
@@ -409,7 +409,7 @@ async fn context_compaction_diagnostic(
     headers: HeaderMap,
 ) -> Result<Json<ContextCompactionDiagnosticResult>, ApiError> {
     authorize(&headers, &api)?;
-    let state = api.app.state::<AppState>();
+    let state = api.runtime.state();
     let config = state.config.lock().await.clone();
     if !config.context_compaction_enabled {
         return Err(ApiError::bad_request(
@@ -420,7 +420,7 @@ async fn context_compaction_diagnostic(
     let threshold = config.context_compaction_threshold;
     let conv_id = uuid::Uuid::new_v4().to_string();
     let branch_id = ensure_dev_conversation_branch(
-        &api.app,
+        &api.runtime,
         &conv_id,
         "Context compaction pre-flight diagnostic",
         None,
@@ -474,7 +474,7 @@ async fn context_compaction_diagnostic(
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
     }
 
-    OpenAgentFacade::new(runtime_from_app(&api.app))
+    OpenAgentFacade::new(api.runtime.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: CONTEXT_COMPACTION_TRIGGER_TEXT.to_string(),
@@ -489,7 +489,7 @@ async fn context_compaction_diagnostic(
         .map_err(ApiError::bad_request)?;
 
     Ok(Json(ContextCompactionDiagnosticResult {
-        run: run_result(&api.app, conv_id).await,
+        run: run_result(&api.runtime, conv_id).await,
         configured_threshold_tokens: threshold,
         seeded_estimated_tokens,
         seeded_user_chars,
@@ -558,12 +558,12 @@ fn random_text(char_count: usize) -> String {
 /// sends a chat request. The loopback API bypasses that UI layer, so it must
 /// establish the same durable ownership before writing checkpoints.
 async fn ensure_dev_conversation_branch(
-    app: &AppHandle,
+    runtime: &Arc<OpenAgentRuntime>,
     conv_id: &str,
     title: &str,
     forked_from_checkpoint_id: Option<&str>,
 ) -> Result<String, ApiError> {
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     let workspace = state
         .current_workspace
         .lock()
@@ -642,11 +642,11 @@ async fn ensure_dev_conversation_branch(
 }
 
 async fn set_branch_head_to_active_tip(
-    app: &AppHandle,
+    runtime: &Arc<OpenAgentRuntime>,
     conv_id: &str,
     branch_id: &str,
 ) -> Result<(), ApiError> {
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     let memory = state.conversation_memory.lock().await;
     let Some(memory) = memory.as_ref() else {
         return Err(ApiError::bad_request("Conversation storage is unavailable"));
@@ -671,20 +671,20 @@ async fn resume_interrupt(
 ) -> Result<Json<RunResult>, ApiError> {
     authorize(&headers, &api)?;
     validate_interrupt_response(
-        &api.app,
+        &api.runtime,
         &request.conv_id,
         &request.interrupt_id,
         &request.response,
     )
     .await?;
     resume(
-        &api.app,
+        &api.runtime,
         request.conv_id.clone(),
         request.interrupt_id,
         request.response,
     )
     .await?;
-    Ok(Json(run_result(&api.app, request.conv_id).await))
+    Ok(Json(run_result(&api.runtime, request.conv_id).await))
 }
 
 async fn conversation_state(
@@ -693,7 +693,7 @@ async fn conversation_state(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<RunResult>, ApiError> {
     authorize(&headers, &api)?;
-    Ok(Json(run_result(&api.app, conv_id).await))
+    Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
 async fn interrupts(
@@ -702,7 +702,7 @@ async fn interrupts(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<Vec<DevInterrupt>>, ApiError> {
     authorize(&headers, &api)?;
-    let (_, snapshot) = latest_snapshot(&api.app, &conv_id).await;
+    let (_, snapshot) = latest_snapshot(&api.runtime, &conv_id).await;
     Ok(Json(
         snapshot.as_ref().map(interrupts_from).unwrap_or_default(),
     ))
@@ -715,9 +715,9 @@ async fn approve_interrupt(
 ) -> Result<Json<RunResult>, ApiError> {
     authorize(&headers, &api)?;
     let response = r#"{"values":{"approved":true}}"#.to_string();
-    validate_interrupt_response(&api.app, &conv_id, &interrupt_id, &response).await?;
-    resume(&api.app, conv_id.clone(), interrupt_id, response).await?;
-    Ok(Json(run_result(&api.app, conv_id).await))
+    validate_interrupt_response(&api.runtime, &conv_id, &interrupt_id, &response).await?;
+    resume(&api.runtime, conv_id.clone(), interrupt_id, response).await?;
+    Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
 async fn deny_interrupt(
@@ -727,9 +727,9 @@ async fn deny_interrupt(
 ) -> Result<Json<RunResult>, ApiError> {
     authorize(&headers, &api)?;
     let response = r#"{"values":{"approved":false}}"#.to_string();
-    validate_interrupt_response(&api.app, &conv_id, &interrupt_id, &response).await?;
-    resume(&api.app, conv_id.clone(), interrupt_id, response).await?;
-    Ok(Json(run_result(&api.app, conv_id).await))
+    validate_interrupt_response(&api.runtime, &conv_id, &interrupt_id, &response).await?;
+    resume(&api.runtime, conv_id.clone(), interrupt_id, response).await?;
+    Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
 async fn traces(
@@ -738,7 +738,7 @@ async fn traces(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<Vec<TaskTrace>>, ApiError> {
     authorize(&headers, &api)?;
-    Ok(Json(traces_for(&api.app, &conv_id).await))
+    Ok(Json(traces_for(&api.runtime, &conv_id).await))
 }
 
 async fn checkpoints(
@@ -747,8 +747,8 @@ async fn checkpoints(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<Vec<crate::checkpoint::RenderableCheckpoint>>, ApiError> {
     authorize(&headers, &api)?;
-    let state = api.app.state::<AppState>();
-    get_renderable_checkpoints(state.inner(), conv_id)
+    let state = api.runtime.state();
+    get_renderable_checkpoints(state, conv_id)
         .await
         .map(Json)
         .map_err(ApiError::bad_request)
@@ -760,7 +760,7 @@ async fn diagnose(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<DiagnoseResult>, ApiError> {
     authorize(&headers, &api)?;
-    let (meta, snapshot) = latest_snapshot(&api.app, &conv_id).await;
+    let (meta, snapshot) = latest_snapshot(&api.runtime, &conv_id).await;
     let snapshot = snapshot.ok_or_else(ApiError::no_conversation)?;
     let boundaries = context_compaction_boundary_indices(&snapshot);
     let boundary = boundaries.last().copied().unwrap_or(0);
@@ -777,8 +777,8 @@ async fn diagnose(
         .into_iter()
         .map(|item| item.id)
         .collect::<Vec<_>>();
-    let traces = traces_for(&api.app, &conv_id).await;
-    let renderability = renderability_for(&api.app, &conv_id).await;
+    let traces = traces_for(&api.runtime, &conv_id).await;
+    let renderability = renderability_for(&api.runtime, &conv_id).await;
     let latest_provider_error = traces.iter().find_map(|trace| trace.error.clone());
     let mut warnings = Vec::new();
     let compaction_tasks = traces
@@ -842,7 +842,7 @@ async fn renderability(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<RenderabilityReport>, ApiError> {
     authorize(&headers, &api)?;
-    Ok(Json(renderability_for(&api.app, &conv_id).await))
+    Ok(Json(renderability_for(&api.runtime, &conv_id).await))
 }
 
 /// Replace one complete checkpoint snapshot for a reproducible debug replay.
@@ -861,7 +861,7 @@ async fn replace_checkpoint(
         ));
     }
 
-    let state = api.app.state::<AppState>();
+    let state = api.runtime.state();
     {
         let memory = state.conversation_memory.lock().await;
         let Some(memory) = memory.as_ref() else {
@@ -888,7 +888,7 @@ async fn replace_checkpoint(
     // The cache is a projection of the selected tip. Refresh it only when the
     // edited checkpoint is that tip, so a subsequent resume uses the edited
     // durable state while other branch selections remain untouched.
-    if get_active_branch_tip(state.inner(), conv_id.clone())
+    if get_active_branch_tip(state, conv_id.clone())
         .await
         .map_err(ApiError::bad_request)?
         .as_deref()
@@ -905,7 +905,7 @@ async fn replace_checkpoint(
         );
     }
 
-    let renderability = renderability_for(&api.app, &conv_id).await;
+    let renderability = renderability_for(&api.runtime, &conv_id).await;
     Ok(Json(CheckpointReplacementResult {
         conv_id,
         checkpoint_id,
@@ -915,9 +915,9 @@ async fn replace_checkpoint(
     }))
 }
 
-async fn run_result(app: &AppHandle, conv_id: String) -> RunResult {
-    let (meta, snapshot) = latest_snapshot(app, &conv_id).await;
-    let traces = traces_for(app, &conv_id).await;
+async fn run_result(runtime: &Arc<OpenAgentRuntime>, conv_id: String) -> RunResult {
+    let (meta, snapshot) = latest_snapshot(runtime, &conv_id).await;
+    let traces = traces_for(runtime, &conv_id).await;
     let tools = snapshot.as_ref().map(tool_states).unwrap_or_default();
     let interrupt = snapshot
         .as_ref()
@@ -941,10 +941,10 @@ async fn run_result(app: &AppHandle, conv_id: String) -> RunResult {
 }
 
 async fn latest_snapshot(
-    app: &AppHandle,
+    runtime: &Arc<OpenAgentRuntime>,
     conv_id: &str,
 ) -> (Option<CheckpointMeta>, Option<CheckpointData>) {
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     let memory = state.conversation_memory.lock().await;
     if let Some(memory) = memory.as_ref() {
         if let Ok(Some((meta, snapshot))) = memory.get_latest_checkpoint(conv_id.to_string()).await
@@ -962,17 +962,16 @@ async fn latest_snapshot(
     (None, snapshot)
 }
 
-async fn renderability_for(app: &AppHandle, conv_id: &str) -> RenderabilityReport {
-    let state = app.state::<AppState>();
-    let checkpoints = get_renderable_checkpoints(state.inner(), conv_id.to_string())
+async fn renderability_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> RenderabilityReport {
+    let state = runtime.state();
+    let checkpoints = get_renderable_checkpoints(state, conv_id.to_string())
         .await
         .unwrap_or_default();
-    let active_tip_checkpoint_id =
-        get_active_branch_tip(app.state::<AppState>().inner(), conv_id.to_string())
-            .await
-            .ok()
-            .flatten();
-    let branches = get_branches(app.state::<AppState>().inner(), conv_id.to_string())
+    let active_tip_checkpoint_id = get_active_branch_tip(state, conv_id.to_string())
+        .await
+        .ok()
+        .flatten();
+    let branches = get_branches(state, conv_id.to_string())
         .await
         .unwrap_or_default();
     let active_tip_matches_a_branch_head = active_tip_checkpoint_id.as_ref().map(|tip| {
@@ -1158,12 +1157,12 @@ fn latest_assistant_text(snapshot: &CheckpointData) -> Option<String> {
 }
 
 async fn validate_interrupt_response(
-    app: &AppHandle,
+    runtime: &Arc<OpenAgentRuntime>,
     conv_id: &str,
     interrupt_id: &str,
     response: &str,
 ) -> Result<(), ApiError> {
-    let (_, snapshot) = latest_snapshot(app, conv_id).await;
+    let (_, snapshot) = latest_snapshot(runtime, conv_id).await;
     let Some(snapshot) = snapshot else {
         return Err(ApiError::not_interrupted());
     };
@@ -1200,12 +1199,12 @@ async fn validate_interrupt_response(
 }
 
 async fn resume(
-    app: &AppHandle,
+    runtime: &Arc<OpenAgentRuntime>,
     conv_id: String,
     interrupt_id: String,
     response: String,
 ) -> Result<(), ApiError> {
-    OpenAgentFacade::new(runtime_from_app(app))
+    OpenAgentFacade::new(runtime.clone())
         .resume_interrupt(ResumeInterruptRequest {
             conv_id,
             interrupt_id,
@@ -1216,8 +1215,8 @@ async fn resume(
         .map_err(ApiError::bad_request)
 }
 
-async fn traces_for(app: &AppHandle, conv_id: &str) -> Vec<TaskTrace> {
-    let state = app.state::<AppState>();
+async fn traces_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> Vec<TaskTrace> {
+    let state = runtime.state();
     let memory = state.conversation_memory.lock().await;
     let Some(memory) = memory.as_ref() else {
         return Vec::new();
