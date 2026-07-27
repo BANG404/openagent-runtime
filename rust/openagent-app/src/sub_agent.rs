@@ -22,7 +22,7 @@ use rig::tool::Tool;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::sync::Mutex;
 
 fn now_secs() -> i64 {
@@ -383,22 +383,24 @@ impl Tool for DispatchRoleTool {
         .await;
 
         // Notify the frontend so it can display the sub-conversation in the sidebar
-        app.emit(
-            "subagent-started",
-            serde_json::json!({
-                "parent_conv_id": parent_conv_id,
-                "sub_conv_id": sub_conv_id,
-                "title": title,
-                "task": task,
-                "role_id": role_id,
-                "role_name": role.name,
-                "task_msg_id": task_msg_id,
-                "asst_msg_id": asst_msg_id,
-                "branch_id": branch_id,
-                "workspace": workspace,
-            }),
-        )
-        .ok();
+        app.state::<AppState>()
+            .events
+            .emit(
+                "subagent-started",
+                serde_json::json!({
+                    "parent_conv_id": parent_conv_id,
+                    "sub_conv_id": sub_conv_id,
+                    "title": title,
+                    "task": task,
+                    "role_id": role_id,
+                    "role_name": role.name,
+                    "task_msg_id": task_msg_id,
+                    "asst_msg_id": asst_msg_id,
+                    "branch_id": branch_id,
+                    "workspace": workspace,
+                }),
+            )
+            .ok();
 
         let return_output = args.return_output;
         let result_sub_conv_id = sub_conv_id.clone();

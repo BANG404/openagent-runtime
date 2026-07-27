@@ -7,15 +7,17 @@ fn emit_flash_task_failed(
     error: impl Into<String>,
 ) {
     if let Some(app) = app_handle.get() {
-        app.emit(
-            "flash-task-failed",
-            serde_json::json!({
-                "task_kind": task_kind,
-                "conv_id": conv_id,
-                "error": error.into(),
-            }),
-        )
-        .ok();
+        app.state::<AppState>()
+            .events
+            .emit(
+                "flash-task-failed",
+                serde_json::json!({
+                    "task_kind": task_kind,
+                    "conv_id": conv_id,
+                    "error": error.into(),
+                }),
+            )
+            .ok();
     }
 }
 
@@ -1556,14 +1558,16 @@ pub(crate) fn spawn_skill_category_persistence(
                     updated_count,
                     "background skill categories persisted"
                 );
-                app.emit(
-                    "skills-updated",
-                    serde_json::json!({
-                        "workspace": workspace,
-                        "updated_count": updated_count,
-                    }),
-                )
-                .ok();
+                app.state::<AppState>()
+                    .events
+                    .emit(
+                        "skills-updated",
+                        serde_json::json!({
+                            "workspace": workspace,
+                            "updated_count": updated_count,
+                        }),
+                    )
+                    .ok();
             }
             Err(error) => {
                 tracing::warn!(
@@ -1935,11 +1939,13 @@ async fn refresh_new_conversation_summary(
     let memories = memories.into_iter().take(100).collect::<Vec<_>>();
     if memories.is_empty() {
         if let Some(app) = app_handle.get() {
-            app.emit(
-                "memory-homepage-reminder-updated",
-                serde_json::json!({ "workspace": workspace.unwrap_or(""), "reminder": "" }),
-            )
-            .ok();
+            app.state::<AppState>()
+                .events
+                .emit(
+                    "memory-homepage-reminder-updated",
+                    serde_json::json!({ "workspace": workspace.unwrap_or(""), "reminder": "" }),
+                )
+                .ok();
         }
         return;
     }
@@ -2003,14 +2009,16 @@ recency, or generation time.\n\n## Private context (never summarize or list)\n{m
         return;
     };
     if let Some(app) = app_handle.get() {
-        app.emit(
-            "memory-homepage-reminder-updated",
-            serde_json::json!({
-                "workspace": workspace.unwrap_or(""),
-                "reminder": response.summary.trim(),
-            }),
-        )
-        .ok();
+        app.state::<AppState>()
+            .events
+            .emit(
+                "memory-homepage-reminder-updated",
+                serde_json::json!({
+                    "workspace": workspace.unwrap_or(""),
+                    "reminder": response.summary.trim(),
+                }),
+            )
+            .ok();
     }
 }
 
@@ -2407,11 +2415,13 @@ pub(super) async fn run_title_flash_agent(
     }
     drop(current);
     if let Some(app) = app_handle.get() {
-        app.emit(
-            "conversation-title-updated",
-            serde_json::json!({ "conv_id": conv_id, "title": title }),
-        )
-        .ok();
+        app.state::<AppState>()
+            .events
+            .emit(
+                "conversation-title-updated",
+                serde_json::json!({ "conv_id": conv_id, "title": title }),
+            )
+            .ok();
     }
 }
 

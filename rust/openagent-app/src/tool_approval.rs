@@ -7,7 +7,7 @@ use crate::tools::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::Manager;
 use tauri_plugin_i18n::PluginI18nExt;
 use tokio::sync::Mutex;
 
@@ -109,7 +109,10 @@ pub(crate) fn approval_interrupt(
         submit_label: Some(translate("tool_approval_submit", "Approve and continue")),
         cancel_label: Some(translate("tool_approval_deny", "Deny")),
     };
-    app.emit("chat-user-input-request", &request).ok()?;
+    app.state::<crate::state::AppState>()
+        .events
+        .emit("chat-user-input-request", &request)
+        .ok()?;
     serde_json::to_string(&AskUserInterruptEnvelope {
         marker: true,
         kind: "tool_approval".to_string(),

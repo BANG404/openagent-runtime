@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -276,11 +276,13 @@ impl Tool for CreateGoalTool {
             }
             snapshot.flow = Some(FlowState::Goal(goal));
         }
-        app.emit(
-            "goal-run-updated",
-            serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": "running" }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "goal-run-updated",
+                serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": "running" }),
+            )
+            .ok();
 
         Ok(serde_json::json!({
             "conv_id": conv_id,
@@ -486,11 +488,13 @@ impl Tool for UpdateGoalTool {
             next
         };
         let status = goal.status.as_str();
-        app.emit(
-            "goal-run-updated",
-            serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": status }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "goal-run-updated",
+                serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": status }),
+            )
+            .ok();
         Ok(serde_json::json!({
             "conv_id": conv_id,
             "goal": goal
@@ -622,11 +626,13 @@ impl Tool for CreateGoalGraphTool {
             .persist_current_snapshot_and_select()
             .await
             .map_err(ToolCallError)?;
-        app.emit(
-            "goal-run-updated",
-            serde_json::json!({ "conv_id": conv_id, "kind": "graph", "status": "running" }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "goal-run-updated",
+                serde_json::json!({ "conv_id": conv_id, "kind": "graph", "status": "running" }),
+            )
+            .ok();
         crate::commands::execute_goal_graph_from_tool(app, conv_id, graph)
             .await
             .map_err(ToolCallError)
@@ -2025,7 +2031,7 @@ fn spawn_scheduled_chat_hook(
             )
             .await
             {
-                let _ = app.emit(
+                let _ = app.state::<crate::state::AppState>().events.emit(
                     "scheduled-chat-hook-error",
                     serde_json::json!({
                         "hook_id": hook_id,
@@ -2893,7 +2899,11 @@ impl Tool for RenderMermaidTool {
             title: args.title,
             source: args.source,
         };
-        if let Err(error) = app.emit("chat-mermaid-render-request", &payload) {
+        if let Err(error) = app
+            .state::<crate::state::AppState>()
+            .events
+            .emit("chat-mermaid-render-request", &payload)
+        {
             self.interrupt_channels.lock().await.remove(&request_id);
             return Ok(Self::failure(
                 "renderer_unavailable",
@@ -3154,7 +3164,11 @@ impl Tool for AskUserTool {
             cancel_label: args.cancel_label,
         };
 
-        if let Err(e) = app.emit("chat-user-input-request", &payload) {
+        if let Err(e) = app
+            .state::<crate::state::AppState>()
+            .events
+            .emit("chat-user-input-request", &payload)
+        {
             return Err(ToolCallError(format!(
                 "Failed to emit user-input-request event: {}",
                 e

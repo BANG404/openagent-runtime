@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::Manager;
 use tauri_plugin_i18n::PluginI18nExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -516,7 +516,9 @@ async fn require_terminal_approval(
         submit_label: Some(translate("terminal_approval_submit")),
         cancel_label: Some(translate("terminal_approval_deny")),
     };
-    app.emit("chat-user-input-request", &request)
+    app.state::<crate::state::AppState>()
+        .events
+        .emit("chat-user-input-request", &request)
         .map_err(|e| ToolCallError(format!("Failed to request terminal approval: {e}")))?;
     Ok(Some(
         serde_json::to_string(&AskUserInterruptEnvelope {
