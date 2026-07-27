@@ -9,7 +9,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Runtime contracts | `rust/openagent-runtime` | Versioned input, model-binding, interrupt, command-routing, and submission contracts without Tauri, provider, SQLite, or workspace dependencies |
-| Host facade | OpenAgent application's `src-tauri/src/commands/agent_facade.rs` | Single host entry to chat, `/goal`, `/graph`, compaction, and interrupt execution over process-owned application state |
+| Application backend | `rust/openagent-app` | Complete chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, development APIs, remote gateway, and Tauri command adapters |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
@@ -17,6 +17,11 @@ not select Tauri commands, HTTP routes, or event sources.
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
 when a wire contract changes incompatibly. Additive optional fields do not
 require a version increase.
+
+The public host keeps only build and packaging metadata plus thin binary entry
+points. Its Cargo library target compiles `rust/openagent-app/src/lib.rs`
+directly, so backend implementation and history remain in this private
+repository.
 
 ## Transport capabilities
 

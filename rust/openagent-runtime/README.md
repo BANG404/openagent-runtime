@@ -30,5 +30,6 @@ boundary incrementally.
 The application-facing SDK architecture and transport contract are documented
 in [`../../docs/architecture.md`](../../docs/architecture.md).
 
-Provider, tool, checkpoint, interrupt, and Goal/Graph integrations are owned
-by the host application and tested in that repository.
+Provider, tool, checkpoint, interrupt, and Goal/Graph integrations are owned by
+the sibling private `openagent-app` package and are checked through the host
+application manifest.

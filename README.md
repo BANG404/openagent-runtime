@@ -14,6 +14,10 @@ public application repository.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
 - `docs/architecture.md`: protocol boundary and transport invariants.
 
+Contributor instructions and private runtime skills live in `AGENTS.md` and
+`.agents/skills/`. Keep SDK implementation documentation here rather than
+duplicating it in the public host repository.
+
 ## Verification
 
 ```powershell
@@ -23,4 +27,7 @@ bun install --frozen-lockfile
 bun test
 bun run check
 ```
+
+The `rust/openagent-app` package is compiled and checked through the host
+application manifest; see `AGENTS.md` for those commands.
 

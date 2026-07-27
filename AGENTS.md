@@ -1,0 +1,88 @@
+# OpenAgent SDK contributor guide
+
+This private repository owns OpenAgent's reusable runtime, application backend,
+typed client, and transport implementations. It is normally checked out as the
+host application's `sdk/` submodule. Keep SDK implementation knowledge,
+diagnostics, and runtime invariants in this repository.
+
+## Read the relevant SDK skill first
+
+| Change area | Required skill |
+| --- | --- |
+| Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime` |
+| `/goal`, `/graph`, Goal/Graph persistence, hidden continuation turns, graph reducers, child conversations, or subagent events | `openagent-goal-graph` |
+| Debugging conversation/checkpoint records | `inspect-conversation-checkpoints` |
+| Driving or diagnosing the running debug app/API | `openagent-dev-chat` |
+
+The skills live under `.agents/skills/` in this repository. If a change also
+touches the host application's transcript UI, read the host repository's
+`openagent-chat-frontend` skill as well.
+
+## Packages and ownership
+
+- `rust/openagent-runtime/` is the Tauri-independent contract boundary for raw
+  input, slash commands, model binding, interrupts, and submission routing.
+  Keep it free of Tauri, providers, SQLite, and workspace dependencies.
+- `rust/openagent-app/` owns the private Rust application backend: chat and
+  flash agents, Rig integrations, configuration, prompt context, persistence,
+  checkpoints, interrupts, tools, terminal sessions, MCP, skills, roles,
+  Goal/Graph, compaction, tracing, the development API, remote gateway, and
+  Tauri command adapters.
+- `typescript/` owns the typed client plus Tauri and authenticated HTTP
+  transports. Product frontends call this client instead of selecting native
+  commands, HTTP routes, or event sources themselves.
+- The public host's `src-tauri` package compiles `rust/openagent-app/src/lib.rs`
+  directly. Do not copy SDK implementation into the host repository.
+
+## Runtime and transport rules
+
+- `submit_agent_input` is the single route for ordinary chat, `/compact`,
+  `/goal`, and `/graph`. Adapters must not choose the flow themselves.
+- One application process owns one workspace window and `current_workspace`.
+  Reuse/focus an existing workspace process; only the primary process owns
+  scheduled hooks and the development inspector/API.
+- Resolve workspace file paths through the existing safe resolver.
+- Keep stable provider-prompt content first and byte-stable. Append volatile
+  time, memory, workspace, and compaction context later.
+- Update Rust commands, command registration, TypeScript contracts/adapters,
+  and host frontend call sites together when an IPC contract changes.
+- Keep desktop-only operations behind the explicit local-capability bridge.
+  Promote cross-frontend product operations to the typed operation map.
+
+## Commands
+
+From the SDK repository:
+
+```bash
+cargo test --workspace
+cd typescript && bun install --frozen-lockfile
+cd typescript && bun test
+cd typescript && bun run check
+```
+
+For `rust/openagent-app`, run checks through an authenticated host checkout,
+because the host manifest supplies the application package and dependencies:
+
+```bash
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+```
+
+## Safety and verification
+
+- Use `tokio::fs` for async file I/O and `spawn_blocking` for synchronous SQLite
+  or directory walks.
+- Treat checkpoints, attachment blobs, reverse diffs, traces, and Inspector
+  records as user data. Evolve formats carefully and test restoration/rollback.
+- After a runtime change, use `inspect-conversation-checkpoints` on an affected
+  record. When a debug instance is available, also run `renderability
+  <conversation-id>` through `openagent-dev-chat` and report warnings/errors
+  without exposing prompts or unrelated transcript content.
+- Keep provider secrets out of source control. Do not edit generated output.
+
+## Git workflow
+
+Create focused Conventional Commits, stage explicit paths only, and never mix
+unrelated host changes into an SDK commit. After committing here, update the
+host repository's submodule gitlink in its own focused commit.
