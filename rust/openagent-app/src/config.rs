@@ -326,8 +326,8 @@ pub struct Config {
     pub launch_on_startup: bool,
     #[serde(default = "default_enabled")]
     pub mention_palette_show_global_drafts: bool,
-    /// Transcript layout. `responsive_double` renders adjacent message rows
-    /// once the available transcript width reaches the configured threshold.
+    /// Transcript layout. `responsive_double` paginates rendered assistant
+    /// content into columns once the transcript reaches the configured width.
     #[serde(default = "default_message_layout")]
     pub message_layout: String,
     #[serde(default = "default_message_double_column_min_width")]
