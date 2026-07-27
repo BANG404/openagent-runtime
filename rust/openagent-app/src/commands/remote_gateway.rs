@@ -102,6 +102,11 @@ struct RemoteWorkspace {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct WorkspaceFilesQuery {
+    query: Option<String>,
+}
+
 #[derive(Serialize)]
 struct RemotePreferences {
     theme: String,
@@ -366,6 +371,7 @@ pub fn start_remote_gateway(runtime: Arc<OpenAgentRuntime>) -> Result<(), String
             .route("/api/session", get(session))
             .route("/api/workspaces", get(workspaces))
             .route("/api/workspaces/{workspace_id}/roles", get(roles))
+            .route("/api/workspaces/{workspace_id}/files", get(workspace_files))
             .route(
                 "/api/workspaces/{workspace_id}/conversations",
                 get(conversations),
@@ -863,6 +869,20 @@ async fn roles(
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     Ok(Json(roles))
+}
+
+async fn workspace_files(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id_value): AxumPath<String>,
+    Query(params): Query<WorkspaceFilesQuery>,
+) -> Result<Json<Vec<String>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
+    super::skills_files_mcp::list_workspace_files_from_root(PathBuf::from(workspace), params.query)
+        .await
+        .map(Json)
+        .map_err(GatewayError::bad_request)
 }
 
 async fn models(

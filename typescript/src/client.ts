@@ -79,6 +79,10 @@ export class OpenAgentClient {
     return this.transport.request("gateway.list_roles", { workspaceId });
   }
 
+  listRemoteWorkspaceFiles(workspaceId: string, query?: string): Promise<string[]> {
+    return this.transport.request("gateway.list_workspace_files", { workspaceId, query });
+  }
+
   listRemoteModels(): Promise<RemoteModel[]> {
     return this.transport.request("gateway.list_models", {});
   }

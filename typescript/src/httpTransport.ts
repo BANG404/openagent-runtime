@@ -66,6 +66,11 @@ export class HttpTransport implements OpenAgentTransport {
         const { workspaceId } = request as OpenAgentOperationMap["gateway.list_roles"]["request"];
         return this.read(`/api/workspaces/${encodeURIComponent(workspaceId)}/roles`);
       }
+      case "gateway.list_workspace_files": {
+        const { workspaceId, query } = request as OpenAgentOperationMap["gateway.list_workspace_files"]["request"];
+        const suffix = query ? `?query=${encodeURIComponent(query)}` : "";
+        return this.read(`/api/workspaces/${encodeURIComponent(workspaceId)}/files${suffix}`);
+      }
       case "gateway.list_models":
         return this.read("/api/models");
       case "gateway.list_commands":

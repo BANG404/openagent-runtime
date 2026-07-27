@@ -451,7 +451,13 @@ pub async fn list_workspace_files(
     let Some(root) = workspace else {
         return Ok(Vec::new());
     };
-    let root_path = std::path::PathBuf::from(&root);
+    list_workspace_files_from_root(std::path::PathBuf::from(root), query).await
+}
+
+pub(super) async fn list_workspace_files_from_root(
+    root_path: std::path::PathBuf,
+    query: Option<String>,
+) -> Result<Vec<String>, String> {
     if !root_path.is_dir() {
         return Ok(Vec::new());
     }

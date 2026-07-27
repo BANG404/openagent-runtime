@@ -18,6 +18,7 @@ describe("HttpTransport", () => {
       if (url.endsWith("/api/session")) return json({ csrf: "csrf-1", protocol_version: 2 });
       if (url.endsWith("/api/workspaces")) return json([{ id: "workspace-1", name: "OpenAgent" }]);
       if (url.endsWith("/roles")) return json([]);
+      if (url.endsWith("/files?query=read")) return json(["README.md"]);
       if (url.endsWith("/api/models")) return json([{ provider_id: "p1", provider_name: "Provider", model: "m1", is_default: true }]);
       if (url.endsWith("/api/commands")) return json([{ name: "goal", owner: "runtime", argument: "required_text", label_key: "slashCmdGoalLabel", description_key: "slashCmdGoalDesc" }]);
       if (url.endsWith("/api/preferences")) return json({ theme: "dark", language: "zh" });
@@ -51,6 +52,7 @@ describe("HttpTransport", () => {
       { id: "workspace-1", name: "OpenAgent" },
     ]);
     await expect(client.listRemoteRoles("workspace-1")).resolves.toEqual([]);
+    await expect(client.listRemoteWorkspaceFiles("workspace-1", "read")).resolves.toEqual(["README.md"]);
     await expect(client.listRemoteModels()).resolves.toHaveLength(1);
     await expect(client.listAgentCommands()).resolves.toEqual([{
       name: "goal",

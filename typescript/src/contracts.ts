@@ -196,6 +196,10 @@ export interface OpenAgentOperationMap {
     request: { workspaceId: string };
     response: AgentRole[];
   };
+  "gateway.list_workspace_files": {
+    request: { workspaceId: string; query?: string };
+    response: string[];
+  };
   "gateway.list_models": {
     request: Record<string, never>;
     response: RemoteModel[];
