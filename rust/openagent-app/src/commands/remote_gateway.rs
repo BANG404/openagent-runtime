@@ -770,6 +770,12 @@ async fn pair(
     save_pairing_code(&new_secret(8))
         .await
         .map_err(GatewayError::unavailable)?;
+    state
+        .runtime
+        .state()
+        .events
+        .emit("remote-gateway-pairing-code-rotated", ())
+        .ok();
     let secure = forwarded_https(&headers);
     let mut cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
