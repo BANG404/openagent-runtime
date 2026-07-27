@@ -1,12 +1,10 @@
 use super::*;
 
-#[tauri::command]
-pub async fn list_skills(state: State<'_, AppState>) -> Result<Vec<SkillMetadata>, String> {
+pub async fn list_skills(state: &AppState) -> Result<Vec<SkillMetadata>, String> {
     let workspace = state.current_workspace.lock().await.clone();
     Ok(skills::load_all_skills(workspace.as_deref()).await)
 }
 
-#[tauri::command]
 pub async fn get_skill_content(path: String) -> Result<String, String> {
     let skill_md = std::path::Path::new(&path).join("SKILL.md");
     tokio::fs::read_to_string(&skill_md)
@@ -14,15 +12,13 @@ pub async fn get_skill_content(path: String) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub async fn save_skill_content(path: String, content: String) -> Result<(), String> {
     let skill_md = std::path::Path::new(&path).join("SKILL.md");
     skills::write_skill_content(&skill_md, &content).await
 }
 
-#[tauri::command]
 pub async fn create_skill(
-    state: State<'_, AppState>,
+    state: &AppState,
     scope: String,
     name: String,
     description: String,
@@ -66,15 +62,13 @@ pub async fn create_skill(
     })
 }
 
-#[tauri::command]
 pub async fn delete_skill(path: String) -> Result<(), String> {
     tokio::fs::remove_dir_all(&path)
         .await
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn get_skills_dir(scope: String, state: State<'_, AppState>) -> Result<String, String> {
+pub async fn get_skills_dir(scope: String, state: &AppState) -> Result<String, String> {
     let workspace = state.current_workspace.lock().await.clone();
     let dir = match scope.as_str() {
         "local" => {
@@ -94,14 +88,8 @@ pub async fn get_skills_dir(scope: String, state: State<'_, AppState>) -> Result
     Ok(dir.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-pub async fn open_path(
-    path: String,
-    app_handle: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn resolve_open_path(path: String, state: &AppState) -> Result<String, String> {
     use std::path::{Path, PathBuf};
-    use tauri_plugin_opener::OpenerExt;
 
     let resolved: PathBuf = match state.current_workspace.lock().await.clone() {
         Some(ws) => crate::wsl::resolve_input_path(Path::new(&ws), &path),
@@ -115,10 +103,7 @@ pub async fn open_path(
         return Err(format!("File not found: {}", resolved.display()));
     }
 
-    app_handle
-        .opener()
-        .open_path(resolved.to_string_lossy().to_string(), None::<&str>)
-        .map_err(|e| e.to_string())
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 #[derive(Serialize)]
@@ -127,10 +112,9 @@ pub struct HtmlPreviewFile {
     pub preview_id: String,
 }
 
-#[tauri::command]
 pub async fn read_html_preview_file(
     path: String,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<HtmlPreviewFile, String> {
     let resolved = resolve_workspace_existing_file(&path, &state, "HTML preview").await?;
 
@@ -178,7 +162,6 @@ pub async fn read_html_preview_file(
     })
 }
 
-#[tauri::command]
 pub async fn read_text_file(path: String) -> Result<String, String> {
     let path = PathBuf::from(path);
     let metadata = tokio::fs::metadata(&path)
@@ -242,12 +225,11 @@ async fn resolve_workspace_existing_file(
 /// Read a bounded, line-oriented preview for an AGUI file reference.
 /// Unlike the settings-oriented `read_text_file`, this command always confines
 /// agent-supplied paths to the active workspace.
-#[tauri::command]
 pub async fn read_workspace_text_snippet(
     path: String,
     start_line: usize,
     end_line: usize,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<WorkspaceTextSnippet, String> {
     const MAX_PREVIEW_LINES: usize = 200;
     const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -304,14 +286,12 @@ fn workspace_media_mime(path: &Path, kind: &str) -> Option<&'static str> {
 }
 
 /// Resolve one AGUI media file against the active workspace and grant the exact
-/// canonical file to Tauri's range-aware asset protocol. Direct web URLs never
-/// reach this command and are rendered by the webview as-is.
-#[tauri::command]
+/// canonical file. Transport hosts may authorize the returned path with their
+/// own asset protocol. Direct web URLs never reach this function.
 pub async fn resolve_workspace_media_source(
     path: String,
     kind: String,
-    app_handle: AppHandle,
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<WorkspaceMediaSource, String> {
     if !matches!(kind.as_str(), "image" | "video") {
         return Err(format!("Unsupported media kind: {kind}"));
@@ -320,11 +300,6 @@ pub async fn resolve_workspace_media_source(
     let resolved = resolve_workspace_existing_file(&path, &state, "Media").await?;
     let mime_type = workspace_media_mime(&resolved, &kind)
         .ok_or_else(|| format!("Unsupported {kind} file extension: {}", resolved.display()))?;
-
-    app_handle
-        .asset_protocol_scope()
-        .allow_file(&resolved)
-        .map_err(|e| format!("Failed to authorize media preview: {e}"))?;
 
     Ok(WorkspaceMediaSource {
         path: resolved.to_string_lossy().into_owned(),
@@ -336,7 +311,6 @@ pub async fn resolve_workspace_media_source(
 /// Used by the frontend's Toast-backed download flow (Mermaid PNG/SVG, table
 /// exports). When `encoding == "base64"` the content is decoded; otherwise
 /// it's written as UTF-8. Filenames collide-safe via " (n)" suffix.
-#[tauri::command]
 pub async fn save_download_file(
     filename: String,
     content: String,
@@ -393,8 +367,7 @@ pub async fn save_download_file(
 
 // ─── MCP Commands ─────────────────────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn get_mcp_servers(state: State<'_, AppState>) -> Result<Vec<McpServerConfig>, String> {
+pub async fn get_mcp_servers(state: &AppState) -> Result<Vec<McpServerConfig>, String> {
     Ok(state.config.lock().await.mcp.servers.clone())
 }
 
@@ -438,9 +411,8 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
         mcp::connect_mcp_servers(&config.mcp.servers, &[new_server, new_recall_server]);
 }
 
-#[tauri::command]
 pub async fn save_mcp_servers(
-    state: State<'_, AppState>,
+    state: &AppState,
     servers: Vec<McpServerConfig>,
 ) -> Result<(), String> {
     let mut config = state.config.lock().await.clone();
@@ -451,7 +423,6 @@ pub async fn save_mcp_servers(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeResult, String> {
     mcp::probe_mcp_server(&server).await
 }
@@ -464,7 +435,6 @@ pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
 
 // ─── System Locale ────────────────────────────────────────────────────────────
 
-#[tauri::command]
 pub fn get_system_locale() -> String {
     sys_locale::get_locale().unwrap_or_else(|| "zh-CN".to_string())
 }
@@ -473,9 +443,8 @@ pub fn get_system_locale() -> String {
 
 pub(super) const MENTION_MAX_RESULTS: usize = 50;
 pub(super) const MENTION_MAX_WALK_ENTRIES: usize = 20_000;
-#[tauri::command]
 pub async fn list_workspace_files(
-    state: State<'_, AppState>,
+    state: &AppState,
     query: Option<String>,
 ) -> Result<Vec<String>, String> {
     let workspace = state.current_workspace.lock().await.clone();
