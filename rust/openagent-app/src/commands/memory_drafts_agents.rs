@@ -124,14 +124,13 @@ pub async fn debug_disconnect_model_requests(state: &AppState) -> Result<Vec<Str
 
 // ─── Memory Agent Commands ────────────────────────────────────────────────────
 
-#[tauri::command]
 pub async fn trigger_memory_agent(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     conv_id: Option<String>,
 ) -> Result<(), String> {
     if state.is_memory_syncing.load(Ordering::SeqCst) {
-        return Err(t(&app, "memory_agent_running"));
+        return Err(t(runtime, "memory_agent_running"));
     }
 
     let history = {
@@ -256,13 +255,12 @@ pub async fn schedule_chat_hook(
 
 // ─── Memory Files ─────────────────────────────────────────────────────────────
 
-#[tauri::command]
 pub async fn get_memory(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<String, String> {
-    let path = memory_path(&app, &state, &scope).await?;
+    let path = memory_path(runtime, state, &scope).await?;
     match tokio::fs::read_to_string(&path).await {
         Ok(content) => Ok(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -270,14 +268,13 @@ pub async fn get_memory(
     }
 }
 
-#[tauri::command]
 pub async fn save_memory(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     content: String,
 ) -> Result<(), String> {
-    let path = memory_path(&app, &state, &scope).await?;
+    let path = memory_path(runtime, state, &scope).await?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -317,14 +314,13 @@ pub struct MemoryImportResult {
     pub agent_memories_imported: usize,
 }
 
-#[tauri::command]
 pub async fn export_memory_backup(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<String, String> {
-    let user_memory = get_memory(app.clone(), state.clone(), scope.clone()).await?;
-    let agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    let user_memory = get_memory(runtime, state, scope.clone()).await?;
+    let agent_scope = agent_memory_scope(runtime, state, &scope).await?;
     let agent_memories = {
         let mem = state.conversation_memory.lock().await;
         if let Some(ref cm) = *mem {
@@ -370,10 +366,9 @@ pub async fn export_memory_backup(
     serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub async fn import_memory_backup(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     content: String,
     replace: bool,
@@ -387,18 +382,18 @@ pub async fn import_memory_backup(
         ));
     }
 
-    let target_agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    let target_agent_scope = agent_memory_scope(runtime, state, &scope).await?;
     if replace {
-        clear_memory(app.clone(), state.clone(), scope.clone()).await?;
+        clear_memory(runtime, state, scope.clone()).await?;
     }
 
     let existing_user_memory = if replace {
         String::new()
     } else {
-        get_memory(app.clone(), state.clone(), scope.clone()).await?
+        get_memory(runtime, state, scope.clone()).await?
     };
     let next_user_memory = merge_user_memory(existing_user_memory, backup.user_memory);
-    save_memory(app, state.clone(), scope, next_user_memory).await?;
+    save_memory(runtime, state, scope, next_user_memory).await?;
 
     let entries = backup
         .agent_memories
@@ -460,14 +455,13 @@ pub async fn import_memory_backup(
     })
 }
 
-#[tauri::command]
 pub async fn clear_memory(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<(), String> {
-    save_memory(app.clone(), state.clone(), scope.clone(), String::new()).await?;
-    let agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    save_memory(runtime, state, scope.clone(), String::new()).await?;
+    let agent_scope = agent_memory_scope(runtime, state, &scope).await?;
     let mem = state.conversation_memory.lock().await;
     if let Some(ref cm) = *mem {
         cm.delete_agent_memories_by_scope(&agent_scope)
@@ -496,8 +490,8 @@ fn vector_dimension(vector: &[u8]) -> Option<usize> {
 }
 
 pub(super) async fn memory_path(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: &str,
 ) -> Result<std::path::PathBuf, String> {
     match scope {
@@ -506,16 +500,16 @@ pub(super) async fn memory_path(
             let ws = state.current_workspace.lock().await.clone();
             match ws {
                 Some(wp) => Ok(std::path::Path::new(&wp).join(".agents").join("memory.md")),
-                None => Err(t(app, "no_workspace_set")),
+                None => Err(t(runtime, "no_workspace_set")),
             }
         }
-        _ => Err(t(app, "invalid_scope")),
+        _ => Err(t(runtime, "invalid_scope")),
     }
 }
 
 pub(super) async fn agent_memory_scope(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: &str,
 ) -> Result<String, String> {
     match scope {
@@ -525,8 +519,8 @@ pub(super) async fn agent_memory_scope(
             .lock()
             .await
             .clone()
-            .ok_or_else(|| t(app, "no_workspace_set")),
-        _ => Err(t(app, "invalid_scope")),
+            .ok_or_else(|| t(runtime, "no_workspace_set")),
+        _ => Err(t(runtime, "invalid_scope")),
     }
 }
 
@@ -572,13 +566,12 @@ pub struct DraftCategoryEntry {
     pub drafts: Vec<DraftFileEntry>,
 }
 
-#[tauri::command]
 pub async fn list_project_drafts(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<Vec<DraftCategoryEntry>, String> {
-    let root = drafts_root(&app, &state, &scope).await?;
+    let root = drafts_root(runtime, state, &scope).await?;
     if !tokio::fs::try_exists(&root)
         .await
         .map_err(|e| e.to_string())?
@@ -648,28 +641,26 @@ pub async fn list_project_drafts(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
 pub async fn ensure_project_drafts_dir(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<String, String> {
-    let root = drafts_root(&app, &state, &scope).await?;
+    let root = drafts_root(runtime, state, &scope).await?;
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|e| e.to_string())?;
     Ok(root.to_string_lossy().to_string())
 }
 
-#[tauri::command]
 pub async fn get_project_draft(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     path: String,
 ) -> Result<String, String> {
-    let root = drafts_root(&app, &state, &scope).await?;
-    let target = resolve_draft_path(&app, &root, &path)?;
+    let root = drafts_root(runtime, state, &scope).await?;
+    let target = resolve_draft_path(runtime, &root, &path)?;
     match tokio::fs::read_to_string(target).await {
         Ok(content) => Ok(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -677,20 +668,19 @@ pub async fn get_project_draft(
     }
 }
 
-#[tauri::command]
 pub async fn save_project_draft(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     category: String,
     name: String,
     content: String,
 ) -> Result<DraftFileEntry, String> {
-    let root = drafts_root(&app, &state, &scope).await?;
-    let default_category = t(&app, "default_draft_category");
-    let default_title = t(&app, "default_draft_title");
-    let category = safe_draft_segment(&app, &category, &default_category)?;
-    let name = safe_draft_segment(&app, &name, &default_title)?;
+    let root = drafts_root(runtime, state, &scope).await?;
+    let default_category = t(runtime, "default_draft_category");
+    let default_title = t(runtime, "default_draft_title");
+    let category = safe_draft_segment(runtime, &category, &default_category)?;
+    let name = safe_draft_segment(runtime, &name, &default_title)?;
     let target = root.join(&category).join(format!("{name}.md"));
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -700,7 +690,7 @@ pub async fn save_project_draft(
     // On Windows, canonicalizing an existing root adds the `\\?\` prefix.
     // Canonicalize the newly created parent as well before comparing paths,
     // otherwise a new category is incorrectly treated as escaping the root.
-    ensure_inside(&app, &root, &target)?;
+    ensure_inside(runtime, &root, &target)?;
     tokio::fs::write(&target, content)
         .await
         .map_err(|e| e.to_string())?;
@@ -724,15 +714,14 @@ pub async fn save_project_draft(
     })
 }
 
-#[tauri::command]
 pub async fn delete_project_draft(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     path: String,
 ) -> Result<(), String> {
-    let root = drafts_root(&app, &state, &scope).await?;
-    let target = resolve_draft_path(&app, &root, &path)?;
+    let root = drafts_root(runtime, state, &scope).await?;
+    let target = resolve_draft_path(runtime, &root, &path)?;
     if tokio::fs::try_exists(&target)
         .await
         .map_err(|e| e.to_string())?
@@ -754,8 +743,8 @@ pub async fn delete_project_draft(
 }
 
 pub(super) async fn drafts_root(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: &str,
 ) -> Result<PathBuf, String> {
     match scope {
@@ -764,19 +753,18 @@ pub(super) async fn drafts_root(
             let workspace = state.current_workspace.lock().await.clone();
             workspace
                 .map(|path| PathBuf::from(path).join(".agents").join("drafts"))
-                .ok_or_else(|| t(app, "no_workspace_set"))
+                .ok_or_else(|| t(runtime, "no_workspace_set"))
         }
-        _ => Err(t(app, "invalid_scope")),
+        _ => Err(t(runtime, "invalid_scope")),
     }
 }
 
-#[tauri::command]
 pub async fn get_design_document(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
 ) -> Result<String, String> {
-    let path = design_document_path(&app, &state, &scope).await?;
+    let path = design_document_path(runtime, state, &scope).await?;
     match tokio::fs::read_to_string(path).await {
         Ok(content) => Ok(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -784,14 +772,13 @@ pub async fn get_design_document(
     }
 }
 
-#[tauri::command]
 pub async fn save_design_document(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: String,
     content: String,
 ) -> Result<(), String> {
-    let path = design_document_path(&app, &state, &scope).await?;
+    let path = design_document_path(runtime, state, &scope).await?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -803,8 +790,8 @@ pub async fn save_design_document(
 }
 
 pub(super) async fn design_document_path(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+    runtime: &OpenAgentRuntime,
+    state: &AppState,
     scope: &str,
 ) -> Result<PathBuf, String> {
     match scope {
@@ -813,14 +800,14 @@ pub(super) async fn design_document_path(
             let workspace = state.current_workspace.lock().await.clone();
             workspace
                 .map(|path| PathBuf::from(path).join("DESIGN.md"))
-                .ok_or_else(|| t(app, "no_workspace_set"))
+                .ok_or_else(|| t(runtime, "no_workspace_set"))
         }
-        _ => Err(t(app, "invalid_scope")),
+        _ => Err(t(runtime, "invalid_scope")),
     }
 }
 
 pub(super) fn safe_draft_segment(
-    app: &AppHandle,
+    translator: &(impl Translate + ?Sized),
     input: &str,
     fallback: &str,
 ) -> Result<String, String> {
@@ -831,7 +818,7 @@ pub(super) fn safe_draft_segment(
         trimmed
     };
     if value == "." || value == ".." || value.contains('/') || value.contains('\\') {
-        return Err(t(app, "invalid_draft_name"));
+        return Err(t(translator, "invalid_draft_name"));
     }
     let safe = value
         .chars()
