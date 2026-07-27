@@ -4,39 +4,6 @@ use openagent_runtime::{
     ResolvedInput, SubmissionOutcome,
 };
 
-/// The only product entry point for new user-authored agent input.
-///
-/// Adapters submit the original text and never select chat, goal, or graph
-/// execution themselves. This keeps slash-command semantics identical for the
-/// Tauri UI, the development API, and future SDK consumers.
-#[tauri::command]
-pub async fn submit_agent_input(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    conv_id: String,
-    text: String,
-    parent_checkpoint_id: Option<String>,
-    branch_id: Option<String>,
-    attachments: Option<Vec<String>>,
-    model_binding: Option<ChatModelBinding>,
-    user_message_id: Option<String>,
-    assistant_message_id: Option<String>,
-) -> Result<SubmissionOutcome, String> {
-    let _ = state;
-    OpenAgentFacade::new(runtime_from_app(&app))
-        .submit_agent_input(AgentInputRequest {
-            conv_id,
-            text,
-            parent_checkpoint_id,
-            branch_id,
-            attachments: attachments.unwrap_or_default(),
-            model_binding,
-            user_message_id,
-            assistant_message_id,
-        })
-        .await
-}
-
 pub(super) async fn submit_agent_input_impl(
     runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
@@ -109,14 +76,12 @@ pub(super) async fn submit_agent_input_impl(
 }
 
 /// Exposes the canonical command catalog to UI and SDK adapters.
-#[tauri::command]
-pub fn get_agent_commands() -> Vec<CommandSpec> {
+pub fn agent_commands() -> Vec<CommandSpec> {
     command_specs()
 }
 
 /// Side-effect-free parser endpoint for adapter contract tests.
-#[tauri::command]
-pub fn resolve_agent_input(text: String) -> Result<ResolvedInput, InputError> {
+pub fn resolve_agent_input_text(text: String) -> Result<ResolvedInput, InputError> {
     resolve_input(&text)
 }
 
@@ -175,10 +140,9 @@ async fn run_chat_input(
 
 /// Start a real, isolated conversation that exercises the boundary between a
 /// completed tool result and the next agent completion request.
-#[tauri::command]
-pub async fn debug_create_context_compaction_diagnostic(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn create_context_compaction_diagnostic(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &AppState,
 ) -> Result<String, String> {
     let conv_id = uuid::Uuid::new_v4().to_string();
     let workspace = state
@@ -226,9 +190,9 @@ pub async fn debug_create_context_compaction_diagnostic(
         system_prompt: None,
         tools: None,
     };
-    let runtime_for_task = runtime_from_app(&app);
+    let runtime_for_task = runtime;
     let conv_id_for_task = conv_id.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let state = runtime_for_task.state();
         if let Err(error) = send_chat_message_inner(
             runtime_for_task.clone(),

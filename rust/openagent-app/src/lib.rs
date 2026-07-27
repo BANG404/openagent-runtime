@@ -30,6 +30,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+pub use openagent_runtime::{
+    AgentInputRequest, ChatModelBinding, CommandSpec, InputError, ResolvedInput,
+    ResumeInterruptRequest, SubmissionOutcome, SubmitInterruptResponseRequest,
+};
+
 /// Fully constructed, transport-independent application runtime.
 ///
 /// Hosts own their process lifecycle and transport adapters. They manage the

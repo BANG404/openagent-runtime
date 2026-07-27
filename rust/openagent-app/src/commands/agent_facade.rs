@@ -20,13 +20,6 @@ impl OpenAgentFacade {
         Self { runtime }
     }
 
-    /// Temporary adapter constructor for transports that still receive only a
-    /// Tauri handle. Core callers should inject shared runtime state explicitly
-    /// through `new`; this method disappears with the outer Tauri adapter.
-    pub fn from_app(app: AppHandle) -> Self {
-        Self::new(runtime_from_app(&app))
-    }
-
     /// Whether a transport must wait for the canonical submission result.
     /// Chat, Goal, and Graph are long-running and can be acknowledged after
     /// dispatch. Compact and client-only commands must report their immediate

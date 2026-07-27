@@ -1787,7 +1787,7 @@ pub(super) async fn handle_workspace_action(
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
             if await_outcome {
-                let outcome = OpenAgentFacade::from_app(app)
+                let outcome = OpenAgentFacade::new(runtime_from_app(&app))
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
                         text,
@@ -1808,7 +1808,7 @@ pub(super) async fn handle_workspace_action(
             }
             let run_app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::from_app(run_app);
+                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
                 if let Err(error) = sdk
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
@@ -1838,7 +1838,7 @@ pub(super) async fn handle_workspace_action(
             mark_remote_conversation_active(&conv_id).await?;
             let run_app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::from_app(run_app);
+                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
                 if let Err(error) = sdk
                     .resume_interrupt(ResumeInterruptRequest {
                         conv_id: conv_id.clone(),
@@ -1955,7 +1955,7 @@ pub(super) async fn handle_workspace_action(
             };
             let run_app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let sdk = OpenAgentFacade::from_app(run_app);
+                let sdk = OpenAgentFacade::new(runtime_from_app(&run_app));
                 if let Err(error) = sdk
                     .submit_agent_input(AgentInputRequest {
                         conv_id: conv_id.clone(),
@@ -1981,7 +1981,7 @@ pub(super) async fn handle_workspace_action(
             response,
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
-            OpenAgentFacade::from_app(app)
+            OpenAgentFacade::new(runtime_from_app(&app))
                 .submit_interrupt_response(openagent_runtime::SubmitInterruptResponseRequest {
                     interrupt_id,
                     response,

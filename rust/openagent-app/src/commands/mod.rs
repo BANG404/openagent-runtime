@@ -81,7 +81,7 @@ pub use conversation_store::*;
 mod inspector_database;
 pub use inspector_database::*;
 mod chat_interrupt;
-pub use chat_interrupt::*;
+use chat_interrupt::*;
 mod chat_entry;
 pub use chat_entry::*;
 mod agent_facade;

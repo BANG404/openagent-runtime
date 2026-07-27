@@ -1,22 +1,6 @@
 use super::*;
 use openagent_runtime::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
-#[tauri::command]
-pub async fn submit_interrupt_response(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    interrupt_id: String,
-    response: String,
-) -> Result<(), String> {
-    let _ = state;
-    OpenAgentFacade::new(runtime_from_app(&app))
-        .submit_interrupt_response(SubmitInterruptResponseRequest {
-            interrupt_id,
-            response,
-        })
-        .await
-}
-
 pub(super) async fn submit_interrupt_response_impl(
     state: &AppState,
     request: SubmitInterruptResponseRequest,
@@ -33,26 +17,6 @@ pub(super) async fn submit_interrupt_response_impl(
     } else {
         Err(format!("Unknown interrupt_id: {}", interrupt_id))
     }
-}
-
-#[tauri::command]
-pub async fn resume_interrupted_chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    conv_id: String,
-    interrupt_id: String,
-    response: String,
-    branch_id: Option<String>,
-) -> Result<(), String> {
-    let _ = state;
-    OpenAgentFacade::new(runtime_from_app(&app))
-        .resume_interrupt(ResumeInterruptRequest {
-            conv_id,
-            interrupt_id,
-            response,
-            branch_id,
-        })
-        .await
 }
 
 #[tracing::instrument(name = "chat_run", skip_all, fields(
