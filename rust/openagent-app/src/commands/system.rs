@@ -1,8 +1,24 @@
 use super::*;
 use tauri_plugin_i18n::PluginI18nExt;
 
-pub(super) fn t(app: &AppHandle, key: &str) -> String {
-    app.i18n().translate(key).unwrap_or(key).to_string()
+pub(super) trait Translate {
+    fn translate_key(&self, key: &str) -> String;
+}
+
+impl Translate for AppHandle {
+    fn translate_key(&self, key: &str) -> String {
+        self.i18n().translate(key).unwrap_or(key).to_string()
+    }
+}
+
+impl Translate for crate::state::OpenAgentRuntime {
+    fn translate_key(&self, key: &str) -> String {
+        self.translate(key, key)
+    }
+}
+
+pub(super) fn t(translator: &(impl Translate + ?Sized), key: &str) -> String {
+    translator.translate_key(key)
 }
 
 pub(super) fn now_secs() -> i64 {

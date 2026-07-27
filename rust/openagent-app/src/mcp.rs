@@ -1,6 +1,6 @@
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
-use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedAppHandle};
+use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::sub_agent::{DispatchRoleTool, SearchRolesTool};
 use crate::terminal::{
     TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
@@ -36,7 +36,7 @@ pub fn build_base_tool_server(
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     interrupt_channels: InterruptChannels,
-    app_handle: SharedAppHandle,
+    runtime_handle: SharedRuntimeHandle,
     terminal_sessions: TerminalSessions,
     terminal_approval_grants: TerminalApprovalGrants,
     conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
@@ -87,7 +87,7 @@ pub fn build_base_tool_server(
             config: config.clone(),
         })
         .tool(RenderMermaidTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
             interrupt_channels: interrupt_channels.clone(),
         })
         .tool(SearchAgentMemoryTool {
@@ -96,7 +96,7 @@ pub fn build_base_tool_server(
             embedding_model: embedding_model.clone(),
         })
         .tool(ScheduleChatHookTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
         })
         .tool(UpdateAgentMemoryTool {
             conversation_memory: conversation_memory.clone(),
@@ -109,30 +109,30 @@ pub fn build_base_tool_server(
             embedding_model: embedding_model.clone(),
         })
         .tool(CreateGoalTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
         })
         .tool(UpdateGoalTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
         })
         .tool(CreateGoalGraphTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
         })
         .tool(AskUserTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
             interrupt_channels: interrupt_channels.clone(),
         })
         .tool(TerminalExecTool {
             config: config.clone(),
             workspace: workspace.clone(),
             sessions: terminal_sessions.clone(),
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
             approval_grants: terminal_approval_grants.clone(),
         })
         .tool(TerminalStartTool {
             config: config.clone(),
             workspace: workspace.clone(),
             sessions: terminal_sessions.clone(),
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
             approval_grants: terminal_approval_grants.clone(),
         })
         .tool(TerminalReadTool {
@@ -150,7 +150,7 @@ pub fn build_base_tool_server(
         .tool(DispatchRoleTool {
             config,
             workspace,
-            app_handle,
+            runtime_handle,
             interrupt_channels,
             conversation_memory: conversation_memory.clone(),
             embedding_model,

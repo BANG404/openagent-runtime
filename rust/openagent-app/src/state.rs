@@ -10,13 +10,65 @@ use rig::tool::server::ToolServerHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc, RwLock as StdRwLock};
+use std::sync::{atomic::AtomicBool, Arc, RwLock as StdRwLock, Weak};
 use tokio::sync::{oneshot, Mutex, OnceCell, RwLock};
 
 pub type EmbeddingModel = Arc<Mutex<Option<Arc<fastembed::TextEmbedding>>>>;
 pub type InterruptChannels = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
-pub type SharedAppHandle = Arc<OnceCell<tauri::AppHandle>>;
 pub type HtmlPreviewRoots = Arc<StdRwLock<HashMap<String, PathBuf>>>;
+
+/// Host-only capabilities used by the transport-independent execution core.
+/// Desktop integrations implement this trait outside the runtime boundary.
+pub trait RuntimeHost: Send + Sync + 'static {
+    fn translate(&self, key: &str, fallback: &str) -> String;
+}
+
+/// Shared execution engine handle. Runtime tools retain only a weak reference,
+/// so embedded runtimes can shut down without a process-lifetime reference
+/// cycle.
+pub struct OpenAgentRuntime {
+    state: AppState,
+    host: OnceCell<Arc<dyn RuntimeHost>>,
+}
+
+impl OpenAgentRuntime {
+    pub fn new(state: AppState) -> Self {
+        Self {
+            state,
+            host: OnceCell::new(),
+        }
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    pub fn set_host(&self, host: Arc<dyn RuntimeHost>) -> bool {
+        self.host.set(host).is_ok()
+    }
+
+    pub fn translate(&self, key: &str, fallback: &str) -> String {
+        self.host.get().map_or_else(
+            || fallback.to_string(),
+            |host| host.translate(key, fallback),
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SharedRuntimeHandle {
+    inner: Arc<OnceCell<Weak<OpenAgentRuntime>>>,
+}
+
+impl SharedRuntimeHandle {
+    pub fn set(&self, runtime: &Arc<OpenAgentRuntime>) -> bool {
+        self.inner.set(Arc::downgrade(runtime)).is_ok()
+    }
+
+    pub fn get(&self) -> Option<Arc<OpenAgentRuntime>> {
+        self.inner.get().and_then(Weak::upgrade)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledChatHookRecord {
@@ -98,8 +150,8 @@ pub struct AppState {
     pub mcp_join_handles: Arc<Mutex<Vec<crate::mcp::McpConnectionHandle>>>,
     /// Per-interrupt oneshot channels for `ask_user` tool support.
     pub interrupt_channels: InterruptChannels,
-    /// AppHandle made available to tools (populated in `setup()`).
-    pub app_handle: SharedAppHandle,
+    /// Weak runtime handle made available to tools after construction.
+    pub runtime_handle: SharedRuntimeHandle,
     /// Background terminal sessions started via `terminal_start`.
     pub terminal_sessions: TerminalSessions,
     pub terminal_approval_grants: TerminalApprovalGrants,
@@ -118,7 +170,7 @@ impl AppState {
         html_preview_roots: HtmlPreviewRoots,
         interrupt_channels: InterruptChannels,
         cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
-        app_handle: SharedAppHandle,
+        runtime_handle: SharedRuntimeHandle,
         terminal_sessions: TerminalSessions,
         terminal_approval_grants: TerminalApprovalGrants,
     ) -> Self {
@@ -145,7 +197,7 @@ impl AppState {
             recall_tool_server: Arc::new(Mutex::new(recall_tool_server)),
             mcp_join_handles: Arc::new(Mutex::new(Vec::new())),
             interrupt_channels,
-            app_handle,
+            runtime_handle,
             terminal_sessions,
             terminal_approval_grants,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),

@@ -1,5 +1,5 @@
 use crate::config::{ApprovalMode, Config};
-use crate::state::SharedAppHandle;
+use crate::state::SharedRuntimeHandle;
 use crate::tools::{
     resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
     WorkspaceArc, ACTIVE_CONV_ID,
@@ -7,8 +7,6 @@ use crate::tools::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tauri::Manager;
-use tauri_plugin_i18n::PluginI18nExt;
 use tokio::sync::Mutex;
 
 pub(crate) enum ApprovalDecision {
@@ -73,20 +71,14 @@ pub(crate) async fn classify(
 
 /// Emit an approval request and return Rig's synthetic interrupt payload.
 pub(crate) fn approval_interrupt(
-    app_handle: &SharedAppHandle,
+    runtime_handle: &SharedRuntimeHandle,
     tool_name: &str,
     tool_call_id: Option<&str>,
     args: &str,
     reason: &str,
 ) -> Option<String> {
-    let app = app_handle.get()?.clone();
-    let translate = |key: &str, fallback: &str| {
-        app.i18n()
-            .translate(key)
-            .filter(|translated| *translated != key)
-            .unwrap_or(fallback)
-            .to_string()
-    };
+    let runtime = runtime_handle.get()?;
+    let translate = |key: &str, fallback: &str| runtime.translate(key, fallback);
     let request = AskUserRequestPayload {
         request_id: tool_call_id
             .map(ToString::to_string)
@@ -109,7 +101,8 @@ pub(crate) fn approval_interrupt(
         submit_label: Some(translate("tool_approval_submit", "Approve and continue")),
         cancel_label: Some(translate("tool_approval_deny", "Deny")),
     };
-    app.state::<crate::state::AppState>()
+    runtime
+        .state()
         .events
         .emit("chat-user-input-request", &request)
         .ok()?;

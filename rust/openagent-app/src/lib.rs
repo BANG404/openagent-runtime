@@ -22,11 +22,31 @@ use commands::*;
 use config::{ensure_global_memory, load_config};
 use conversation_memory::ConversationMemory;
 use openagent_runtime::RuntimeEventBus;
-use state::{AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, SharedAppHandle};
+use state::{
+    AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, OpenAgentRuntime, RuntimeHost,
+    SharedRuntimeHandle,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
+
+struct TauriRuntimeHost {
+    app: tauri::AppHandle,
+}
+
+impl RuntimeHost for TauriRuntimeHost {
+    fn translate(&self, key: &str, fallback: &str) -> String {
+        use tauri_plugin_i18n::PluginI18nExt;
+
+        self.app
+            .i18n()
+            .translate(key)
+            .filter(|translated| *translated != key)
+            .unwrap_or(fallback)
+            .to_string()
+    }
+}
 
 #[cfg(all(test, windows))]
 unsafe extern "C" {
@@ -79,7 +99,7 @@ fn run_with_mode(agent_server: bool) {
         .filter(|workspace| !workspace.is_empty());
     let workspace_arc: tools::WorkspaceArc = Arc::new(Mutex::new(initial_workspace));
     let interrupt_channels: InterruptChannels = Arc::new(Mutex::new(HashMap::new()));
-    let app_handle_cell: SharedAppHandle = Arc::new(OnceCell::new());
+    let runtime_handle = SharedRuntimeHandle::default();
     let terminal_sessions: terminal::TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
     let terminal_approval_grants: terminal::TerminalApprovalGrants =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
@@ -94,7 +114,7 @@ fn run_with_mode(agent_server: bool) {
         config_arc.clone(),
         workspace_arc.clone(),
         interrupt_channels.clone(),
-        app_handle_cell.clone(),
+        runtime_handle.clone(),
         terminal_sessions.clone(),
         terminal_approval_grants.clone(),
         cm_arc.clone(),
@@ -107,7 +127,7 @@ fn run_with_mode(agent_server: bool) {
         config_arc.clone(),
         workspace_arc.clone(),
         interrupt_channels.clone(),
-        app_handle_cell.clone(),
+        runtime_handle.clone(),
         terminal_sessions.clone(),
         terminal_approval_grants.clone(),
         cm_arc.clone(),
@@ -127,9 +147,15 @@ fn run_with_mode(agent_server: bool) {
         html_preview_roots.clone(),
         interrupt_channels,
         cancel_flags,
-        app_handle_cell,
+        runtime_handle.clone(),
         terminal_sessions,
         terminal_approval_grants,
+    );
+
+    let runtime = Arc::new(OpenAgentRuntime::new(app_state.clone()));
+    assert!(
+        runtime_handle.set(&runtime),
+        "runtime handle must only be initialized once"
     );
 
     let protocol_roots = html_preview_roots;
@@ -171,6 +197,7 @@ fn run_with_mode(agent_server: bool) {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
+        .manage(runtime)
         .setup(move |app| {
             // init_tracing() spawns a background Tokio task (batch exporter). The
             // .setup() callback runs on the main thread which is not a Tokio worker
@@ -210,7 +237,10 @@ fn run_with_mode(agent_server: bool) {
             // Publish the AppHandle to anything that needs to emit events to the
             // frontend from outside a command (e.g. AskUserTool).
             let state = app.state::<AppState>();
-            let _ = state.app_handle.set(app.handle().clone());
+            let runtime = app.state::<Arc<OpenAgentRuntime>>();
+            let _ = runtime.set_host(Arc::new(TauriRuntimeHost {
+                app: app.handle().clone(),
+            }));
             let mut runtime_events = state.event_bus.subscribe();
             let event_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -254,9 +284,9 @@ fn run_with_mode(agent_server: bool) {
                 });
             }
             if !agent_server && !is_workspace_window {
-                let restore_app = app.handle().clone();
+                let restore_runtime = runtime.inner().clone();
                 tauri::async_runtime::spawn(async move {
-                    match tools::restore_scheduled_chat_hooks(restore_app).await {
+                    match tools::restore_scheduled_chat_hooks(restore_runtime).await {
                         Ok(count) if count > 0 => {
                             tracing::info!(target: "openagent::app", count, "restored scheduled chat hooks");
                         }

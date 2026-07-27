@@ -9,7 +9,7 @@ pub async fn submit_interrupt_response(
     response: String,
 ) -> Result<(), String> {
     let _ = state;
-    OpenAgentFacade::new(app, state.inner().clone())
+    OpenAgentFacade::new(runtime_from_app(&app))
         .submit_interrupt_response(SubmitInterruptResponseRequest {
             interrupt_id,
             response,
@@ -45,7 +45,7 @@ pub async fn resume_interrupted_chat(
     branch_id: Option<String>,
 ) -> Result<(), String> {
     let _ = state;
-    OpenAgentFacade::new(app, state.inner().clone())
+    OpenAgentFacade::new(runtime_from_app(&app))
         .resume_interrupt(ResumeInterruptRequest {
             conv_id,
             interrupt_id,
@@ -66,7 +66,7 @@ pub async fn resume_interrupted_chat(
     gen_ai.completion = tracing::field::Empty,
 ))]
 pub(super) async fn resume_interrupted_chat_impl(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     request: ResumeInterruptRequest,
 ) -> Result<(), String> {
@@ -97,7 +97,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     let chat_agent = selected_chat_agent(&config, None)?;
     let context_compaction_threshold = selected_chat_compaction_threshold(&config, None);
     if chat_agent.api_key.is_empty() {
-        return Err(t(&app, "api_key_not_configured"));
+        return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
     {
         let mut sids = state.session_ids.lock().await;
@@ -185,7 +185,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                         state.config.clone(),
                         state.current_workspace.clone(),
                         state.terminal_sessions.clone(),
-                        state.app_handle.clone(),
+                        state.runtime_handle.clone(),
                         state.terminal_approval_grants.clone(),
                     ),
                 )
@@ -515,7 +515,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.current_workspace.clone(),
-        state.app_handle.clone(),
+        state.runtime_handle.clone(),
         state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),
@@ -563,7 +563,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                             .tool_server_handle(tool_server_handle)
                             .build();
                         stream_chat_agent_tracked!(
-                            app,
+                            runtime.as_ref(),
                             &conv_id,
                             agent,
                             prompt_message.clone(),
@@ -591,7 +591,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                             .tool_server_handle(tool_server_handle)
                             .build();
                         stream_chat_agent_tracked!(
-                            app,
+                            runtime.as_ref(),
                             &conv_id,
                             agent,
                             prompt_message.clone(),
@@ -744,7 +744,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         let cfg = config.clone();
         let ws = workspace.clone();
         let cm_arc = state.conversation_memory.clone();
-        let app_handle = state.app_handle.clone();
+        let runtime_handle = state.runtime_handle.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_payload.messages);
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
 
@@ -754,7 +754,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                 history_snap.clone(),
                 conv_id.clone(),
                 cm_arc,
-                app_handle,
+                runtime_handle,
                 state.title_versions.clone(),
                 state.title_tasks.clone(),
                 "interrupt_resumed",

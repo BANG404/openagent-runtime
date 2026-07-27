@@ -8,8 +8,8 @@ use crate::goal::{
     RunStatus, TodoStatus,
 };
 use crate::state::{
-    AppState, InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
-    ScheduledChatHookState, SharedAppHandle,
+    InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
+    ScheduledChatHookState, SharedRuntimeHandle,
 };
 use glob::Pattern;
 use rig::tool::Tool;
@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Manager;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -200,7 +199,7 @@ pub struct CreateGoalArgs {
 }
 
 pub struct CreateGoalTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
 }
 
 impl Tool for CreateGoalTool {
@@ -249,10 +248,10 @@ impl Tool for CreateGoalTool {
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
         let app = self
-            .app_handle
+            .runtime_handle
             .get()
             .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
-        let state = app.state::<AppState>();
+        let state = app.state();
         let mut goal = GoalState::new(objective.clone());
         goal.summary = args.summary.clone();
         {
@@ -312,7 +311,7 @@ pub struct UpdateGoalArgs {
 }
 
 pub struct UpdateGoalTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
 }
 
 impl Tool for UpdateGoalTool {
@@ -384,10 +383,10 @@ impl Tool for UpdateGoalTool {
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
         let app = self
-            .app_handle
+            .runtime_handle
             .get()
             .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
-        let state = app.state::<AppState>();
+        let state = app.state();
         let goal = {
             let mut snapshots = state.conversation_snapshots.lock().await;
             let snapshot = snapshots
@@ -510,7 +509,7 @@ pub struct CreateGoalGraphArgs {
 }
 
 pub struct CreateGoalGraphTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
 }
 
 impl Tool for CreateGoalGraphTool {
@@ -574,11 +573,11 @@ impl Tool for CreateGoalGraphTool {
         let graph = serde_json::to_string_pretty(&args.graph)
             .map_err(|e| ToolCallError(format!("Invalid graph config: {e}")))?;
         let app = self
-            .app_handle
+            .runtime_handle
             .get()
             .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?
             .clone();
-        let state = app.state::<AppState>();
+        let state = app.state();
         let existing_objective = state
             .conversation_snapshots
             .lock()
@@ -1769,7 +1768,7 @@ pub struct ScheduleChatHookArgs {
 }
 
 pub struct ScheduleChatHookTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
 }
 
 #[derive(Clone)]
@@ -2010,7 +2009,7 @@ async fn load_persisted_scheduled_chat_hooks(
 }
 
 fn spawn_scheduled_chat_hook(
-    app: tauri::AppHandle,
+    app: Arc<crate::state::OpenAgentRuntime>,
     hook_id: String,
     conv_id: Option<String>,
     role_id: Option<String>,
@@ -2031,7 +2030,7 @@ fn spawn_scheduled_chat_hook(
             )
             .await
             {
-                let _ = app.state::<crate::state::AppState>().events.emit(
+                let _ = app.state().events.emit(
                     "scheduled-chat-hook-error",
                     serde_json::json!({
                         "hook_id": hook_id,
@@ -2043,30 +2042,32 @@ fn spawn_scheduled_chat_hook(
                 break;
             }
             next_delay = schedule.next_delay();
-            if let Some(state) = app.try_state::<crate::state::AppState>() {
+            {
+                let state = app.state();
                 {
                     let mut hooks = state.scheduled_chat_hooks.lock().await;
                     if let Some(item) = hooks.get_mut(&hook_id) {
                         item.record.next_run_at = unix_now_secs() + next_delay.as_secs() as i64;
                     }
                 }
-                let _ = persist_scheduled_chat_hooks(&state).await;
+                let _ = persist_scheduled_chat_hooks(state).await;
             }
         }
         if !recurring {
-            if let Some(state) = app.try_state::<crate::state::AppState>() {
+            {
+                let state = app.state();
                 {
                     let mut hooks = state.scheduled_chat_hooks.lock().await;
                     hooks.remove(&hook_id);
                 }
-                let _ = persist_scheduled_chat_hooks(&state).await;
+                let _ = persist_scheduled_chat_hooks(state).await;
             }
         }
     })
 }
 
 async fn register_scheduled_chat_hook(
-    app: tauri::AppHandle,
+    app: Arc<crate::state::OpenAgentRuntime>,
     mut args: ScheduleChatHookArgs,
     hook_id: Option<String>,
     created_at: Option<i64>,
@@ -2085,7 +2086,7 @@ async fn register_scheduled_chat_hook(
     args.conv_id = conv_id.clone();
     let role_id = args.role_id.clone().filter(|id| !id.trim().is_empty());
     if let Some(role_id) = role_id.as_deref() {
-        let state = app.state::<crate::state::AppState>();
+        let state = app.state();
         let db_path = {
             let memory = state.conversation_memory.lock().await;
             memory.as_ref().map(|value| value.db_path.clone())
@@ -2129,7 +2130,7 @@ async fn register_scheduled_chat_hook(
         recurring,
         first_delay,
     );
-    let state = app.state::<crate::state::AppState>();
+    let state = app.state();
     {
         let mut hooks = state.scheduled_chat_hooks.lock().await;
         hooks.insert(
@@ -2148,7 +2149,9 @@ async fn register_scheduled_chat_hook(
     Ok((hook_id, schedule_desc))
 }
 
-pub async fn restore_scheduled_chat_hooks(app: tauri::AppHandle) -> Result<usize, ToolCallError> {
+pub async fn restore_scheduled_chat_hooks(
+    app: Arc<crate::state::OpenAgentRuntime>,
+) -> Result<usize, ToolCallError> {
     let definitions = load_persisted_scheduled_chat_hooks().await?;
     let now = unix_now_secs();
     let mut restored = 0usize;
@@ -2176,9 +2179,7 @@ pub async fn restore_scheduled_chat_hooks(app: tauri::AppHandle) -> Result<usize
         }
     }
 
-    if let Some(state) = app.try_state::<crate::state::AppState>() {
-        persist_scheduled_chat_hooks(&state).await?;
-    }
+    persist_scheduled_chat_hooks(app.state()).await?;
 
     Ok(restored)
 }
@@ -2213,7 +2214,7 @@ impl Tool for ScheduleChatHookTool {
     }
     async fn call(&self, args: ScheduleChatHookArgs) -> Result<String, ToolCallError> {
         let app = self
-            .app_handle
+            .runtime_handle
             .get()
             .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
             .clone();
@@ -2810,7 +2811,7 @@ pub struct MermaidRenderRequestPayload {
 }
 
 pub struct RenderMermaidTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
     pub interrupt_channels: InterruptChannels,
 }
 
@@ -2876,8 +2877,8 @@ impl Tool for RenderMermaidTool {
             ));
         }
 
-        let app = match self.app_handle.get() {
-            Some(app) => app.clone(),
+        let runtime = match self.runtime_handle.get() {
+            Some(runtime) => runtime,
             None => {
                 return Ok(Self::failure(
                     "renderer_unavailable",
@@ -2899,8 +2900,8 @@ impl Tool for RenderMermaidTool {
             title: args.title,
             source: args.source,
         };
-        if let Err(error) = app
-            .state::<crate::state::AppState>()
+        if let Err(error) = runtime
+            .state()
             .events
             .emit("chat-mermaid-render-request", &payload)
         {
@@ -3093,7 +3094,7 @@ pub struct AskUserInterruptEnvelope {
 }
 
 pub struct AskUserTool {
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
     #[allow(dead_code)]
     pub interrupt_channels: InterruptChannels,
 }
@@ -3141,11 +3142,10 @@ impl Tool for AskUserTool {
         })
     }
     async fn call(&self, args: AskUserArgs) -> Result<String, ToolCallError> {
-        let app = self
-            .app_handle
+        let runtime = self
+            .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
-            .clone();
+            .ok_or_else(|| ToolCallError("OpenAgent runtime is not initialised yet".into()))?;
 
         if args.fields.is_empty() {
             return Err(ToolCallError(
@@ -3164,8 +3164,8 @@ impl Tool for AskUserTool {
             cancel_label: args.cancel_label,
         };
 
-        if let Err(e) = app
-            .state::<crate::state::AppState>()
+        if let Err(e) = runtime
+            .state()
             .events
             .emit("chat-user-input-request", &payload)
         {

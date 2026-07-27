@@ -12,21 +12,19 @@ use openagent_runtime::{
 /// canonical state.
 #[derive(Clone)]
 pub struct OpenAgentFacade {
-    app: AppHandle,
-    state: AppState,
+    runtime: Arc<OpenAgentRuntime>,
 }
 
 impl OpenAgentFacade {
-    pub fn new(app: AppHandle, state: AppState) -> Self {
-        Self { app, state }
+    pub fn new(runtime: Arc<OpenAgentRuntime>) -> Self {
+        Self { runtime }
     }
 
     /// Temporary adapter constructor for transports that still receive only a
     /// Tauri handle. Core callers should inject shared runtime state explicitly
     /// through `new`; this method disappears with the outer Tauri adapter.
     pub fn from_app(app: AppHandle) -> Self {
-        let state = app.state::<AppState>().inner().clone();
-        Self::new(app, state)
+        Self::new(runtime_from_app(&app))
     }
 
     /// Whether a transport must wait for the canonical submission result.
@@ -41,17 +39,17 @@ impl OpenAgentFacade {
         &self,
         request: AgentInputRequest,
     ) -> Result<SubmissionOutcome, String> {
-        submit_agent_input_impl(self.app.clone(), &self.state, request).await
+        submit_agent_input_impl(self.runtime.clone(), self.runtime.state(), request).await
     }
 
     pub async fn resume_interrupt(&self, request: ResumeInterruptRequest) -> Result<(), String> {
-        resume_interrupted_chat_impl(self.app.clone(), &self.state, request).await
+        resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request).await
     }
 
     pub async fn submit_interrupt_response(
         &self,
         request: SubmitInterruptResponseRequest,
     ) -> Result<(), String> {
-        submit_interrupt_response_impl(&self.state, request).await
+        submit_interrupt_response_impl(self.runtime.state(), request).await
     }
 }

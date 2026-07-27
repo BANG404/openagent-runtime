@@ -23,7 +23,7 @@ pub async fn submit_agent_input(
     assistant_message_id: Option<String>,
 ) -> Result<SubmissionOutcome, String> {
     let _ = state;
-    OpenAgentFacade::new(app, state.inner().clone())
+    OpenAgentFacade::new(runtime_from_app(&app))
         .submit_agent_input(AgentInputRequest {
             conv_id,
             text,
@@ -38,7 +38,7 @@ pub async fn submit_agent_input(
 }
 
 pub(super) async fn submit_agent_input_impl(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     request: AgentInputRequest,
 ) -> Result<SubmissionOutcome, String> {
@@ -56,7 +56,7 @@ pub(super) async fn submit_agent_input_impl(
 
     match resolved {
         ResolvedInput::Chat { text } => run_chat_input(
-            app,
+            runtime,
             state,
             conv_id,
             text,
@@ -74,9 +74,11 @@ pub(super) async fn submit_agent_input_impl(
             argument,
             original_text,
         } => match command {
-            AgentCommand::Compact => compact_conversation(app, state, conv_id, model_binding)
-                .await
-                .map(|changed| SubmissionOutcome::ImmediateCommand { command, changed }),
+            AgentCommand::Compact => {
+                compact_conversation(runtime.as_ref(), state, conv_id, model_binding)
+                    .await
+                    .map(|changed| SubmissionOutcome::ImmediateCommand { command, changed })
+            }
             AgentCommand::Goal | AgentCommand::Graph => {
                 let kind = match command {
                     AgentCommand::Goal => "goal",
@@ -84,7 +86,7 @@ pub(super) async fn submit_agent_input_impl(
                     AgentCommand::Compact => unreachable!(),
                 };
                 start_goal_or_graph_loop(
-                    app,
+                    runtime,
                     state,
                     conv_id,
                     kind.to_string(),
@@ -119,7 +121,7 @@ pub fn resolve_agent_input(text: String) -> Result<ResolvedInput, InputError> {
 }
 
 async fn run_chat_input(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     text: String,
@@ -147,7 +149,7 @@ async fn run_chat_input(
     };
 
     send_chat_message_inner(
-        app,
+        runtime,
         state,
         conv_id,
         "chat",
@@ -224,12 +226,12 @@ pub async fn debug_create_context_compaction_diagnostic(
         system_prompt: None,
         tools: None,
     };
-    let app_for_task = app.clone();
+    let runtime_for_task = runtime_from_app(&app);
     let conv_id_for_task = conv_id.clone();
     tauri::async_runtime::spawn(async move {
-        let state = app_for_task.state::<AppState>();
+        let state = runtime_for_task.state();
         if let Err(error) = send_chat_message_inner(
-            app_for_task.clone(),
+            runtime_for_task.clone(),
             &state,
             conv_id_for_task.clone(),
             "debug_context_compaction",

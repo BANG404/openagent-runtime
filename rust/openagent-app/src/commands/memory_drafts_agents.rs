@@ -1,13 +1,14 @@
 use super::*;
 
 fn emit_flash_task_failed(
-    app_handle: &crate::state::SharedAppHandle,
+    runtime_handle: &crate::state::SharedRuntimeHandle,
     task_kind: &str,
     conv_id: Option<&str>,
     error: impl Into<String>,
 ) {
-    if let Some(app) = app_handle.get() {
-        app.state::<AppState>()
+    if let Some(runtime) = runtime_handle.get() {
+        runtime
+            .state()
             .events
             .emit(
                 "flash-task-failed",
@@ -161,7 +162,7 @@ pub async fn trigger_memory_agent(
     let syncing = state.is_memory_syncing.clone();
     let cm_arc = state.conversation_memory.clone();
     let em_arc = state.embedding_model.clone();
-    let app_handle = state.app_handle.clone();
+    let runtime_handle = state.runtime_handle.clone();
 
     tracing::info!(
         target: "openagent::app",
@@ -184,7 +185,7 @@ pub async fn trigger_memory_agent(
                 workspace.as_deref(),
                 cm_arc,
                 em_arc,
-                app_handle,
+                runtime_handle,
                 conv_id.as_deref(),
             )
             .await;
@@ -268,7 +269,7 @@ pub async fn schedule_chat_hook(
     args: ScheduleChatHookArgs,
 ) -> Result<String, String> {
     ScheduleChatHookTool {
-        app_handle: state.app_handle.clone(),
+        runtime_handle: state.runtime_handle.clone(),
     }
     .call(args)
     .await
@@ -870,26 +871,30 @@ pub(super) fn safe_draft_segment(
 }
 
 pub(super) fn resolve_draft_path(
-    app: &AppHandle,
+    translator: &(impl Translate + ?Sized),
     root: &Path,
     rel: &str,
 ) -> Result<PathBuf, String> {
     let rel = rel.trim().trim_start_matches(['/', '\\']);
     if rel.is_empty() || Path::new(rel).is_absolute() {
-        return Err(t(app, "invalid_draft_path"));
+        return Err(t(translator, "invalid_draft_path"));
     }
     if rel.split(['/', '\\']).any(|part| part == "..") {
-        return Err(t(app, "invalid_draft_path"));
+        return Err(t(translator, "invalid_draft_path"));
     }
     let target = root.join(rel);
-    ensure_inside(app, root, &target)?;
+    ensure_inside(translator, root, &target)?;
     if target.extension().and_then(|e| e.to_str()) != Some("md") {
-        return Err(t(app, "draft_path_must_be_markdown"));
+        return Err(t(translator, "draft_path_must_be_markdown"));
     }
     Ok(target)
 }
 
-pub(super) fn ensure_inside(app: &AppHandle, root: &Path, target: &Path) -> Result<(), String> {
+pub(super) fn ensure_inside(
+    translator: &(impl Translate + ?Sized),
+    root: &Path,
+    target: &Path,
+) -> Result<(), String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let parent = target.parent().unwrap_or(target);
     let parent = parent
@@ -898,7 +903,7 @@ pub(super) fn ensure_inside(app: &AppHandle, root: &Path, target: &Path) -> Resu
     if parent.starts_with(root) {
         Ok(())
     } else {
-        Err(t(app, "draft_path_escapes_workspace"))
+        Err(t(translator, "draft_path_escapes_workspace"))
     }
 }
 
@@ -1661,7 +1666,7 @@ pub(super) async fn run_flash_agents(
     workspace: Option<&str>,
     conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
     embedding_model: EmbeddingModel,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
     skip_hook_agent: bool,
     conv_id: Option<&str>,
     trigger: &'static str,
@@ -1681,7 +1686,7 @@ pub(super) async fn run_flash_agents(
             workspace,
             conversation_memory.clone(),
             embedding_model.clone(),
-            app_handle.clone(),
+            runtime_handle.clone(),
             conv_id,
         )
         .await;
@@ -1696,7 +1701,7 @@ pub(super) async fn run_flash_agents(
             conversation_id = conv_id.unwrap_or("latest"),
             "agent triggered"
         );
-        run_hook_flash_agent(config, history, workspace, app_handle).await;
+        run_hook_flash_agent(config, history, workspace, runtime_handle).await;
     }
 }
 
@@ -1734,7 +1739,7 @@ pub(super) async fn schedule_flash_agents(
     let pending = state.pending_flash_agent_run.clone();
     let cm_arc = state.conversation_memory.clone();
     let em_arc = state.embedding_model.clone();
-    let app_handle = state.app_handle.clone();
+    let runtime_handle = state.runtime_handle.clone();
 
     tokio::spawn(async move {
         loop {
@@ -1746,7 +1751,7 @@ pub(super) async fn schedule_flash_agents(
                     request.workspace.as_deref(),
                     cm_arc.clone(),
                     em_arc.clone(),
-                    app_handle.clone(),
+                    runtime_handle.clone(),
                     request.skip_hook_agent,
                     request.conv_id.as_deref(),
                     request.trigger,
@@ -1910,7 +1915,7 @@ async fn refresh_new_conversation_summary(
     config: &Config,
     db_path: PathBuf,
     workspace: Option<&str>,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
 ) {
     if !config.flash_agents.new_conversation_summary.enabled {
         return;
@@ -1938,8 +1943,9 @@ async fn refresh_new_conversation_summary(
     memories.retain(|entry| seen_memory_content.insert(entry.content.trim().to_string()));
     let memories = memories.into_iter().take(100).collect::<Vec<_>>();
     if memories.is_empty() {
-        if let Some(app) = app_handle.get() {
-            app.state::<AppState>()
+        if let Some(runtime) = runtime_handle.get() {
+            runtime
+                .state()
                 .events
                 .emit(
                     "memory-homepage-reminder-updated",
@@ -2008,8 +2014,9 @@ recency, or generation time.\n\n## Private context (never summarize or list)\n{m
     else {
         return;
     };
-    if let Some(app) = app_handle.get() {
-        app.state::<AppState>()
+    if let Some(runtime) = runtime_handle.get() {
+        runtime
+            .state()
             .events
             .emit(
                 "memory-homepage-reminder-updated",
@@ -2221,13 +2228,13 @@ fn high_text_similarity(a: &str, b: &str) -> bool {
 }
 
 async fn has_similar_existing_hook(
-    app_handle: &crate::state::SharedAppHandle,
+    runtime_handle: &crate::state::SharedRuntimeHandle,
     args: &ScheduleChatHookArgs,
 ) -> bool {
-    let Some(app) = app_handle.get() else {
+    let Some(runtime) = runtime_handle.get() else {
         return false;
     };
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     let signature = hook_schedule_signature(args);
     let hooks = state.scheduled_chat_hooks.lock().await;
     hooks.values().any(|item| {
@@ -2280,7 +2287,7 @@ pub(super) async fn schedule_title_flash_agent(
     history: Vec<Message>,
     conv_id: String,
     conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
     versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
     tasks: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
     trigger: &'static str,
@@ -2309,7 +2316,7 @@ pub(super) async fn schedule_title_flash_agent(
             version,
             versions,
             conversation_memory,
-            app_handle,
+            runtime_handle,
         )
         .await;
     });
@@ -2334,7 +2341,7 @@ pub(super) async fn run_title_flash_agent(
     version: u64,
     versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
     conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
 ) {
     if history.is_empty() {
         return;
@@ -2378,7 +2385,7 @@ pub(super) async fn run_title_flash_agent(
                 error = %error,
                 "title agent request failed"
             );
-            emit_flash_task_failed(&app_handle, "title", Some(conv_id), error);
+            emit_flash_task_failed(&runtime_handle, "title", Some(conv_id), error);
             return;
         }
     };
@@ -2414,8 +2421,9 @@ pub(super) async fn run_title_flash_agent(
         return;
     }
     drop(current);
-    if let Some(app) = app_handle.get() {
-        app.state::<AppState>()
+    if let Some(runtime) = runtime_handle.get() {
+        runtime
+            .state()
             .events
             .emit(
                 "conversation-title-updated",
@@ -2525,7 +2533,7 @@ pub(super) async fn run_memory_flash_agent(
     workspace: Option<&str>,
     conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
     embedding_model: EmbeddingModel,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
     conv_id: Option<&str>,
 ) {
     if history.is_empty() {
@@ -2686,7 +2694,7 @@ pub(super) async fn run_memory_flash_agent(
                     config,
                     dbp.clone(),
                     workspace,
-                    app_handle.clone(),
+                    runtime_handle.clone(),
                 )
                 .await;
             }
@@ -2696,7 +2704,7 @@ pub(super) async fn run_memory_flash_agent(
     .await;
     if let Err(error) = result {
         tracing::warn!(error = %error, "memory flash agent request failed");
-        emit_flash_task_failed(&app_handle, "memory", conv_id, error);
+        emit_flash_task_failed(&runtime_handle, "memory", conv_id, error);
     }
 }
 
@@ -2713,7 +2721,7 @@ pub(super) async fn run_hook_flash_agent(
     config: &Config,
     history: &[Message],
     workspace: Option<&str>,
-    app_handle: crate::state::SharedAppHandle,
+    runtime_handle: crate::state::SharedRuntimeHandle,
 ) {
     if history.is_empty() {
         return;
@@ -2754,11 +2762,11 @@ pub(super) async fn run_hook_flash_agent(
         let raw = serde_json::to_string(&response).unwrap_or_default();
         tracing::Span::current().record("gen_ai.completion", raw.as_str());
         let hook_tool = ScheduleChatHookTool {
-            app_handle: app_handle.clone(),
+            runtime_handle: runtime_handle.clone(),
         };
         for hook in response.hooks.into_iter().take(5) {
             let args = hook_entry_to_args(hook);
-            if has_similar_existing_hook(&hook_tool.app_handle, &args).await {
+            if has_similar_existing_hook(&hook_tool.runtime_handle, &args).await {
                 tracing::debug!("hook flash agent skipped highly similar scheduled hook");
                 continue;
             }
@@ -2771,7 +2779,7 @@ pub(super) async fn run_hook_flash_agent(
     .await;
     if let Err(error) = result {
         tracing::warn!(error = %error, "hook flash agent request failed");
-        emit_flash_task_failed(&app_handle, "hook", None, error);
+        emit_flash_task_failed(&runtime_handle, "hook", None, error);
     }
 }
 

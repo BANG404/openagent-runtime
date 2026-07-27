@@ -11,7 +11,7 @@
 //! escape the active workspace.
 
 use crate::config::{ApprovalMode, Config};
-use crate::state::SharedAppHandle;
+use crate::state::SharedRuntimeHandle;
 use crate::tools::{
     resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
     ToolCallError, WorkspaceArc, ACTIVE_CONV_ID,
@@ -23,8 +23,6 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
-use tauri_plugin_i18n::PluginI18nExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
@@ -417,7 +415,7 @@ async fn command_references_outside_workspace(
 
 async fn require_terminal_approval(
     config: &Arc<Mutex<Config>>,
-    app_handle: &SharedAppHandle,
+    runtime_handle: &SharedRuntimeHandle,
     grants: &TerminalApprovalGrants,
     tool: &str,
     command: &str,
@@ -465,11 +463,11 @@ async fn require_terminal_approval(
         }
         ApprovalMode::Manual => {}
     }
-    let app = app_handle
+    let runtime = runtime_handle
         .get()
-        .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
+        .ok_or_else(|| ToolCallError("OpenAgent runtime is not initialised yet".into()))?
         .clone();
-    let translate = |key: &str| app.i18n().translate(key).unwrap_or(key).to_string();
+    let translate = |key: &str| runtime.translate(key, key);
     let localized_reason = match reason {
         "The command references a path outside the workspace" => {
             translate("terminal_approval_path_escape")
@@ -516,7 +514,8 @@ async fn require_terminal_approval(
         submit_label: Some(translate("terminal_approval_submit")),
         cancel_label: Some(translate("terminal_approval_deny")),
     };
-    app.state::<crate::state::AppState>()
+    runtime
+        .state()
         .events
         .emit("chat-user-input-request", &request)
         .map_err(|e| ToolCallError(format!("Failed to request terminal approval: {e}")))?;
@@ -577,7 +576,7 @@ pub struct TerminalExecTool {
     pub config: Arc<Mutex<Config>>,
     pub workspace: WorkspaceArc,
     pub sessions: TerminalSessions,
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
     pub approval_grants: TerminalApprovalGrants,
 }
 
@@ -644,7 +643,7 @@ impl Tool for TerminalExecTool {
             }
             if let Some(interrupt) = require_terminal_approval(
                 &self.config,
-                &self.app_handle,
+                &self.runtime_handle,
                 &self.approval_grants,
                 Self::NAME,
                 &args.command,
@@ -746,7 +745,7 @@ pub struct TerminalStartTool {
     pub config: Arc<Mutex<Config>>,
     pub workspace: WorkspaceArc,
     pub sessions: TerminalSessions,
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
     pub approval_grants: TerminalApprovalGrants,
 }
 
@@ -811,7 +810,7 @@ impl Tool for TerminalStartTool {
             }
             if let Some(interrupt) = require_terminal_approval(
                 &self.config,
-                &self.app_handle,
+                &self.runtime_handle,
                 &self.approval_grants,
                 Self::NAME,
                 &args.command,
@@ -964,7 +963,7 @@ pub(crate) async fn execute_approved_terminal_call(
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     sessions: TerminalSessions,
-    app_handle: SharedAppHandle,
+    runtime_handle: SharedRuntimeHandle,
     approval_grants: TerminalApprovalGrants,
 ) -> Result<String, ToolCallError> {
     match tool {
@@ -975,7 +974,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 config,
                 workspace,
                 sessions,
-                app_handle,
+                runtime_handle,
                 approval_grants,
             }
             .call(args)
@@ -988,7 +987,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 config,
                 workspace,
                 sessions,
-                app_handle,
+                runtime_handle,
                 approval_grants,
             }
             .call(args)

@@ -259,13 +259,13 @@ pub(super) fn resolve_tracked_file_path(raw: &str, workspace: Option<&str>) -> P
 
 macro_rules! stream_chat_agent_tracked {
     (
-        $app:expr, $cid:expr, $agent:expr, $prompt:expr, $prompt_text:expr, $history:expr, $cancel:expr,
+        $runtime:expr, $cid:expr, $agent:expr, $prompt:expr, $prompt_text:expr, $history:expr, $cancel:expr,
         $snapshot_q:expr, $pending_fc:expr, $tools_used:expr, $ck_id:expr, $max_turns:expr,
         $config:expr, $fallback_agent:expr, $system_prompt:expr,
         $context_compaction_threshold:expr, $checkpoint_writer:expr
     ) => {{
         async {
-            let runtime_events = $app.state::<AppState>().events.clone();
+            let runtime_events = $runtime.state().events.clone();
             let mut history_vec: Vec<Message> = $history.collect();
             let mut prompt_message: Message = $prompt.clone();
 
@@ -650,7 +650,7 @@ macro_rules! stream_chat_agent_tracked {
                                 .get("file_path")
                                 .and_then(|v| v.as_str())
                                 .map(|raw| async {
-                                    let state = $app.state::<AppState>();
+                                    let state = $runtime.state();
                                     let workspace = state.current_workspace.lock().await.clone();
                                     resolve_tracked_file_path(raw, workspace.as_deref())
                                         .to_string_lossy()

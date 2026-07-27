@@ -79,7 +79,7 @@ async fn persist_chat_request_trace(
 }
 
 pub(super) async fn send_chat_message_inner(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     run_kind: &'static str,
@@ -94,7 +94,7 @@ pub(super) async fn send_chat_message_inner(
     tool_choice: Option<ToolChoice>,
 ) -> Result<ChatTurnOutcome, String> {
     send_chat_message_inner_with_profile(
-        app,
+        runtime,
         state,
         conv_id,
         run_kind,
@@ -123,7 +123,7 @@ pub(super) async fn send_chat_message_inner(
     gen_ai.completion = tracing::field::Empty,
 ))]
 pub(crate) async fn send_chat_message_inner_with_profile(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     run_kind: &'static str,
@@ -173,7 +173,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let retry_delay = std::time::Duration::from_millis(config.model_retry.retry_delay_ms);
 
     if chat_agent.api_key.is_empty() {
-        return Err(t(&app, "api_key_not_configured"));
+        return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
 
     // Register this turn's cancellation before restoration, memory recall, and
@@ -423,7 +423,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     };
     let initial_user_prompt = if preflight_compaction_needed {
         let prompt = build_user_prompt(
-            &app,
+            runtime.as_ref(),
             &text,
             &attachment_paths,
             &chat_agent.provider,
@@ -512,7 +512,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.current_workspace.clone(),
-        state.app_handle.clone(),
+        state.runtime_handle.clone(),
         state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),
@@ -583,7 +583,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     prompt
                 } else {
                     match build_user_prompt(
-                        &app,
+                        runtime.as_ref(),
                         &text,
                         &attachment_paths,
                         &attempt_agent.provider,
@@ -728,7 +728,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                         };
                                     let agent = agent_builder.build();
                                     stream_chat_agent_tracked!(
-                                        app,
+                                        runtime.as_ref(),
                                         &conv_id,
                                         agent,
                                         prompt_message.clone(),
@@ -762,7 +762,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                         };
                                     let agent = agent_builder.build();
                                     stream_chat_agent_tracked!(
-                                        app,
+                                        runtime.as_ref(),
                                         &conv_id,
                                         agent,
                                         prompt_message.clone(),
@@ -1052,7 +1052,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let cfg = config.clone();
         let ws = workspace.clone();
         let cm_arc = state.conversation_memory.clone();
-        let app_handle = state.app_handle.clone();
+        let runtime_handle = state.runtime_handle.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_data.messages);
         let flash_conv_id = conv_id.clone();
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
@@ -1063,7 +1063,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 history_snap.clone(),
                 flash_conv_id.clone(),
                 cm_arc.clone(),
-                app_handle.clone(),
+                runtime_handle.clone(),
                 state.title_versions.clone(),
                 state.title_tasks.clone(),
                 run_kind,
@@ -1093,12 +1093,12 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 }
 
 pub async fn run_background_chat_hook(
-    app: AppHandle,
+    runtime: Arc<OpenAgentRuntime>,
     conv_id: Option<String>,
     role_id: Option<String>,
     text: String,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
+    let state = runtime.state();
     let workspace = state
         .current_workspace
         .lock()
@@ -1200,10 +1200,9 @@ pub async fn run_background_chat_hook(
         )
         .ok();
 
-    let state = app.state::<AppState>();
     send_chat_message_inner(
-        app.clone(),
-        &state,
+        runtime.clone(),
+        state,
         target_conv_id,
         "hook",
         text,

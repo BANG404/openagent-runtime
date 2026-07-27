@@ -5,7 +5,7 @@ use crate::commands::{
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
 use crate::state::{
-    AppState, ChatCancellation, EmbeddingModel, InterruptChannels, SharedAppHandle,
+    ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle,
 };
 use crate::terminal::{
     TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
@@ -22,7 +22,6 @@ use rig::tool::Tool;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
 use tokio::sync::Mutex;
 
 fn now_secs() -> i64 {
@@ -188,7 +187,7 @@ async fn register_delegated_cancellation(
 pub struct DispatchRoleTool {
     pub config: Arc<Mutex<Config>>,
     pub workspace: WorkspaceArc,
-    pub app_handle: SharedAppHandle,
+    pub runtime_handle: SharedRuntimeHandle,
     pub interrupt_channels: InterruptChannels,
     pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     pub embedding_model: EmbeddingModel,
@@ -243,9 +242,9 @@ impl Tool for DispatchRoleTool {
 
     async fn call(&self, args: DispatchRoleArgs) -> Result<String, ToolCallError> {
         let app = self
-            .app_handle
+            .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle not initialized".into()))?
+            .ok_or_else(|| ToolCallError("OpenAgent runtime not initialized".into()))?
             .clone();
 
         let parent_conv_id = ACTIVE_CONV_ID.try_with(|c| c.clone()).ok();
@@ -383,7 +382,7 @@ impl Tool for DispatchRoleTool {
         .await;
 
         // Notify the frontend so it can display the sub-conversation in the sidebar
-        app.state::<AppState>()
+        app.state()
             .events
             .emit(
                 "subagent-started",
@@ -463,7 +462,7 @@ impl Tool for DispatchRoleTool {
                     config: tool.config.clone(),
                 })
                 .tool(RenderMermaidTool {
-                    app_handle: tool.app_handle.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),
                 })
                 .tool(SearchAgentMemoryTool {
@@ -477,24 +476,24 @@ impl Tool for DispatchRoleTool {
                     embedding_model: tool.embedding_model.clone(),
                 })
                 .tool(ScheduleChatHookTool {
-                    app_handle: tool.app_handle.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                 })
                 .tool(AskUserTool {
-                    app_handle: tool.app_handle.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),
                 })
                 .tool(TerminalExecTool {
                     config: tool.config.clone(),
                     workspace: tool.workspace.clone(),
                     sessions: tool.terminal_sessions.clone(),
-                    app_handle: tool.app_handle.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                     approval_grants: tool.terminal_approval_grants.clone(),
                 })
                 .tool(TerminalStartTool {
                     config: tool.config.clone(),
                     workspace: tool.workspace.clone(),
                     sessions: tool.terminal_sessions.clone(),
-                    app_handle: tool.app_handle.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                     approval_grants: tool.terminal_approval_grants.clone(),
                 })
                 .tool(TerminalReadTool {
@@ -510,7 +509,7 @@ impl Tool for DispatchRoleTool {
                     sessions: tool.terminal_sessions.clone(),
                 })
                 .run();
-            let state = run_app.state::<AppState>();
+            let state = run_app.state();
             let outcome = send_chat_message_inner_with_profile(
                 run_app.clone(),
                 &state,

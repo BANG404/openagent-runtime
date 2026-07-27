@@ -6,7 +6,7 @@ use crate::checkpoint::{
 };
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
-use crate::state::{ChatCancellation, SharedAppHandle};
+use crate::state::{ChatCancellation, SharedRuntimeHandle};
 use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
 use openagent_runtime::RuntimeEventEmitter;
 use rig::agent::{AgentHook, Flow, StepEvent, StepEventKind};
@@ -34,7 +34,7 @@ pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message
 pub(crate) struct ChatLifecycleHook {
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
-    app_handle: SharedAppHandle,
+    runtime_handle: SharedRuntimeHandle,
     events: RuntimeEventEmitter,
     conv_id: String,
     checkpoint_writer: Option<PromptCheckpointWriter>,
@@ -818,7 +818,7 @@ impl ChatLifecycleHook {
     pub(crate) fn new(
         config: Arc<Mutex<Config>>,
         workspace: WorkspaceArc,
-        app_handle: SharedAppHandle,
+        runtime_handle: SharedRuntimeHandle,
         events: RuntimeEventEmitter,
         conv_id: String,
         checkpoint_writer: Option<PromptCheckpointWriter>,
@@ -829,7 +829,7 @@ impl ChatLifecycleHook {
         Self {
             config,
             workspace,
-            app_handle,
+            runtime_handle,
             events,
             conv_id,
             checkpoint_writer,
@@ -882,7 +882,7 @@ where
                         "Tool call denied because the tool approval task is disabled: {reason}"
                     )),
                     crate::tool_approval::ApprovalDecision::Require(reason) => crate::tool_approval::approval_interrupt(
-                        &self.app_handle, tool_name, tool_call_id, args, &reason)
+                    &self.runtime_handle, tool_name, tool_call_id, args, &reason)
                         .map(Flow::skip)
                         .unwrap_or_else(|| {
                             Flow::skip(format!(
@@ -1014,7 +1014,7 @@ mod tests {
         let hook = ChatLifecycleHook::new(
             Arc::new(Mutex::new(crate::config::Config::default())),
             Arc::new(Mutex::new(None)),
-            Arc::new(tokio::sync::OnceCell::new()),
+            crate::state::SharedRuntimeHandle::default(),
             openagent_runtime::RuntimeEventBus::default().emitter(),
             "conversation".into(),
             None,

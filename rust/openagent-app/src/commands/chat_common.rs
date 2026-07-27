@@ -294,7 +294,7 @@ pub(super) async fn persist_compacted_history(
 }
 
 pub(super) async fn compact_conversation(
-    app: AppHandle,
+    runtime: &OpenAgentRuntime,
     state: &AppState,
     conv_id: String,
     model_binding: Option<ChatModelBinding>,
@@ -305,7 +305,7 @@ pub(super) async fn compact_conversation(
     let context_compaction_threshold =
         selected_chat_compaction_threshold(&config, model_binding.as_ref());
     if chat_agent.api_key.is_empty() {
-        return Err(t(&app, "api_key_not_configured"));
+        return Err(t(runtime, "api_key_not_configured"));
     }
 
     let stored_messages = {
@@ -593,7 +593,7 @@ fn text_attachment_mime_type(extension: &str) -> &'static str {
 }
 
 pub(super) async fn build_user_prompt(
-    app: &AppHandle,
+    runtime: &crate::state::OpenAgentRuntime,
     text: &str,
     attachment_paths: &[String],
     provider: &str,
@@ -612,7 +612,7 @@ pub(super) async fn build_user_prompt(
         text: text.to_string(),
     }];
 
-    if let Some(drafts_context) = load_mentioned_drafts_context(app, text, workspace).await {
+    if let Some(drafts_context) = load_mentioned_drafts_context(runtime, text, workspace).await {
         content.push(UserContent::Text(Text {
             text: drafts_context.clone(),
             additional_params: None,
@@ -852,7 +852,7 @@ pub(super) async fn load_provider_role_references(
 }
 
 pub(super) async fn load_mentioned_drafts_context(
-    app: &AppHandle,
+    runtime: &crate::state::OpenAgentRuntime,
     text: &str,
     workspace: Option<&str>,
 ) -> Option<String> {
@@ -878,7 +878,7 @@ pub(super) async fn load_mentioned_drafts_context(
             }
             _ => config::config_dir().join("drafts"),
         };
-        let Ok(path) = resolve_draft_path(app, &root, rel) else {
+        let Ok(path) = resolve_draft_path(runtime, &root, rel) else {
             continue;
         };
         selected.push((scope.to_string(), rel.to_string(), path));

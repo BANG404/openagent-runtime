@@ -29,7 +29,7 @@ fn emit_goal_iteration_started(
 }
 
 pub(super) async fn start_goal_or_graph_loop(
-    app: AppHandle,
+    app: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     kind: String,
@@ -81,7 +81,7 @@ pub(super) async fn start_goal_or_graph_loop(
 }
 
 pub(super) async fn run_goal_loop(
-    app: AppHandle,
+    app: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     objective: String,
@@ -185,7 +185,7 @@ pub(super) async fn run_goal_loop(
 }
 
 pub(super) async fn run_graph_loop(
-    app: AppHandle,
+    app: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
     objective: String,
@@ -292,11 +292,11 @@ pub(super) async fn run_graph_loop(
 }
 
 pub(crate) async fn execute_goal_graph_from_tool(
-    app: AppHandle,
+    app: Arc<OpenAgentRuntime>,
     conv_id: String,
     graph_json: String,
 ) -> Result<String, String> {
-    let state = app.state::<AppState>();
+    let state = app.state();
     let graph_config = parse_graph_config(&graph_json)?;
     let levels = graph_levels(&graph_config)?;
     let objective = checkpoint_graph_state(&state, &conv_id)
@@ -396,7 +396,7 @@ struct GraphNodeResult {
 }
 
 async fn run_graph_node(
-    app: AppHandle,
+    app: Arc<OpenAgentRuntime>,
     parent_conv_id: String,
     workspace: String,
     objective: String,
@@ -407,7 +407,7 @@ async fn run_graph_node(
     model_binding: Option<ChatModelBinding>,
 ) -> Result<GraphNodeResult, String> {
     let app_for_state = app.clone();
-    let state = app_for_state.state::<AppState>();
+    let state = app_for_state.state();
     let mut conv_id = uuid::Uuid::new_v4().to_string();
     let branch_id = uuid::Uuid::new_v4().to_string();
     let now = now_secs();
