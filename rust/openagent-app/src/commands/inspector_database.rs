@@ -39,16 +39,14 @@ pub struct InspectorTableData {
     sort_direction: Option<String>,
 }
 
-#[tauri::command]
 pub async fn inspector_database_overview(
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<InspectorDatabaseOverview, String> {
-    with_inspector_database(&state, database_overview).await
+    with_inspector_database(state, database_overview).await
 }
 
-#[tauri::command]
 pub async fn inspector_table_data(
-    state: State<'_, AppState>,
+    state: &AppState,
     table_name: String,
     search: Option<String>,
     sort_column: Option<String>,
@@ -70,10 +68,7 @@ pub async fn inspector_table_data(
     .await
 }
 
-async fn with_inspector_database<T, F>(
-    state: &State<'_, AppState>,
-    operation: F,
-) -> Result<T, String>
+async fn with_inspector_database<T, F>(state: &AppState, operation: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&Connection, &std::path::Path) -> Result<T, String> + Send + 'static,
@@ -94,7 +89,7 @@ where
             .clone();
         drop(memory);
 
-        tauri::async_runtime::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let connection = Connection::open_with_flags(
                 &path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
