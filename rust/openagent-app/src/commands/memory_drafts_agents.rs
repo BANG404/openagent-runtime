@@ -22,8 +22,7 @@ fn emit_flash_task_failed(
     }
 }
 
-#[tauri::command]
-pub async fn clear_conversation(state: State<'_, AppState>, conv_id: String) -> Result<(), String> {
+pub async fn clear_conversation(state: &AppState, conv_id: String) -> Result<(), String> {
     state.conversation_histories.lock().await.remove(&conv_id);
     state.conversation_snapshots.lock().await.remove(&conv_id);
     state.session_ids.lock().await.remove(&conv_id);
@@ -34,11 +33,7 @@ pub async fn clear_conversation(state: State<'_, AppState>, conv_id: String) -> 
     Ok(())
 }
 
-#[tauri::command]
-pub async fn cancel_chat_message(
-    state: State<'_, AppState>,
-    conv_id: String,
-) -> Result<(), String> {
+pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<(), String> {
     // Wake the selected conversation immediately. Descendant discovery reads
     // SQLite and must not delay cancellation of an in-flight model request.
     if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
@@ -84,9 +79,8 @@ pub async fn cancel_chat_message(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn set_chat_queue_pending(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
     pending: bool,
 ) -> Result<(), String> {
@@ -101,10 +95,7 @@ pub async fn set_chat_queue_pending(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn debug_disconnect_model_requests(
-    state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
+pub async fn debug_disconnect_model_requests(state: &AppState) -> Result<Vec<String>, String> {
     #[cfg(not(debug_assertions))]
     {
         let _ = state;
@@ -196,17 +187,11 @@ pub async fn trigger_memory_agent(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn get_memory_status(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn get_memory_status(state: &AppState) -> Result<bool, String> {
     Ok(state.is_memory_syncing.load(Ordering::SeqCst))
 }
 
-#[tauri::command]
-pub async fn trigger_flash_agent(
-    _app: AppHandle,
-    state: State<'_, AppState>,
-    conv_id: Option<String>,
-) -> Result<(), String> {
+pub async fn trigger_flash_agent(state: &AppState, conv_id: Option<String>) -> Result<(), String> {
     let history = {
         let histories = state.conversation_histories.lock().await;
         if let Some(id) = conv_id.as_ref() {
@@ -227,14 +212,12 @@ pub async fn trigger_flash_agent(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn get_flash_status(state: State<'_, AppState>) -> Result<bool, String> {
+pub async fn get_flash_status(state: &AppState) -> Result<bool, String> {
     get_memory_status(state).await
 }
 
-#[tauri::command]
 pub async fn list_scheduled_chat_hooks(
-    state: State<'_, AppState>,
+    state: &AppState,
 ) -> Result<Vec<ScheduledChatHookRecord>, String> {
     let hooks = state.scheduled_chat_hooks.lock().await;
     let mut records = hooks
@@ -245,11 +228,7 @@ pub async fn list_scheduled_chat_hooks(
     Ok(records)
 }
 
-#[tauri::command]
-pub async fn cancel_scheduled_chat_hook(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<(), String> {
+pub async fn cancel_scheduled_chat_hook(state: &AppState, id: String) -> Result<(), String> {
     let mut hooks = state.scheduled_chat_hooks.lock().await;
     if let Some(item) = hooks.remove(&id) {
         item.handle.abort();
@@ -263,9 +242,8 @@ pub async fn cancel_scheduled_chat_hook(
     }
 }
 
-#[tauri::command]
 pub async fn schedule_chat_hook(
-    state: State<'_, AppState>,
+    state: &AppState,
     args: ScheduleChatHookArgs,
 ) -> Result<String, String> {
     ScheduleChatHookTool {
@@ -554,9 +532,8 @@ pub(super) async fn agent_memory_scope(
 
 // ─── Agent Memory Commands ────────────────────────────────────────────────────
 
-#[tauri::command]
 pub async fn get_agent_memories(
-    state: State<'_, AppState>,
+    state: &AppState,
     scope: String,
     query: Option<String>,
 ) -> Result<Vec<AgentMemoryEntry>, String> {
@@ -570,8 +547,7 @@ pub async fn get_agent_memories(
     }
 }
 
-#[tauri::command]
-pub async fn delete_agent_memory(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn delete_agent_memory(state: &AppState, id: String) -> Result<(), String> {
     let mem = state.conversation_memory.lock().await;
     if let Some(ref cm) = *mem {
         cm.delete_agent_memory(&id).await.map_err(|e| e.to_string())

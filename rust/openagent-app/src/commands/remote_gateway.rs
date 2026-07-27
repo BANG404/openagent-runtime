@@ -1856,7 +1856,9 @@ pub(super) async fn handle_workspace_action(
         }
         RemoteWorkspaceAction::Cancel { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
-            cancel_chat_message(state, conv_id).await.map(|_| None)
+            cancel_chat_message(state.inner(), conv_id)
+                .await
+                .map(|_| None)
         }
         RemoteWorkspaceAction::Delete { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
