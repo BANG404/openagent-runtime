@@ -1,17 +1,20 @@
-//! Authenticated, loopback-only web gateway for paired remote devices.
+//! Authenticated web gateway for paired remote devices.
 //!
 //! TLS termination is intentionally left to a local trusted proxy or private
-//! overlay (for example Tailscale Serve). The agent API itself never binds to
-//! a LAN interface, and workspace execution is forwarded to the existing
-//! per-workspace process instead of mutating `current_workspace`.
+//! overlay (for example Tailscale Serve). Direct LAN requests are rejected
+//! unless explicitly enabled, and workspace execution is forwarded to the
+//! existing per-workspace process instead of mutating `current_workspace`.
 
 use super::*;
 use crate::checkpoint::CheckpointMessage;
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State as AxumState},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State as AxumState,
+    },
     http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     middleware,
+    middleware::Next,
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
     routing::{get, post},
     Json, Router,
@@ -21,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
+    net::SocketAddr,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -64,6 +68,7 @@ struct RemoteAssetGrant {
 pub struct RemoteGatewayStatus {
     pub enabled: bool,
     pub url: String,
+    pub lan_url: Option<String>,
     pub pairing_code: String,
 }
 
@@ -335,10 +340,10 @@ pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
         .set(state.clone())
         .map_err(|_| "Remote gateway is already initialized".to_string())?;
     tauri::async_runtime::spawn(async move {
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", GATEWAY_PORT)).await {
+        let listener = match tokio::net::TcpListener::bind(("0.0.0.0", GATEWAY_PORT)).await {
             Ok(listener) => listener,
             Err(error) => {
-                tracing::warn!(%error, "failed to bind remote gateway to loopback");
+                tracing::warn!(%error, "failed to bind remote gateway");
                 return;
             }
         };
@@ -411,12 +416,21 @@ pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
                 "/api/conversations/{conv_id}/interrupts/{interrupt_id}/response",
                 post(submit_remote_interrupt_response),
             )
+            .fallback(get(frontend_asset))
             .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
             .layer(middleware::map_response(apply_security_headers))
-            .fallback(get(frontend_asset))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                enforce_network_scope,
+            ))
             .with_state(state);
-        tracing::info!(address = %format!("127.0.0.1:{GATEWAY_PORT}"), "OpenAgent remote gateway ready on loopback");
-        if let Err(error) = axum::serve(listener, router).await {
+        tracing::info!(address = %format!("0.0.0.0:{GATEWAY_PORT}"), "OpenAgent remote gateway ready");
+        if let Err(error) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             tracing::warn!(%error, "OpenAgent remote gateway stopped");
         }
     });
@@ -425,12 +439,42 @@ pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_remote_gateway_status() -> Result<RemoteGatewayStatus, String> {
-    let enabled = load_remote_gateway_config().await?.enabled;
+    let config = load_remote_gateway_config().await?;
     Ok(RemoteGatewayStatus {
-        enabled,
+        enabled: config.enabled,
         url: format!("http://127.0.0.1:{GATEWAY_PORT}/remote"),
+        lan_url: discover_lan_url().await,
         pairing_code: load_or_create_pairing_code().await?,
     })
+}
+
+async fn enforce_network_scope(
+    AxumState(_state): AxumState<GatewayState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Result<Response, GatewayError> {
+    let allow_lan_access = load_remote_gateway_config()
+        .await
+        .map_err(GatewayError::unavailable)?
+        .allow_lan_access;
+    if remote_peer_allowed(peer, allow_lan_access) {
+        Ok(next.run(request).await)
+    } else {
+        Err(GatewayError::forbidden("LAN access is disabled"))
+    }
+}
+
+fn remote_peer_allowed(peer: SocketAddr, allow_lan_access: bool) -> bool {
+    peer.ip().is_loopback() || allow_lan_access
+}
+
+async fn discover_lan_url() -> Option<String> {
+    let socket = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await.ok()?;
+    socket.connect(("192.0.2.1", 80)).await.ok()?;
+    let address = socket.local_addr().ok()?;
+    (!address.ip().is_loopback() && !address.ip().is_unspecified())
+        .then(|| format!("http://{}:{GATEWAY_PORT}/remote", address.ip()))
 }
 
 #[tauri::command]
@@ -2569,6 +2613,15 @@ async fn apply_security_headers(response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_access_keeps_loopback_open_and_gates_remote_peers() {
+        let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:4000".parse().unwrap();
+        assert!(remote_peer_allowed(loopback, false));
+        assert!(!remote_peer_allowed(lan, false));
+        assert!(remote_peer_allowed(lan, true));
+    }
 
     #[test]
     fn secret_comparison_rejects_length_and_content_changes() {

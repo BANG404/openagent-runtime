@@ -270,9 +270,12 @@ pub struct RecentWorkspace {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct RemoteGatewayConfig {
-    /// The loopback gateway is inert until explicitly enabled in Settings.
+    /// The remote gateway is inert until explicitly enabled in Settings.
     #[serde(default)]
     pub enabled: bool,
+    /// Allow authenticated devices to connect directly from the local network.
+    #[serde(default)]
+    pub allow_lan_access: bool,
     /// Canonical workspace paths that paired remote devices may select.
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
