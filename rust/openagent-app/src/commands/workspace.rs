@@ -4,7 +4,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OnceCell;
 
-const WORKSPACE_WINDOW_OPEN_EVENT: &str = "workspace-window-open-request";
 static WORKSPACE_WINDOW_ENDPOINT: OnceCell<Arc<WorkspaceWindowEndpoint>> = OnceCell::const_new();
 
 #[derive(Clone, Deserialize, Serialize, Default)]
@@ -196,17 +195,14 @@ async fn workspace_context_for_path(workspace: Option<String>) -> WorkspaceConte
     }
 }
 
-#[tauri::command]
 pub async fn list_wsl_distributions() -> Result<Vec<crate::wsl::WslDistribution>, String> {
     crate::wsl::list_distributions().await
 }
 
-#[tauri::command]
 pub async fn get_wsl_home(distribution: String) -> Result<crate::wsl::WslWorkspaceTarget, String> {
     crate::wsl::resolve_home(&distribution).await
 }
 
-#[tauri::command]
 pub async fn resolve_wsl_workspace(
     distribution: String,
     linux_path: String,
@@ -270,11 +266,10 @@ async fn startup_conversation_bundle(
     })
 }
 
-#[tauri::command]
 pub async fn get_startup_bootstrap(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: Arc<OpenAgentRuntime>,
 ) -> Result<StartupBootstrap, String> {
+    let state = runtime.state();
     let started_at = std::time::Instant::now();
     let launch_context = get_workspace_launch_context();
     let mut config = state.config.lock().await.clone();
@@ -290,11 +285,12 @@ pub async fn get_startup_bootstrap(
     let workspace_value = (!workspace_path.is_empty()).then(|| workspace_path.clone());
     *state.current_workspace.lock().await = workspace_value.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
-        runtime_from_app(&app).state().events.clone(),
+        state.events.clone(),
         state.config.clone(),
         workspace_value.clone(),
     );
-    if let Err(error) = register_workspace_window(app, workspace_value.as_deref()).await {
+    if let Err(error) = register_workspace_window(runtime.clone(), workspace_value.as_deref()).await
+    {
         tracing::warn!(%error, "failed to register workspace window during startup");
     }
 
@@ -441,31 +437,28 @@ pub async fn get_startup_bootstrap(
     })
 }
 
-#[tauri::command]
 pub async fn set_workspace(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    runtime: Arc<OpenAgentRuntime>,
     path: Option<String>,
 ) -> Result<(), String> {
+    let state = runtime.state();
     *state.current_workspace.lock().await = path.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
-        runtime_from_app(&app).state().events.clone(),
+        state.events.clone(),
         state.config.clone(),
         path.clone(),
     );
-    if let Err(error) = register_workspace_window(app, path.as_deref()).await {
+    if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
         tracing::warn!(%error, "failed to register workspace window");
     }
     Ok(())
 }
 
-#[tauri::command]
-pub async fn get_workspace_context(state: State<'_, AppState>) -> Result<WorkspaceContext, String> {
+pub async fn get_workspace_context(state: &AppState) -> Result<WorkspaceContext, String> {
     let workspace = state.current_workspace.lock().await.clone();
     Ok(workspace_context_for_path(workspace).await)
 }
 
-#[tauri::command]
 pub fn get_workspace_launch_context() -> WorkspaceLaunchContext {
     WorkspaceLaunchContext {
         workspace: launch_arg("--openagent-workspace"),
@@ -474,7 +467,6 @@ pub fn get_workspace_launch_context() -> WorkspaceLaunchContext {
     }
 }
 
-#[tauri::command]
 pub async fn open_workspace_window(
     path: String,
     conversation_id: Option<String>,
@@ -552,7 +544,10 @@ fn workspace_registration_path(identity: &str) -> PathBuf {
         .join(format!("{digest:x}.json"))
 }
 
-async fn register_workspace_window(app: AppHandle, path: Option<&str>) -> Result<(), String> {
+async fn register_workspace_window(
+    runtime: Arc<OpenAgentRuntime>,
+    path: Option<&str>,
+) -> Result<(), String> {
     let endpoint = WORKSPACE_WINDOW_ENDPOINT
         .get_or_try_init(|| async {
             let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -567,7 +562,7 @@ async fn register_workspace_window(app: AppHandle, path: Option<&str>) -> Result
                 token: uuid::Uuid::new_v4().to_string(),
                 registration: StdMutex::new(None),
             });
-            tauri::async_runtime::spawn(serve_workspace_window_requests(listener, app));
+            tokio::spawn(serve_workspace_window_requests(listener, runtime));
             Ok::<_, String>(endpoint)
         })
         .await?
@@ -613,13 +608,13 @@ async fn register_workspace_window(app: AppHandle, path: Option<&str>) -> Result
     Ok(())
 }
 
-async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) {
+async fn serve_workspace_window_requests(listener: TcpListener, runtime: Arc<OpenAgentRuntime>) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
             let mut payload = Vec::new();
             if (&mut stream)
                 .take(1024 * 1024)
@@ -634,15 +629,12 @@ async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) 
             };
             let response = match request {
                 WorkspaceWindowRequest::Activate { context } => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.unminimize();
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                    let _ = app.emit_to("main", WORKSPACE_WINDOW_OPEN_EVENT, context);
+                    let result = serde_json::to_value(context)
+                        .map_err(|error| error.to_string())
+                        .and_then(|context| runtime.activate_workspace_window(context));
                     WorkspaceWindowResponse {
-                        ok: true,
-                        error: None,
+                        ok: result.is_ok(),
+                        error: result.err(),
                         value: None,
                     }
                 }
@@ -658,7 +650,7 @@ async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) 
                         }
                     } else {
                         match super::remote_gateway::handle_workspace_action(
-                            runtime_from_app(&app),
+                            runtime.clone(),
                             action,
                         )
                         .await
@@ -688,7 +680,7 @@ async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) 
                         }
                     } else {
                         super::remote_gateway::stream_local_conversation_states(
-                            runtime_from_app(&app),
+                            runtime.clone(),
                             conv_id,
                             stream,
                         )
@@ -879,9 +871,8 @@ async fn remove_registration_if_unchanged(path: &Path, expected: &[u8]) {
     }
 }
 
-#[tauri::command]
 pub async fn get_conversation_workspace(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Option<String>, String> {
     let memory = state.conversation_memory.lock().await;

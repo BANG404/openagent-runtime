@@ -25,6 +25,10 @@ pub trait RuntimeHost: Send + Sync + 'static {
     fn open_path(&self, _path: &std::path::Path) -> Result<(), String> {
         Err("The runtime host cannot open desktop paths".to_string())
     }
+
+    fn activate_workspace_window(&self, _context: serde_json::Value) -> Result<(), String> {
+        Err("The runtime host cannot activate a workspace window".to_string())
+    }
 }
 
 /// Shared execution engine handle. Runtime tools retain only a weak reference,
@@ -63,6 +67,13 @@ impl OpenAgentRuntime {
             .get()
             .ok_or_else(|| "No runtime host is attached".to_string())?
             .open_path(path)
+    }
+
+    pub fn activate_workspace_window(&self, context: serde_json::Value) -> Result<(), String> {
+        self.host
+            .get()
+            .ok_or_else(|| "No runtime host is attached".to_string())?
+            .activate_workspace_window(context)
     }
 }
 

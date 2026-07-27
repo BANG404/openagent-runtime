@@ -56,12 +56,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
-
-pub(crate) fn runtime_from_app(app: &AppHandle) -> Arc<OpenAgentRuntime> {
-    app.state::<Arc<OpenAgentRuntime>>().inner().clone()
-}
-
 mod system;
 pub use system::*;
 #[macro_use]

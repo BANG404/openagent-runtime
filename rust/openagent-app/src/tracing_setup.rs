@@ -89,9 +89,8 @@ pub fn init_tracing() {
     }
 }
 
-/// Flush pending spans and shut down the exporter. Call this after `tauri::Builder::run()`
-/// returns but before the process exits, so the Tokio runtime is still available for the
-/// final HTTP export.
+/// Flush pending spans and shut down the exporter after the host run loop returns but before
+/// the process exits, so the Tokio runtime is still available for the final HTTP export.
 pub fn shutdown_tracing() {
     if let Some(provider) = TRACER_PROVIDER.get() {
         if let Err(error) = provider.shutdown() {

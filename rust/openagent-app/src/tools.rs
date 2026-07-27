@@ -250,7 +250,7 @@ impl Tool for CreateGoalTool {
         let app = self
             .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
+            .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?;
         let state = app.state();
         let mut goal = GoalState::new(objective.clone());
         goal.summary = args.summary.clone();
@@ -385,7 +385,7 @@ impl Tool for UpdateGoalTool {
         let app = self
             .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
+            .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?;
         let state = app.state();
         let goal = {
             let mut snapshots = state.conversation_snapshots.lock().await;
@@ -575,7 +575,7 @@ impl Tool for CreateGoalGraphTool {
         let app = self
             .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?
+            .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?
             .clone();
         let state = app.state();
         let existing_objective = state
@@ -2216,7 +2216,7 @@ impl Tool for ScheduleChatHookTool {
         let app = self
             .runtime_handle
             .get()
-            .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
+            .ok_or_else(|| ToolCallError("Runtime handle is not initialised yet".into()))?
             .clone();
         let (hook_id, schedule_desc) =
             register_scheduled_chat_hook(app, args, None, None, None, true).await?;
