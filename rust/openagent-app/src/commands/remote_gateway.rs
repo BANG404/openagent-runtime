@@ -922,7 +922,7 @@ async fn upload_attachment(
             "Attachment name must contain 1 to 255 bytes",
         ));
     }
-    let path = save_pasted_attachment(state.app.clone(), name.to_string(), request.content_base64)
+    let path = save_pasted_attachment(name.to_string(), request.content_base64)
         .await
         .map_err(GatewayError::bad_request)?;
     let mime_type = mime_guess::from_path(name)
@@ -954,7 +954,7 @@ async fn remote_attachment_preview(
             "Invalid attachment preview request",
         ));
     }
-    read_attachment_preview(state.app.clone(), state.app.state(), blob_id, query.name)
+    read_attachment_preview(state.app.state::<AppState>().inner(), blob_id, query.name)
         .await
         .map(Json)
         .map_err(GatewayError::bad_request)
@@ -974,7 +974,7 @@ async fn repair_remote_attachment(
         ));
     }
     repair_attachment_blob_content(
-        state.app.state(),
+        state.app.state::<AppState>().inner(),
         blob_id,
         name.to_string(),
         request.content_base64,
@@ -1913,8 +1913,7 @@ pub(super) async fn handle_workspace_action(
                 for attachment in attachments {
                     let path = if attachment.locator.starts_with("sha256:") {
                         materialize_attachment_blob(
-                            app.clone(),
-                            app.state::<AppState>(),
+                            app.state::<AppState>().inner(),
                             attachment.locator,
                             attachment.name,
                         )

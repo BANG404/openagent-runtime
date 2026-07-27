@@ -1,14 +1,7 @@
 use super::*;
-use tauri_plugin_i18n::PluginI18nExt;
 
 pub(super) trait Translate {
     fn translate_key(&self, key: &str) -> String;
-}
-
-impl Translate for AppHandle {
-    fn translate_key(&self, key: &str) -> String {
-        self.i18n().translate(key).unwrap_or(key).to_string()
-    }
 }
 
 impl Translate for crate::state::OpenAgentRuntime {
@@ -70,9 +63,7 @@ pub(super) fn safe_attachment_name(input: &str) -> String {
     }
 }
 
-#[tauri::command]
 pub async fn save_pasted_attachment(
-    app: AppHandle,
     name: String,
     content_base64: String,
 ) -> Result<String, String> {
@@ -87,11 +78,7 @@ pub async fn save_pasted_attachment(
         return Err("Attachment exceeds 20 MB".to_string());
     }
 
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Cannot resolve attachment directory: {e}"))?
-        .join("pasted-attachments");
+    let root = attachment_materialization_dir();
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|e| format!("Cannot create attachment directory: {e}"))?;
@@ -104,26 +91,20 @@ pub async fn save_pasted_attachment(
     Ok(path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
 pub async fn materialize_attachment_blob(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    state: &AppState,
     blob_id: String,
     name: String,
 ) -> Result<String, String> {
     if !blob_id.starts_with("sha256:") {
         return Err("Invalid attachment blob ID".to_string());
     }
-    let bytes = load_attachment_blob_with_recovery(&app, &state, &blob_id, &name).await?;
+    let bytes = load_attachment_blob_with_recovery(state, &blob_id, &name).await?;
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err("Attachment exceeds 20 MB".to_string());
     }
 
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Cannot resolve attachment directory: {error}"))?
-        .join("pasted-attachments");
+    let root = attachment_materialization_dir();
     tokio::fs::create_dir_all(&root)
         .await
         .map_err(|error| format!("Cannot create attachment directory: {error}"))?;
@@ -141,9 +122,8 @@ pub async fn materialize_attachment_blob(
     Ok(path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
 pub async fn repair_attachment_blob(
-    state: State<'_, AppState>,
+    state: &AppState,
     blob_id: String,
     name: String,
     path: String,
@@ -164,9 +144,8 @@ pub async fn repair_attachment_blob(
     repair_attachment_blob_bytes(&state, blob_id, name, bytes).await
 }
 
-#[tauri::command]
 pub async fn repair_attachment_blob_content(
-    state: State<'_, AppState>,
+    state: &AppState,
     blob_id: String,
     name: String,
     content_base64: String,
@@ -213,10 +192,8 @@ async fn repair_attachment_blob_bytes(
     Ok(())
 }
 
-#[tauri::command]
 pub async fn read_attachment_preview(
-    app: AppHandle,
-    state: State<'_, AppState>,
+    state: &AppState,
     locator: String,
     name: String,
 ) -> Result<AttachmentPreview, String> {
@@ -226,7 +203,7 @@ pub async fn read_attachment_preview(
         .unwrap_or("")
         .to_ascii_lowercase();
     let bytes = if locator.starts_with("sha256:") {
-        load_attachment_blob_with_recovery(&app, &state, &locator, &name).await?
+        load_attachment_blob_with_recovery(state, &locator, &name).await?
     } else {
         let path = PathBuf::from(&locator);
         let metadata = tokio::fs::metadata(&path)
@@ -345,8 +322,7 @@ fn attachment_mime_type(name: &str) -> &'static str {
 }
 
 async fn load_attachment_blob_with_recovery(
-    app: &AppHandle,
-    state: &State<'_, AppState>,
+    state: &AppState,
     blob_id: &str,
     name: &str,
 ) -> Result<Vec<u8>, String> {
@@ -367,11 +343,7 @@ async fn load_attachment_blob_with_recovery(
         return Ok(bytes);
     }
 
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Cannot resolve attachment directory: {error}"))?
-        .join("pasted-attachments");
+    let root = attachment_materialization_dir();
     let mut entries = tokio::fs::read_dir(&root)
         .await
         .map_err(|_| "Attachment data is unavailable".to_string())?;
@@ -426,24 +398,6 @@ async fn load_attachment_blob_with_recovery(
     Err("Attachment data is unavailable".to_string())
 }
 
-#[tauri::command]
-pub fn restart_app(app: AppHandle) {
-    app.restart();
-}
-
-#[tauri::command]
-pub fn quit_app(app: AppHandle) {
-    app.exit(0);
-}
-
-#[tauri::command]
-pub fn reveal_main_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "Main window is unavailable".to_string())?;
-    window.show().map_err(|error| error.to_string())?;
-    state
-        .startup_window_revealed
-        .store(true, std::sync::atomic::Ordering::Release);
-    window.set_focus().map_err(|error| error.to_string())
+fn attachment_materialization_dir() -> PathBuf {
+    config::config_dir().join("pasted-attachments")
 }
