@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: OpenAgent Harness API
-  version: 0.1.0
+  version: 0.1.1
   description: >-
     Behavior-free public contract for a private OpenAgent runtime process.
     All endpoints require a process-scoped Bearer token and are served only on
