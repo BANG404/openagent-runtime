@@ -7,18 +7,27 @@
 
 use super::*;
 use crate::checkpoint::CheckpointMessage;
+#[cfg(debug_assertions)]
+use axum::extract::{
+    ws::{Message as WebSocketMessage, WebSocket, WebSocketUpgrade},
+    FromRequestParts,
+};
+#[cfg(debug_assertions)]
+use axum::http::Uri;
 use axum::{
     body::Body,
     extract::{
         ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State as AxumState,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware,
     middleware::Next,
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
     routing::{get, post},
     Json, Router,
 };
+#[cfg(debug_assertions)]
+use futures::{SinkExt, StreamExt};
 use openagent_runtime::{AgentInputRequest, ChatModelBinding, ResumeInterruptRequest};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,6 +39,8 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+#[cfg(debug_assertions)]
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TungsteniteMessage};
 use tokio_util::io::ReaderStream;
 
 use super::workspace::{
@@ -37,6 +48,8 @@ use super::workspace::{
 };
 
 const GATEWAY_PORT: u16 = 32_123;
+#[cfg(debug_assertions)]
+const DEFAULT_VITE_DEV_ORIGIN: &str = "http://127.0.0.1:14221";
 const SESSION_COOKIE: &str = "openagent_remote_session";
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 static GATEWAY: OnceLock<GatewayState> = OnceLock::new();
@@ -486,9 +499,14 @@ pub async fn rotate_remote_gateway_pairing_code() -> Result<String, String> {
 
 async fn frontend_asset(
     AxumState(state): AxumState<GatewayState>,
-    uri: Uri,
+    request: Request,
 ) -> Result<Response, GatewayError> {
     ensure_enabled(&state).await?;
+    let uri = request.uri().clone();
+    #[cfg(debug_assertions)]
+    if is_websocket_upgrade(request.headers()) {
+        return proxy_vite_websocket(request).await;
+    }
     let requested = uri.path().trim_start_matches('/').trim_end_matches('/');
     if requested.is_empty() {
         return Ok(Redirect::temporary("/remote").into_response());
@@ -496,49 +514,198 @@ async fn frontend_asset(
     if requested.starts_with("api/") {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    if requested
-        .split('/')
-        .any(|component| component.is_empty() || component == "." || component == "..")
+    #[cfg(debug_assertions)]
+    return proxy_vite_http(request).await;
+
+    #[cfg(not(debug_assertions))]
     {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    let asset_path = if requested == "remote" || !requested.contains('.') {
-        "index.html"
-    } else {
-        requested
-    };
-    if asset_path != "index.html" && asset_path != "favicon.png" && !asset_path.starts_with("_app/")
-    {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    let asset = state
-        .app
-        .asset_resolver()
-        .get(asset_path.to_string())
-        .ok_or_else(|| GatewayError {
-            status: StatusCode::NOT_FOUND,
-            message: "Frontend asset not found".to_string(),
-        })?;
-    let script_hash = (asset_path == "index.html")
-        .then(|| index_script_hash(&asset.bytes))
-        .transpose()?;
-    let mime_type = asset.mime_type.clone();
-    let mut response = Response::new(Body::from(asset.bytes));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(&mime_type)
-            .map_err(|_| GatewayError::bad_request("Invalid frontend asset type"))?,
-    );
-    if let Some(script_hash) = script_hash {
+        if requested
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let asset_path = if requested == "remote" || !requested.contains('.') {
+            "index.html"
+        } else {
+            requested
+        };
+        if asset_path != "index.html"
+            && asset_path != "favicon.png"
+            && !asset_path.starts_with("_app/")
+        {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let asset = state
+            .app
+            .asset_resolver()
+            .get(asset_path.to_string())
+            .ok_or_else(|| GatewayError {
+                status: StatusCode::NOT_FOUND,
+                message: "Frontend asset not found".to_string(),
+            })?;
+        let script_hash = (asset_path == "index.html")
+            .then(|| index_script_hash(&asset.bytes))
+            .transpose()?;
+        let mime_type = asset.mime_type.clone();
+        let mut response = Response::new(Body::from(asset.bytes));
         response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&mime_type)
+                .map_err(|_| GatewayError::bad_request("Invalid frontend asset type"))?,
+        );
+        if let Some(script_hash) = script_hash {
+            response.headers_mut().insert(
             "content-security-policy",
             HeaderValue::from_str(&format!("default-src 'self'; script-src 'self' 'sha256-{script_hash}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
                 .map_err(|_| GatewayError::bad_request("Invalid frontend security policy"))?,
         );
+        }
+        Ok(response)
     }
+}
+
+#[cfg(debug_assertions)]
+fn vite_dev_origin() -> String {
+    std::env::var("OPENAGENT_VITE_DEV_URL")
+        .unwrap_or_else(|_| DEFAULT_VITE_DEV_ORIGIN.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+#[cfg(debug_assertions)]
+fn vite_dev_url(uri: &Uri, websocket: bool) -> Result<String, GatewayError> {
+    let origin = vite_dev_origin();
+    let origin = if websocket {
+        origin
+            .strip_prefix("https://")
+            .map(|value| format!("wss://{value}"))
+            .or_else(|| {
+                origin
+                    .strip_prefix("http://")
+                    .map(|value| format!("ws://{value}"))
+            })
+            .ok_or_else(|| GatewayError::unavailable("Invalid Vite development URL"))?
+    } else {
+        origin
+    };
+    let path_and_query = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    Ok(format!("{origin}{path_and_query}"))
+}
+
+#[cfg(debug_assertions)]
+async fn proxy_vite_http(request: Request) -> Result<Response, GatewayError> {
+    let url = vite_dev_url(request.uri(), false)?;
+    let mut headers = request.headers().clone();
+    headers.remove(header::HOST);
+    headers.remove(header::CONNECTION);
+    headers.remove(header::UPGRADE);
+    let upstream = reqwest::Client::new()
+        .request(request.method().clone(), url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|error| {
+            GatewayError::unavailable(format!("Vite development server is unavailable: {error}"))
+        })?;
+    let status = upstream.status();
+    let mut headers = upstream.headers().clone();
+    headers.remove(header::CONNECTION);
+    headers.remove(header::TRANSFER_ENCODING);
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-src 'self' data: blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+    );
+    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
     Ok(response)
 }
 
+#[cfg(debug_assertions)]
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+#[cfg(debug_assertions)]
+async fn proxy_vite_websocket(request: Request) -> Result<Response, GatewayError> {
+    let url = vite_dev_url(request.uri(), true)?;
+    let offered_protocol = request
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .cloned();
+    let (mut parts, _) = request.into_parts();
+    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|_| GatewayError::bad_request("Invalid WebSocket upgrade request"))?;
+    Ok(upgrade
+        .protocols(["vite-hmr"])
+        .on_upgrade(move |browser_socket| async move {
+            let mut upstream_request = match url.into_client_request() {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to prepare Vite HMR WebSocket request");
+                    return;
+                }
+            };
+            if let Some(protocol) = offered_protocol {
+                upstream_request
+                    .headers_mut()
+                    .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+            }
+            match tokio_tungstenite::connect_async(upstream_request).await {
+                Ok((vite_socket, _)) => bridge_vite_websocket(browser_socket, vite_socket).await,
+                Err(error) => tracing::warn!(%error, "failed to connect to Vite HMR WebSocket"),
+            }
+        })
+        .into_response())
+}
+
+#[cfg(debug_assertions)]
+async fn bridge_vite_websocket<S>(
+    browser_socket: WebSocket,
+    vite_socket: tokio_tungstenite::WebSocketStream<S>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut browser_sender, mut browser_receiver) = browser_socket.split();
+    let (mut vite_sender, mut vite_receiver) = vite_socket.split();
+    loop {
+        tokio::select! {
+            browser_message = browser_receiver.next() => {
+                let Some(Ok(message)) = browser_message else { break };
+                let message = match message {
+                    WebSocketMessage::Text(value) => TungsteniteMessage::Text(value.to_string().into()),
+                    WebSocketMessage::Binary(value) => TungsteniteMessage::Binary(value.to_vec().into()),
+                    WebSocketMessage::Ping(value) => TungsteniteMessage::Ping(value.to_vec().into()),
+                    WebSocketMessage::Pong(value) => TungsteniteMessage::Pong(value.to_vec().into()),
+                    WebSocketMessage::Close(_) => TungsteniteMessage::Close(None),
+                };
+                if vite_sender.send(message).await.is_err() { break; }
+            }
+            vite_message = vite_receiver.next() => {
+                let Some(Ok(message)) = vite_message else { break };
+                let message = match message {
+                    TungsteniteMessage::Text(value) => WebSocketMessage::Text(value.to_string().into()),
+                    TungsteniteMessage::Binary(value) => WebSocketMessage::Binary(value.to_vec().into()),
+                    TungsteniteMessage::Ping(value) => WebSocketMessage::Ping(value.to_vec().into()),
+                    TungsteniteMessage::Pong(value) => WebSocketMessage::Pong(value.to_vec().into()),
+                    TungsteniteMessage::Close(_) => WebSocketMessage::Close(None),
+                    TungsteniteMessage::Frame(_) => continue,
+                };
+                if browser_sender.send(message).await.is_err() { break; }
+            }
+        }
+    }
+}
+
+#[cfg(any(not(debug_assertions), test))]
 fn index_script_hash(html: &[u8]) -> Result<String, GatewayError> {
     const OPEN: &[u8] = b"<script>";
     const CLOSE: &[u8] = b"</script>";
@@ -2662,6 +2829,29 @@ mod tests {
         let expected =
             base64::engine::general_purpose::STANDARD.encode(Sha256::digest(b"window.start()"));
         assert_eq!(index_script_hash(html).unwrap(), expected);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_frontend_proxy_preserves_vite_paths_and_queries() {
+        let uri: Uri = "/@vite/client?token=hmr-token".parse().unwrap();
+        assert_eq!(
+            vite_dev_url(&uri, false).unwrap(),
+            "http://127.0.0.1:14221/@vite/client?token=hmr-token"
+        );
+        assert_eq!(
+            vite_dev_url(&uri, true).unwrap(),
+            "ws://127.0.0.1:14221/@vite/client?token=hmr-token"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_frontend_proxy_recognizes_websocket_upgrades() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_websocket_upgrade(&headers));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        assert!(is_websocket_upgrade(&headers));
     }
 
     #[test]
