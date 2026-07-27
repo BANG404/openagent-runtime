@@ -14,6 +14,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
+| Public harness client | `harness-typescript` | Tauri-free, behavior-free client for the machine-authenticated `/v1` contract |
 
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
 when a wire contract changes incompatibly. Additive optional fields do not
@@ -28,6 +29,13 @@ Non-Rust clients run `openagent-server` and use the same authenticated Remote
 Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
 equivalent HTTP client. Rust applications embed `openagent-app` directly and
 provide the optional `RuntimeHost` capabilities they support.
+
+External harnesses use a narrower boundary. `openagent-server` binds an
+ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
+sessions, runs, text-only run projections, interrupts, cancellation, and SSE.
+It never exposes the desktop local-capability bridge or durable runtime
+records. The publishable TypeScript package owns no runtime behavior and does
+not depend on Tauri.
 
 ## Transport capabilities
 

@@ -5699,6 +5699,7 @@ name = "openagent-server"
 version = "0.1.0"
 dependencies = [
  "openagent-app",
+ "openagent-runtime",
  "serde_json",
  "tokio",
 ]

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Tauri-independent OpenAgent runtime contracts and input routing"
+publish = false
 
 [features]
 default = []

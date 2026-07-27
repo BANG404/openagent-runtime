@@ -1,6 +1,8 @@
-use openagent_app::commands::{get_remote_gateway_status, set_workspace, start_remote_gateway};
+use openagent_app::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
 use openagent_app::state::RuntimeHost;
 use openagent_app::{bootstrap_runtime, tracing_setup};
+use serde_json::json;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,22 +43,52 @@ async fn main() -> Result<(), String> {
         return Err("Runtime host was already initialized".to_string());
     }
 
-    if let Some(workspace) = argument_value("--workspace") {
-        set_workspace(runtime.clone(), Some(workspace)).await?;
+    let workspace = argument_value("--workspace")
+        .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
+    set_workspace(runtime.clone(), Some(workspace.clone())).await?;
+    let listen = argument_value("--listen")
+        .unwrap_or_else(|| "127.0.0.1:0".to_string())
+        .parse::<SocketAddr>()
+        .map_err(|error| format!("Invalid --listen address: {error}"))?;
+    let token_env =
+        argument_value("--token-env").unwrap_or_else(|| "OPENAGENT_HARNESS_TOKEN".to_string());
+    let bearer_token = std::env::var(&token_env)
+        .map_err(|_| format!("Harness token environment variable {token_env} is not set"))?;
+    let gateway = start_headless_gateway(
+        runtime,
+        RemoteGatewayOptions {
+            listen,
+            bearer_token,
+            allowed_workspaces: vec![workspace],
+        },
+    )
+    .await?;
+    let endpoint = format!("http://{}", gateway.local_addr());
+    let ready = json!({
+        "type": "ready",
+        "endpoint": endpoint,
+        "protocol": {
+            "min": openagent_runtime::SDK_PROTOCOL_VERSION,
+            "max": openagent_runtime::SDK_PROTOCOL_VERSION,
+        },
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+    });
+    if argument_value("--output").as_deref() == Some("json") {
+        println!("{ready}");
+    } else {
+        println!("OpenAgent harness server: {endpoint}");
+        println!(
+            "Protocol version: {}",
+            openagent_runtime::SDK_PROTOCOL_VERSION
+        );
+        println!("Press Ctrl+C to stop.");
     }
-
-    start_remote_gateway(runtime)?;
-    let status = get_remote_gateway_status().await?;
-    println!("OpenAgent server: {}", status.url);
-    println!("Pairing code: {}", status.pairing_code);
-    if let Some(lan_url) = status.lan_url {
-        println!("LAN URL: {lan_url}");
-    }
-    println!("Press Ctrl+C to stop.");
 
     tokio::signal::ctrl_c()
         .await
         .map_err(|error| error.to_string())?;
+    gateway.shutdown().await;
     tracing_setup::shutdown_tracing();
     Ok(())
 }

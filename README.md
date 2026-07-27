@@ -1,6 +1,7 @@
 # OpenAgent SDK
 
-Private transport and runtime contracts shared by OpenAgent clients.
+Private runtime implementation shared by OpenAgent hosts, plus the source for
+the deliberately thin public harness client.
 
 This repository is intentionally private. The desktop application consumes it
 as a pinned Git submodule so SDK source and history do not become part of the
@@ -14,6 +15,9 @@ public application repository.
 - `rust/openagent-server`: standalone authenticated HTTP/JSON runtime binary for
   Python, JavaScript, Java, Go, and other non-Rust clients.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
+- `harness-typescript`: publishable, Tauri-free `@bang404/openagent-harness`
+  client. It contains protocol DTOs, SSE parsing, and Node/Bun process lifecycle
+  helpers, but no agent execution logic.
 - `docs/architecture.md`: protocol boundary and transport invariants.
 
 Contributor instructions and private runtime skills live in `AGENTS.md` and
@@ -33,17 +37,73 @@ bun run check
 The desktop host consumes `openagent-app` as a path dependency. The SDK
 workspace can compile and test the runtime without using the host manifest.
 
-## Standalone server
+## Private core and public harness boundary
+
+The Rust crates are private implementation packages and set `publish = false`.
+Third-party harnesses consume only `@bang404/openagent-harness` and communicate
+with the checksummed `openagent-server` process over the versioned `/v1` HTTP/SSE
+contract. Provider requests, prompts, reasoning, tool payload history,
+checkpoints, persistence schemas, and Inspector records are never part of that
+contract.
+
+The desktop application continues to embed `openagent-app` and use the typed
+Tauri transport. Its paired Remote Gateway keeps the existing cookie/CSRF
+authentication flow; the headless Bearer token exists only in a separately
+started server process.
+
+## Standalone harness server
 
 Build or run the language-neutral HTTP runtime without Tauri:
 
 ```powershell
-cargo run -p openagent-server -- --workspace C:\path\to\workspace
+$env:OPENAGENT_HARNESS_TOKEN = '<at-least-32-random-bytes>'
+cargo run -p openagent-server -- `
+  --workspace C:\path\to\workspace `
+  --listen 127.0.0.1:0 `
+  --output json
 ```
 
-The process prints its loopback URL and pairing code. Clients pair via
-`POST /api/pair`, retain the returned session cookie and CSRF token, and then
-use the authenticated `/api/*` JSON and event-stream endpoints. Network access,
-allowed workspaces, providers, and models continue to use the normal OpenAgent
-configuration under `~/.config/openagent/`.
+The first stdout line is a stable `ready` JSON object containing the ephemeral
+loopback endpoint, process ID, server version, and supported protocol range.
+The token is accepted only as `Authorization: Bearer ...`; it is never printed.
+The server rejects non-loopback listeners and workspaces not supplied at
+startup.
+
+Node and Bun callers normally let the package own the process:
+
+```ts
+import { spawnOpenAgent } from "@bang404/openagent-harness/node";
+
+const agent = await spawnOpenAgent({ workspace: process.cwd() });
+const [workspace] = await agent.client.listWorkspaces();
+const session = await agent.client.createSession(workspace.id);
+const result = await agent.client.runToCompletion(session.session_id, {
+  input: "Fix the failing tests",
+});
+await agent.stop();
+```
+
+## CI and releases
+
+`.github/workflows/ci.yml` verifies Rust formatting, Clippy, workspace tests,
+the public package on Linux and Windows, a real daemon/client contract smoke
+test, and compatibility with the current public desktop host.
+
+Run **Prepare SDK Release** with an exact SemVer to open a synchronized release
+PR. After it passes and merges, create immutable tag `sdk-vX.Y.Z`. The tag
+workflow rebuilds and tests the source, publishes the thin npm client through
+npm Trusted Publishing, builds checksummed private server binaries for Windows,
+Linux, and macOS, and creates a release in this private repository.
+
+Before the first automated npm release, reserve
+`@bang404/openagent-harness` with one manual publish, create the `npm` GitHub
+environment, and configure npm Trusted Publishing for
+`.github/workflows/release.yml`. Remove any long-lived publish token after the
+OIDC relationship succeeds.
+
+The three Rust crates remain non-publishable. External distribution of core
+binaries must use the project's existing GPL/commercial-license policy. Because
+this source repository is private, npm does not attach public provenance even
+when OIDC Trusted Publishing is configured; move only `harness-typescript` to a
+public devkit repository if public source provenance becomes a requirement.
 

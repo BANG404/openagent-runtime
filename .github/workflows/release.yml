@@ -1,0 +1,107 @@
+name: Publish SDK Release
+
+on:
+  push:
+    tags: ["sdk-v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.21
+      - run: node scripts/release.mjs --verify-tag "${{ github.ref_name }}"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features
+      - run: cargo test --workspace --all-features
+      - run: cargo build -p openagent-server
+      - run: bun install --frozen-lockfile && bun run check && bun run check:openapi && bun test && bun run build
+        working-directory: harness-typescript
+        env:
+          OPENAGENT_SERVER_BINARY: ${{ github.workspace }}/target/debug/openagent-server
+
+  build-server:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            source: target/release/openagent-server
+            artifact: openagent-server-linux-x64
+          - os: windows-latest
+            source: target/release/openagent-server.exe
+            artifact: openagent-server-windows-x64.exe
+          - os: macos-14
+            source: target/release/openagent-server
+            artifact: openagent-server-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: cargo build --release -p openagent-server
+      - run: node scripts/package-server.mjs "${{ matrix.source }}" "${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-client:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.21
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: harness-typescript
+      - name: Select npm distribution tag
+        id: distribution
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#sdk-v}"
+          if [[ "$version" == *-* ]]; then
+            echo "tag=next" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish public thin client
+        working-directory: harness-typescript
+        run: npm publish --tag "${{ steps.distribution.outputs.tag }}"
+
+  github-release:
+    needs: [verify, build-server, publish-client]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Publish private core binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release-artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --generate-notes \
+            --title "OpenAgent SDK $TAG"

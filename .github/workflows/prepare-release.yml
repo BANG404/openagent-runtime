@@ -1,0 +1,63 @@
+name: Prepare SDK Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact SemVer without sdk-v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.21
+      - name: Update synchronized versions
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/release.mjs --set "$VERSION"
+          cargo check --workspace
+          node scripts/release.mjs --verify-tag "sdk-v$VERSION"
+          git diff --check
+      - name: Open release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="sdk-v$VERSION"
+          branch="release/$tag"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "Immutable tag $tag already exists" >&2
+            exit 1
+          fi
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock \
+            rust/openagent-runtime/Cargo.toml \
+            rust/openagent-app/Cargo.toml \
+            rust/openagent-server/Cargo.toml \
+            harness-typescript/package.json \
+            harness-typescript/openapi.yaml
+          git commit -m "chore(release): prepare $tag"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create \
+            --base main \
+            --head "$branch" \
+            --title "chore(release): prepare $tag" \
+            --body "Synchronizes the private daemon and public harness client at $VERSION. Merge after SDK CI passes, then create tag \`$tag\` on the merge commit to publish."
+          gh workflow run ci.yml --ref "$branch"

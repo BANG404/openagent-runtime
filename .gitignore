@@ -1,4 +1,7 @@
 /target/
 /typescript/node_modules/
 /typescript/.tmp/
+/harness-typescript/node_modules/
+/harness-typescript/dist/
+/harness-typescript/*.tgz
 
