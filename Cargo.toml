@@ -1,0 +1,4 @@
+[workspace]
+members = ["rust/openagent-runtime"]
+resolver = "2"
+

@@ -1,0 +1,24 @@
+[package]
+name = "openagent-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Tauri-independent OpenAgent runtime contracts and input routing"
+
+[features]
+default = []
+test-api = ["dep:axum", "dep:serde_json", "dep:tokio"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "openagent-runtime-test-api"
+path = "src/bin/test_api.rs"
+required-features = ["test-api"]

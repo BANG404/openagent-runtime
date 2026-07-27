@@ -1,0 +1,240 @@
+import type {
+  AgentCommandSpec,
+  ChatEventHandlers,
+  AttachmentPreviewPayload,
+  ForkRemoteRunRequest,
+  HtmlPreviewFile,
+  RemoteConversation,
+  RemoteConversationState,
+  RemoteConversationMeta,
+  RemoteConversationHistory,
+  RemoteModel,
+  RemotePreferences,
+  RemoteWorkspace,
+  ResumeInterruptedChatRequest,
+  SubmitAgentInputOutcome,
+  SubmitAgentInputRequest,
+  SubmitInterruptResponseRequest,
+  WorkspaceMediaSource,
+  WorkspaceTextSnippet,
+} from "./contracts";
+import type { AgentRole, ChatAttachment, ConvPatch } from "./types";
+import type { OpenAgentTransport, Unsubscribe } from "./transport";
+
+export class OpenAgentClient {
+  constructor(private readonly transport: OpenAgentTransport) {}
+
+  submitInput(request: SubmitAgentInputRequest): Promise<SubmitAgentInputOutcome> {
+    return this.transport.request("agent.submit_input", request);
+  }
+
+  invokeLocal<Response>(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<Response> {
+    if (!this.transport.invokeLocal) {
+      return Promise.reject(new Error("This transport does not provide local desktop capabilities"));
+    }
+    return this.transport.invokeLocal<Response>(command, args);
+  }
+
+  listenLocal<Payload>(
+    event: string,
+    handler: (event: { payload: Payload }) => void,
+  ): Promise<Unsubscribe> {
+    if (!this.transport.listenLocal) {
+      return Promise.reject(new Error("This transport does not provide local desktop events"));
+    }
+    return this.transport.listenLocal<Payload>(event, handler);
+  }
+
+  emitLocal<Payload>(event: string, payload?: Payload): Promise<void> {
+    if (!this.transport.emitLocal) {
+      return Promise.reject(new Error("This transport does not provide local desktop events"));
+    }
+    return this.transport.emitLocal(event, payload);
+  }
+
+  resumeInterrupt(request: ResumeInterruptedChatRequest): Promise<void> {
+    return this.transport.request("agent.resume_interrupt", request);
+  }
+
+  submitInterruptResponse(request: SubmitInterruptResponseRequest): Promise<void> {
+    return this.transport.request("agent.submit_interrupt_response", request);
+  }
+
+  restoreRemoteSession(): Promise<boolean> {
+    return this.transport.request("gateway.restore_session", {});
+  }
+
+  pairRemoteGateway(code: string): Promise<void> {
+    return this.transport.request("gateway.pair", { code });
+  }
+
+  listRemoteWorkspaces(): Promise<RemoteWorkspace[]> {
+    return this.transport.request("gateway.list_workspaces", {});
+  }
+
+  listRemoteRoles(workspaceId: string): Promise<AgentRole[]> {
+    return this.transport.request("gateway.list_roles", { workspaceId });
+  }
+
+  listRemoteModels(): Promise<RemoteModel[]> {
+    return this.transport.request("gateway.list_models", {});
+  }
+
+  listAgentCommands(): Promise<AgentCommandSpec[]> {
+    return this.transport.request("gateway.list_commands", {});
+  }
+
+  getRemotePreferences(): Promise<RemotePreferences> {
+    return this.transport.request("gateway.get_preferences", {});
+  }
+
+  listRemoteConversations(workspaceId: string): Promise<RemoteConversationMeta[]> {
+    return this.transport.request("conversation.list_remote", { workspaceId });
+  }
+
+  createRemoteConversation(workspaceId: string, roleId: string | null): Promise<RemoteConversation> {
+    return this.transport.request("conversation.create_remote", { workspaceId, roleId });
+  }
+
+  getRemoteConversationState(convId: string): Promise<RemoteConversationState> {
+    return this.transport.request("conversation.get_remote_state", { convId });
+  }
+
+  getRemoteConversationHistory(convId: string): Promise<RemoteConversationHistory> {
+    return this.transport.request("conversation.get_remote_history", { convId });
+  }
+
+  switchRemoteConversationBranch(convId: string, checkpointId: string): Promise<void> {
+    return this.transport.request("conversation.switch_remote_branch", { convId, checkpointId });
+  }
+
+  forkRemoteConversationRun(request: ForkRemoteRunRequest): Promise<SubmitAgentInputOutcome> {
+    return this.transport.request("conversation.fork_remote_run", request);
+  }
+
+  updateRemoteConversation(convId: string, patch: ConvPatch): Promise<void> {
+    return this.transport.request("conversation.update_remote", { convId, patch });
+  }
+
+  deleteRemoteConversation(convId: string): Promise<void> {
+    return this.transport.request("conversation.delete_remote", { convId });
+  }
+
+  cancelRemoteConversation(convId: string): Promise<void> {
+    return this.transport.request("conversation.cancel_remote", { convId });
+  }
+
+  uploadRemoteAttachment(name: string, contentBase64: string): Promise<ChatAttachment> {
+    return this.transport.request("attachment.upload_remote", { name, contentBase64 });
+  }
+
+  getRemoteAttachmentPreview(blobId: string, name: string): Promise<AttachmentPreviewPayload> {
+    return this.transport.request("attachment.get_remote_preview", { blobId, name });
+  }
+
+  repairAttachmentBlob(blobId: string, name: string, contentBase64: string): Promise<void> {
+    return this.transport.request("attachment.repair_blob", { blobId, name, contentBase64 });
+  }
+
+  revertRemoteFileChange(convId: string, changeId: string): Promise<void> {
+    return this.transport.request("file_change.revert_remote", { convId, changeId });
+  }
+
+  openWorkspacePath(path: string, convId?: string): Promise<void> {
+    return this.transport.request("workspace.open_path", { path, convId });
+  }
+
+  readWorkspaceTextSnippet(
+    path: string,
+    startLine: number,
+    endLine: number,
+    convId?: string,
+  ): Promise<WorkspaceTextSnippet> {
+    return this.transport.request("workspace.read_text_snippet", {
+      path,
+      startLine,
+      endLine,
+      convId,
+    });
+  }
+
+  resolveWorkspaceMedia(
+    path: string,
+    kind: "image" | "video",
+    convId?: string,
+  ): Promise<WorkspaceMediaSource> {
+    return this.transport.request("workspace.resolve_media", { path, kind, convId });
+  }
+
+  readHtmlPreview(path: string, convId?: string): Promise<HtmlPreviewFile> {
+    return this.transport.request("workspace.read_html_preview", { path, convId });
+  }
+
+  subscribeToConversationState(
+    convId: string,
+    onState: (state: RemoteConversationState) => void,
+    onError?: () => void,
+  ): Promise<Unsubscribe> {
+    return this.transport.subscribe("conversation.state", onState, {
+      conversationId: convId,
+      onError,
+    });
+  }
+
+  async subscribeToChatEvents(handlers: ChatEventHandlers): Promise<Unsubscribe> {
+    const subscriptions = await Promise.all([
+      this.transport.subscribe("chat.response_started", ({ conv_id }) =>
+        handlers.onResponseStarted(conv_id),
+      ),
+      this.transport.subscribe("chat.chunk", ({ conv_id, text }) =>
+        handlers.onChunk(conv_id, text),
+      ),
+      this.transport.subscribe("chat.thinking_chunk", ({ conv_id, text }) =>
+        handlers.onThinkingChunk(conv_id, text),
+      ),
+      this.transport.subscribe("chat.tool_call", ({ conv_id, name, args, tool_use_id }) =>
+        handlers.onToolCall(conv_id, name, args, tool_use_id),
+      ),
+      this.transport.subscribe("chat.tool_result", ({ conv_id, result, tool_use_id }) =>
+        handlers.onToolResult(conv_id, result, tool_use_id),
+      ),
+      this.transport.subscribe("chat.file_change", ({ conv_id, change }) =>
+        handlers.onFileChange(conv_id, change),
+      ),
+      this.transport.subscribe("chat.checkpoint", ({ conv_id, checkpoint_id }) =>
+        handlers.onCheckpoint(conv_id, checkpoint_id),
+      ),
+      this.transport.subscribe(
+        "chat.retry",
+        ({ conv_id, attempt, max_attempts, model, error, restored_checkpoint }) =>
+          handlers.onRetry(
+            conv_id,
+            attempt,
+            max_attempts,
+            model,
+            error,
+            restored_checkpoint,
+          ),
+      ),
+      this.transport.subscribe("chat.compaction_progress", ({ conv_id, stage, error }) =>
+        handlers.onCompactionProgress(conv_id, stage, error),
+      ),
+      this.transport.subscribe("chat.done", ({ conv_id, asst_msg_id, error }) =>
+        handlers.onDone(conv_id, asst_msg_id, error),
+      ),
+      this.transport.subscribe("chat.interrupted", ({ conv_id, request_id }) =>
+        handlers.onInterrupted(conv_id, request_id),
+      ),
+      this.transport.subscribe("chat.cancelled", ({ conv_id }) =>
+        handlers.onCancelled(conv_id),
+      ),
+    ]);
+
+    return () => {
+      for (const unsubscribe of subscriptions) unsubscribe();
+    };
+  }
+}

@@ -1,0 +1,181 @@
+// @ts-nocheck -- Bun's test runtime is available without @types/bun in the app tsconfig.
+import { describe, expect, test } from "bun:test";
+import { OpenAgentClient } from "../src/client";
+import { OPENAGENT_PROTOCOL_VERSION } from "../src/contracts";
+
+class MockTransport {
+  requests = [];
+  handlers = new Map();
+  unsubscribed = [];
+
+  async request(operation, request) {
+    this.requests.push({ operation, request });
+    if (operation === "agent.submit_input") return { type: "run_completed" };
+  }
+
+  async subscribe(event, handler) {
+    this.handlers.set(event, handler);
+    return () => this.unsubscribed.push(event);
+  }
+
+  emit(event, payload) {
+    this.handlers.get(event)?.(payload);
+  }
+
+  async invokeLocal(command, args) {
+    this.requests.push({ command, args });
+    return "local-result";
+  }
+
+  async listenLocal(event, handler) {
+    this.handlers.set(event, (payload) => handler({ payload }));
+    return () => this.unsubscribed.push(event);
+  }
+
+  async emitLocal(event, payload) {
+    this.requests.push({ event, payload });
+  }
+}
+
+function chatHandlers(overrides = {}) {
+  return {
+    onResponseStarted() {},
+    onChunk() {},
+    onThinkingChunk() {},
+    onToolCall() {},
+    onToolResult() {},
+    onFileChange() {},
+    onCheckpoint() {},
+    onRetry() {},
+    onCompactionProgress() {},
+    onDone() {},
+    onInterrupted() {},
+    onCancelled() {},
+    ...overrides,
+  };
+}
+
+describe("OpenAgentClient", () => {
+  test("publishes the current transport contract version", () => {
+    expect(OPENAGENT_PROTOCOL_VERSION).toBe(2);
+  });
+
+  test("keeps desktop-only capabilities behind the transport boundary", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+
+    await expect(client.invokeLocal("open_path", { path: "C:/workspace" }))
+      .resolves.toBe("local-result");
+    expect(transport.requests).toEqual([
+      { command: "open_path", args: { path: "C:/workspace" } },
+    ]);
+    const payloads = [];
+    const unsubscribe = await client.listenLocal("skills-updated", ({ payload }) => {
+      payloads.push(payload);
+    });
+    transport.emit("skills-updated", { changed: true });
+    expect(payloads).toEqual([{ changed: true }]);
+    unsubscribe();
+    await client.emitLocal("debug-visibility", { visible: false });
+    expect(transport.requests.at(-1)).toEqual({
+      event: "debug-visibility",
+      payload: { visible: false },
+    });
+  });
+
+  test("submits typed agent operations through a transport-neutral name", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+    const request = {
+      convId: "conversation-1",
+      text: "hello",
+      branchId: "branch-1",
+      userMessageId: "user-1",
+      assistantMessageId: "assistant-1",
+    };
+
+    await expect(client.submitInput(request)).resolves.toEqual({ type: "run_completed" });
+    expect(transport.requests).toEqual([
+      { operation: "agent.submit_input", request },
+    ]);
+  });
+
+  test("routes workspace presentation capabilities through the shared contract", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+
+    await client.openWorkspacePath("src/main.ts", "conversation-1");
+    await client.readWorkspaceTextSnippet("src/main.ts", 2, 5, "conversation-1");
+    await client.resolveWorkspaceMedia("output/chart.png", "image", "conversation-1");
+    await client.readHtmlPreview("output/index.html", "conversation-1");
+    await client.repairAttachmentBlob("sha256:abc", "file.png", "YWJj");
+    await client.listAgentCommands();
+    await client.getRemotePreferences();
+
+    expect(transport.requests).toEqual([
+      {
+        operation: "workspace.open_path",
+        request: { path: "src/main.ts", convId: "conversation-1" },
+      },
+      {
+        operation: "workspace.read_text_snippet",
+        request: {
+          path: "src/main.ts",
+          startLine: 2,
+          endLine: 5,
+          convId: "conversation-1",
+        },
+      },
+      {
+        operation: "workspace.resolve_media",
+        request: { path: "output/chart.png", kind: "image", convId: "conversation-1" },
+      },
+      {
+        operation: "workspace.read_html_preview",
+        request: { path: "output/index.html", convId: "conversation-1" },
+      },
+      {
+        operation: "attachment.repair_blob",
+        request: { blobId: "sha256:abc", name: "file.png", contentBase64: "YWJj" },
+      },
+      {
+        operation: "gateway.list_commands",
+        request: {},
+      },
+      {
+        operation: "gateway.get_preferences",
+        request: {},
+      },
+    ]);
+  });
+
+  test("projects transport event payloads into stable chat handlers", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+    const chunks = [];
+    const retries = [];
+
+    const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
+      onChunk: (...args) => chunks.push(args),
+      onRetry: (...args) => retries.push(args),
+    }));
+
+    transport.emit("chat.chunk", { conv_id: "conversation-1", text: "hello" });
+    transport.emit("chat.retry", {
+      conv_id: "conversation-1",
+      attempt: 2,
+      max_attempts: 3,
+      model: "model-a",
+      error: "retrying",
+      restored_checkpoint: true,
+    });
+
+    expect(chunks).toEqual([["conversation-1", "hello"]]);
+    expect(retries).toEqual([
+      ["conversation-1", 2, 3, "model-a", "retrying", true],
+    ]);
+
+    unsubscribe();
+    expect(transport.unsubscribed).toHaveLength(12);
+  });
+});

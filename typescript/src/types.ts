@@ -1,0 +1,125 @@
+export interface ChatAttachment {
+  path: string;
+  name: string;
+  kind: "image" | "document";
+  mimeType?: string;
+  previewUrl?: string;
+}
+
+export type ContextCompactionStage =
+  | "checking"
+  | "summarizing"
+  | "creating"
+  | "done"
+  | "skipped"
+  | "failed";
+
+export type AgentMessageTag =
+  | "context_compaction"
+  | "goal_bootstrap"
+  | "graph_bootstrap"
+  | "goal_continuation"
+  | "graph_continuation"
+  | "graph_node_bootstrap"
+  | "graph_node_continuation";
+
+export interface BranchMeta {
+  id: string;
+  conv_id: string;
+  parent_branch_id: string | null;
+  forked_from_checkpoint_id: string | null;
+  forked_from_message_id: string | null;
+  head_checkpoint_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConvPatch {
+  title?: string;
+  title_source?: "fallback" | "manual";
+  pinned?: boolean;
+  updated_at?: number;
+}
+
+export interface CheckpointMeta {
+  thread_id: string;
+  checkpoint_id: string;
+  parent_checkpoint_id: string | null;
+  metadata: string;
+  created_at: number;
+}
+
+export interface CheckpointMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: Array<Record<string, unknown>>;
+  items?: string | null;
+  status: "completed" | "aborted";
+  timestamp: number;
+  first_token_at: number | null;
+  completed_at: number | null;
+  tags: AgentMessageTag[];
+  system_prompt: string | null;
+  tools: string | null;
+}
+
+export interface CheckpointData {
+  messages: CheckpointMessage[];
+  file_change_ids: string[];
+  phase: "before_completion" | "interrupted" | "final_completed" | "final_cancelled" | "final_failed" | null;
+  flow?: {
+    kind: "goal" | "graph";
+    state: Record<string, unknown>;
+  };
+}
+
+export interface RenderableCheckpoint {
+  meta: CheckpointMeta;
+  data: CheckpointData;
+}
+
+export interface FileChange {
+  id: string;
+  conv_id: string;
+  checkpoint_id: string;
+  path: string;
+  operation: string;
+  old_patch: string | null;
+  old_content_z: number[] | null;
+  new_content_z: number[] | null;
+  new_hash: string | null;
+  seq: number;
+  created_at: number;
+}
+
+export interface AgentRole {
+  id: string;
+  scope: string;
+  name: string;
+  description: string;
+  usage_count: number;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number;
+}
+
+export type AskUserField =
+  | { type: "text"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }
+  | { type: "textarea"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }
+  | { type: "select"; name: string; label: string; options: string[]; default?: string; required?: boolean }
+  | { type: "checkbox"; name: string; label: string; default?: boolean }
+  | { type: "checkbox_group"; name: string; label: string; options: string[]; default?: string[] }
+  | { type: "date"; name: string; label: string; default?: string; required?: boolean }
+  | { type: "confirm"; name: string; label: string; default?: boolean };
+
+export interface UserInputRequest {
+  request_id: string;
+  conv_id: string | null;
+  kind?: "ask_user" | "tool_approval";
+  title?: string;
+  description?: string;
+  fields: AskUserField[];
+  submit_label?: string;
+  cancel_label?: string;
+}
+
