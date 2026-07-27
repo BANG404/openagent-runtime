@@ -41,7 +41,7 @@ Build or run the language-neutral HTTP runtime without Tauri:
 cargo run -p openagent-server -- --workspace C:\path\to\workspace
 ```
 
-The process prints its loopback URL and one-time pairing code. Clients pair via
+The process prints its loopback URL and pairing code. Clients pair via
 `POST /api/pair`, retain the returned session cookie and CSRF token, and then
 use the authenticated `/api/*` JSON and event-stream endpoints. Network access,
 allowed workspaces, providers, and models continue to use the normal OpenAgent
