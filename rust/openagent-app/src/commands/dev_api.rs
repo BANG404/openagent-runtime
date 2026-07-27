@@ -748,7 +748,7 @@ async fn checkpoints(
 ) -> Result<Json<Vec<crate::checkpoint::RenderableCheckpoint>>, ApiError> {
     authorize(&headers, &api)?;
     let state = api.app.state::<AppState>();
-    get_renderable_checkpoints(state, conv_id)
+    get_renderable_checkpoints(state.inner(), conv_id)
         .await
         .map(Json)
         .map_err(ApiError::bad_request)
@@ -888,7 +888,7 @@ async fn replace_checkpoint(
     // The cache is a projection of the selected tip. Refresh it only when the
     // edited checkpoint is that tip, so a subsequent resume uses the edited
     // durable state while other branch selections remain untouched.
-    if get_active_branch_tip(state.clone(), conv_id.clone())
+    if get_active_branch_tip(state.inner(), conv_id.clone())
         .await
         .map_err(ApiError::bad_request)?
         .as_deref()
@@ -964,15 +964,15 @@ async fn latest_snapshot(
 
 async fn renderability_for(app: &AppHandle, conv_id: &str) -> RenderabilityReport {
     let state = app.state::<AppState>();
-    let checkpoints = get_renderable_checkpoints(state, conv_id.to_string())
+    let checkpoints = get_renderable_checkpoints(state.inner(), conv_id.to_string())
         .await
         .unwrap_or_default();
     let active_tip_checkpoint_id =
-        get_active_branch_tip(app.state::<AppState>(), conv_id.to_string())
+        get_active_branch_tip(app.state::<AppState>().inner(), conv_id.to_string())
             .await
             .ok()
             .flatten();
-    let branches = get_branches(app.state::<AppState>(), conv_id.to_string())
+    let branches = get_branches(app.state::<AppState>().inner(), conv_id.to_string())
         .await
         .unwrap_or_default();
     let active_tip_matches_a_branch_head = active_tip_checkpoint_id.as_ref().map(|tip| {

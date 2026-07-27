@@ -1,8 +1,7 @@
 use super::*;
 
-#[tauri::command]
 pub async fn get_conversations(
-    state: State<'_, AppState>,
+    state: &AppState,
     workspace: Option<String>,
 ) -> Result<Vec<ConversationMeta>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -15,9 +14,8 @@ pub async fn get_conversations(
     }
 }
 
-#[tauri::command]
 pub async fn get_conversation_page(
-    state: State<'_, AppState>,
+    state: &AppState,
     workspace: Option<String>,
     cursor: Option<ConversationPageCursor>,
     limit: usize,
@@ -45,9 +43,8 @@ pub async fn get_conversation_page(
     }
 }
 
-#[tauri::command]
 pub async fn get_conversation_meta(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Option<ConversationMeta>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -60,9 +57,8 @@ pub async fn get_conversation_meta(
     }
 }
 
-#[tauri::command]
 pub async fn get_child_conversations(
-    state: State<'_, AppState>,
+    state: &AppState,
     parent_conv_id: String,
     workspace: Option<String>,
 ) -> Result<Vec<ConversationMeta>, String> {
@@ -76,9 +72,8 @@ pub async fn get_child_conversations(
     }
 }
 
-#[tauri::command]
 pub async fn create_conversation(
-    state: State<'_, AppState>,
+    state: &AppState,
     id: String,
     title: String,
     workspace: String,
@@ -109,9 +104,8 @@ pub async fn create_conversation(
     }
 }
 
-#[tauri::command]
 pub async fn update_conversation(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
     patch: ConvPatch,
 ) -> Result<(), String> {
@@ -125,9 +119,8 @@ pub async fn update_conversation(
     }
 }
 
-#[tauri::command]
 pub async fn create_branch(
-    state: State<'_, AppState>,
+    state: &AppState,
     id: String,
     conv_id: String,
     parent_branch_id: Option<String>,
@@ -154,11 +147,7 @@ pub async fn create_branch(
     }
 }
 
-#[tauri::command]
-pub async fn get_branches(
-    state: State<'_, AppState>,
-    conv_id: String,
-) -> Result<Vec<BranchMeta>, String> {
+pub async fn get_branches(state: &AppState, conv_id: String) -> Result<Vec<BranchMeta>, String> {
     let mem = state.conversation_memory.lock().await;
     match mem.as_ref() {
         Some(cm) => cm.get_branches(conv_id).await.map_err(|e| e.to_string()),
@@ -166,9 +155,8 @@ pub async fn get_branches(
     }
 }
 
-#[tauri::command]
 pub async fn set_branch_head(
-    state: State<'_, AppState>,
+    state: &AppState,
     branch_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
@@ -182,9 +170,8 @@ pub async fn set_branch_head(
     }
 }
 
-#[tauri::command]
 pub async fn set_active_branch_tip(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
@@ -198,9 +185,8 @@ pub async fn set_active_branch_tip(
     }
 }
 
-#[tauri::command]
 pub async fn get_active_branch_tip(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Option<String>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -213,11 +199,7 @@ pub async fn get_active_branch_tip(
     }
 }
 
-#[tauri::command]
-pub async fn delete_conversation(
-    state: State<'_, AppState>,
-    conv_id: String,
-) -> Result<(), String> {
+pub async fn delete_conversation(state: &AppState, conv_id: String) -> Result<(), String> {
     state.conversation_histories.lock().await.remove(&conv_id);
     state.conversation_snapshots.lock().await.remove(&conv_id);
     state.session_ids.lock().await.remove(&conv_id);
@@ -235,8 +217,7 @@ pub async fn delete_conversation(
     }
 }
 
-#[tauri::command]
-pub async fn get_task_traces(state: State<'_, AppState>) -> Result<Vec<TaskTrace>, String> {
+pub async fn get_task_traces(state: &AppState) -> Result<Vec<TaskTrace>, String> {
     let mem = state.conversation_memory.lock().await;
     if let Some(ref cm) = *mem {
         cm.get_task_traces().await.map_err(|e| e.to_string())
@@ -247,9 +228,8 @@ pub async fn get_task_traces(state: State<'_, AppState>) -> Result<Vec<TaskTrace
 
 // ─── Checkpoint Commands ──────────────────────────────────────────────────────
 
-#[tauri::command]
 pub async fn get_latest_checkpoint(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Option<crate::checkpoint::CheckpointMeta>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -264,9 +244,8 @@ pub async fn get_latest_checkpoint(
     }
 }
 
-#[tauri::command]
 pub async fn get_checkpoint_metas(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Vec<crate::checkpoint::CheckpointMeta>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -281,9 +260,8 @@ pub async fn get_checkpoint_metas(
 
 /// Return the user-facing checkpoint nodes together with their rendering data.
 /// This keeps branch state and the visible transcript atomic.
-#[tauri::command]
 pub async fn get_renderable_checkpoints(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Vec<crate::checkpoint::RenderableCheckpoint>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -295,9 +273,8 @@ pub async fn get_renderable_checkpoints(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub async fn rollback_to_checkpoint(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
@@ -349,9 +326,8 @@ pub async fn rollback_to_checkpoint(
 /// (i.e., after that turn finished). Used when switching branches so the next
 /// `submit_agent_input` continues from the displayed branch tip rather than the
 /// most-recently-streamed branch. Pass `checkpoint_id: None` to clear history.
-#[tauri::command]
 pub async fn restore_agent_history(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
     checkpoint_id: Option<String>,
 ) -> Result<(), String> {
@@ -393,9 +369,8 @@ pub async fn restore_agent_history(
 
 // ─── File Change Commands ─────────────────────────────────────────────────────
 
-#[tauri::command]
 pub async fn get_file_changes(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: String,
 ) -> Result<Vec<FileChange>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -408,11 +383,7 @@ pub async fn get_file_changes(
     }
 }
 
-#[tauri::command]
-pub async fn revert_file_change(
-    state: State<'_, AppState>,
-    change_id: String,
-) -> Result<String, String> {
+pub async fn revert_file_change(state: &AppState, change_id: String) -> Result<String, String> {
     let change = load_file_change(&state, &change_id).await?;
     let result = apply_revert(&change).await?;
 
@@ -441,9 +412,8 @@ pub async fn revert_file_change(
 /// Revert a single file change but keep the SQLite record so it can be replayed forward later.
 /// Used when switching off a branch — files go back to their pre-branch state but we retain
 /// enough info to re-apply the branch when the user switches back.
-#[tauri::command]
 pub async fn revert_file_change_keep(
-    state: State<'_, AppState>,
+    state: &AppState,
     change_id: String,
 ) -> Result<String, String> {
     let change = load_file_change(&state, &change_id).await?;
@@ -452,9 +422,8 @@ pub async fn revert_file_change_keep(
 
 /// Re-apply a file change forward — write its stored new_content_z to disk.
 /// Used when switching to a branch that previously modified this file.
-#[tauri::command]
 pub async fn apply_file_change_forward(
-    state: State<'_, AppState>,
+    state: &AppState,
     change_id: String,
 ) -> Result<String, String> {
     let change = load_file_change(&state, &change_id).await?;
@@ -462,7 +431,7 @@ pub async fn apply_file_change_forward(
 }
 
 pub(super) async fn load_file_change(
-    state: &State<'_, AppState>,
+    state: &AppState,
     change_id: &str,
 ) -> Result<FileChange, String> {
     let db_path = {

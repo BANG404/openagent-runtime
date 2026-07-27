@@ -1863,7 +1863,9 @@ pub(super) async fn handle_workspace_action(
             if is_remote_conversation_active(&conv_id).await {
                 return Err("Cancel the active run before deleting this conversation".to_string());
             }
-            delete_conversation(state, conv_id).await.map(|_| None)
+            delete_conversation(state.inner(), conv_id)
+                .await
+                .map(|_| None)
         }
         RemoteWorkspaceAction::SwitchBranch {
             conv_id,
@@ -1886,7 +1888,9 @@ pub(super) async fn handle_workspace_action(
             if change.conv_id != conv_id {
                 return Err("File change does not belong to this conversation".to_string());
             }
-            revert_file_change(state, change_id).await.map(|_| None)
+            revert_file_change(state.inner(), change_id)
+                .await
+                .map(|_| None)
         }
         RemoteWorkspaceAction::ForkSubmit {
             conv_id,
