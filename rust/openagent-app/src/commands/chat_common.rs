@@ -113,7 +113,7 @@ where
 }
 
 pub(super) async fn compact_history_middleware(
-    app: Option<&AppHandle>,
+    events: Option<&openagent_runtime::RuntimeEventEmitter>,
     conv_id: Option<&str>,
     config: &Config,
     fallback_agent: &AgentConfig,
@@ -135,7 +135,7 @@ pub(super) async fn compact_history_middleware(
         context_compaction_threshold
     };
     if force {
-        emit_compaction_progress(app, conv_id, "checking", None);
+        emit_compaction_progress(events, conv_id, "checking", None);
     }
     // The checkpoint model stays complete. Only the provider projection starts
     // at the newest compacted-summary boundary; old tool rounds remain in the
@@ -151,19 +151,19 @@ pub(super) async fn compact_history_middleware(
     };
     let Some(plan) = plan else {
         if force {
-            emit_compaction_progress(app, conv_id, "skipped", None);
+            emit_compaction_progress(events, conv_id, "skipped", None);
         }
         return (provider_history, false, false);
     };
     if !force {
-        emit_compaction_progress(app, conv_id, "checking", None);
+        emit_compaction_progress(events, conv_id, "checking", None);
     }
 
     let summary_agent =
         effective_flash_agent_config(config).unwrap_or_else(|_| fallback_agent.clone());
     if summary_agent.api_key.is_empty() {
         emit_compaction_progress(
-            app,
+            events,
             conv_id,
             "failed",
             Some("No compaction model configured"),
@@ -171,7 +171,7 @@ pub(super) async fn compact_history_middleware(
         return (history, false, false);
     }
 
-    emit_compaction_progress(app, conv_id, "summarizing", None);
+    emit_compaction_progress(events, conv_id, "summarizing", None);
     let summary_budget = crate::context_compaction::summary_token_budget(
         system_prompt,
         pending_text,
@@ -180,7 +180,7 @@ pub(super) async fn compact_history_middleware(
     if summary_budget == 0 {
         let error = "Context compaction has no room after the system prompt";
         tracing::warn!("{error}");
-        emit_compaction_progress(app, conv_id, "failed", Some(error));
+        emit_compaction_progress(events, conv_id, "failed", Some(error));
         return (provider_history, false, false);
     }
     let task = format!(
@@ -210,7 +210,7 @@ pub(super) async fn compact_history_middleware(
 
     match result {
         CompactionRequestOutcome::Cancelled => {
-            emit_compaction_progress(app, conv_id, "done", None);
+            emit_compaction_progress(events, conv_id, "done", None);
             (provider_history, false, true)
         }
         CompactionRequestOutcome::Completed(Ok(response)) => {
@@ -223,37 +223,38 @@ pub(super) async fn compact_history_middleware(
                 None => {
                     let error = "Compaction model returned an empty summary";
                     tracing::warn!("{error}");
-                    emit_compaction_progress(app, conv_id, "failed", Some(error));
+                    emit_compaction_progress(events, conv_id, "failed", Some(error));
                     (provider_history, false, false)
                 }
             }
         }
         CompactionRequestOutcome::Completed(Err(error)) => {
             tracing::warn!("Context compaction failed: {error}");
-            emit_compaction_progress(app, conv_id, "failed", Some(&error));
+            emit_compaction_progress(events, conv_id, "failed", Some(&error));
             (provider_history, false, false)
         }
     }
 }
 
 pub(super) fn emit_compaction_progress(
-    app: Option<&AppHandle>,
+    events: Option<&openagent_runtime::RuntimeEventEmitter>,
     conv_id: Option<&str>,
     stage: &str,
     error: Option<&str>,
 ) {
-    let (Some(app), Some(conv_id)) = (app, conv_id) else {
+    let (Some(events), Some(conv_id)) = (events, conv_id) else {
         return;
     };
-    app.emit(
-        "context-compaction-progress",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "stage": stage,
-            "error": error,
-        }),
-    )
-    .ok();
+    events
+        .emit(
+            "context-compaction-progress",
+            serde_json::json!({
+                "conv_id": conv_id,
+                "stage": stage,
+                "error": error,
+            }),
+        )
+        .ok();
 }
 
 /// Append a durable compaction boundary to the latest checkpoint. Older
@@ -346,7 +347,7 @@ pub(super) async fn compact_conversation(
     )
     .await;
     let (history, was_compacted, was_cancelled) = compact_history_middleware(
-        Some(&app),
+        Some(&state.events),
         Some(&conv_id),
         &config,
         &chat_agent,
@@ -385,7 +386,7 @@ pub(super) async fn compact_conversation(
         .lock()
         .await
         .insert(conv_id.clone(), complete_history);
-    emit_compaction_progress(Some(&app), Some(&conv_id), "done", None);
+    emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     Ok(true)
 }
 

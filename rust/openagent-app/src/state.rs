@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
 use crate::tools::{ScheduleChatHookArgs, WorkspaceArc};
+use openagent_runtime::{RuntimeEventBus, RuntimeEventEmitter};
 use rig::completion::Message;
 use rig::tool::server::ToolServerHandle;
 use serde::{Deserialize, Serialize};
@@ -180,7 +181,13 @@ pub struct PendingFlashAgentRun {
     pub trigger: &'static str,
 }
 
+#[derive(Clone)]
 pub struct AppState {
+    /// Transport-neutral live event stream. Durable conversation snapshots
+    /// remain authoritative; Tauri and remote transports only project these
+    /// events to their clients.
+    pub event_bus: RuntimeEventBus,
+    pub events: RuntimeEventEmitter,
     pub config: Arc<Mutex<Config>>,
     /// Derived provider-compatible projection cache. The authoritative runtime
     /// state is `conversation_snapshots`; refresh this cache only from a
@@ -229,6 +236,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
+        event_bus: RuntimeEventBus,
         config: Arc<Mutex<Config>>,
         conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
         embedding_model: EmbeddingModel,
@@ -243,6 +251,8 @@ impl AppState {
         terminal_approval_grants: TerminalApprovalGrants,
     ) -> Self {
         AppState {
+            events: event_bus.emitter(),
+            event_bus,
             config,
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),

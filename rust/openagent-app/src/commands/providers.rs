@@ -265,6 +265,7 @@ macro_rules! stream_chat_agent_tracked {
         $context_compaction_threshold:expr, $checkpoint_writer:expr
     ) => {{
         async {
+            let runtime_events = $app.state::<AppState>().events.clone();
             let mut history_vec: Vec<Message> = $history.collect();
             let mut prompt_message: Message = $prompt.clone();
 
@@ -348,7 +349,7 @@ macro_rules! stream_chat_agent_tracked {
                             }
                             let durable_uncompacted = history_to_compact.clone();
                             let (compacted, did_compact, compaction_was_cancelled) = compact_history_middleware(
-                                Some(&$app),
+                                Some(&runtime_events),
                                 Some($cid),
                                 $config,
                                 $fallback_agent,
@@ -407,7 +408,7 @@ macro_rules! stream_chat_agent_tracked {
                             // durable marker is written when the turn checkpoint is
                             // finalized, but the transient progress card should not
                             // remain visible for the rest of the agent run.
-                            emit_compaction_progress(Some(&$app), Some($cid), "done", None);
+                            emit_compaction_progress(Some(&runtime_events), Some($cid), "done", None);
                             continue 'after_compaction;
                         }
                         error => {
@@ -465,7 +466,7 @@ macro_rules! stream_chat_agent_tracked {
                                         "content": part.trim_start(),
                                     }));
                                 }
-                                $app.emit("chat-thinking-chunk", serde_json::json!({
+                                runtime_events.emit("chat-thinking-chunk", serde_json::json!({
                                     "conv_id": $cid,
                                     "text": part,
                                 }))
@@ -500,7 +501,7 @@ macro_rules! stream_chat_agent_tracked {
                                         "content": part.trim_start(),
                                     }));
                                 }
-                                $app.emit("chat-chunk", serde_json::json!({
+                                runtime_events.emit("chat-chunk", serde_json::json!({
                                     "conv_id": $cid,
                                     "text": part,
                                 }))
@@ -545,7 +546,7 @@ macro_rules! stream_chat_agent_tracked {
                                     "content": chunk.trim_start(),
                                 }));
                             }
-                            $app.emit("chat-thinking-chunk", serde_json::json!({
+                            runtime_events.emit("chat-thinking-chunk", serde_json::json!({
                                 "conv_id": $cid,
                                 "text": chunk,
                             }))
@@ -586,7 +587,7 @@ macro_rules! stream_chat_agent_tracked {
                                     "content": reasoning.trim_start(),
                                 }));
                             }
-                            $app.emit("chat-thinking-chunk", serde_json::json!({
+                            runtime_events.emit("chat-thinking-chunk", serde_json::json!({
                                 "conv_id": $cid,
                                 "text": reasoning,
                             }))
@@ -635,7 +636,7 @@ macro_rules! stream_chat_agent_tracked {
                             }));
                         }
 
-                        $app.emit("chat-tool-call", serde_json::json!({
+                        runtime_events.emit("chat-tool-call", serde_json::json!({
                             "conv_id": $cid,
                             "tool_use_id": &tool_call.id,
                             "name": &tc_name,
@@ -705,7 +706,7 @@ macro_rules! stream_chat_agent_tracked {
                                 break;
                             }
                         }
-                        $app.emit("chat-tool-result", serde_json::json!({
+                        runtime_events.emit("chat-tool-result", serde_json::json!({
                             "conv_id": $cid,
                             "tool_use_id": tool_use_id,
                             "result": content,
@@ -764,7 +765,7 @@ macro_rules! stream_chat_agent_tracked {
                                     // File changes are persisted when the turn reaches a terminal
                                     // checkpoint, but the composer banner should reflect a successful
                                     // write as soon as its tool result arrives.
-                                    $app.emit("chat-file-change", serde_json::json!({
+                                    runtime_events.emit("chat-file-change", serde_json::json!({
                                         "conv_id": $cid,
                                         "change": file_change,
                                     }))

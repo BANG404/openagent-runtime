@@ -23,7 +23,7 @@ pub async fn submit_agent_input(
     assistant_message_id: Option<String>,
 ) -> Result<SubmissionOutcome, String> {
     let _ = state;
-    OpenAgentFacade::new(app)
+    OpenAgentFacade::new(app, state.inner().clone())
         .submit_agent_input(AgentInputRequest {
             conv_id,
             text,
@@ -253,7 +253,8 @@ pub async fn debug_create_context_compaction_diagnostic(
         .await
         {
             tracing::warn!(%error, conv_id = %conv_id_for_task, "context compaction diagnostic failed");
-            app_for_task
+            state
+                .events
                 .emit(
                     "chat-done",
                     serde_json::json!({ "conv_id": conv_id_for_task, "error": error }),

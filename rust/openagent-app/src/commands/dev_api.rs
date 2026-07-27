@@ -349,7 +349,7 @@ async fn chat(
         request.parent_checkpoint_id.as_deref(),
     )
     .await?;
-    OpenAgentFacade::new(api.app.clone())
+    OpenAgentFacade::from_app(api.app.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: request.text,
@@ -384,7 +384,7 @@ async fn goal(
         request.parent_checkpoint_id.as_deref(),
     )
     .await?;
-    OpenAgentFacade::new(api.app.clone())
+    OpenAgentFacade::from_app(api.app.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: format!("/goal {}", request.objective),
@@ -474,7 +474,7 @@ async fn context_compaction_diagnostic(
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
     }
 
-    OpenAgentFacade::new(api.app.clone())
+    OpenAgentFacade::from_app(api.app.clone())
         .submit_agent_input(AgentInputRequest {
             conv_id: conv_id.clone(),
             text: CONTEXT_COMPACTION_TRIGGER_TEXT.to_string(),
@@ -1205,7 +1205,7 @@ async fn resume(
     interrupt_id: String,
     response: String,
 ) -> Result<(), ApiError> {
-    OpenAgentFacade::new(app.clone())
+    OpenAgentFacade::from_app(app.clone())
         .resume_interrupt(ResumeInterruptRequest {
             conv_id,
             interrupt_id,

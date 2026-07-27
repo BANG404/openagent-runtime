@@ -9,7 +9,7 @@ pub async fn submit_interrupt_response(
     response: String,
 ) -> Result<(), String> {
     let _ = state;
-    OpenAgentFacade::new(app)
+    OpenAgentFacade::new(app, state.inner().clone())
         .submit_interrupt_response(SubmitInterruptResponseRequest {
             interrupt_id,
             response,
@@ -45,7 +45,7 @@ pub async fn resume_interrupted_chat(
     branch_id: Option<String>,
 ) -> Result<(), String> {
     let _ = state;
-    OpenAgentFacade::new(app)
+    OpenAgentFacade::new(app, state.inner().clone())
         .resume_interrupt(ResumeInterruptRequest {
             conv_id,
             interrupt_id,
@@ -292,15 +292,17 @@ pub(super) async fn resume_interrupted_chat_impl(
         // selected branch tip are durable. The tool id lets the frontend update
         // the exact card without relying on optimistic local ordering.
         if tool_call.name != "ask_user" {
-            app.emit(
-                "chat-tool-result",
-                serde_json::json!({
-                    "conv_id": conv_id,
-                    "tool_use_id": tool_call.id,
-                    "result": resolved_tool_output
-                }),
-            )
-            .ok();
+            state
+                .events
+                .emit(
+                    "chat-tool-result",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "tool_use_id": tool_call.id,
+                        "result": resolved_tool_output
+                    }),
+                )
+                .ok();
         }
         let next = remaining_calls.last().expect("non-empty remaining calls");
         let next_request = if next.name == "ask_user" {
@@ -335,28 +337,32 @@ pub(super) async fn resume_interrupted_chat_impl(
                 cancel_label: Some("Deny".to_string()),
             })
         };
-        app.emit(
-            "chat-checkpoint",
-            serde_json::json!({
-                "conv_id": conv_id,
-                "checkpoint_id": checkpoint_id,
-                "metadata": { "step": step, "tools_used": [] },
-                "file_change_ids": []
-            }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "chat-checkpoint",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "checkpoint_id": checkpoint_id,
+                    "metadata": { "step": step, "tools_used": [] },
+                    "file_change_ids": []
+                }),
+            )
+            .ok();
         if let Some(request) = next_request {
-            app.emit("chat-user-input-request", &request).ok();
+            state.events.emit("chat-user-input-request", &request).ok();
         }
-        app.emit(
-            "chat-interrupted",
-            serde_json::json!({
-                "conv_id": conv_id,
-                "request_id": next.id,
-                "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" }
-            }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "chat-interrupted",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "request_id": next.id,
+                    "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" }
+                }),
+            )
+            .ok();
         return Ok(());
     }
 
@@ -440,26 +446,30 @@ pub(super) async fn resume_interrupted_chat_impl(
         .lock()
         .await
         .insert(conv_id.clone(), approval_checkpoint_payload.clone());
-    app.emit(
-        "chat-checkpoint",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "checkpoint_id": approval_checkpoint_id,
-            "metadata": { "step": approval_step, "tools_used": [] },
-            "file_change_ids": approval_checkpoint_payload.file_change_ids
-        }),
-    )
-    .ok();
-    if tool_call.name != "ask_user" {
-        app.emit(
-            "chat-tool-result",
+    state
+        .events
+        .emit(
+            "chat-checkpoint",
             serde_json::json!({
                 "conv_id": conv_id,
-                "tool_use_id": tool_call.id,
-                "result": resolved_tool_output
+                "checkpoint_id": approval_checkpoint_id,
+                "metadata": { "step": approval_step, "tools_used": [] },
+                "file_change_ids": approval_checkpoint_payload.file_change_ids
             }),
         )
         .ok();
+    if tool_call.name != "ask_user" {
+        state
+            .events
+            .emit(
+                "chat-tool-result",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "tool_use_id": tool_call.id,
+                    "result": resolved_tool_output
+                }),
+            )
+            .ok();
     }
 
     let cancel_flag = {
@@ -506,6 +516,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         state.config.clone(),
         state.current_workspace.clone(),
         state.app_handle.clone(),
+        state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),
         false,
@@ -605,7 +616,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         .await?;
 
     if runtime_was_compacted {
-        emit_compaction_progress(Some(&app), Some(&conv_id), "done", None);
+        emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
 
     let persisted_response = if let Some(ref err) = stream_error {
@@ -677,35 +688,43 @@ pub(super) async fn resume_interrupted_chat_impl(
         }
     }
 
-    app.emit(
-        "chat-checkpoint",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "checkpoint_id": emitted_checkpoint_id,
-            "metadata": { "step": step, "tools_used": tools_used },
-            "file_change_ids": file_change_ids,
-        }),
-    )
-    .ok();
-    if was_cancelled {
-        app.emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
-            .ok();
-    } else if let Some(ref intr) = interrupt {
-        app.emit(
-            "chat-interrupted",
+    state
+        .events
+        .emit(
+            "chat-checkpoint",
             serde_json::json!({
                 "conv_id": conv_id,
-                "request_id": intr.request.request_id,
-                "kind": "ask_user"
+                "checkpoint_id": emitted_checkpoint_id,
+                "metadata": { "step": step, "tools_used": tools_used },
+                "file_change_ids": file_change_ids,
             }),
         )
         .ok();
+    if was_cancelled {
+        state
+            .events
+            .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+            .ok();
+    } else if let Some(ref intr) = interrupt {
+        state
+            .events
+            .emit(
+                "chat-interrupted",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "request_id": intr.request.request_id,
+                    "kind": "ask_user"
+                }),
+            )
+            .ok();
     } else {
-        app.emit(
-            "chat-done",
-            serde_json::json!({ "conv_id": conv_id, "error": stream_error }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "chat-done",
+                serde_json::json!({ "conv_id": conv_id, "error": stream_error }),
+            )
+            .ok();
     }
     state.conversation_histories.lock().await.insert(
         conv_id.clone(),

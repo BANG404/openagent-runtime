@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::state::{ChatCancellation, SharedAppHandle};
 use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
+use openagent_runtime::RuntimeEventEmitter;
 use rig::agent::{AgentHook, Flow, StepEvent, StepEventKind};
 use std::collections::HashMap;
 use std::sync::{
@@ -15,7 +16,6 @@ use std::sync::{
     Arc,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
 use tokio::sync::Mutex;
 
 /// A private control-flow reason used by the chat runner to restart Rig after
@@ -35,6 +35,7 @@ pub(crate) struct ChatLifecycleHook {
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     app_handle: SharedAppHandle,
+    events: RuntimeEventEmitter,
     conv_id: String,
     checkpoint_writer: Option<PromptCheckpointWriter>,
     turn_control: Arc<ChatCancellation>,
@@ -818,6 +819,7 @@ impl ChatLifecycleHook {
         config: Arc<Mutex<Config>>,
         workspace: WorkspaceArc,
         app_handle: SharedAppHandle,
+        events: RuntimeEventEmitter,
         conv_id: String,
         checkpoint_writer: Option<PromptCheckpointWriter>,
         force_compaction_after_tool_result: bool,
@@ -828,6 +830,7 @@ impl ChatLifecycleHook {
             config,
             workspace,
             app_handle,
+            events,
             conv_id,
             checkpoint_writer,
             turn_control,
@@ -895,13 +898,12 @@ where
                 // follow-up request after a tool result. Notify the webview
                 // here rather than at stream creation so its thinking status
                 // accurately spans every request round.
-                if let Some(app) = self.app_handle.get() {
-                    app.emit(
+                self.events
+                    .emit(
                         "chat-response-started",
                         serde_json::json!({ "conv_id": self.conv_id }),
                     )
                     .ok();
-                }
                 (prompt, history)
             }
             _ => return Flow::cont(),
@@ -1013,6 +1015,7 @@ mod tests {
             Arc::new(Mutex::new(crate::config::Config::default())),
             Arc::new(Mutex::new(None)),
             Arc::new(tokio::sync::OnceCell::new()),
+            openagent_runtime::RuntimeEventBus::default().emitter(),
             "conversation".into(),
             None,
             false,

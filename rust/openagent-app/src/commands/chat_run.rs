@@ -451,7 +451,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // value below is only the provider projection.
     let history_before_compaction = stored_history.clone();
     let (mut history, was_compacted, compaction_was_cancelled) = compact_history_middleware(
-        Some(&app),
+        Some(&state.events),
         Some(&conv_id),
         &config,
         &chat_agent,
@@ -507,12 +507,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         };
         history = projected_history;
         initial_compacted_prompt = Some(projected_prompt);
-        emit_compaction_progress(Some(&app), Some(&conv_id), "done", None);
+        emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.current_workspace.clone(),
         state.app_handle.clone(),
+        state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),
         run_kind == "debug_context_compaction",
@@ -605,18 +606,20 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                 model: attempt_agent.model.clone(),
                                 error: error.clone(),
                             });
-                            app.emit(
-                                "chat-retry",
-                                serde_json::json!({
-                                    "conv_id": conv_id,
-                                    "attempt": attempt_number + 1,
-                                    "max_attempts": total_attempts,
-                                    "model": &attempt_agent.model,
-                                    "error": error,
-                                    "restored_checkpoint": false,
-                                }),
-                            )
-                            .ok();
+                            state
+                                .events
+                                .emit(
+                                    "chat-retry",
+                                    serde_json::json!({
+                                        "conv_id": conv_id,
+                                        "attempt": attempt_number + 1,
+                                        "max_attempts": total_attempts,
+                                        "model": &attempt_agent.model,
+                                        "error": error,
+                                        "restored_checkpoint": false,
+                                    }),
+                                )
+                                .ok();
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -825,18 +828,20 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 if retry_request.is_none() {
                     revert_uncommitted_file_changes(&pending_fc).await;
                 }
-                app.emit(
-                    "chat-retry",
-                    serde_json::json!({
-                        "conv_id": conv_id,
-                        "attempt": attempt_number + 1,
-                        "max_attempts": total_attempts,
-                        "model": &attempt_agent.model,
-                        "error": stream_error.as_deref(),
-                        "restored_checkpoint": retry_request.is_some(),
-                    }),
-                )
-                .ok();
+                state
+                    .events
+                    .emit(
+                        "chat-retry",
+                        serde_json::json!({
+                            "conv_id": conv_id,
+                            "attempt": attempt_number + 1,
+                            "max_attempts": total_attempts,
+                            "model": &attempt_agent.model,
+                            "error": stream_error.as_deref(),
+                            "restored_checkpoint": retry_request.is_some(),
+                        }),
+                    )
+                    .ok();
                 if wait_for_chat_retry(retry_delay, &cancel_flag).await {
                     was_cancelled = true;
                     break 'attempts;
@@ -931,7 +936,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let checkpoint_agent_snapshot = checkpoint_agent_messages(&checkpoint_data.messages);
 
     if was_compacted || runtime_compacted_history.is_some() {
-        emit_compaction_progress(Some(&app), Some(&conv_id), "done", None);
+        emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
 
     let mut backend_asst_msg_id: Option<String> = None;
@@ -980,40 +985,48 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
     // ── Emit events ───────────────────────────────────────────────────────────
 
-    app.emit(
-        "chat-checkpoint",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "checkpoint_id": emitted_checkpoint_id,
-            "metadata": { "step": step, "tools_used": tools_used },
-            "file_change_ids": file_change_ids,
-        }),
-    )
-    .ok();
+    state
+        .events
+        .emit(
+            "chat-checkpoint",
+            serde_json::json!({
+                "conv_id": conv_id,
+                "checkpoint_id": emitted_checkpoint_id,
+                "metadata": { "step": step, "tools_used": tools_used },
+                "file_change_ids": file_change_ids,
+            }),
+        )
+        .ok();
 
     if was_cancelled {
-        app.emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+        state
+            .events
+            .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
             .ok();
     } else if let Some(ref intr) = interrupt {
-        app.emit(
-            "chat-interrupted",
-            serde_json::json!({
-                "conv_id": conv_id,
-                "request_id": intr.request.request_id,
-                "kind": "ask_user"
-            }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "chat-interrupted",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "request_id": intr.request.request_id,
+                    "kind": "ask_user"
+                }),
+            )
+            .ok();
     } else {
-        app.emit(
-            "chat-done",
-            serde_json::json!({
-                "conv_id": conv_id,
-                "asst_msg_id": backend_asst_msg_id,
-                "error": stream_error
-            }),
-        )
-        .ok();
+        state
+            .events
+            .emit(
+                "chat-done",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "asst_msg_id": backend_asst_msg_id,
+                    "error": stream_error
+                }),
+            )
+            .ok();
     }
 
     // ── Update in-memory history ──────────────────────────────────────────────
@@ -1170,20 +1183,22 @@ pub async fn run_background_chat_hook(
         }
     }
 
-    app.emit(
-        "scheduled-chat-hook-started",
-        serde_json::json!({
-            "conv_id": target_conv_id,
-            "message": text,
-            "msg_id": user_msg_id,
-            "asst_msg_id": assistant_msg_id,
-            "workspace": workspace,
-            "title": title,
-            "is_new": is_new,
-            "role_id": role_id,
-        }),
-    )
-    .ok();
+    state
+        .events
+        .emit(
+            "scheduled-chat-hook-started",
+            serde_json::json!({
+                "conv_id": target_conv_id,
+                "message": text,
+                "msg_id": user_msg_id,
+                "asst_msg_id": assistant_msg_id,
+                "workspace": workspace,
+                "title": title,
+                "is_new": is_new,
+                "role_id": role_id,
+            }),
+        )
+        .ok();
 
     let state = app.state::<AppState>();
     send_chat_message_inner(

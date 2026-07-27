@@ -3,7 +3,7 @@ use super::*;
 const MAX_AUTONOMOUS_ITERATIONS: u32 = 50;
 
 fn emit_goal_iteration_started(
-    app: &AppHandle,
+    state: &AppState,
     conv_id: &str,
     kind: &str,
     iteration: u32,
@@ -11,19 +11,21 @@ fn emit_goal_iteration_started(
     user_message_id: &str,
     assistant_message_id: &str,
 ) {
-    app.emit(
-        "goal-loop-iteration-started",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "kind": kind,
-            "iteration": iteration,
-            "message": message,
-            "msg_id": user_message_id,
-            "asst_msg_id": assistant_message_id,
-            "hidden_message": true
-        }),
-    )
-    .ok();
+    state
+        .events
+        .emit(
+            "goal-loop-iteration-started",
+            serde_json::json!({
+                "conv_id": conv_id,
+                "kind": kind,
+                "iteration": iteration,
+                "message": message,
+                "msg_id": user_message_id,
+                "asst_msg_id": assistant_message_id,
+                "hidden_message": true
+            }),
+        )
+        .ok();
 }
 
 pub(super) async fn start_goal_or_graph_loop(
@@ -39,11 +41,13 @@ pub(super) async fn start_goal_or_graph_loop(
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
 ) -> Result<(), String> {
-    app.emit(
-        "goal-run-updated",
-        serde_json::json!({ "conv_id": conv_id, "kind": kind, "status": "running" }),
-    )
-    .ok();
+    state
+        .events
+        .emit(
+            "goal-run-updated",
+            serde_json::json!({ "conv_id": conv_id, "kind": kind, "status": "running" }),
+        )
+        .ok();
 
     if kind == "graph" {
         run_graph_loop(
@@ -120,7 +124,7 @@ pub(super) async fn run_goal_loop(
         });
         if !first {
             emit_goal_iteration_started(
-                &app,
+                state,
                 &conv_id,
                 "goal",
                 iteration,
@@ -158,7 +162,7 @@ pub(super) async fn run_goal_loop(
         if let Some(current) = checkpoint_goal_state(state, &conv_id).await {
             goal = current;
         }
-        emit_status(&app, &conv_id, "goal", goal.status);
+        emit_status(state, &conv_id, "goal", goal.status);
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -224,7 +228,7 @@ pub(super) async fn run_graph_loop(
         });
         if !first {
             emit_goal_iteration_started(
-                &app,
+                state,
                 &conv_id,
                 "graph",
                 iteration,
@@ -262,7 +266,7 @@ pub(super) async fn run_graph_loop(
         if let Some(current) = checkpoint_graph_state(state, &conv_id).await {
             graph = current;
         }
-        emit_status(&app, &conv_id, "graph", graph.status);
+        emit_status(&state, &conv_id, "graph", graph.status);
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -370,7 +374,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
         if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
             writer.persist_current_snapshot_and_select().await?;
         }
-        emit_status(&app, &conv_id, "graph", graph.status);
+        emit_status(&state, &conv_id, "graph", graph.status);
         if level_stops_graph {
             return Ok(graph_tool_result(&conv_id, &graph, &completed_outputs));
         }
@@ -379,7 +383,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
     let graph = checkpoint_graph_state(&state, &conv_id)
         .await
         .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
-    emit_status(&app, &conv_id, "graph", graph.status);
+    emit_status(&state, &conv_id, "graph", graph.status);
     Ok(graph_tool_result(&conv_id, &graph, &completed_outputs))
 }
 
@@ -474,25 +478,27 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             tools: None,
         };
         if iteration == 1 {
-            app.emit(
-                "subagent-started",
-                serde_json::json!({
-                    "parent_conv_id": parent_conv_id,
-                    "sub_conv_id": conv_id,
-                    "title": format!("Graph node {node_id}"),
-                    "task": prompt,
-                    "task_msg_id": user_msg_id,
-                    "asst_msg_id": assistant_msg_id,
-                    "branch_id": branch_id,
-                    "workspace": workspace,
-                    "hidden_task": true,
-                    "flow_kind": "graph-node"
-                }),
-            )
-            .ok();
+            state
+                .events
+                .emit(
+                    "subagent-started",
+                    serde_json::json!({
+                        "parent_conv_id": parent_conv_id,
+                        "sub_conv_id": conv_id,
+                        "title": format!("Graph node {node_id}"),
+                        "task": prompt,
+                        "task_msg_id": user_msg_id,
+                        "asst_msg_id": assistant_msg_id,
+                        "branch_id": branch_id,
+                        "workspace": workspace,
+                        "hidden_task": true,
+                        "flow_kind": "graph-node"
+                    }),
+                )
+                .ok();
         } else {
             emit_goal_iteration_started(
-                &app,
+                &state,
                 &conv_id,
                 "graph-node",
                 iteration,
@@ -527,7 +533,7 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
         if let Some(current) = checkpoint_goal_state(&state, &conv_id).await {
             goal = current;
         }
-        emit_status(&app, &conv_id, "graph-node", goal.status);
+        emit_status(&state, &conv_id, "graph-node", goal.status);
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -622,16 +628,18 @@ fn build_goal_continuation_prompt(goal: &GoalState, previous_output: &str) -> St
     )
 }
 
-fn emit_status(app: &AppHandle, conv_id: &str, kind: &str, status: RunStatus) {
-    app.emit(
-        "goal-run-updated",
-        serde_json::json!({
-            "conv_id": conv_id,
-            "kind": kind,
-            "status": status.as_str()
-        }),
-    )
-    .ok();
+fn emit_status(state: &AppState, conv_id: &str, kind: &str, status: RunStatus) {
+    state
+        .events
+        .emit(
+            "goal-run-updated",
+            serde_json::json!({
+                "conv_id": conv_id,
+                "kind": kind,
+                "status": status.as_str()
+            }),
+        )
+        .ok();
 }
 
 fn graph_tool_result(

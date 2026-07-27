@@ -21,10 +21,11 @@ mod wsl;
 use commands::*;
 use config::{ensure_global_memory, load_config};
 use conversation_memory::ConversationMemory;
+use openagent_runtime::RuntimeEventBus;
 use state::{AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, SharedAppHandle};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tokio::sync::{Mutex, OnceCell};
 
 #[cfg(all(test, windows))]
@@ -116,6 +117,7 @@ fn run_with_mode(agent_server: bool) {
         cancel_flags.clone(),
     );
     let app_state = AppState::new(
+        RuntimeEventBus::default(),
         config_arc,
         cm_arc,
         embedding_model,
@@ -209,6 +211,30 @@ fn run_with_mode(agent_server: bool) {
             // frontend from outside a command (e.g. AskUserTool).
             let state = app.state::<AppState>();
             let _ = state.app_handle.set(app.handle().clone());
+            let mut runtime_events = state.event_bus.subscribe();
+            let event_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match runtime_events.recv().await {
+                        Ok(event) => {
+                            if let Err(error) = event_app.emit(&event.name, event.payload) {
+                                tracing::warn!(
+                                    event = %event.name,
+                                    %error,
+                                    "failed to project runtime event to Tauri"
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "Tauri runtime-event adapter lagged behind"
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             if !is_workspace_window {
                 if let Err(error) = start_remote_gateway(app.handle().clone()) {
                     tracing::warn!(%error, "OpenAgent remote gateway did not start");
