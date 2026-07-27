@@ -326,6 +326,12 @@ pub struct Config {
     pub launch_on_startup: bool,
     #[serde(default = "default_enabled")]
     pub mention_palette_show_global_drafts: bool,
+    /// Transcript layout. `responsive_double` renders adjacent message rows
+    /// once the available transcript width reaches the configured threshold.
+    #[serde(default = "default_message_layout")]
+    pub message_layout: String,
+    #[serde(default = "default_message_double_column_min_width")]
+    pub message_double_column_min_width: usize,
     /// What selecting another workspace from the title-bar menu should do.
     /// `ask` is the first-run state; the user's first decision becomes the
     /// persisted default and can be changed later in General settings.
@@ -349,6 +355,14 @@ fn default_language() -> String {
 
 fn default_workspace_open_mode() -> String {
     "ask".to_string()
+}
+
+fn default_message_layout() -> String {
+    "single".to_string()
+}
+
+fn default_message_double_column_min_width() -> usize {
+    1200
 }
 
 fn default_enabled() -> bool {
@@ -392,6 +406,14 @@ fn default_fetch_page_size() -> usize {
 }
 
 pub fn normalize_config(config: &mut Config) {
+    if !matches!(
+        config.message_layout.as_str(),
+        "single" | "responsive_double"
+    ) {
+        config.message_layout = default_message_layout();
+    }
+    config.message_double_column_min_width =
+        config.message_double_column_min_width.clamp(960, 2400);
     if !matches!(
         config.workspace_open_mode.as_str(),
         "ask" | "new_window" | "current_window"
@@ -552,6 +574,8 @@ impl Default for Config {
             fetch: FetchConfig::default(),
             launch_on_startup: false,
             mention_palette_show_global_drafts: true,
+            message_layout: default_message_layout(),
+            message_double_column_min_width: default_message_double_column_min_width(),
             workspace_open_mode: default_workspace_open_mode(),
             workspace: String::new(),
             recent_workspaces: Vec::new(),
@@ -620,6 +644,20 @@ mod tests {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn message_layout_defaults_and_normalizes() {
+        let missing: Config = toml::from_str("").expect("empty config should use field defaults");
+        assert_eq!(missing.message_layout, "single");
+        assert_eq!(missing.message_double_column_min_width, 1200);
+
+        let mut invalid = Config::default();
+        invalid.message_layout = "three_columns".into();
+        invalid.message_double_column_min_width = 10;
+        normalize_config(&mut invalid);
+        assert_eq!(invalid.message_layout, "single");
+        assert_eq!(invalid.message_double_column_min_width, 960);
     }
 
     #[test]
