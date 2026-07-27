@@ -9,7 +9,8 @@ not select Tauri commands, HTTP routes, or event sources.
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Runtime contracts | `rust/openagent-runtime` | Versioned input, model-binding, interrupt, command-routing, and submission contracts without Tauri, provider, SQLite, or workspace dependencies |
-| Application backend | `rust/openagent-app` | Complete chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, development APIs, remote gateway, and Tauri command adapters |
+| Application backend | `rust/openagent-app` | Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, development APIs, and remote gateway |
+| Standalone host | `rust/openagent-server` | Runs the application backend as an authenticated HTTP/JSON process for non-Rust clients |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
@@ -22,6 +23,11 @@ The public host owns the Tauri Builder, plugins, command/event projection, and
 thin binary entry points. It consumes `rust/openagent-app` as a normal Cargo
 dependency, while backend implementation and history remain in this private
 repository.
+
+Non-Rust clients run `openagent-server` and use the same authenticated Remote
+Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
+equivalent HTTP client. Rust applications embed `openagent-app` directly and
+provide the optional `RuntimeHost` capabilities they support.
 
 ## Transport capabilities
 

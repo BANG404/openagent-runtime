@@ -26,8 +26,9 @@ touches the host application's transcript UI, read the host repository's
 - `rust/openagent-app/` owns the private Rust application backend: chat and
   flash agents, Rig integrations, configuration, prompt context, persistence,
   checkpoints, interrupts, tools, terminal sessions, MCP, skills, roles,
-  Goal/Graph, compaction, tracing, the development API, remote gateway, and
-  Tauri command adapters.
+  Goal/Graph, compaction, tracing, the development API, and remote gateway.
+- `rust/openagent-server/` owns the standalone authenticated HTTP process for
+  non-Rust clients. Keep it a thin lifecycle host over `openagent-app`.
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.

@@ -1,15 +1,19 @@
 # OpenAgent application backend
 
 This directory owns the complete private Rust backend used by the OpenAgent
-desktop host. It intentionally includes the full chat and flash-agent
+desktop and standalone hosts. It intentionally includes the full chat and flash-agent
 execution paths, Rig providers and tools, checkpoint persistence/projection,
 compaction, interrupts and approvals, Goal/Graph execution, MCP, terminal,
-memory, roles, configuration, and the temporary Tauri command adapters that
-remain while transport wrappers move to the host.
+memory, roles, configuration, the development API, and authenticated remote
+gateway. The crate has no Tauri dependency.
 
 The crate exposes `bootstrap_runtime` for transport-independent construction.
 The host owns its own `src-tauri/src/lib.rs`, Tauri Builder, plugins, windows,
 event projection, command registration, and process lifecycle.
+
+`../openagent-server` is the reference non-Tauri host. Rust embedders can use
+`bootstrap_runtime` directly; other languages can run that binary and use the
+HTTP/JSON transport.
 
 Run standalone SDK checks from this repository:
 
