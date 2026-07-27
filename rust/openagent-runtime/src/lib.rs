@@ -263,6 +263,23 @@ pub fn resolve_input(input: &str) -> Result<ResolvedInput, InputError> {
     Ok(resolved)
 }
 
+/// Whether a transport must wait for the canonical submission result.
+///
+/// Long-running Chat, Goal, and Graph requests may be acknowledged after
+/// dispatch. Compact and client-owned commands must return their immediate
+/// outcome so a transport does not leave the caller pending indefinitely.
+pub fn submission_requires_synchronous_outcome(input: &str) -> Result<bool, InputError> {
+    resolve_input(input).map(|resolved| {
+        matches!(
+            resolved,
+            ResolvedInput::AgentCommand {
+                command: AgentCommand::Compact,
+                ..
+            } | ResolvedInput::ClientAction { .. }
+        )
+    })
+}
+
 /// Extract backend-owned `@mention` tokens from raw user input.
 ///
 /// Mentions begin at the start of the input or after whitespace. Quoted
@@ -394,6 +411,16 @@ mod tests {
     #[test]
     fn publishes_the_current_sdk_protocol_version() {
         assert_eq!(SDK_PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
+    fn identifies_submissions_that_require_a_synchronous_transport_result() {
+        assert!(!submission_requires_synchronous_outcome("hello").unwrap());
+        assert!(!submission_requires_synchronous_outcome("/goal ship it").unwrap());
+        assert!(!submission_requires_synchronous_outcome("/graph build it").unwrap());
+        assert!(submission_requires_synchronous_outcome("/compact").unwrap());
+        assert!(submission_requires_synchronous_outcome("/new").unwrap());
+        assert!(submission_requires_synchronous_outcome("/goal").is_err());
     }
 
     #[test]
