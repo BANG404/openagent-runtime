@@ -1,0 +1,1151 @@
+use super::*;
+
+/// A tool call for which the durable conversation stream does not yet contain
+/// a matching tool result.  Provider protocols require every tool call to be
+/// resolved before the next user prompt is sent.
+#[derive(Clone, Debug)]
+pub(super) struct PendingToolCall {
+    pub id: String,
+    pub call_id: Option<String>,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+pub(super) fn unresolved_tool_calls(history: &[Message]) -> Vec<PendingToolCall> {
+    let resolved_ids = history
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content),
+            _ => None,
+        })
+        .flat_map(|content| content.iter())
+        .filter_map(|content| match content {
+            UserContent::ToolResult(result) => Some(result.id.clone()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+
+    history
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant { content, .. } => Some(content),
+            _ => None,
+        })
+        .flat_map(|content| content.iter())
+        .filter_map(|content| match content {
+            AssistantContent::ToolCall(call) if !resolved_ids.contains(&call.id) => {
+                Some(PendingToolCall {
+                    id: call.id.clone(),
+                    call_id: call.call_id.clone(),
+                    name: call.function.name.clone(),
+                    arguments: call.function.arguments.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Match a persisted approval request to its exact provider tool call. Only
+/// ask_user uses a generated request id and may fall back to the latest pending
+/// call; a stale tool-approval id must never approve a different call.
+pub(super) fn pending_interrupt_call(
+    pending_calls: &[PendingToolCall],
+    interrupt_id: &str,
+) -> Option<PendingToolCall> {
+    pending_calls
+        .iter()
+        .find(|call| call.id == interrupt_id)
+        .or_else(|| pending_calls.last().filter(|call| call.name == "ask_user"))
+        .cloned()
+}
+
+pub(super) fn tool_result_message(call: &PendingToolCall, output: String) -> Message {
+    Message::User {
+        content: OneOrMany::one(if let Some(call_id) = call.call_id.clone() {
+            UserContent::tool_result_with_call_id(
+                call.id.clone(),
+                call_id,
+                ToolResultContent::from_tool_output(output),
+            )
+        } else {
+            UserContent::tool_result(call.id.clone(), ToolResultContent::from_tool_output(output))
+        }),
+    }
+}
+
+pub(super) fn messages_match(a: &Message, b: &Message) -> bool {
+    serde_json::to_value(to_serializable(a)).ok() == serde_json::to_value(to_serializable(b)).ok()
+}
+
+enum CompactionRequestOutcome<T> {
+    Completed(Result<T, String>),
+    Cancelled,
+}
+
+async fn await_compaction_request<T, F>(
+    request: F,
+    cancellation: Option<&Arc<crate::state::ChatCancellation>>,
+) -> CompactionRequestOutcome<T>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let Some(cancellation) = cancellation else {
+        return CompactionRequestOutcome::Completed(request.await);
+    };
+    let mut cancel_rx = cancellation.subscribe();
+    let _active_model_request = cancellation.begin_model_request();
+    if cancellation.is_cancelled() {
+        return CompactionRequestOutcome::Cancelled;
+    }
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                CompactionRequestOutcome::Cancelled
+            } else {
+                CompactionRequestOutcome::Completed(request.await)
+            }
+        }
+        result = &mut request => CompactionRequestOutcome::Completed(result),
+    }
+}
+
+pub(super) async fn compact_history_middleware(
+    app: Option<&AppHandle>,
+    conv_id: Option<&str>,
+    config: &Config,
+    fallback_agent: &AgentConfig,
+    history: Vec<Message>,
+    system_prompt: &str,
+    pending_text: &str,
+    force: bool,
+    context_compaction_threshold: usize,
+    cancellation: Option<Arc<crate::state::ChatCancellation>>,
+) -> (Vec<Message>, bool, bool) {
+    let runtime_messages = history.iter().map(to_serializable).collect::<Vec<_>>();
+    let provider_history = messages_for_provider_from_serializable(&runtime_messages);
+    if !force && !config.context_compaction_enabled {
+        return (provider_history, false, false);
+    }
+    let threshold = if force {
+        1
+    } else {
+        context_compaction_threshold
+    };
+    if force {
+        emit_compaction_progress(app, conv_id, "checking", None);
+    }
+    // The checkpoint model stays complete. Only the provider projection starts
+    // at the newest compacted-summary boundary; old tool rounds remain in the
+    // durable transcript rather than being replaced by this request context.
+    let provider_messages = provider_history
+        .iter()
+        .map(to_serializable)
+        .collect::<Vec<_>>();
+    let plan = if force {
+        plan_forced_compaction(&provider_messages)
+    } else {
+        plan_compaction(&provider_messages, pending_text, threshold)
+    };
+    let Some(plan) = plan else {
+        if force {
+            emit_compaction_progress(app, conv_id, "skipped", None);
+        }
+        return (provider_history, false, false);
+    };
+    if !force {
+        emit_compaction_progress(app, conv_id, "checking", None);
+    }
+
+    let summary_agent =
+        effective_flash_agent_config(config).unwrap_or_else(|_| fallback_agent.clone());
+    if summary_agent.api_key.is_empty() {
+        emit_compaction_progress(
+            app,
+            conv_id,
+            "failed",
+            Some("No compaction model configured"),
+        );
+        return (history, false, false);
+    }
+
+    emit_compaction_progress(app, conv_id, "summarizing", None);
+    let summary_budget = crate::context_compaction::summary_token_budget(
+        system_prompt,
+        pending_text,
+        context_compaction_threshold,
+    );
+    if summary_budget == 0 {
+        let error = "Context compaction has no room after the system prompt";
+        tracing::warn!("{error}");
+        emit_compaction_progress(app, conv_id, "failed", Some(error));
+        return (provider_history, false, false);
+    }
+    let task = format!(
+        "{}\n\nMaximum summary size: {summary_budget} estimated tokens.",
+        build_summary_task(
+            &plan.transcript,
+            &config.language,
+            &config.context_compaction_prompt,
+        )
+    );
+    let preamble = crate::context_compaction::build_summary_preamble(&config.language);
+    let result = await_compaction_request(
+        request_flash_structured_tool_output::<CompactionSummaryResponse, _>(
+            config,
+            &summary_agent,
+            preamble,
+            &task,
+            crate::context_compaction::SubmitCompactionSummaryTool {
+                max_summary_tokens: summary_budget,
+            },
+            crate::context_compaction::SubmitCompactionSummaryTool::NAME,
+            crate::context_compaction::validate_compaction_summary_response,
+        ),
+        cancellation.as_ref(),
+    )
+    .await;
+
+    match result {
+        CompactionRequestOutcome::Cancelled => {
+            emit_compaction_progress(app, conv_id, "done", None);
+            (provider_history, false, true)
+        }
+        CompactionRequestOutcome::Completed(Ok(response)) => {
+            match parse_summary_response(&response.summary) {
+                Some(summary) => (
+                    messages_from_serializable(&build_compacted_history(system_prompt, summary)),
+                    true,
+                    false,
+                ),
+                None => {
+                    let error = "Compaction model returned an empty summary";
+                    tracing::warn!("{error}");
+                    emit_compaction_progress(app, conv_id, "failed", Some(error));
+                    (provider_history, false, false)
+                }
+            }
+        }
+        CompactionRequestOutcome::Completed(Err(error)) => {
+            tracing::warn!("Context compaction failed: {error}");
+            emit_compaction_progress(app, conv_id, "failed", Some(&error));
+            (provider_history, false, false)
+        }
+    }
+}
+
+pub(super) fn emit_compaction_progress(
+    app: Option<&AppHandle>,
+    conv_id: Option<&str>,
+    stage: &str,
+    error: Option<&str>,
+) {
+    let (Some(app), Some(conv_id)) = (app, conv_id) else {
+        return;
+    };
+    app.emit(
+        "context-compaction-progress",
+        serde_json::json!({
+            "conv_id": conv_id,
+            "stage": stage,
+            "error": error,
+        }),
+    )
+    .ok();
+}
+
+/// Append a durable compaction boundary to the latest checkpoint. Older
+/// checkpoints stay in the normal chain for rendering, editing, and rollback;
+/// provider requests resume from the newest tagged summary.
+pub(super) async fn persist_compacted_history(
+    state: &AppState,
+    conv_id: &str,
+    history: &[Message],
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    let Some(cm) = mem.as_ref() else {
+        return Ok(());
+    };
+    let Some((meta, mut previous)) = cm
+        .get_latest_checkpoint(conv_id.to_string())
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    let mut summary_messages: Vec<_> = history.iter().map(to_serializable).collect();
+    if !crate::checkpoint::tag_context_compaction_boundary(&mut summary_messages) {
+        return Err("Compacted history did not contain a system boundary".to_string());
+    }
+    for message in summary_messages {
+        append_serializable_message(&mut previous.messages, message);
+    }
+    let updated = cm
+        .update_checkpoint_data(meta.checkpoint_id, &previous)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !updated {
+        return Err("Latest checkpoint disappeared while persisting compaction".to_string());
+    }
+    Ok(())
+}
+
+pub(super) async fn compact_conversation(
+    app: AppHandle,
+    state: &AppState,
+    conv_id: String,
+    model_binding: Option<ChatModelBinding>,
+) -> Result<bool, String> {
+    let config = state.config.lock().await.clone();
+    let workspace = state.current_workspace.lock().await.clone();
+    let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
+    let context_compaction_threshold =
+        selected_chat_compaction_threshold(&config, model_binding.as_ref());
+    if chat_agent.api_key.is_empty() {
+        return Err(t(&app, "api_key_not_configured"));
+    }
+
+    let stored_messages = {
+        let mut histories = state.conversation_histories.lock().await;
+        if !histories.contains_key(&conv_id) {
+            let mem = state.conversation_memory.lock().await;
+            let loaded = if let Some(ref cm) = *mem {
+                cm.get_latest_checkpoint(conv_id.clone())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, data)| checkpoint_agent_messages(&data.messages))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            histories.insert(conv_id.clone(), loaded);
+        }
+        histories.get(&conv_id).cloned().unwrap_or_default()
+    };
+    let history = messages_from_serializable(&stored_messages);
+
+    let cancel_flag = {
+        let mut flags = state.cancel_flags.lock().await;
+        let flag = flags
+            .entry(conv_id.clone())
+            .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()));
+        flag.reset();
+        flag.clone()
+    };
+    let active_role = load_conversation_role(state, &conv_id).await;
+    let system_prompt = build_system_prompt(
+        workspace.as_deref(),
+        &[],
+        &config,
+        false,
+        Some(cancel_flag.clone()),
+        active_role.as_ref(),
+    )
+    .await;
+    let (history, was_compacted, was_cancelled) = compact_history_middleware(
+        Some(&app),
+        Some(&conv_id),
+        &config,
+        &chat_agent,
+        history,
+        &system_prompt,
+        "",
+        true,
+        context_compaction_threshold,
+        Some(cancel_flag),
+    )
+    .await;
+    if was_cancelled {
+        return Ok(false);
+    }
+    if !was_compacted {
+        return Ok(false);
+    }
+
+    persist_compacted_history(state, &conv_id, &history).await?;
+    // `history` is the small provider projection returned by compaction. Keep
+    // the in-memory cache aligned with the complete checkpoint instead.
+    let complete_history = {
+        let memory = state.conversation_memory.lock().await;
+        if let Some(cm) = memory.as_ref() {
+            cm.get_latest_checkpoint(conv_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+                .map(|(_, checkpoint)| checkpoint_agent_messages(&checkpoint.messages))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    state
+        .conversation_histories
+        .lock()
+        .await
+        .insert(conv_id.clone(), complete_history);
+    emit_compaction_progress(Some(&app), Some(&conv_id), "done", None);
+    Ok(true)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ChatInterrupt {
+    pub(super) request: AskUserRequestPayload,
+    pub(super) history: Vec<Message>,
+}
+
+pub(super) fn selected_chat_agent(
+    config: &Config,
+    binding: Option<&ChatModelBinding>,
+) -> Result<AgentConfig, String> {
+    crate::config::agent_for_binding(config, &selected_chat_model_binding(config, binding))
+}
+
+pub(super) fn selected_chat_compaction_threshold(
+    config: &Config,
+    binding: Option<&ChatModelBinding>,
+) -> usize {
+    crate::config::context_compaction_threshold_for_binding(
+        config,
+        &selected_chat_model_binding(config, binding),
+    )
+}
+
+fn selected_chat_model_binding(
+    config: &Config,
+    binding: Option<&ChatModelBinding>,
+) -> DefaultModelBinding {
+    binding
+        .map(|binding| DefaultModelBinding {
+            provider_id: binding.provider_id.clone(),
+            model: binding.model.clone(),
+        })
+        .unwrap_or_else(|| config.defaults.chat_model.clone())
+}
+
+#[derive(Clone)]
+pub(super) struct ChatModelAttempt {
+    pub(super) agent: AgentConfig,
+    pub(super) context_compaction_threshold: usize,
+}
+
+pub(super) fn agent_from_binding(
+    config: &Config,
+    binding: &DefaultModelBinding,
+) -> Result<AgentConfig, String> {
+    crate::config::agent_for_binding(config, binding)
+}
+
+pub(super) fn chat_model_attempt_queue(
+    config: &Config,
+    selected: AgentConfig,
+    binding: Option<&ChatModelBinding>,
+) -> Vec<ChatModelAttempt> {
+    let mut queue = vec![ChatModelAttempt {
+        agent: selected,
+        context_compaction_threshold: selected_chat_compaction_threshold(config, binding),
+    }];
+    let mut seen = queue
+        .iter()
+        .map(|attempt| {
+            (
+                attempt.agent.provider.clone(),
+                attempt.agent.model.clone(),
+                attempt.agent.api_key.clone(),
+                attempt.agent.base_url.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let selected_binding = binding.map(|item| DefaultModelBinding {
+        provider_id: item.provider_id.clone(),
+        model: item.model.clone(),
+    });
+
+    for retry_binding in &config.model_retry.chat_queue {
+        if selected_binding
+            .as_ref()
+            .is_some_and(|selected| selected == retry_binding)
+        {
+            continue;
+        }
+        let Ok(agent) = agent_from_binding(config, retry_binding) else {
+            continue;
+        };
+        let key = (
+            agent.provider.clone(),
+            agent.model.clone(),
+            agent.api_key.clone(),
+            agent.base_url.clone(),
+        );
+        if seen.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen.push(key);
+        queue.push(ChatModelAttempt {
+            agent,
+            context_compaction_threshold: crate::config::context_compaction_threshold_for_binding(
+                config,
+                retry_binding,
+            ),
+        });
+    }
+
+    queue
+}
+
+pub(super) fn chat_model_attempt_plan(
+    config: &Config,
+    selected: AgentConfig,
+    binding: Option<&ChatModelBinding>,
+) -> (Vec<ChatModelAttempt>, usize) {
+    if config.agent_turn_limit_enabled {
+        // A retry starts a fresh Rig stream with a fresh turn budget. Retrying
+        // would therefore let a request exceed the user-selected turn limit.
+        return (
+            vec![ChatModelAttempt {
+                agent: selected,
+                context_compaction_threshold: selected_chat_compaction_threshold(config, binding),
+            }],
+            1,
+        );
+    }
+
+    (
+        chat_model_attempt_queue(config, selected, binding),
+        config.model_retry.retry_count.saturating_add(1).max(1),
+    )
+}
+
+pub(super) fn flash_model_attempt_queue(
+    config: &Config,
+    selected: AgentConfig,
+) -> Vec<AgentConfig> {
+    let mut queue = vec![selected];
+    let mut seen = queue
+        .iter()
+        .map(|agent| {
+            (
+                agent.provider.clone(),
+                agent.model.clone(),
+                agent.api_key.clone(),
+                agent.base_url.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for retry_binding in &config.model_retry.flash_queue {
+        let Ok(agent) = agent_from_binding(config, retry_binding) else {
+            continue;
+        };
+        let key = (
+            agent.provider.clone(),
+            agent.model.clone(),
+            agent.api_key.clone(),
+            agent.base_url.clone(),
+        );
+        if seen.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen.push(key);
+        queue.push(agent);
+    }
+
+    queue
+}
+
+pub(super) async fn revert_uncommitted_file_changes(changes: &[FileChange]) {
+    for change in changes.iter().rev() {
+        if let Some(ref old_content_z) = change.old_content_z {
+            if let Ok(old_content) = zstd::decode_all(old_content_z.as_slice()) {
+                let _ = tokio::fs::write(&change.path, old_content).await;
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&change.path).await;
+        }
+    }
+}
+
+pub(super) struct BuiltUserPrompt {
+    pub provider_message: Message,
+    pub durable_message: SerializableMessage,
+}
+
+fn text_attachment_mime_type(extension: &str) -> &'static str {
+    match extension {
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "xml" => "application/xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "md" | "markdown" => "text/markdown",
+        "rtf" => "application/rtf",
+        "svg" => "image/svg+xml",
+        "js" | "jsx" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "py" => "text/x-python",
+        _ => "text/plain",
+    }
+}
+
+pub(super) async fn build_user_prompt(
+    app: &AppHandle,
+    text: &str,
+    attachment_paths: &[String],
+    provider: &str,
+    workspace: Option<&str>,
+    attachment_store: Option<&ConversationMemory>,
+) -> Result<BuiltUserPrompt, String> {
+    if attachment_paths.len() > 8 {
+        return Err("A maximum of 8 attachments is supported".to_string());
+    }
+
+    let mut content = vec![UserContent::Text(Text {
+        text: text.to_string(),
+        additional_params: None,
+    })];
+    let mut durable_content = vec![SerializableContent::Text {
+        text: text.to_string(),
+    }];
+
+    if let Some(drafts_context) = load_mentioned_drafts_context(app, text, workspace).await {
+        content.push(UserContent::Text(Text {
+            text: drafts_context.clone(),
+            additional_params: None,
+        }));
+        durable_content.push(SerializableContent::Text {
+            text: drafts_context,
+        });
+    }
+
+    for raw_path in attachment_paths {
+        let path = PathBuf::from(raw_path);
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("Attachment is not a file: {}", path.display()));
+        }
+        if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err(format!("Attachment exceeds 20 MB: {}", path.display()));
+        }
+
+        let stored_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("attachment");
+        let name = stored_name
+            .get(37..)
+            .filter(|_| {
+                stored_name.as_bytes().get(36) == Some(&b'-')
+                    && uuid::Uuid::parse_str(&stored_name[..36]).is_ok()
+            })
+            .unwrap_or(stored_name)
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let image_type = match ext.as_str() {
+            "jpg" | "jpeg" => Some(ImageMediaType::JPEG),
+            "png" => Some(ImageMediaType::PNG),
+            "gif" => Some(ImageMediaType::GIF),
+            "webp" => Some(ImageMediaType::WEBP),
+            _ => None,
+        };
+        if let Some(media_type) = image_type {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
+            let mime_type = match media_type {
+                ImageMediaType::JPEG => "image/jpeg",
+                ImageMediaType::GIF => "image/gif",
+                ImageMediaType::WEBP => "image/webp",
+                _ => "image/png",
+            };
+            let blob_id = attachment_store
+                .ok_or_else(|| "Attachment storage is unavailable".to_string())?
+                .store_attachment_blob(bytes.clone(), mime_type)
+                .await
+                .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
+            content.push(UserContent::Text(Text {
+                text: format!("Image attachment: {name}"),
+                additional_params: None,
+            }));
+            durable_content.push(SerializableContent::Text {
+                text: format!("Image attachment: {name}"),
+            });
+            content.push(UserContent::image_base64(
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+                Some(media_type),
+                None,
+            ));
+            durable_content.push(SerializableContent::Attachment {
+                blob_id,
+                name: name.clone(),
+                mime_type: mime_type.to_string(),
+                kind: AttachmentKind::Image,
+                data: bytes,
+            });
+            continue;
+        }
+
+        if ext == "pdf" {
+            if provider == "openai" {
+                return Err("PDF input is not supported by the configured OpenAI-compatible chat endpoint; use an image or text file".to_string());
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
+            let mime_type = "application/pdf";
+            let blob_id = attachment_store
+                .ok_or_else(|| "Attachment storage is unavailable".to_string())?
+                .store_attachment_blob(bytes.clone(), mime_type)
+                .await
+                .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
+            content.push(UserContent::Text(Text {
+                text: format!("PDF attachment: {name}"),
+                additional_params: None,
+            }));
+            durable_content.push(SerializableContent::Text {
+                text: format!("PDF attachment: {name}"),
+            });
+            content.push(UserContent::Document(rig::message::Document {
+                data: rig::message::DocumentSourceKind::Base64(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                ),
+                media_type: Some(DocumentMediaType::PDF),
+                additional_params: None,
+            }));
+            durable_content.push(SerializableContent::Attachment {
+                blob_id,
+                name: name.clone(),
+                mime_type: mime_type.to_string(),
+                kind: AttachmentKind::Document,
+                data: bytes,
+            });
+            continue;
+        }
+
+        let supported_text = matches!(
+            ext.as_str(),
+            "txt"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "md"
+                | "markdown"
+                | "rtf"
+                | "html"
+                | "htm"
+                | "css"
+                | "csv"
+                | "xml"
+                | "svg"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "py"
+        );
+        if !supported_text {
+            return Err(format!("Unsupported attachment type: {name}"));
+        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
+        let body = String::from_utf8(bytes.clone())
+            .map_err(|e| format!("Attachment must be UTF-8 text: {} ({e})", path.display()))?;
+        let mime_type = text_attachment_mime_type(&ext);
+        let blob_id = attachment_store
+            .ok_or_else(|| "Attachment storage is unavailable".to_string())?
+            .store_attachment_blob(bytes.clone(), mime_type)
+            .await
+            .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
+        content.push(UserContent::Text(Text {
+            text: format!("Document attachment: {name}"),
+            additional_params: None,
+        }));
+        durable_content.push(SerializableContent::Text {
+            text: format!("Document attachment: {name}"),
+        });
+        // Both Anthropic and OpenAI-compatible chat endpoints accept these as
+        // plain-text document blocks; the filename marker preserves the format.
+        content.push(UserContent::document(body, Some(DocumentMediaType::TXT)));
+        durable_content.push(SerializableContent::Attachment {
+            blob_id,
+            name,
+            mime_type: mime_type.to_string(),
+            kind: AttachmentKind::Document,
+            data: bytes,
+        });
+    }
+
+    Ok(BuiltUserPrompt {
+        provider_message: Message::User {
+            content: OneOrMany::many(content).map_err(|e| e.to_string())?,
+        },
+        durable_message: SerializableMessage::User {
+            content: durable_content,
+            tag: None,
+        },
+    })
+}
+
+pub(super) const DRAFT_MENTION_MAX_FILES: usize = 20;
+pub(super) const DRAFT_MENTION_MAX_BYTES: usize = 256 * 1024;
+
+pub(super) async fn load_conversation_role(state: &AppState, conv_id: &str) -> Option<AgentRole> {
+    let db_path = {
+        let memory = state.conversation_memory.lock().await;
+        memory.as_ref().map(|value| value.db_path.clone())
+    }?;
+    let memory = crate::conversation_memory::ConversationMemory::from_path(db_path);
+    let role_id = memory
+        .get_conversation(conv_id.to_string())
+        .await
+        .ok()
+        .flatten()?
+        .role_id?;
+    memory.get_agent_role(&role_id).await.ok().flatten()
+}
+
+pub(super) async fn load_provider_role_references(
+    state: &AppState,
+    workspace: Option<&str>,
+) -> Vec<ProviderRoleReference> {
+    let db_path = {
+        let memory = state.conversation_memory.lock().await;
+        memory.as_ref().map(|value| value.db_path.clone())
+    };
+    let Some(db_path) = db_path else {
+        return Vec::new();
+    };
+    let mut scopes = workspace
+        .filter(|value| !value.is_empty() && *value != "global")
+        .map(|value| vec![value.to_string()])
+        .unwrap_or_default();
+    scopes.push("global".to_string());
+    let mut roles = crate::conversation_memory::ConversationMemory::from_path(db_path)
+        .list_agent_roles(&scopes)
+        .await
+        .unwrap_or_default();
+    if let Some(workspace) = workspace {
+        roles.sort_by_key(|role| usize::from(role.scope != workspace));
+    }
+    let mut seen = std::collections::HashSet::new();
+    roles
+        .into_iter()
+        .filter(|role| seen.insert(role.name.to_lowercase()))
+        .map(|role| ProviderRoleReference {
+            name: role.name,
+            description: role.description,
+        })
+        .collect()
+}
+
+pub(super) async fn load_mentioned_drafts_context(
+    app: &AppHandle,
+    text: &str,
+    workspace: Option<&str>,
+) -> Option<String> {
+    let mentions = openagent_runtime::extract_mentions(text);
+    let mut selected = Vec::new();
+    for mention in mentions {
+        let (scope, rel) = if let Some(path) = mention.strip_prefix("草稿/项目/") {
+            ("project", path)
+        } else if let Some(path) = mention.strip_prefix("草稿/全局/") {
+            ("global", path)
+        } else {
+            continue;
+        };
+        if selected.len() >= DRAFT_MENTION_MAX_FILES {
+            break;
+        }
+        let root = match scope {
+            "project" => {
+                let Some(workspace) = workspace else {
+                    continue;
+                };
+                PathBuf::from(workspace).join(".agents").join("drafts")
+            }
+            _ => config::config_dir().join("drafts"),
+        };
+        let Ok(path) = resolve_draft_path(app, &root, rel) else {
+            continue;
+        };
+        selected.push((scope.to_string(), rel.to_string(), path));
+    }
+    if selected.is_empty() {
+        return None;
+    }
+
+    let drafts = tokio::task::spawn_blocking(move || {
+        let mut sections = Vec::new();
+        let mut total_bytes = 0usize;
+        for (scope, rel, path) in selected {
+            let Ok(body) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if total_bytes >= DRAFT_MENTION_MAX_BYTES {
+                break;
+            }
+            let remaining = DRAFT_MENTION_MAX_BYTES - total_bytes;
+            let body = if body.len() > remaining {
+                let mut end = remaining;
+                while end > 0 && !body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                body[..end].to_string()
+            } else {
+                body
+            };
+            total_bytes += body.len();
+            sections.push(format!("## {scope}: {rel}\n{body}"));
+        }
+        sections
+    })
+    .await
+    .unwrap_or_default();
+
+    if drafts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<draft_files>\nThe user referenced the following draft files. Treat only these drafts as context.\n\n{}\n</draft_files>",
+            drafts.join("\n\n")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod draft_mention_tests {
+    use super::{
+        await_compaction_request, chat_model_attempt_plan, chat_model_attempt_queue,
+        pending_interrupt_call, unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
+    };
+    use crate::checkpoint::{
+        messages_for_provider_from_serializable, messages_from_serializable, to_serializable,
+        AgentMessageTag, SerializableContent, SerializableMessage,
+    };
+    use rig::completion::Message;
+    use rig::message::{AssistantContent, Text, UserContent};
+    use rig::OneOrMany;
+    use std::{collections::HashMap, sync::Arc};
+
+    #[test]
+    fn turn_limit_disables_all_automatic_chat_retries() {
+        let mut config = crate::config::Config::default();
+        config.agent_turn_limit_enabled = true;
+        config.model_retry.retry_count = 3;
+        let selected = crate::config::AgentConfig {
+            provider: "openai".into(),
+            model: "selected".into(),
+            api_key: "test".into(),
+            base_url: String::new(),
+        };
+
+        let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
+
+        assert_eq!(agents.len(), 1);
+        assert_eq!(attempts_per_model, 1);
+    }
+
+    #[test]
+    fn disabled_turn_limit_keeps_configured_chat_retries() {
+        let mut config = crate::config::Config::default();
+        config.model_retry.retry_count = 3;
+        let selected = crate::config::AgentConfig {
+            provider: "openai".into(),
+            model: "selected".into(),
+            api_key: "test".into(),
+            base_url: String::new(),
+        };
+
+        let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
+
+        assert_eq!(agents.len(), 1);
+        assert_eq!(attempts_per_model, 4);
+    }
+
+    #[test]
+    fn retry_models_keep_their_own_compaction_thresholds() {
+        let mut config = crate::config::Config::default();
+        config.context_compaction_threshold = 24_000;
+        config.providers = vec![crate::config::ProviderConfig {
+            id: "provider".into(),
+            name: "Provider".into(),
+            provider: "openai".into(),
+            api_key: "test".into(),
+            base_url: String::new(),
+            enabled: true,
+            models: vec!["primary".into(), "fallback".into()],
+            model_context_compaction_thresholds: HashMap::from([("fallback".into(), 48_000)]),
+        }];
+        config.defaults.chat_model = crate::config::DefaultModelBinding {
+            provider_id: "provider".into(),
+            model: "primary".into(),
+        };
+        config.model_retry.chat_queue = vec![crate::config::DefaultModelBinding {
+            provider_id: "provider".into(),
+            model: "fallback".into(),
+        }];
+        let selected = crate::config::agent_for_binding(&config, &config.defaults.chat_model)
+            .expect("primary model");
+
+        let attempts = chat_model_attempt_queue(&config, selected, None);
+
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].agent.model, "primary");
+        assert_eq!(attempts[0].context_compaction_threshold, 24_000);
+        assert_eq!(attempts[1].agent.model, "fallback");
+        assert_eq!(attempts[1].context_compaction_threshold, 48_000);
+    }
+
+    #[tokio::test]
+    async fn compaction_request_stops_when_chat_is_cancelled() {
+        let cancellation = Arc::new(crate::state::ChatCancellation::new());
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+        });
+
+        let result = await_compaction_request(
+            std::future::pending::<Result<(), String>>(),
+            Some(&cancellation),
+        )
+        .await;
+
+        assert!(matches!(result, CompactionRequestOutcome::Cancelled));
+        assert!(!cancellation.is_model_request_active());
+    }
+
+    #[test]
+    fn stale_approval_id_cannot_resolve_another_pending_tool() {
+        let pending = vec![
+            PendingToolCall {
+                id: "call-1".into(),
+                call_id: None,
+                name: "fetch".into(),
+                arguments: serde_json::json!({}),
+            },
+            PendingToolCall {
+                id: "call-2".into(),
+                call_id: None,
+                name: "fetch".into(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+
+        assert_eq!(
+            pending_interrupt_call(&pending, "call-1")
+                .expect("exact call")
+                .id,
+            "call-1"
+        );
+        assert!(pending_interrupt_call(&pending, "already-resolved").is_none());
+    }
+
+    #[test]
+    fn generated_ask_user_id_keeps_legacy_latest_call_fallback() {
+        let pending = vec![PendingToolCall {
+            id: "provider-call".into(),
+            call_id: None,
+            name: "ask_user".into(),
+            arguments: serde_json::json!({}),
+        }];
+
+        assert_eq!(
+            pending_interrupt_call(&pending, "generated-form-id")
+                .expect("ask_user fallback")
+                .id,
+            "provider-call"
+        );
+    }
+
+    #[test]
+    fn extracts_scoped_draft_mentions() {
+        assert_eq!(
+            openagent_runtime::extract_mentions(
+                "参考 @草稿/项目/规划/重构.md 和 @\"草稿/全局/产品想法/长期计划.md\""
+            ),
+            vec![
+                "草稿/项目/规划/重构.md".to_string(),
+                "草稿/全局/产品想法/长期计划.md".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_compaction_tool_call_is_not_resolved_for_a_new_provider_request() {
+        let tool_call = Message::Assistant {
+            id: None,
+            content: OneOrMany::one(AssistantContent::ToolCall(rig::message::ToolCall {
+                id: "call-before-compaction".into(),
+                call_id: None,
+                function: rig::message::ToolFunction {
+                    name: "fetch".into(),
+                    arguments: serde_json::json!({ "url": "https://example.com" }),
+                },
+                signature: None,
+                additional_params: None,
+            })),
+        };
+        let summary = Message::System {
+            content: "Base prompt\n\n## Compacted Conversation Context\n\nsummary".into(),
+        };
+        let replay = Message::User {
+            content: OneOrMany::one(UserContent::Text(Text::new("latest request"))),
+        };
+        let stored = vec![tool_call, summary, replay]
+            .iter()
+            .map(to_serializable)
+            .collect::<Vec<_>>();
+
+        let provider_history = messages_for_provider_from_serializable(&stored);
+
+        assert!(unresolved_tool_calls(&provider_history).is_empty());
+    }
+}
+
+pub(crate) struct BackendChatMessagePersistence {
+    pub(crate) user_msg: Option<ChatMessageRecord>,
+    pub(crate) assistant_msg_id: Option<String>,
+    pub(crate) persist_assistant: bool,
+}
+
+pub(crate) struct ChatRunProfile {
+    pub(crate) system_prompt_suffix: Option<String>,
+    pub(crate) tool_server: Option<ToolServerHandle>,
+    pub(crate) schedule_flash_agents: bool,
+    pub(crate) cancel_on_start: bool,
+    pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
+}
+
+impl Default for ChatRunProfile {
+    fn default() -> Self {
+        Self {
+            system_prompt_suffix: None,
+            tool_server: None,
+            schedule_flash_agents: true,
+            cancel_on_start: false,
+            cancellation: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChatTurnOutcome {
+    pub(crate) conv_id: String,
+    pub(crate) persisted_response: String,
+    pub(crate) was_cancelled: bool,
+    pub(crate) stream_error: Option<String>,
+    pub(crate) interrupted: bool,
+}

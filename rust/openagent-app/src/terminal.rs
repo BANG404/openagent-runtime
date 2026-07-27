@@ -1,0 +1,1413 @@
+//! Terminal tools — let the agent execute shell commands either synchronously
+//! (foreground: block until the command finishes and return its output) or
+//! asynchronously (background: spawn a long-lived process, then read/write/kill
+//! it through later tool calls).
+//!
+//! Cross-platform shell defaults:
+//!   - Windows : pwsh.exe → powershell.exe (whichever resolves first on PATH)
+//!   - *nix    : /bin/bash → /bin/sh
+//!
+//! All cwd values pass through `resolve_workspace_path`, so the agent cannot
+//! escape the active workspace.
+
+use crate::config::{ApprovalMode, Config};
+use crate::state::SharedAppHandle;
+use crate::tools::{
+    resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
+    ToolCallError, WorkspaceArc, ACTIVE_CONV_ID,
+};
+use rig::tool::Tool;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
+use tauri_plugin_i18n::PluginI18nExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::Mutex;
+
+pub type TerminalSessions = Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>;
+/// Single-use approvals are scoped to the conversation and exact tool arguments.
+/// They intentionally live only in memory: restarting the app never preserves an
+/// authorization for a dangerous command.
+pub type TerminalApprovalGrants = Arc<Mutex<std::collections::HashSet<String>>>;
+
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_FG_OUTPUT_BYTES: usize = 200 * 1024;
+const MAX_ACTIVE_SESSIONS: usize = 20;
+const DEFAULT_FG_TIMEOUT_SECS: u64 = 30;
+const MAX_FG_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalStatus {
+    Running,
+    Exited { code: i32 },
+    Killed,
+    Failed { error: String },
+}
+
+impl TerminalStatus {
+    fn short(&self) -> String {
+        match self {
+            TerminalStatus::Running => "running".to_string(),
+            TerminalStatus::Exited { code } => format!("exited:{code}"),
+            TerminalStatus::Killed => "killed".to_string(),
+            TerminalStatus::Failed { error } => format!("failed:{error}"),
+        }
+    }
+}
+
+/// Ring-trimmed byte buffer. `dropped_prefix` tracks how many bytes were
+/// trimmed off the front, so cursor offsets stay meaningful across trims.
+pub struct TerminalBuffer {
+    pub data: Vec<u8>,
+    pub dropped_prefix: usize,
+}
+
+impl TerminalBuffer {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            dropped_prefix: 0,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        if self.data.len() > MAX_OUTPUT_BYTES {
+            let drop = self.data.len() - MAX_OUTPUT_BYTES;
+            self.data.drain(..drop);
+            self.dropped_prefix += drop;
+        }
+    }
+
+    /// Total bytes ever written, including those that were trimmed.
+    fn total(&self) -> usize {
+        self.dropped_prefix + self.data.len()
+    }
+
+    /// Read from `from` (absolute byte offset). Returns the slice plus the new
+    /// total, clamped to the still-resident window.
+    fn read_from(&self, from: usize) -> (String, usize, bool) {
+        let total = self.total();
+        let start = from.max(self.dropped_prefix);
+        let rel = start - self.dropped_prefix;
+        let truncated = from < self.dropped_prefix;
+        let slice = if rel >= self.data.len() {
+            &[][..]
+        } else {
+            &self.data[rel..]
+        };
+        (String::from_utf8_lossy(slice).to_string(), total, truncated)
+    }
+}
+
+pub struct TerminalSession {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: i64,
+    pub status: Mutex<TerminalStatus>,
+    pub output: Mutex<TerminalBuffer>,
+    pub stdin: Mutex<Option<ChildStdin>>,
+    pub child: Mutex<Option<Child>>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShellKind {
+    Powershell,
+    Cmd,
+    Bash,
+    Sh,
+}
+
+impl ShellKind {
+    fn default_for_platform() -> Self {
+        if cfg!(windows) {
+            ShellKind::Powershell
+        } else {
+            ShellKind::Bash
+        }
+    }
+
+    fn default_for_cwd(cwd: &std::path::Path) -> Self {
+        if crate::wsl::parse_windows_path(cwd).is_some() {
+            ShellKind::Bash
+        } else {
+            Self::default_for_platform()
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, ToolCallError> {
+        match s.trim().to_lowercase().as_str() {
+            "powershell" | "pwsh" => Ok(ShellKind::Powershell),
+            "cmd" => Ok(ShellKind::Cmd),
+            "bash" => Ok(ShellKind::Bash),
+            "sh" => Ok(ShellKind::Sh),
+            other => Err(ToolCallError(format!(
+                "Unknown shell '{}' — use one of: powershell, cmd, bash, sh",
+                other
+            ))),
+        }
+    }
+}
+
+/// Build a `tokio::process::Command` for the chosen shell.
+///
+/// On Windows the pwsh binary is preferred (newer, cross-shell-compatible),
+/// falling back to `powershell.exe` which is always present.
+fn build_shell_command(
+    shell: ShellKind,
+    command: &str,
+    cwd: &std::path::Path,
+    env: Option<&HashMap<String, String>>,
+) -> Result<Command, ToolCallError> {
+    #[cfg(windows)]
+    if let Some(wsl) = crate::wsl::parse_windows_path(cwd) {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args([
+            "--distribution",
+            &wsl.distribution,
+            "--cd",
+            &wsl.linux_path,
+            "--exec",
+        ]);
+        if let Some(env) = env.filter(|env| !env.is_empty()) {
+            cmd.arg("env");
+            for (key, value) in env {
+                if key.is_empty() || key.contains(['=', '\0']) {
+                    return Err(ToolCallError(format!(
+                        "Invalid environment variable name '{key}'"
+                    )));
+                }
+                cmd.arg(format!("{key}={value}"));
+            }
+        }
+        match shell {
+            ShellKind::Powershell => {
+                cmd.args([
+                    "pwsh",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    command,
+                ]);
+            }
+            ShellKind::Cmd => {
+                return Err(ToolCallError(
+                    "The cmd shell is not available inside a WSL workspace; use bash, sh, or PowerShell installed in the distribution"
+                        .to_string(),
+                ));
+            }
+            ShellKind::Bash => {
+                cmd.args(["bash", "-lc", command]);
+            }
+            ShellKind::Sh => {
+                cmd.args(["sh", "-c", command]);
+            }
+        }
+        cmd.kill_on_drop(true);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        return Ok(cmd);
+    }
+
+    let mut cmd = match shell {
+        ShellKind::Powershell => {
+            let exe = which::which("pwsh")
+                .or_else(|_| which::which("powershell"))
+                .map_err(|e| ToolCallError(format!("Cannot locate PowerShell: {e}")))?;
+            let mut c = Command::new(exe);
+            c.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                command,
+            ]);
+            c
+        }
+        ShellKind::Cmd => {
+            let mut c = Command::new("cmd");
+            c.args(["/C", command]);
+            c
+        }
+        ShellKind::Bash => {
+            let exe = which::which("bash")
+                .map_err(|e| ToolCallError(format!("Cannot locate bash: {e}")))?;
+            let mut c = Command::new(exe);
+            c.args(["-c", command]);
+            c
+        }
+        ShellKind::Sh => {
+            let mut c = Command::new("sh");
+            c.args(["-c", command]);
+            c
+        }
+    };
+    cmd.current_dir(cwd);
+    if let Some(env) = env {
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+    }
+    cmd.kill_on_drop(true);
+    // Prevent a console window from flashing on Windows when the Tauri GUI
+    // spawns a shell subprocess.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(cmd)
+}
+
+pub(crate) fn approval_key(
+    tool: &str,
+    command: &str,
+    cwd: Option<&str>,
+    shell: Option<&str>,
+) -> Option<String> {
+    let conv_id = ACTIVE_CONV_ID.try_with(|id| id.clone()).ok()?;
+    Some(approval_key_for_conversation(
+        &conv_id, tool, command, cwd, shell,
+    ))
+}
+
+pub(crate) fn approval_key_for_conversation(
+    conv_id: &str,
+    tool: &str,
+    command: &str,
+    cwd: Option<&str>,
+    shell: Option<&str>,
+) -> String {
+    format!(
+        "{conv_id}\u{1f}{tool}\u{1f}{command}\u{1f}{}\u{1f}{}",
+        cwd.unwrap_or("."),
+        shell.unwrap_or("")
+    )
+}
+
+/// Return a reason when a command cannot be proven to be a workspace-local,
+/// read-only command.  Shell is deliberately treated as an unsafe language: a
+/// command is allowed only when it belongs to the small allow-list below.
+fn command_requires_approval(command: &str) -> Option<&'static str> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Some("The command is empty");
+    }
+    if trimmed.contains([';', '&', '|', '>', '<', '`', '$', '\n', '\r', '(', ')']) {
+        return Some("Shell chaining, redirection, substitution, or grouping is not auto-approved");
+    }
+    let words: Vec<_> = trimmed.split_whitespace().collect();
+    let program = words[0]
+        .trim_matches(|c| c == '\'' || c == '"')
+        .to_ascii_lowercase();
+    let safe_program = matches!(
+        program.as_str(),
+        "git" | "rg" | "grep" | "ls" | "dir" | "pwd" | "cat" | "type" | "get-content"
+    );
+    if !safe_program {
+        return Some("Only read-only inspection commands are auto-approved");
+    }
+    if program == "git" {
+        let subcommand = words.get(1).map(|s| s.to_ascii_lowercase());
+        if !matches!(
+            subcommand.as_deref(),
+            Some(
+                "status"
+                    | "diff"
+                    | "log"
+                    | "show"
+                    | "branch"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "remote"
+                    | "tag"
+            )
+        ) {
+            return Some("This Git subcommand can modify state or access remotes");
+        }
+        const SAFE_GIT_FLAGS: &[&str] = &[
+            "--",
+            "--short",
+            "--porcelain",
+            "--branch",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--cached",
+            "--staged",
+            "--no-ext-diff",
+            "--oneline",
+            "--decorate",
+            "--all",
+            "--tags",
+            "--remotes",
+            "--contains",
+            "--merged",
+            "--no-merges",
+            "-a",
+            "-r",
+            "-v",
+            "-vv",
+        ];
+        if words
+            .iter()
+            .skip(2)
+            .any(|word| word.starts_with('-') && !SAFE_GIT_FLAGS.contains(word))
+        {
+            return Some("This Git option is not in the read-only auto-approval allow-list");
+        }
+    }
+    if (program == "rg" || program == "grep")
+        && words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("--pre") || w.eq_ignore_ascii_case("--pre-glob"))
+    {
+        return Some("Commands that run a preprocessor are not auto-approved");
+    }
+    None
+}
+
+async fn command_references_outside_workspace(
+    command: &str,
+    workspace: &WorkspaceArc,
+    config: &Arc<Mutex<Config>>,
+) -> bool {
+    let words: Vec<_> = command.trim().split_whitespace().collect();
+    for word in words.iter().skip(1) {
+        let value = word.trim_matches(|c| c == '\'' || c == '"');
+        if value.starts_with('-') {
+            continue;
+        }
+        // Network endpoints are command arguments, not filesystem paths. In
+        // sandbox mode networking remains unrestricted; only filesystem
+        // access is constrained to the active workspace.
+        if value.contains("://") {
+            continue;
+        }
+        let path = std::path::Path::new(value);
+        let path_like = path.is_absolute()
+            || value.starts_with('/')
+            || value.starts_with("~")
+            || value.contains("..")
+            || value.contains(':');
+        if path_like
+            && resolve_workspace_path(value, workspace, config)
+                .await
+                .is_err()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn require_terminal_approval(
+    config: &Arc<Mutex<Config>>,
+    app_handle: &SharedAppHandle,
+    grants: &TerminalApprovalGrants,
+    tool: &str,
+    command: &str,
+    cwd: Option<&str>,
+    shell: Option<&str>,
+    reason: &'static str,
+) -> Result<Option<String>, ToolCallError> {
+    let Some(key) = approval_key(tool, command, cwd, shell) else {
+        return Err(ToolCallError(format!("Terminal command requires approval: {reason}. It cannot run outside an interactive chat.")));
+    };
+    if grants.lock().await.remove(&key) {
+        return Ok(None);
+    }
+    let config_guard = config.lock().await;
+    let approval_config = config_guard.flash_agents.tool_approval.clone();
+    let approval_mode = config_guard.approval_mode;
+    let classifier_config = config_guard.clone();
+    drop(config_guard);
+    match approval_mode {
+        ApprovalMode::Off => return Ok(None),
+        ApprovalMode::Auto | ApprovalMode::Sandbox => {
+            let args =
+                serde_json::json!({ "command": command, "cwd": cwd, "shell": shell }).to_string();
+            match crate::tool_approval::classify_with_flash(
+                &classifier_config,
+                tool,
+                &args,
+                approval_mode == ApprovalMode::Sandbox,
+            )
+            .await
+            {
+                crate::tool_approval::ApprovalDecision::Allow => return Ok(None),
+                crate::tool_approval::ApprovalDecision::Deny(reason) => {
+                    return Err(ToolCallError(format!("Terminal command denied: {reason}")));
+                }
+                crate::tool_approval::ApprovalDecision::Require(reason)
+                    if approval_mode == ApprovalMode::Sandbox =>
+                {
+                    return Err(ToolCallError(format!(
+                        "Terminal command denied: sandbox approval did not return a final decision: {reason}"
+                    )));
+                }
+                crate::tool_approval::ApprovalDecision::Require(_) => {}
+            }
+        }
+        ApprovalMode::Manual => {}
+    }
+    let app = app_handle
+        .get()
+        .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
+        .clone();
+    let translate = |key: &str| app.i18n().translate(key).unwrap_or(key).to_string();
+    let localized_reason = match reason {
+        "The command references a path outside the workspace" => {
+            translate("terminal_approval_path_escape")
+        }
+        "Only read-only inspection commands are auto-approved" => {
+            translate("terminal_approval_unsafe_command")
+        }
+        "Shell chaining, redirection, substitution, or grouping is not auto-approved" => {
+            translate("terminal_approval_shell_syntax")
+        }
+        "This Git subcommand can modify state or access remotes" => {
+            translate("terminal_approval_git_command")
+        }
+        "This Git option is not in the read-only auto-approval allow-list" => {
+            translate("terminal_approval_git_option")
+        }
+        "Commands that run a preprocessor are not auto-approved" => {
+            translate("terminal_approval_preprocessor")
+        }
+        "Custom environment variables are not auto-approved" => {
+            translate("terminal_approval_environment")
+        }
+        _ => reason.to_string(),
+    };
+    let mut description = format!(
+        "{localized_reason}. {}\n\n{command}",
+        translate("terminal_approval_review")
+    );
+    if !approval_config.prompt.trim().is_empty() {
+        description.push_str("\n\n");
+        description.push_str(approval_config.prompt.trim());
+    }
+    let request = AskUserRequestPayload {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        conv_id: ACTIVE_CONV_ID.try_with(|id| id.clone()).ok(),
+        kind: Some("tool_approval".to_string()),
+        title: Some(translate("terminal_approval_title")),
+        description: Some(description),
+        fields: vec![AskUserField::Confirm {
+            name: "approved".to_string(),
+            label: translate("terminal_approval_confirm"),
+            default: Some(false),
+        }],
+        submit_label: Some(translate("terminal_approval_submit")),
+        cancel_label: Some(translate("terminal_approval_deny")),
+    };
+    app.emit("chat-user-input-request", &request)
+        .map_err(|e| ToolCallError(format!("Failed to request terminal approval: {e}")))?;
+    Ok(Some(
+        serde_json::to_string(&AskUserInterruptEnvelope {
+            marker: true,
+            kind: "ask_user".to_string(),
+            request,
+        })
+        .map_err(|e| ToolCallError(e.to_string()))?,
+    ))
+}
+
+async fn resolve_cwd(
+    raw: Option<&str>,
+    workspace: &WorkspaceArc,
+    config: &Arc<Mutex<Config>>,
+    allow_sandbox_escape: bool,
+) -> Result<PathBuf, ToolCallError> {
+    let raw = raw.unwrap_or(".");
+    if config.lock().await.approval_mode == ApprovalMode::Sandbox && !allow_sandbox_escape {
+        return resolve_workspace_path(raw, workspace, config).await;
+    }
+    let workspace = workspace.lock().await.clone();
+    Ok(match workspace {
+        Some(root) => crate::wsl::resolve_input_path(std::path::Path::new(&root), raw),
+        None => PathBuf::from(raw),
+    })
+}
+
+// ─── terminal_exec (foreground) ──────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalExecArgs {
+    pub command: String,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub env: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+pub struct TerminalExecTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub sessions: TerminalSessions,
+    pub app_handle: SharedAppHandle,
+    pub approval_grants: TerminalApprovalGrants,
+}
+
+impl Tool for TerminalExecTool {
+    const NAME: &'static str = "terminal_exec";
+    type Error = ToolCallError;
+    type Args = TerminalExecArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Run a shell command. By default this BLOCKS until completion and returns stdout, stderr, and exit code. Set `background=true` for a persistent dev server, watcher, or interactive process; that returns a session id immediately and the session can be managed with terminal_read, terminal_write, terminal_kill, and terminal_list. Relative cwd values resolve against the workspace. The default shell is bash inside WSL workspaces, PowerShell in local Windows workspaces, and bash on other platforms. Sandbox mode controls whether paths may escape the workspace. Foreground output is capped at 200KB.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "command": { "type": "string", "description": "Command line to execute through the chosen shell." },
+                "background": { "type": "boolean", "description": "Keep the command running in a managed background session and return its session id immediately (default false)." },
+                "cwd": { "type": "string", "description": "Working directory (relative to workspace, default: workspace root)." },
+                "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"], "description": "Shell to execute under. Defaults: bash in WSL, powershell in local Windows workspaces, bash on other platforms." },
+                "timeout_secs": { "type": "integer", "description": "Foreground only: kill the process after this many seconds (default 30, max 300)." },
+                "env": { "type": "object", "description": "Extra environment variables (string keys/values).", "additionalProperties": { "type": "string" } }
+            },
+            "required": ["command"]
+        })
+    }
+    async fn call(&self, args: TerminalExecArgs) -> Result<String, ToolCallError> {
+        let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
+        let cwd_outside = sandbox_mode
+            && resolve_workspace_path(
+                args.cwd.as_deref().unwrap_or("."),
+                &self.workspace,
+                &self.config,
+            )
+            .await
+            .is_err();
+        let command_outside = sandbox_mode
+            && command_references_outside_workspace(&args.command, &self.workspace, &self.config)
+                .await;
+        let reason = if sandbox_mode {
+            (cwd_outside || command_outside)
+                .then_some("The command references a path outside the workspace")
+        } else {
+            command_requires_approval(&args.command).or_else(|| {
+                args.env
+                    .as_ref()
+                    .filter(|env| !env.is_empty())
+                    .map(|_| "Custom environment variables are not auto-approved")
+            })
+        };
+        let mut sandbox_escape_approved = false;
+        if let Some(reason) = reason {
+            if sandbox_mode {
+                if let Some(key) = approval_key(
+                    Self::NAME,
+                    &args.command,
+                    args.cwd.as_deref(),
+                    args.shell.as_deref(),
+                ) {
+                    sandbox_escape_approved = self.approval_grants.lock().await.contains(&key);
+                }
+            }
+            if let Some(interrupt) = require_terminal_approval(
+                &self.config,
+                &self.app_handle,
+                &self.approval_grants,
+                Self::NAME,
+                &args.command,
+                args.cwd.as_deref(),
+                args.shell.as_deref(),
+                reason,
+            )
+            .await?
+            {
+                return Ok(interrupt);
+            }
+        }
+        let timeout_secs = args
+            .timeout_secs
+            .unwrap_or(DEFAULT_FG_TIMEOUT_SECS)
+            .min(MAX_FG_TIMEOUT_SECS);
+
+        let cwd = resolve_cwd(
+            args.cwd.as_deref(),
+            &self.workspace,
+            &self.config,
+            sandbox_escape_approved,
+        )
+        .await?;
+        let shell = match args.shell.as_deref() {
+            Some(s) => ShellKind::parse(s)?,
+            None => ShellKind::default_for_cwd(&cwd),
+        };
+        if args.background {
+            return start_background_session(args.command, cwd, shell, args.env, &self.sessions)
+                .await;
+        }
+        let mut cmd = build_shell_command(shell, &args.command, &cwd, args.env.as_ref())?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let exec = cmd.output();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), exec).await;
+
+        match result {
+            Err(_) => Ok(serde_json::to_string(&TerminalExecOutput {
+                stdout: String::new(),
+                stderr: format!("[terminal_exec] timed out after {timeout_secs}s"),
+                exit_code: None,
+                timed_out: true,
+                truncated: false,
+            })
+            .map_err(|e| ToolCallError(e.to_string()))?),
+            Ok(Err(e)) => Err(ToolCallError(format!("spawn failed: {e}"))),
+            Ok(Ok(out)) => {
+                let (stdout, t1) = truncate_utf8(&out.stdout, MAX_FG_OUTPUT_BYTES);
+                let (stderr, t2) = truncate_utf8(&out.stderr, MAX_FG_OUTPUT_BYTES);
+                serde_json::to_string(&TerminalExecOutput {
+                    stdout,
+                    stderr,
+                    exit_code: out.status.code(),
+                    timed_out: false,
+                    truncated: t1 || t2,
+                })
+                .map_err(|e| ToolCallError(e.to_string()))
+            }
+        }
+    }
+}
+
+fn truncate_utf8(bytes: &[u8], max: usize) -> (String, bool) {
+    if bytes.len() <= max {
+        (String::from_utf8_lossy(bytes).to_string(), false)
+    } else {
+        let s = String::from_utf8_lossy(&bytes[..max]).to_string();
+        (
+            format!("{s}\n[...{} bytes truncated]", bytes.len() - max),
+            true,
+        )
+    }
+}
+
+// ─── terminal_start (background) ─────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalStartArgs {
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub env: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalStartOutput {
+    pub session_id: String,
+    pub status: String,
+}
+
+pub struct TerminalStartTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub sessions: TerminalSessions,
+    pub app_handle: SharedAppHandle,
+    pub approval_grants: TerminalApprovalGrants,
+}
+
+impl Tool for TerminalStartTool {
+    const NAME: &'static str = "terminal_start";
+    type Error = ToolCallError;
+    type Args = TerminalStartArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Spawn a shell command in the BACKGROUND and return immediately. Output is captured to an in-memory ring buffer (256KB per session). Use this for dev servers, watchers, REPLs, or anything you want to inspect over multiple turns. Follow up with terminal_read / terminal_write / terminal_kill / terminal_list. Sessions die when the app exits.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "command": { "type": "string", "description": "Command line to execute through the chosen shell." },
+                "cwd": { "type": "string", "description": "Working directory (relative to workspace, default: workspace root)." },
+                "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"], "description": "Shell to execute under. Defaults: bash in WSL, powershell in local Windows workspaces, bash on other platforms." },
+                "env": { "type": "object", "description": "Extra environment variables (string keys/values).", "additionalProperties": { "type": "string" } }
+            },
+            "required": ["command"]
+        })
+    }
+    async fn call(&self, args: TerminalStartArgs) -> Result<String, ToolCallError> {
+        let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
+        let cwd_outside = sandbox_mode
+            && resolve_workspace_path(
+                args.cwd.as_deref().unwrap_or("."),
+                &self.workspace,
+                &self.config,
+            )
+            .await
+            .is_err();
+        let command_outside = sandbox_mode
+            && command_references_outside_workspace(&args.command, &self.workspace, &self.config)
+                .await;
+        let reason = if sandbox_mode {
+            (cwd_outside || command_outside)
+                .then_some("The command references a path outside the workspace")
+        } else {
+            command_requires_approval(&args.command).or_else(|| {
+                args.env
+                    .as_ref()
+                    .filter(|env| !env.is_empty())
+                    .map(|_| "Custom environment variables are not auto-approved")
+            })
+        };
+        let mut sandbox_escape_approved = false;
+        if let Some(reason) = reason {
+            if sandbox_mode {
+                if let Some(key) = approval_key(
+                    Self::NAME,
+                    &args.command,
+                    args.cwd.as_deref(),
+                    args.shell.as_deref(),
+                ) {
+                    sandbox_escape_approved = self.approval_grants.lock().await.contains(&key);
+                }
+            }
+            if let Some(interrupt) = require_terminal_approval(
+                &self.config,
+                &self.app_handle,
+                &self.approval_grants,
+                Self::NAME,
+                &args.command,
+                args.cwd.as_deref(),
+                args.shell.as_deref(),
+                reason,
+            )
+            .await?
+            {
+                return Ok(interrupt);
+            }
+        }
+        let cwd = resolve_cwd(
+            args.cwd.as_deref(),
+            &self.workspace,
+            &self.config,
+            sandbox_escape_approved,
+        )
+        .await?;
+        let shell = match args.shell.as_deref() {
+            Some(s) => ShellKind::parse(s)?,
+            None => ShellKind::default_for_cwd(&cwd),
+        };
+        start_background_session(args.command, cwd, shell, args.env, &self.sessions).await
+    }
+}
+
+async fn start_background_session(
+    command: String,
+    cwd: PathBuf,
+    shell: ShellKind,
+    env: Option<HashMap<String, String>>,
+    sessions: &TerminalSessions,
+) -> Result<String, ToolCallError> {
+    // Cap total sessions, but only count those still running so the agent
+    // doesn't get stuck once long-finished sessions accumulate.
+    {
+        let map = sessions.lock().await;
+        let mut running = 0usize;
+        for session in map.values() {
+            if matches!(*session.status.lock().await, TerminalStatus::Running) {
+                running += 1;
+            }
+        }
+        if running >= MAX_ACTIVE_SESSIONS {
+            return Err(ToolCallError(format!(
+                "Active terminal session limit reached ({MAX_ACTIVE_SESSIONS}). Kill one before starting another."
+            )));
+        }
+    }
+
+    let mut cmd = build_shell_command(shell, &command, &cwd, env.as_ref())?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolCallError(format!("spawn failed: {e}")))?;
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ToolCallError("Failed to capture stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ToolCallError("Failed to capture stderr".into()))?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let session = Arc::new(TerminalSession {
+        id: id.clone(),
+        command,
+        cwd: crate::wsl::display_path(&cwd.to_string_lossy()),
+        started_at: now_secs(),
+        status: Mutex::new(TerminalStatus::Running),
+        output: Mutex::new(TerminalBuffer::new()),
+        stdin: Mutex::new(stdin),
+        child: Mutex::new(Some(child)),
+    });
+
+    // Reader tasks: stream stdout/stderr into the shared buffer.
+    {
+        let session = session.clone();
+        tokio::spawn(async move {
+            pipe_into_buffer(stdout, &session.output).await;
+        });
+    }
+    {
+        let session = session.clone();
+        tokio::spawn(async move {
+            pipe_into_buffer(stderr, &session.output).await;
+        });
+    }
+    // Poll without holding the child lock across its lifetime. `terminal_kill`
+    // must be able to acquire the same lock and call `start_kill`.
+    {
+        let session = session.clone();
+        tokio::spawn(async move {
+            loop {
+                let result = {
+                    let mut child_opt = session.child.lock().await;
+                    let Some(child) = child_opt.as_mut() else {
+                        return;
+                    };
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            child_opt.take();
+                            Some(Ok(status))
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            child_opt.take();
+                            Some(Err(error))
+                        }
+                    }
+                };
+                if let Some(result) = result {
+                    let mut status = session.status.lock().await;
+                    if !matches!(*status, TerminalStatus::Killed) {
+                        *status = match result {
+                            Ok(exit) => TerminalStatus::Exited {
+                                code: exit.code().unwrap_or(-1),
+                            },
+                            Err(error) => TerminalStatus::Failed {
+                                error: error.to_string(),
+                            },
+                        };
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    sessions.lock().await.insert(id.clone(), session);
+    serde_json::to_string(&TerminalStartOutput {
+        session_id: id,
+        status: "running".to_string(),
+    })
+    .map_err(|e| ToolCallError(e.to_string()))
+}
+
+/// Execute the exact terminal tool call represented by an approval request.
+/// The caller must install the matching single-use grant first.
+pub(crate) async fn execute_approved_terminal_call(
+    tool: &str,
+    arguments: serde_json::Value,
+    config: Arc<Mutex<Config>>,
+    workspace: WorkspaceArc,
+    sessions: TerminalSessions,
+    app_handle: SharedAppHandle,
+    approval_grants: TerminalApprovalGrants,
+) -> Result<String, ToolCallError> {
+    match tool {
+        "terminal_exec" => {
+            let args: TerminalExecArgs = serde_json::from_value(arguments)
+                .map_err(|e| ToolCallError(format!("Invalid terminal_exec arguments: {e}")))?;
+            TerminalExecTool {
+                config,
+                workspace,
+                sessions,
+                app_handle,
+                approval_grants,
+            }
+            .call(args)
+            .await
+        }
+        "terminal_start" => {
+            let args: TerminalStartArgs = serde_json::from_value(arguments)
+                .map_err(|e| ToolCallError(format!("Invalid terminal_start arguments: {e}")))?;
+            TerminalStartTool {
+                config,
+                workspace,
+                sessions,
+                app_handle,
+                approval_grants,
+            }
+            .call(args)
+            .await
+        }
+        _ => Err(ToolCallError(format!("Unsupported terminal tool: {tool}"))),
+    }
+}
+
+async fn pipe_into_buffer<R: AsyncReadExt + Unpin>(mut reader: R, buf: &Mutex<TerminalBuffer>) {
+    let mut tmp = vec![0u8; 4096];
+    loop {
+        match reader.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.lock().await.append(&tmp[..n]);
+            }
+        }
+    }
+}
+
+// ─── terminal_read ───────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalReadArgs {
+    pub session_id: String,
+    #[serde(default)]
+    pub from_byte: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalReadOutput {
+    pub output: String,
+    pub next_cursor: usize,
+    pub truncated: bool,
+    pub status: String,
+}
+
+pub struct TerminalReadTool {
+    pub sessions: TerminalSessions,
+}
+
+impl Tool for TerminalReadTool {
+    const NAME: &'static str = "terminal_read";
+    type Error = ToolCallError;
+    type Args = TerminalReadArgs;
+    type Output = TerminalReadOutput;
+
+    fn description(&self) -> String {
+        "Read accumulated output from a background terminal session. Pass `from_byte` (the previous call's `next_cursor`) for incremental reads — omit it to get the whole buffer. `truncated=true` means the buffer overflowed and the earliest bytes were dropped.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." },
+                "from_byte": { "type": "integer", "description": "Absolute byte offset to start from (use next_cursor from the previous read)." }
+            },
+            "required": ["session_id"]
+        })
+    }
+    async fn call(&self, args: TerminalReadArgs) -> Result<TerminalReadOutput, ToolCallError> {
+        let session = {
+            let map = self.sessions.lock().await;
+            map.get(&args.session_id)
+                .cloned()
+                .ok_or_else(|| ToolCallError(format!("Unknown session_id: {}", args.session_id)))?
+        };
+        let buf = session.output.lock().await;
+        let (output, total, truncated) = buf.read_from(args.from_byte.unwrap_or(0));
+        let status = session.status.lock().await.short();
+        Ok(TerminalReadOutput {
+            output,
+            next_cursor: total,
+            truncated,
+            status,
+        })
+    }
+}
+
+// ─── terminal_write ──────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalWriteArgs {
+    pub session_id: String,
+    pub data: String,
+    #[serde(default)]
+    pub append_newline: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct TerminalWriteOutput {
+    pub bytes_written: usize,
+}
+
+pub struct TerminalWriteTool {
+    pub sessions: TerminalSessions,
+}
+
+impl Tool for TerminalWriteTool {
+    const NAME: &'static str = "terminal_write";
+    type Error = ToolCallError;
+    type Args = TerminalWriteArgs;
+    type Output = TerminalWriteOutput;
+
+    fn description(&self) -> String {
+        "Write data to a background session's stdin. Set `append_newline=true` (default) to submit a line.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." },
+                "data": { "type": "string", "description": "Bytes to write to stdin." },
+                "append_newline": { "type": "boolean", "description": "Append \\n after data (default true)." }
+            },
+            "required": ["session_id", "data"]
+        })
+    }
+    async fn call(&self, args: TerminalWriteArgs) -> Result<TerminalWriteOutput, ToolCallError> {
+        let session = {
+            let map = self.sessions.lock().await;
+            map.get(&args.session_id)
+                .cloned()
+                .ok_or_else(|| ToolCallError(format!("Unknown session_id: {}", args.session_id)))?
+        };
+        let mut stdin_lock = session.stdin.lock().await;
+        let stdin = stdin_lock
+            .as_mut()
+            .ok_or_else(|| ToolCallError("stdin is not available for this session".into()))?;
+        let mut bytes = args.data.into_bytes();
+        if args.append_newline.unwrap_or(true) {
+            bytes.push(b'\n');
+        }
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| ToolCallError(format!("write_all failed: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| ToolCallError(format!("flush failed: {e}")))?;
+        Ok(TerminalWriteOutput {
+            bytes_written: bytes.len(),
+        })
+    }
+}
+
+// ─── terminal_kill ───────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalKillArgs {
+    pub session_id: String,
+}
+
+#[derive(Serialize)]
+pub struct TerminalKillOutput {
+    pub status: String,
+}
+
+pub struct TerminalKillTool {
+    pub sessions: TerminalSessions,
+}
+
+impl Tool for TerminalKillTool {
+    const NAME: &'static str = "terminal_kill";
+    type Error = ToolCallError;
+    type Args = TerminalKillArgs;
+    type Output = TerminalKillOutput;
+
+    fn description(&self) -> String {
+        "Terminate a background terminal session. No-op if the session has already exited."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." }
+            },
+            "required": ["session_id"]
+        })
+    }
+    async fn call(&self, args: TerminalKillArgs) -> Result<TerminalKillOutput, ToolCallError> {
+        let session = {
+            let map = self.sessions.lock().await;
+            map.get(&args.session_id)
+                .cloned()
+                .ok_or_else(|| ToolCallError(format!("Unknown session_id: {}", args.session_id)))?
+        };
+
+        // Mark Killed *before* killing so the waiter task does not overwrite
+        // our status with an "Exited" report when the OS reaps the child.
+        {
+            let mut s = session.status.lock().await;
+            if matches!(*s, TerminalStatus::Running) {
+                *s = TerminalStatus::Killed;
+            }
+        }
+
+        {
+            let mut child_opt = session.child.lock().await;
+            if let Some(child) = child_opt.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        let status = session.status.lock().await.short();
+        Ok(TerminalKillOutput { status })
+    }
+}
+
+// ─── terminal_list ───────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TerminalListArgs {}
+
+#[derive(Serialize)]
+pub struct TerminalListEntry {
+    pub session_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: i64,
+    pub status: String,
+}
+
+pub struct TerminalListTool {
+    pub sessions: TerminalSessions,
+}
+
+impl Tool for TerminalListTool {
+    const NAME: &'static str = "terminal_list";
+    type Error = ToolCallError;
+    type Args = TerminalListArgs;
+    type Output = Vec<TerminalListEntry>;
+
+    fn description(&self) -> String {
+        "List all known terminal sessions (running and finished) in this app process.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        })
+    }
+    async fn call(&self, _args: TerminalListArgs) -> Result<Vec<TerminalListEntry>, ToolCallError> {
+        let map = self.sessions.lock().await;
+        let mut entries = Vec::with_capacity(map.len());
+        for s in map.values() {
+            entries.push(TerminalListEntry {
+                session_id: s.id.clone(),
+                command: s.command.clone(),
+                cwd: s.cwd.clone(),
+                started_at: s.started_at,
+                status: s.status.lock().await.short(),
+            });
+        }
+        entries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_shell_command, command_references_outside_workspace, command_requires_approval,
+        start_background_session, ShellKind, TerminalExecArgs, TerminalKillArgs, TerminalKillTool,
+        TerminalSessions,
+    };
+    use crate::config::Config;
+    use rig::tool::Tool;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[test]
+    fn terminal_exec_background_defaults_to_foreground() {
+        let args: TerminalExecArgs =
+            serde_json::from_value(serde_json::json!({ "command": "echo ok" })).unwrap();
+        assert!(!args.background);
+
+        let args: TerminalExecArgs =
+            serde_json::from_value(serde_json::json!({ "command": "echo ok", "background": true }))
+                .unwrap();
+        assert!(args.background);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_shell_runs_in_distribution_with_linux_cwd_and_environment() {
+        let env = HashMap::from([("OPENAGENT_TEST".to_string(), "ready".to_string())]);
+        let command = build_shell_command(
+            ShellKind::Bash,
+            "pwd",
+            std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\alice\project"),
+            Some(&env),
+        )
+        .unwrap();
+        let std_command = command.as_std();
+        assert_eq!(std_command.get_program(), "wsl.exe");
+        let args = std_command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "--distribution",
+                "Ubuntu",
+                "--cd",
+                "/home/alice/project",
+                "--exec",
+                "env",
+                "OPENAGENT_TEST=ready",
+                "bash",
+                "-lc",
+                "pwd",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn background_session_can_be_killed_through_management_tool() {
+        let sessions: TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
+        let command = if cfg!(windows) {
+            "Write-Output ready; Start-Sleep -Seconds 30"
+        } else {
+            "printf ready; sleep 30"
+        };
+        let output = start_background_session(
+            command.to_string(),
+            std::env::current_dir().unwrap(),
+            ShellKind::default_for_platform(),
+            None,
+            &sessions,
+        )
+        .await
+        .unwrap();
+        let session_id = serde_json::from_str::<serde_json::Value>(&output).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let result = TerminalKillTool {
+            sessions: sessions.clone(),
+        }
+        .call(TerminalKillArgs {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result.status, "killed");
+        let session = sessions.lock().await.get(&session_id).cloned().unwrap();
+        for _ in 0..40 {
+            if session.child.lock().await.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("killed background process was not reaped");
+    }
+
+    #[test]
+    fn permits_workspace_local_read_only_inspection() {
+        for command in [
+            "git status --short",
+            "git diff -- src-tauri/src",
+            "rg approval src-tauri",
+            "ls src",
+            "Get-Content README.md",
+        ] {
+            assert_eq!(command_requires_approval(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn requires_approval_for_unsafe_commands() {
+        for command in [
+            "rm -rf .",
+            "cargo test",
+            "git status; curl https://example.com",
+        ] {
+            assert!(command_requires_approval(command).is_some(), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn detects_only_paths_that_resolve_outside_workspace() {
+        let root = std::env::temp_dir().join(format!("openagent-sandbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let workspace = Arc::new(Mutex::new(Some(root.to_string_lossy().to_string())));
+        let config = Arc::new(Mutex::new(Config::default()));
+
+        assert!(
+            command_references_outside_workspace("cat ../outside.txt", &workspace, &config).await
+        );
+        assert!(
+            !command_references_outside_workspace(
+                &format!("Get-Content {}", root.join("src").display()),
+                &workspace,
+                &config,
+            )
+            .await
+        );
+        assert!(!command_references_outside_workspace("rg secret src", &workspace, &config).await);
+        assert!(
+            !command_references_outside_workspace(
+                "curl https://example.com/api",
+                &workspace,
+                &config,
+            )
+            .await
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

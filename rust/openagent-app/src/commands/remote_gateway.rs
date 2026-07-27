@@ -1,0 +1,2780 @@
+//! Authenticated, loopback-only web gateway for paired remote devices.
+//!
+//! TLS termination is intentionally left to a local trusted proxy or private
+//! overlay (for example Tailscale Serve). The agent API itself never binds to
+//! a LAN interface, and workspace execution is forwarded to the existing
+//! per-workspace process instead of mutating `current_workspace`.
+
+use super::*;
+use crate::checkpoint::CheckpointMessage;
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State as AxumState},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
+    middleware,
+    response::{sse::Event, IntoResponse, Redirect, Response, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use openagent_runtime::{AgentInputRequest, ChatModelBinding, ResumeInterruptRequest};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    convert::Infallible,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use tokio_util::io::ReaderStream;
+
+use super::workspace::{
+    send_remote_workspace_action, workspace_identity, RemoteAttachmentInput, RemoteWorkspaceAction,
+};
+
+const GATEWAY_PORT: u16 = 32_123;
+const SESSION_COOKIE: &str = "openagent_remote_session";
+const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+static GATEWAY: OnceLock<GatewayState> = OnceLock::new();
+static REMOTE_ACTIVE_CONVERSATIONS: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct GatewayState {
+    app: AppHandle,
+    pairing_lock: Arc<Mutex<()>>,
+    sessions: Arc<Mutex<HashMap<String, GatewaySession>>>,
+    failed_pairings: Arc<Mutex<VecDeque<Instant>>>,
+    asset_grants: Arc<Mutex<HashMap<String, RemoteAssetGrant>>>,
+}
+
+#[derive(Clone)]
+struct GatewaySession {
+    csrf: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct RemoteAssetGrant {
+    root: PathBuf,
+    exact_file: Option<PathBuf>,
+    expires_at: Instant,
+}
+
+#[derive(Serialize)]
+pub struct RemoteGatewayStatus {
+    pub enabled: bool,
+    pub url: String,
+    pub pairing_code: String,
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    csrf: String,
+    protocol_version: u32,
+}
+
+#[derive(Serialize)]
+struct RemoteWorkspace {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct RemotePreferences {
+    theme: String,
+    language: String,
+}
+
+#[derive(Deserialize)]
+struct CreateConversationRequest {
+    workspace_id: String,
+    #[serde(default)]
+    role_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateConversationResponse {
+    conv_id: String,
+    branch_id: String,
+}
+
+#[derive(Deserialize)]
+struct RunRequest {
+    text: String,
+    user_message_id: String,
+    assistant_message_id: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    model_binding: Option<ChatModelBinding>,
+}
+
+#[derive(Deserialize)]
+struct ForkRunRequest {
+    text: String,
+    #[serde(default)]
+    parent_checkpoint_id: Option<String>,
+    forked_from_message_id: String,
+    #[serde(default)]
+    attachments: Vec<RemoteAttachmentInput>,
+    #[serde(default)]
+    model_binding: Option<ChatModelBinding>,
+    user_message_id: String,
+    assistant_message_id: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateConversationRequest {
+    patch: RemoteConversationPatch,
+}
+
+#[derive(Deserialize)]
+struct RemoteConversationPatch {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UploadAttachmentRequest {
+    name: String,
+    content_base64: String,
+}
+
+#[derive(Deserialize)]
+struct RepairAttachmentRequest {
+    name: String,
+    content_base64: String,
+}
+
+#[derive(Deserialize)]
+struct AttachmentPreviewQuery {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct RemoteAttachment {
+    path: String,
+    name: String,
+    kind: String,
+    mime_type: String,
+}
+
+#[derive(Serialize)]
+struct RemoteModel {
+    provider_id: String,
+    provider_name: String,
+    model: String,
+    is_default: bool,
+}
+
+#[derive(Serialize)]
+struct RemoteConversationMeta {
+    id: String,
+    title: String,
+    created_at: i64,
+    updated_at: i64,
+    pinned: bool,
+    parent_conv_id: Option<String>,
+    compacted_from_conv_id: Option<String>,
+    flow_kind: Option<String>,
+    flow_status: Option<String>,
+    role_id: Option<String>,
+}
+
+impl From<ConversationMeta> for RemoteConversationMeta {
+    fn from(value: ConversationMeta) -> Self {
+        Self {
+            id: value.id,
+            title: value.title,
+            created_at: value.created_at,
+            updated_at: value.updated_at,
+            pinned: value.pinned,
+            parent_conv_id: value.parent_conv_id,
+            compacted_from_conv_id: value.compacted_from_conv_id,
+            flow_kind: value.flow_kind,
+            flow_status: value.flow_status,
+            role_id: value.role_id,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InterruptResponseRequest {
+    response: serde_json::Value,
+}
+
+#[derive(Clone, Serialize)]
+struct RemoteInterrupt {
+    id: String,
+    kind: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+    fields: Vec<crate::tools::AskUserField>,
+}
+
+#[derive(Clone, Serialize)]
+struct RemoteConversationState {
+    conv_id: String,
+    phase: Option<CheckpointPhase>,
+    checkpoint_id: Option<String>,
+    messages: Vec<CheckpointMessage>,
+    interrupts: Vec<RemoteInterrupt>,
+}
+
+#[derive(Serialize)]
+struct RemoteConversationHistory {
+    checkpoints: Vec<crate::checkpoint::RenderableCheckpoint>,
+    branches: Vec<BranchMeta>,
+    active_branch_tip: Option<String>,
+    file_changes: Vec<FileChange>,
+}
+
+#[derive(Deserialize)]
+struct SwitchBranchRequest {
+    checkpoint_id: String,
+}
+
+#[derive(Deserialize)]
+struct WorkspacePathRequest {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceTextSnippetRequest {
+    path: String,
+    start_line: usize,
+    end_line: usize,
+}
+
+#[derive(Serialize)]
+struct RemoteWorkspaceTextSnippet {
+    start_line: usize,
+    lines: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceMediaRequest {
+    path: String,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct RemoteWorkspaceMediaSource {
+    url: String,
+    mime_type: String,
+}
+
+#[derive(Serialize)]
+struct RemoteHtmlPreviewFile {
+    content: String,
+    asset_base_url: String,
+}
+
+#[derive(Debug)]
+struct GatewayError {
+    status: StatusCode,
+    message: String,
+}
+
+impl GatewayError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: "Authentication required".to_string(),
+        }
+    }
+
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+}
+
+impl IntoResponse for GatewayError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+pub fn start_remote_gateway(app: AppHandle) -> Result<(), String> {
+    let state = GatewayState {
+        app,
+        pairing_lock: Arc::new(Mutex::new(())),
+        sessions: Arc::new(Mutex::new(HashMap::new())),
+        failed_pairings: Arc::new(Mutex::new(VecDeque::new())),
+        asset_grants: Arc::new(Mutex::new(HashMap::new())),
+    };
+    GATEWAY
+        .set(state.clone())
+        .map_err(|_| "Remote gateway is already initialized".to_string())?;
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", GATEWAY_PORT)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(%error, "failed to bind remote gateway to loopback");
+                return;
+            }
+        };
+        let router = Router::new()
+            .route("/api/pair", post(pair))
+            .route("/api/session", get(session))
+            .route("/api/workspaces", get(workspaces))
+            .route("/api/workspaces/{workspace_id}/roles", get(roles))
+            .route(
+                "/api/workspaces/{workspace_id}/conversations",
+                get(conversations),
+            )
+            .route("/api/models", get(models))
+            .route("/api/commands", get(agent_commands))
+            .route("/api/preferences", get(remote_preferences))
+            .route("/api/attachments", post(upload_attachment))
+            .route(
+                "/api/attachments/{blob_id}",
+                get(remote_attachment_preview).post(repair_remote_attachment),
+            )
+            .route("/api/media-assets/{token}", get(remote_media_asset))
+            .route("/api/html-assets/{token}/{*path}", get(remote_html_asset))
+            .route("/api/conversations", post(create_conversation))
+            .route(
+                "/api/conversations/{conv_id}",
+                get(conversation_state)
+                    .patch(update_conversation_remote)
+                    .delete(delete_conversation_remote),
+            )
+            .route(
+                "/api/conversations/{conv_id}/events",
+                get(conversation_events),
+            )
+            .route(
+                "/api/conversations/{conv_id}/history",
+                get(conversation_history),
+            )
+            .route(
+                "/api/conversations/{conv_id}/active-tip",
+                post(switch_conversation_branch),
+            )
+            .route("/api/conversations/{conv_id}/runs", post(run))
+            .route("/api/conversations/{conv_id}/fork-runs", post(fork_run))
+            .route("/api/conversations/{conv_id}/cancel", post(cancel_run))
+            .route(
+                "/api/conversations/{conv_id}/workspace/open",
+                post(open_remote_workspace_path),
+            )
+            .route(
+                "/api/conversations/{conv_id}/workspace/text-snippet",
+                post(read_remote_workspace_text_snippet),
+            )
+            .route(
+                "/api/conversations/{conv_id}/workspace/media",
+                post(resolve_remote_workspace_media),
+            )
+            .route(
+                "/api/conversations/{conv_id}/workspace/html-preview",
+                post(read_remote_html_preview),
+            )
+            .route(
+                "/api/conversations/{conv_id}/file-changes/{change_id}/revert",
+                post(revert_remote_file_change),
+            )
+            .route(
+                "/api/conversations/{conv_id}/interrupts/{interrupt_id}",
+                post(resume_interrupt),
+            )
+            .route(
+                "/api/conversations/{conv_id}/interrupts/{interrupt_id}/response",
+                post(submit_remote_interrupt_response),
+            )
+            .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
+            .layer(middleware::map_response(apply_security_headers))
+            .fallback(get(frontend_asset))
+            .with_state(state);
+        tracing::info!(address = %format!("127.0.0.1:{GATEWAY_PORT}"), "OpenAgent remote gateway ready on loopback");
+        if let Err(error) = axum::serve(listener, router).await {
+            tracing::warn!(%error, "OpenAgent remote gateway stopped");
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_remote_gateway_status() -> Result<RemoteGatewayStatus, String> {
+    let enabled = load_remote_gateway_config().await?.enabled;
+    Ok(RemoteGatewayStatus {
+        enabled,
+        url: format!("http://127.0.0.1:{GATEWAY_PORT}/remote"),
+        pairing_code: load_or_create_pairing_code().await?,
+    })
+}
+
+#[tauri::command]
+pub async fn rotate_remote_gateway_pairing_code() -> Result<String, String> {
+    let code = new_secret(8);
+    save_pairing_code(&code).await?;
+    Ok(code)
+}
+
+async fn frontend_asset(
+    AxumState(state): AxumState<GatewayState>,
+    uri: Uri,
+) -> Result<Response, GatewayError> {
+    ensure_enabled(&state).await?;
+    let requested = uri.path().trim_start_matches('/').trim_end_matches('/');
+    if requested.is_empty() {
+        return Ok(Redirect::temporary("/remote").into_response());
+    }
+    if requested.starts_with("api/") {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    if requested
+        .split('/')
+        .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let asset_path = if requested == "remote" || !requested.contains('.') {
+        "index.html"
+    } else {
+        requested
+    };
+    if asset_path != "index.html" && asset_path != "favicon.png" && !asset_path.starts_with("_app/")
+    {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let asset = state
+        .app
+        .asset_resolver()
+        .get(asset_path.to_string())
+        .ok_or_else(|| GatewayError {
+            status: StatusCode::NOT_FOUND,
+            message: "Frontend asset not found".to_string(),
+        })?;
+    let script_hash = (asset_path == "index.html")
+        .then(|| index_script_hash(&asset.bytes))
+        .transpose()?;
+    let mime_type = asset.mime_type.clone();
+    let mut response = Response::new(Body::from(asset.bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime_type)
+            .map_err(|_| GatewayError::bad_request("Invalid frontend asset type"))?,
+    );
+    if let Some(script_hash) = script_hash {
+        response.headers_mut().insert(
+            "content-security-policy",
+            HeaderValue::from_str(&format!("default-src 'self'; script-src 'self' 'sha256-{script_hash}'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
+                .map_err(|_| GatewayError::bad_request("Invalid frontend security policy"))?,
+        );
+    }
+    Ok(response)
+}
+
+fn index_script_hash(html: &[u8]) -> Result<String, GatewayError> {
+    const OPEN: &[u8] = b"<script>";
+    const CLOSE: &[u8] = b"</script>";
+    let start = html
+        .windows(OPEN.len())
+        .position(|window| window == OPEN)
+        .map(|index| index + OPEN.len())
+        .ok_or_else(|| GatewayError::unavailable("Frontend entry script is missing"))?;
+    let end = html[start..]
+        .windows(CLOSE.len())
+        .position(|window| window == CLOSE)
+        .map(|index| start + index)
+        .ok_or_else(|| GatewayError::unavailable("Frontend entry script is malformed"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&html[start..end])))
+}
+
+async fn pair(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<PairRequest>,
+) -> Result<Response, GatewayError> {
+    ensure_enabled(&state).await?;
+    validate_same_origin(&headers)?;
+    let _pairing_guard = state.pairing_lock.lock().await;
+    let now = Instant::now();
+    {
+        let mut failures = state.failed_pairings.lock().await;
+        while failures
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > Duration::from_secs(60))
+        {
+            failures.pop_front();
+        }
+        if failures.len() >= 5 {
+            return Err(GatewayError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: "Too many pairing attempts".to_string(),
+            });
+        }
+    }
+    let expected = load_or_create_pairing_code()
+        .await
+        .map_err(GatewayError::unavailable)?;
+    if !constant_time_eq(request.code.trim().as_bytes(), expected.as_bytes()) {
+        state.failed_pairings.lock().await.push_back(now);
+        return Err(GatewayError::unauthorized());
+    }
+
+    let token = new_secret(64);
+    let csrf = new_secret(32);
+    state.sessions.lock().await.insert(
+        hash_secret(&token),
+        GatewaySession {
+            csrf: csrf.clone(),
+            expires_at: now + SESSION_LIFETIME,
+        },
+    );
+    save_pairing_code(&new_secret(8))
+        .await
+        .map_err(GatewayError::unavailable)?;
+    let secure = forwarded_https(&headers);
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+        SESSION_LIFETIME.as_secs()
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    let mut response = Json(SessionResponse {
+        csrf,
+        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+    })
+    .into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| GatewayError::bad_request("Invalid session cookie"))?,
+    );
+    Ok(response)
+}
+
+async fn session(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<SessionResponse>, GatewayError> {
+    ensure_enabled(&state).await?;
+    let session = authenticate(&state, &headers).await?;
+    Ok(Json(SessionResponse {
+        csrf: session.csrf,
+        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+    }))
+}
+
+async fn agent_commands(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<openagent_runtime::CommandSpec>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    Ok(Json(openagent_runtime::command_specs()))
+}
+
+async fn remote_preferences(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<RemotePreferences>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let app_state = state.app.state::<AppState>();
+    let config = app_state.config.lock().await;
+    Ok(Json(RemotePreferences {
+        theme: config.theme.clone(),
+        language: config.language.clone(),
+    }))
+}
+
+async fn workspaces(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RemoteWorkspace>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let config = load_remote_gateway_config()
+        .await
+        .map_err(GatewayError::unavailable)?;
+    let values = config
+        .allowed_workspaces
+        .iter()
+        .filter_map(|path| canonical_workspace(path).ok())
+        .map(|path| RemoteWorkspace {
+            id: workspace_id(&path),
+            name: Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&path)
+                .to_string(),
+        })
+        .collect();
+    Ok(Json(values))
+}
+
+async fn roles(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id_value): AxumPath<String>,
+) -> Result<Json<Vec<AgentRole>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
+    let app_state = state.app.state::<AppState>();
+    let db_path = app_state
+        .conversation_memory
+        .lock()
+        .await
+        .as_ref()
+        .map(|memory| memory.db_path.clone())
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    let roles = ConversationMemory::from_path(db_path)
+        .list_agent_roles(&["global".to_string(), workspace])
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    Ok(Json(roles))
+}
+
+async fn models(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RemoteModel>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let config = state.app.state::<AppState>().config.lock().await.clone();
+    let values = config
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .flat_map(|provider| {
+            provider.models.iter().map(|model| RemoteModel {
+                provider_id: provider.id.clone(),
+                provider_name: provider.name.clone(),
+                model: model.clone(),
+                is_default: config.defaults.chat_model.provider_id == provider.id
+                    && config.defaults.chat_model.model == *model,
+            })
+        })
+        .collect();
+    Ok(Json(values))
+}
+
+async fn conversations(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id_value): AxumPath<String>,
+) -> Result<Json<Vec<RemoteConversationMeta>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    let values = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?
+        .get_conversations(Some(workspace))
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?
+        .into_iter()
+        .map(RemoteConversationMeta::from)
+        .collect();
+    Ok(Json(values))
+}
+
+async fn upload_attachment(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<UploadAttachmentRequest>,
+) -> Result<Json<RemoteAttachment>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 255 {
+        return Err(GatewayError::bad_request(
+            "Attachment name must contain 1 to 255 bytes",
+        ));
+    }
+    let path = save_pasted_attachment(state.app.clone(), name.to_string(), request.content_base64)
+        .await
+        .map_err(GatewayError::bad_request)?;
+    let mime_type = mime_guess::from_path(name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let kind = if mime_type.starts_with("image/") && mime_type != "image/svg+xml" {
+        "image"
+    } else {
+        "document"
+    };
+    Ok(Json(RemoteAttachment {
+        path,
+        name: name.to_string(),
+        kind: kind.to_string(),
+        mime_type,
+    }))
+}
+
+async fn remote_attachment_preview(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(blob_id): AxumPath<String>,
+    Query(query): Query<AttachmentPreviewQuery>,
+) -> Result<Json<AttachmentPreview>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    if !blob_id.starts_with("sha256:") || query.name.trim().is_empty() || query.name.len() > 255 {
+        return Err(GatewayError::bad_request(
+            "Invalid attachment preview request",
+        ));
+    }
+    read_attachment_preview(state.app.clone(), state.app.state(), blob_id, query.name)
+        .await
+        .map(Json)
+        .map_err(GatewayError::bad_request)
+}
+
+async fn repair_remote_attachment(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(blob_id): AxumPath<String>,
+    Json(request): Json<RepairAttachmentRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let name = request.name.trim();
+    if !blob_id.starts_with("sha256:") || name.is_empty() || name.len() > 255 {
+        return Err(GatewayError::bad_request(
+            "Invalid attachment repair request",
+        ));
+    }
+    repair_attachment_blob_content(
+        state.app.state(),
+        blob_id,
+        name.to_string(),
+        request.content_base64,
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_conversation(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateConversationRequest>,
+) -> Result<Json<CreateConversationResponse>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let workspace = resolve_allowed_workspace(&state, &request.workspace_id).await?;
+    validate_role(&state, &workspace, request.role_id.as_deref()).await?;
+    let conv_id = uuid::Uuid::new_v4().to_string();
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let now = now_secs();
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    memory
+        .create_conversation(ConversationMeta {
+            id: conv_id.clone(),
+            title: "Remote conversation".to_string(),
+            workspace,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            is_last_active: false,
+            parent_conv_id: None,
+            compacted_from_conv_id: None,
+            flow_kind: Some("remote_gateway".to_string()),
+            flow_status: Some("running".to_string()),
+            role_id: request.role_id,
+        })
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    memory
+        .create_branch(BranchMeta {
+            id: branch_id.clone(),
+            conv_id: conv_id.clone(),
+            parent_branch_id: None,
+            forked_from_checkpoint_id: None,
+            forked_from_message_id: None,
+            head_checkpoint_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    Ok(Json(CreateConversationResponse { conv_id, branch_id }))
+}
+
+async fn update_conversation_remote(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<UpdateConversationRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    conversation_route(&state, &conv_id).await?;
+    let title_was_supplied = request.patch.title.is_some();
+    let title = request.patch.title.map(|title| title.trim().to_string());
+    if title
+        .as_ref()
+        .is_some_and(|title| title.is_empty() || title.len() > 200)
+    {
+        return Err(GatewayError::bad_request(
+            "Conversation title must contain 1 to 200 bytes",
+        ));
+    }
+    if title.is_none() && request.patch.pinned.is_none() {
+        return Err(GatewayError::bad_request("Conversation patch is empty"));
+    }
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?
+        .update_conversation(
+            conv_id,
+            ConvPatch {
+                title,
+                title_source: title_was_supplied.then(|| "manual".to_string()),
+                pinned: request.patch.pinned,
+                updated_at: Some(now_secs()),
+            },
+        )
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_conversation_remote(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    if is_remote_conversation_active(&conv_id).await {
+        return Err(GatewayError::bad_request(
+            "Cancel the active run before deleting this conversation",
+        ));
+    }
+    send_remote_workspace_action(&workspace, RemoteWorkspaceAction::Delete { conv_id })
+        .await
+        .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_run(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    send_remote_workspace_action(&workspace, RemoteWorkspaceAction::Cancel { conv_id })
+        .await
+        .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn run(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<RunRequest>,
+) -> Result<Response, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    validate_message_id(&request.user_message_id)?;
+    validate_message_id(&request.assistant_message_id)?;
+    if (request.text.trim().is_empty() && request.attachments.is_empty())
+        || request.text.len() > 64 * 1024
+    {
+        return Err(GatewayError::bad_request(
+            "Instruction must contain 1 to 65536 bytes",
+        ));
+    }
+    if request.attachments.len() > 8 {
+        return Err(GatewayError::bad_request(
+            "A run can contain at most 8 attachments",
+        ));
+    }
+    validate_remote_attachment_paths(&state.app, &request.attachments).await?;
+    if let Some(binding) = request.model_binding.as_ref() {
+        validate_model_binding(&state, binding).await?;
+    }
+    let await_outcome = OpenAgentFacade::submission_requires_synchronous_outcome(&request.text)
+        .map_err(GatewayError::bad_request)?;
+    let (workspace, branch_id, parent_checkpoint_id) = conversation_route(&state, &conv_id).await?;
+    let outcome = send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::Submit {
+            conv_id,
+            text: request.text,
+            parent_checkpoint_id,
+            branch_id,
+            user_message_id: request.user_message_id,
+            assistant_message_id: request.assistant_message_id,
+            attachments: request.attachments,
+            model_binding: request.model_binding,
+            await_outcome,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    let body = outcome.unwrap_or_else(|| serde_json::json!({ "type": "run_accepted" }));
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+async fn fork_run(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<ForkRunRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    validate_message_id(&request.user_message_id)?;
+    validate_message_id(&request.assistant_message_id)?;
+    if (request.text.trim().is_empty() && request.attachments.is_empty())
+        || request.text.len() > 64 * 1024
+    {
+        return Err(GatewayError::bad_request(
+            "Instruction or attachments are required and text cannot exceed 65536 bytes",
+        ));
+    }
+    if request.forked_from_message_id.is_empty() || request.forked_from_message_id.len() > 128 {
+        return Err(GatewayError::bad_request("Invalid fork message ID"));
+    }
+    if request.attachments.len() > 8 {
+        return Err(GatewayError::bad_request(
+            "A run can contain at most 8 attachments",
+        ));
+    }
+    validate_remote_attachment_inputs(&state.app, &request.attachments).await?;
+    if let Some(binding) = request.model_binding.as_ref() {
+        validate_model_binding(&state, binding).await?;
+    }
+
+    let (workspace, parent_branch_id, active_tip) = conversation_route(&state, &conv_id).await?;
+    validate_fork_point(
+        &state,
+        &conv_id,
+        active_tip.as_deref(),
+        &request.forked_from_message_id,
+        request.parent_checkpoint_id.as_deref(),
+    )
+    .await?;
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::ForkSubmit {
+            conv_id,
+            text: request.text,
+            parent_checkpoint_id: request.parent_checkpoint_id,
+            parent_branch_id,
+            branch_id,
+            forked_from_message_id: request.forked_from_message_id,
+            attachments: request.attachments,
+            model_binding: request.model_binding,
+            user_message_id: request.user_message_id,
+            assistant_message_id: request.assistant_message_id,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn conversation_state(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<Json<RemoteConversationState>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    conversation_route(&state, &conv_id).await?;
+    Ok(Json(load_conversation_state(&state.app, &conv_id).await))
+}
+
+async fn conversation_history(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<Json<RemoteConversationHistory>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    conversation_route(&state, &conv_id).await?;
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    let checkpoints = memory
+        .get_renderable_checkpoints(conv_id.clone())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let branches = memory
+        .get_branches(conv_id.clone())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let active_branch_tip = memory
+        .get_active_branch_tip(conv_id.clone())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let mut file_changes = memory
+        .get_file_changes(conv_id)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    for change in &mut file_changes {
+        change.old_content_z = None;
+        change.new_content_z = None;
+        change.new_hash = None;
+    }
+    Ok(Json(RemoteConversationHistory {
+        checkpoints,
+        branches,
+        active_branch_tip,
+        file_changes,
+    }))
+}
+
+async fn switch_conversation_branch(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<SwitchBranchRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::SwitchBranch {
+            conv_id,
+            checkpoint_id: request.checkpoint_id,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revert_remote_file_change(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath((conv_id, change_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::RevertFileChange { conv_id, change_id },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn open_remote_workspace_path(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<WorkspacePathRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    resolve_remote_workspace_path(&workspace, &request.path, "Open path", false).await?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::OpenPath {
+            conv_id,
+            path: request.path,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn read_remote_workspace_text_snippet(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<WorkspaceTextSnippetRequest>,
+) -> Result<Json<RemoteWorkspaceTextSnippet>, GatewayError> {
+    const MAX_PREVIEW_LINES: usize = 200;
+    const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+    authorize_write(&state, &headers).await?;
+    if request.start_line == 0
+        || request.end_line < request.start_line
+        || request.end_line - request.start_line >= MAX_PREVIEW_LINES
+    {
+        return Err(GatewayError::bad_request(format!(
+            "Invalid line range: {}-{}",
+            request.start_line, request.end_line
+        )));
+    }
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let resolved =
+        resolve_remote_workspace_path(&workspace, &request.path, "File preview", true).await?;
+    let metadata = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    if metadata.len() > MAX_TEXT_FILE_BYTES {
+        return Err(GatewayError::bad_request(format!(
+            "File is too large: {} bytes (max {MAX_TEXT_FILE_BYTES})",
+            metadata.len()
+        )));
+    }
+    let content = tokio::fs::read_to_string(&resolved)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let lines = content
+        .lines()
+        .skip(request.start_line - 1)
+        .take(request.end_line - request.start_line + 1)
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(Json(RemoteWorkspaceTextSnippet {
+        start_line: request.start_line,
+        lines,
+    }))
+}
+
+async fn resolve_remote_workspace_media(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<WorkspaceMediaRequest>,
+) -> Result<Json<RemoteWorkspaceMediaSource>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    if !matches!(request.kind.as_str(), "image" | "video") {
+        return Err(GatewayError::bad_request(format!(
+            "Unsupported media kind: {}",
+            request.kind
+        )));
+    }
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let resolved = resolve_remote_workspace_path(&workspace, &request.path, "Media", true).await?;
+    let mime_type = remote_workspace_media_mime(&resolved, &request.kind)
+        .ok_or_else(|| GatewayError::bad_request("Unsupported media file extension"))?;
+    let root = resolved
+        .parent()
+        .ok_or_else(|| GatewayError::bad_request("Media file has no parent directory"))?
+        .to_path_buf();
+    let token = register_remote_asset_grant(&state, root, Some(resolved)).await;
+    Ok(Json(RemoteWorkspaceMediaSource {
+        url: format!("/api/media-assets/{token}"),
+        mime_type: mime_type.to_string(),
+    }))
+}
+
+async fn read_remote_html_preview(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<WorkspacePathRequest>,
+) -> Result<Json<RemoteHtmlPreviewFile>, GatewayError> {
+    const MAX_HTML_BYTES: u64 = 10 * 1024 * 1024;
+
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let resolved =
+        resolve_remote_workspace_path(&workspace, &request.path, "HTML preview", true).await?;
+    let extension = resolved
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "html" | "htm") {
+        return Err(GatewayError::bad_request(
+            "HTML preview only supports .html or .htm files",
+        ));
+    }
+    let metadata = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    if metadata.len() > MAX_HTML_BYTES {
+        return Err(GatewayError::bad_request(format!(
+            "HTML file is too large: {} bytes (max {MAX_HTML_BYTES})",
+            metadata.len()
+        )));
+    }
+    let content = tokio::fs::read_to_string(&resolved)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let root = resolved
+        .parent()
+        .ok_or_else(|| GatewayError::bad_request("HTML preview has no parent directory"))?
+        .to_path_buf();
+    let token = register_remote_asset_grant(&state, root, None).await;
+    Ok(Json(RemoteHtmlPreviewFile {
+        content,
+        asset_base_url: format!("/api/html-assets/{token}/"),
+    }))
+}
+
+async fn remote_media_asset(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Response, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let grant = remote_asset_grant(&state, &token).await?;
+    let path = grant
+        .exact_file
+        .ok_or_else(|| GatewayError::forbidden("Asset grant does not authorize a media file"))?;
+    serve_remote_asset(path, &headers).await
+}
+
+async fn remote_html_asset(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath((token, relative)): AxumPath<(String, String)>,
+) -> Result<Response, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let grant = remote_asset_grant(&state, &token).await?;
+    if grant.exact_file.is_some() {
+        return Err(GatewayError::forbidden(
+            "Asset grant does not authorize HTML resources",
+        ));
+    }
+    let relative = Path::new(&relative);
+    if !relative
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(GatewayError::forbidden("Invalid HTML asset path"));
+    }
+    let candidate = grant.root.join(relative);
+    let resolved = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| GatewayError {
+            status: StatusCode::NOT_FOUND,
+            message: "HTML asset not found".to_string(),
+        })?;
+    if !resolved.starts_with(&grant.root) {
+        return Err(GatewayError::forbidden(
+            "HTML asset path escapes the preview root",
+        ));
+    }
+    serve_remote_asset(resolved, &headers).await
+}
+
+async fn register_remote_asset_grant(
+    state: &GatewayState,
+    root: PathBuf,
+    exact_file: Option<PathBuf>,
+) -> String {
+    const ASSET_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+    const MAX_ASSET_GRANTS: usize = 512;
+
+    let token = new_secret(32);
+    let now = Instant::now();
+    let mut grants = state.asset_grants.lock().await;
+    grants.retain(|_, grant| grant.expires_at > now);
+    if grants.len() >= MAX_ASSET_GRANTS {
+        if let Some(oldest) = grants
+            .iter()
+            .min_by_key(|(_, grant)| grant.expires_at)
+            .map(|(token, _)| token.clone())
+        {
+            grants.remove(&oldest);
+        }
+    }
+    grants.insert(
+        token.clone(),
+        RemoteAssetGrant {
+            root,
+            exact_file,
+            expires_at: now + ASSET_LIFETIME,
+        },
+    );
+    token
+}
+
+async fn remote_asset_grant(
+    state: &GatewayState,
+    token: &str,
+) -> Result<RemoteAssetGrant, GatewayError> {
+    let now = Instant::now();
+    let mut grants = state.asset_grants.lock().await;
+    grants.retain(|_, grant| grant.expires_at > now);
+    grants
+        .get(token)
+        .cloned()
+        .ok_or_else(|| GatewayError::forbidden("Asset grant is invalid or expired"))
+}
+
+async fn serve_remote_asset(path: PathBuf, headers: &HeaderMap) -> Result<Response, GatewayError> {
+    let metadata = tokio::fs::metadata(&path).await.map_err(|_| GatewayError {
+        status: StatusCode::NOT_FOUND,
+        message: "Asset not found".to_string(),
+    })?;
+    if !metadata.is_file() {
+        return Err(GatewayError {
+            status: StatusCode::NOT_FOUND,
+            message: "Asset not found".to_string(),
+        });
+    }
+    let size = metadata.len();
+    let requested_range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| parse_remote_byte_range(value, size))
+        .transpose()?;
+    let (start, end, status) = requested_range
+        .map(|(start, end)| (start, end, StatusCode::PARTIAL_CONTENT))
+        .unwrap_or_else(|| (0, size.saturating_sub(1), StatusCode::OK));
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| GatewayError::unavailable(error.to_string()))?;
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|error| GatewayError::unavailable(error.to_string()))?;
+    }
+    let stream = ReaderStream::new(file.take(length));
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    let response_headers = response.headers_mut();
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime.essence_str())
+            .map_err(|_| GatewayError::bad_request("Invalid asset content type"))?,
+    );
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&length.to_string())
+            .map_err(|_| GatewayError::bad_request("Invalid asset length"))?,
+    );
+    if status == StatusCode::PARTIAL_CONTENT {
+        response_headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+                .map_err(|_| GatewayError::bad_request("Invalid asset range"))?,
+        );
+    }
+    Ok(response)
+}
+
+fn parse_remote_byte_range(value: &str, size: u64) -> Result<(u64, u64), GatewayError> {
+    let range = value
+        .strip_prefix("bytes=")
+        .and_then(|value| (!value.contains(',')).then_some(value))
+        .ok_or_else(|| GatewayError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            message: "Unsupported byte range".to_string(),
+        })?;
+    let (start, end) = range.split_once('-').ok_or_else(|| GatewayError {
+        status: StatusCode::RANGE_NOT_SATISFIABLE,
+        message: "Invalid byte range".to_string(),
+    })?;
+    if size == 0 {
+        return Err(GatewayError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            message: "Empty assets do not contain byte ranges".to_string(),
+        });
+    }
+    let (start, end) = if start.is_empty() {
+        let suffix = end
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| GatewayError {
+                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                message: "Invalid byte range".to_string(),
+            })?;
+        (size.saturating_sub(suffix.min(size)), size - 1)
+    } else {
+        let start = start.parse::<u64>().map_err(|_| GatewayError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            message: "Invalid byte range".to_string(),
+        })?;
+        let end = if end.is_empty() {
+            size - 1
+        } else {
+            end.parse::<u64>().map_err(|_| GatewayError {
+                status: StatusCode::RANGE_NOT_SATISFIABLE,
+                message: "Invalid byte range".to_string(),
+            })?
+        };
+        (start, end.min(size - 1))
+    };
+    if start >= size || start > end {
+        return Err(GatewayError {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            message: "Byte range is outside the asset".to_string(),
+        });
+    }
+    Ok((start, end))
+}
+
+async fn resolve_remote_workspace_path(
+    workspace: &str,
+    path: &str,
+    purpose: &str,
+    require_file: bool,
+) -> Result<PathBuf, GatewayError> {
+    let root = tokio::fs::canonicalize(workspace)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let candidate = crate::wsl::resolve_input_path(&root, path);
+    let resolved = tokio::fs::canonicalize(&candidate).await.map_err(|_| {
+        GatewayError::bad_request(format!("Path not found: {}", candidate.display()))
+    })?;
+    if !resolved.starts_with(&root) {
+        return Err(GatewayError::forbidden(format!(
+            "{purpose} path escapes the workspace root"
+        )));
+    }
+    let metadata = tokio::fs::metadata(&resolved)
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    if require_file && !metadata.is_file() {
+        return Err(GatewayError::bad_request("Path is not a file"));
+    }
+    Ok(resolved)
+}
+
+fn remote_workspace_media_mime(path: &Path, kind: &str) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match (kind, extension.as_str()) {
+        ("image", "jpg" | "jpeg") => Some("image/jpeg"),
+        ("image", "png") => Some("image/png"),
+        ("image", "gif") => Some("image/gif"),
+        ("image", "webp") => Some("image/webp"),
+        ("image", "svg") => Some("image/svg+xml"),
+        ("image", "bmp") => Some("image/bmp"),
+        ("image", "avif") => Some("image/avif"),
+        ("video", "mp4" | "m4v") => Some("video/mp4"),
+        ("video", "webm") => Some("video/webm"),
+        ("video", "ogv" | "ogg") => Some("video/ogg"),
+        ("video", "mov") => Some("video/quicktime"),
+        _ => None,
+    }
+}
+
+async fn conversation_events(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let stream = open_remote_workspace_state_stream(&workspace, &conv_id)
+        .await
+        .map_err(GatewayError::unavailable)?;
+    let events = futures::stream::unfold(BufReader::new(stream).lines(), |mut lines| async move {
+        match lines.next_line().await {
+            Ok(Some(json)) => Some((Ok(Event::default().event("state").data(json)), lines)),
+            Ok(None) | Err(_) => None,
+        }
+    });
+    Ok(Sse::new(events)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+async fn resume_interrupt(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath((conv_id, interrupt_id)): AxumPath<(String, String)>,
+    Json(request): Json<InterruptResponseRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let snapshot = load_conversation_state(&state.app, &conv_id).await;
+    let interrupt = snapshot
+        .interrupts
+        .iter()
+        .find(|interrupt| interrupt.id == interrupt_id)
+        .ok_or_else(|| GatewayError::bad_request("Interrupt is stale or already resolved"))?;
+    validate_interrupt_value(interrupt, &request.response)?;
+    let response = serde_json::to_string(&request.response)
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::Resume {
+            conv_id,
+            interrupt_id,
+            response,
+            branch_id: None,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn submit_remote_interrupt_response(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath((conv_id, interrupt_id)): AxumPath<(String, String)>,
+    Json(request): Json<InterruptResponseRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let snapshot = load_conversation_state(&state.app, &conv_id).await;
+    let interrupt = snapshot
+        .interrupts
+        .iter()
+        .find(|interrupt| interrupt.id == interrupt_id)
+        .ok_or_else(|| GatewayError::bad_request("Interrupt is stale or already resolved"))?;
+    if interrupt.kind != "render_mermaid" {
+        return Err(GatewayError::bad_request(
+            "Direct interrupt responses are limited to frontend-assisted tools",
+        ));
+    }
+    let response = serde_json::to_string(&request.response)
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::SubmitInterruptResponse {
+            conv_id,
+            interrupt_id,
+            response,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub(super) async fn handle_workspace_action(
+    app: AppHandle,
+    action: RemoteWorkspaceAction,
+) -> Result<Option<serde_json::Value>, String> {
+    let state = app.state::<AppState>();
+    match action {
+        RemoteWorkspaceAction::Submit {
+            conv_id,
+            text,
+            parent_checkpoint_id,
+            branch_id,
+            user_message_id,
+            assistant_message_id,
+            attachments,
+            model_binding,
+            await_outcome,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            mark_remote_conversation_active(&conv_id).await?;
+            if await_outcome {
+                let outcome = OpenAgentFacade::new(app)
+                    .submit_agent_input(AgentInputRequest {
+                        conv_id: conv_id.clone(),
+                        text,
+                        parent_checkpoint_id,
+                        branch_id: Some(branch_id),
+                        attachments,
+                        model_binding,
+                        user_message_id: Some(user_message_id),
+                        assistant_message_id: Some(assistant_message_id),
+                    })
+                    .await;
+                clear_remote_conversation_active(&conv_id).await;
+                return outcome.and_then(|outcome| {
+                    serde_json::to_value(outcome)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                });
+            }
+            let run_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_app);
+                if let Err(error) = sdk
+                    .submit_agent_input(AgentInputRequest {
+                        conv_id: conv_id.clone(),
+                        text,
+                        parent_checkpoint_id,
+                        branch_id: Some(branch_id),
+                        attachments,
+                        model_binding,
+                        user_message_id: Some(user_message_id),
+                        assistant_message_id: Some(assistant_message_id),
+                    })
+                    .await
+                {
+                    tracing::error!(%conv_id, %error, "remote gateway run failed");
+                }
+                clear_remote_conversation_active(&conv_id).await;
+            });
+            Ok(None)
+        }
+        RemoteWorkspaceAction::Resume {
+            conv_id,
+            interrupt_id,
+            response,
+            branch_id,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            mark_remote_conversation_active(&conv_id).await?;
+            let run_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_app);
+                if let Err(error) = sdk
+                    .resume_interrupt(ResumeInterruptRequest {
+                        conv_id: conv_id.clone(),
+                        interrupt_id,
+                        response,
+                        branch_id,
+                    })
+                    .await
+                {
+                    tracing::error!(%conv_id, %error, "remote gateway interrupt resume failed");
+                }
+                clear_remote_conversation_active(&conv_id).await;
+            });
+            Ok(None)
+        }
+        RemoteWorkspaceAction::Cancel { conv_id } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            cancel_chat_message(state, conv_id).await.map(|_| None)
+        }
+        RemoteWorkspaceAction::Delete { conv_id } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            if is_remote_conversation_active(&conv_id).await {
+                return Err("Cancel the active run before deleting this conversation".to_string());
+            }
+            delete_conversation(state, conv_id).await.map(|_| None)
+        }
+        RemoteWorkspaceAction::SwitchBranch {
+            conv_id,
+            checkpoint_id,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            if is_remote_conversation_active(&conv_id).await {
+                return Err("Cannot switch branches while a run is active".to_string());
+            }
+            switch_local_conversation_branch(&state, &conv_id, &checkpoint_id)
+                .await
+                .map(|_| None)
+        }
+        RemoteWorkspaceAction::RevertFileChange { conv_id, change_id } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            if is_remote_conversation_active(&conv_id).await {
+                return Err("Cannot revert files while a run is active".to_string());
+            }
+            let change = load_file_change(&state, &change_id).await?;
+            if change.conv_id != conv_id {
+                return Err("File change does not belong to this conversation".to_string());
+            }
+            revert_file_change(state, change_id).await.map(|_| None)
+        }
+        RemoteWorkspaceAction::ForkSubmit {
+            conv_id,
+            text,
+            parent_checkpoint_id,
+            parent_branch_id,
+            branch_id,
+            forked_from_message_id,
+            attachments,
+            model_binding,
+            user_message_id,
+            assistant_message_id,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            mark_remote_conversation_active(&conv_id).await?;
+            let preparation = async {
+                let mut paths = Vec::with_capacity(attachments.len());
+                for attachment in attachments {
+                    let path = if attachment.locator.starts_with("sha256:") {
+                        materialize_attachment_blob(
+                            app.clone(),
+                            app.state::<AppState>(),
+                            attachment.locator,
+                            attachment.name,
+                        )
+                        .await?
+                    } else {
+                        attachment.locator
+                    };
+                    paths.push(path);
+                }
+                let now = now_secs();
+                let memory = state.conversation_memory.lock().await;
+                memory
+                    .as_ref()
+                    .ok_or_else(|| "Conversation storage is unavailable".to_string())?
+                    .create_branch(BranchMeta {
+                        id: branch_id.clone(),
+                        conv_id: conv_id.clone(),
+                        parent_branch_id: Some(parent_branch_id),
+                        forked_from_checkpoint_id: parent_checkpoint_id.clone(),
+                        forked_from_message_id: Some(forked_from_message_id),
+                        head_checkpoint_id: None,
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                drop(memory);
+                restore_local_conversation_branch(
+                    &state,
+                    &conv_id,
+                    parent_checkpoint_id.as_deref(),
+                    false,
+                )
+                .await?;
+                Ok::<Vec<String>, String>(paths)
+            }
+            .await;
+            let paths = match preparation {
+                Ok(paths) => paths,
+                Err(error) => {
+                    clear_remote_conversation_active(&conv_id).await;
+                    return Err(error);
+                }
+            };
+            let run_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let sdk = OpenAgentFacade::new(run_app);
+                if let Err(error) = sdk
+                    .submit_agent_input(AgentInputRequest {
+                        conv_id: conv_id.clone(),
+                        text,
+                        parent_checkpoint_id,
+                        branch_id: Some(branch_id),
+                        attachments: paths,
+                        model_binding,
+                        user_message_id: Some(user_message_id),
+                        assistant_message_id: Some(assistant_message_id),
+                    })
+                    .await
+                {
+                    tracing::error!(%conv_id, %error, "remote gateway forked run failed");
+                }
+                clear_remote_conversation_active(&conv_id).await;
+            });
+            Ok(None)
+        }
+        RemoteWorkspaceAction::SubmitInterruptResponse {
+            conv_id,
+            interrupt_id,
+            response,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            OpenAgentFacade::new(app)
+                .submit_interrupt_response(openagent_runtime::SubmitInterruptResponseRequest {
+                    interrupt_id,
+                    response,
+                })
+                .await
+                .map(|_| None)
+        }
+        RemoteWorkspaceAction::OpenPath { conv_id, path } => {
+            use tauri_plugin_opener::OpenerExt;
+
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            let workspace = state
+                .current_workspace
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| "Workspace is not active".to_string())?;
+            let root = tokio::fs::canonicalize(&workspace)
+                .await
+                .map_err(|error| error.to_string())?;
+            let candidate = crate::wsl::resolve_input_path(&root, &path);
+            let resolved = tokio::fs::canonicalize(&candidate)
+                .await
+                .map_err(|error| format!("Path not found: {} ({error})", candidate.display()))?;
+            if !resolved.starts_with(&root) {
+                return Err("Open path escapes the active workspace".to_string());
+            }
+            app.opener()
+                .open_path(resolved.to_string_lossy().to_string(), None::<&str>)
+                .map_err(|error| error.to_string())
+                .map(|_| None)
+        }
+    }
+}
+
+async fn switch_local_conversation_branch(
+    state: &State<'_, AppState>,
+    conv_id: &str,
+    checkpoint_id: &str,
+) -> Result<(), String> {
+    restore_local_conversation_branch(state, conv_id, Some(checkpoint_id), true).await
+}
+
+async fn restore_local_conversation_branch(
+    state: &State<'_, AppState>,
+    conv_id: &str,
+    checkpoint_id: Option<&str>,
+    update_active_tip: bool,
+) -> Result<(), String> {
+    let (current_tip, checkpoint_metas, target_snapshot, mut file_changes) = {
+        let memory = state.conversation_memory.lock().await;
+        let memory = memory
+            .as_ref()
+            .ok_or_else(|| "Conversation storage is unavailable".to_string())?;
+        let current_tip = memory
+            .get_active_branch_tip(conv_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        let checkpoint_metas = memory
+            .get_checkpoint_metas(conv_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        let target_snapshot = match checkpoint_id {
+            Some(checkpoint_id) => {
+                let (target_meta, target_snapshot) = memory
+                    .get_checkpoint(checkpoint_id.to_string())
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "Checkpoint not found".to_string())?;
+                if target_meta.thread_id != conv_id {
+                    return Err("Checkpoint does not belong to this conversation".to_string());
+                }
+                Some(target_snapshot)
+            }
+            None => None,
+        };
+        let file_changes = memory
+            .get_file_changes(conv_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        (current_tip, checkpoint_metas, target_snapshot, file_changes)
+    };
+
+    let parents = checkpoint_metas
+        .into_iter()
+        .map(|meta| (meta.checkpoint_id, meta.parent_checkpoint_id))
+        .collect::<HashMap<_, _>>();
+    let ancestry = |tip: Option<&str>| {
+        let mut ids = HashSet::new();
+        let mut current = tip.map(ToString::to_string);
+        while let Some(id) = current {
+            if !ids.insert(id.clone()) {
+                break;
+            }
+            current = parents.get(&id).cloned().flatten();
+        }
+        ids
+    };
+    let source_ids = ancestry(current_tip.as_deref());
+    let target_ids = ancestry(checkpoint_id);
+    file_changes.sort_by_key(|change| (change.created_at, change.seq));
+    for change in file_changes.iter().rev().filter(|change| {
+        source_ids.contains(&change.checkpoint_id) && !target_ids.contains(&change.checkpoint_id)
+    }) {
+        apply_revert(change).await?;
+    }
+    for change in file_changes.iter().filter(|change| {
+        target_ids.contains(&change.checkpoint_id) && !source_ids.contains(&change.checkpoint_id)
+    }) {
+        apply_forward(change).await?;
+    }
+
+    let messages = target_snapshot
+        .as_ref()
+        .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
+        .unwrap_or_default();
+    state
+        .conversation_histories
+        .lock()
+        .await
+        .insert(conv_id.to_string(), messages);
+    let mut snapshots = state.conversation_snapshots.lock().await;
+    if let Some(snapshot) = target_snapshot {
+        snapshots.insert(conv_id.to_string(), snapshot);
+    } else {
+        snapshots.remove(conv_id);
+    }
+    drop(snapshots);
+    if update_active_tip {
+        let checkpoint_id = checkpoint_id
+            .ok_or_else(|| "An active branch tip requires a checkpoint".to_string())?;
+        let memory = state.conversation_memory.lock().await;
+        memory
+            .as_ref()
+            .ok_or_else(|| "Conversation storage is unavailable".to_string())?
+            .set_active_branch_tip(conv_id.to_string(), checkpoint_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn mark_remote_conversation_active(conv_id: &str) -> Result<(), String> {
+    let active = REMOTE_ACTIVE_CONVERSATIONS
+        .get_or_init(|| Arc::new(Mutex::new(HashSet::new())))
+        .clone();
+    let mut active = active.lock().await;
+    if active.contains(conv_id) {
+        return Err("A remote run is already active for this conversation".to_string());
+    }
+    if active.len() >= 4 {
+        return Err("This workspace already has four active remote runs".to_string());
+    }
+    if active.insert(conv_id.to_string()) {
+        Ok(())
+    } else {
+        Err("A remote run is already active for this conversation".to_string())
+    }
+}
+
+async fn clear_remote_conversation_active(conv_id: &str) {
+    if let Some(active) = REMOTE_ACTIVE_CONVERSATIONS.get() {
+        active.lock().await.remove(conv_id);
+    }
+}
+
+async fn is_remote_conversation_active(conv_id: &str) -> bool {
+    match REMOTE_ACTIVE_CONVERSATIONS.get() {
+        Some(active) => active.lock().await.contains(conv_id),
+        None => false,
+    }
+}
+
+async fn validate_local_conversation_workspace(
+    state: &State<'_, AppState>,
+    conv_id: &str,
+) -> Result<(), String> {
+    let current = state
+        .current_workspace
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Workspace is not active".to_string())?;
+    let memory = state.conversation_memory.lock().await;
+    let conversation = memory
+        .as_ref()
+        .ok_or_else(|| "Conversation storage is unavailable".to_string())?
+        .get_conversation(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Conversation not found".to_string())?;
+    if workspace_id(&canonical_workspace(&current)?)
+        != workspace_id(&canonical_workspace(&conversation.workspace)?)
+    {
+        return Err("Conversation belongs to a different workspace".to_string());
+    }
+    Ok(())
+}
+
+async fn conversation_route(
+    state: &GatewayState,
+    conv_id: &str,
+) -> Result<(String, String, Option<String>), GatewayError> {
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    let conversation = memory
+        .get_conversation(conv_id.to_string())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?
+        .ok_or_else(|| GatewayError::bad_request("Conversation not found"))?;
+    let workspace =
+        canonical_workspace(&conversation.workspace).map_err(GatewayError::bad_request)?;
+    ensure_workspace_allowed(&state.app, &workspace).await?;
+    let branches = memory
+        .get_branches(conv_id.to_string())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let active_tip = memory
+        .get_active_branch_tip(conv_id.to_string())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let branch = active_tip
+        .as_ref()
+        .and_then(|tip| {
+            branches
+                .iter()
+                .find(|branch| branch.head_checkpoint_id.as_ref() == Some(tip))
+        })
+        .or_else(|| branches.last())
+        .ok_or_else(|| GatewayError::bad_request("Conversation branch not found"))?;
+    Ok((workspace, branch.id.clone(), active_tip))
+}
+
+pub(super) async fn stream_local_conversation_states(
+    app: AppHandle,
+    conv_id: String,
+    mut stream: tokio::net::TcpStream,
+) {
+    let state = app.state::<AppState>();
+    if validate_local_conversation_workspace(&state, &conv_id)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut previous = String::new();
+    loop {
+        let snapshot = load_conversation_state(&app, &conv_id).await;
+        let Ok(json) = serde_json::to_string(&snapshot) else {
+            return;
+        };
+        if json != previous {
+            if stream.write_all(json.as_bytes()).await.is_err()
+                || stream.write_all(b"\n").await.is_err()
+                || stream.flush().await.is_err()
+            {
+                return;
+            }
+            previous = json;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn load_conversation_state(app: &AppHandle, conv_id: &str) -> RemoteConversationState {
+    let state = app.state::<AppState>();
+    let durable = {
+        let memory = state.conversation_memory.lock().await;
+        match memory.as_ref() {
+            Some(memory) => {
+                let active_tip = memory
+                    .get_active_branch_tip(conv_id.to_string())
+                    .await
+                    .ok()
+                    .flatten();
+                match active_tip {
+                    Some(checkpoint_id) => {
+                        memory.get_checkpoint(checkpoint_id).await.ok().flatten()
+                    }
+                    None => memory
+                        .get_latest_checkpoint(conv_id.to_string())
+                        .await
+                        .ok()
+                        .flatten(),
+                }
+            }
+            None => None,
+        }
+    };
+    let live_snapshot = state
+        .conversation_snapshots
+        .lock()
+        .await
+        .get(conv_id)
+        .cloned();
+    let (checkpoint_id, snapshot) = match (durable, live_snapshot) {
+        (Some((meta, _)), Some(snapshot)) => (Some(meta.checkpoint_id), Some(snapshot)),
+        (Some((meta, snapshot)), None) => (Some(meta.checkpoint_id), Some(snapshot)),
+        (None, snapshot) => (None, snapshot),
+    };
+    let messages = snapshot
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .messages
+                .iter()
+                .filter(|message| message.role == "user" || message.role == "assistant")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let interrupts = snapshot.as_ref().map(remote_interrupts).unwrap_or_default();
+    RemoteConversationState {
+        conv_id: conv_id.to_string(),
+        phase: snapshot.as_ref().and_then(|snapshot| snapshot.phase),
+        checkpoint_id,
+        messages,
+        interrupts,
+    }
+}
+
+async fn validate_model_binding(
+    state: &GatewayState,
+    binding: &ChatModelBinding,
+) -> Result<(), GatewayError> {
+    let config = state.app.state::<AppState>().config.lock().await.clone();
+    crate::config::agent_for_binding(
+        &config,
+        &crate::config::DefaultModelBinding {
+            provider_id: binding.provider_id.clone(),
+            model: binding.model.clone(),
+        },
+    )
+    .map(|_| ())
+    .map_err(GatewayError::bad_request)
+}
+
+async fn validate_remote_attachment_paths(
+    app: &AppHandle,
+    paths: &[String],
+) -> Result<(), GatewayError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| GatewayError::unavailable(error.to_string()))?
+        .join("pasted-attachments");
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|_| GatewayError::bad_request("Remote attachment storage is unavailable"))?;
+    for path in paths {
+        let resolved = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| GatewayError::bad_request("Remote attachment is unavailable"))?;
+        let metadata = tokio::fs::metadata(&resolved)
+            .await
+            .map_err(|_| GatewayError::bad_request("Remote attachment is unavailable"))?;
+        if !resolved.starts_with(&root) || !metadata.is_file() || metadata.len() > 20 * 1024 * 1024
+        {
+            return Err(GatewayError::forbidden(
+                "Remote attachment path is not allowed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_remote_attachment_inputs(
+    app: &AppHandle,
+    attachments: &[RemoteAttachmentInput],
+) -> Result<(), GatewayError> {
+    let mut paths = Vec::new();
+    for attachment in attachments {
+        if attachment.name.trim().is_empty() || attachment.name.len() > 255 {
+            return Err(GatewayError::bad_request("Invalid attachment name"));
+        }
+        if attachment.locator.starts_with("sha256:") {
+            let digest = attachment.locator.trim_start_matches("sha256:");
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(GatewayError::bad_request("Invalid attachment blob ID"));
+            }
+        } else {
+            paths.push(attachment.locator.clone());
+        }
+    }
+    validate_remote_attachment_paths(app, &paths).await
+}
+
+fn validate_message_id(value: &str) -> Result<(), GatewayError> {
+    uuid::Uuid::parse_str(value)
+        .map(|_| ())
+        .map_err(|_| GatewayError::bad_request("Message IDs must be UUIDs"))
+}
+
+async fn validate_fork_point(
+    state: &GatewayState,
+    conv_id: &str,
+    active_tip: Option<&str>,
+    message_id: &str,
+    requested_parent: Option<&str>,
+) -> Result<(), GatewayError> {
+    let active_tip = active_tip
+        .ok_or_else(|| GatewayError::bad_request("Conversation has no active checkpoint"))?;
+    let app_state = state.app.state::<AppState>();
+    let memory = app_state.conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    let metas = memory
+        .get_checkpoint_metas(conv_id.to_string())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let parents = metas
+        .iter()
+        .map(|meta| {
+            (
+                meta.checkpoint_id.clone(),
+                meta.parent_checkpoint_id.clone(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut path = Vec::new();
+    let mut current = Some(active_tip.to_string());
+    while let Some(checkpoint_id) = current {
+        path.push(checkpoint_id.clone());
+        current = parents.get(&checkpoint_id).cloned().flatten();
+    }
+    path.reverse();
+    for checkpoint_id in path {
+        let Some((meta, snapshot)) = memory
+            .get_checkpoint(checkpoint_id)
+            .await
+            .map_err(|error| GatewayError::bad_request(error.to_string()))?
+        else {
+            continue;
+        };
+        if snapshot
+            .messages
+            .iter()
+            .any(|message| message.role == "user" && message.id == message_id)
+        {
+            if meta.parent_checkpoint_id.as_deref() == requested_parent {
+                return Ok(());
+            }
+            return Err(GatewayError::bad_request(
+                "Fork checkpoint does not match the selected message",
+            ));
+        }
+    }
+    Err(GatewayError::bad_request(
+        "Fork message is not on the active branch",
+    ))
+}
+
+fn remote_interrupts(snapshot: &CheckpointData) -> Vec<RemoteInterrupt> {
+    let accepts_user_response = snapshot.phase == Some(CheckpointPhase::Interrupted);
+    let accepts_frontend_tool_response = snapshot.phase == Some(CheckpointPhase::BeforeCompletion);
+    let resolved = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            SerializableContent::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    snapshot
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| {
+            let SerializableContent::ToolUse {
+                id, name, input, ..
+            } = content
+            else {
+                return None;
+            };
+            if resolved.contains(id.as_str()) {
+                return None;
+            }
+            if !accepts_user_response
+                && !(accepts_frontend_tool_response && name == "render_mermaid")
+            {
+                return None;
+            }
+            let (kind, fields) = if name == "ask_user" {
+                let fields = serde_json::from_value::<AskUserArgs>(input.clone())
+                    .map(|args| args.fields)
+                    .unwrap_or_default();
+                ("ask_user", fields)
+            } else if name == "render_mermaid" {
+                ("render_mermaid", Vec::new())
+            } else {
+                ("tool_approval", Vec::new())
+            };
+            Some(RemoteInterrupt {
+                id: id.clone(),
+                kind: kind.to_string(),
+                tool_name: name.clone(),
+                arguments: input.clone(),
+                fields,
+            })
+        })
+        .collect()
+}
+
+fn validate_interrupt_value(
+    interrupt: &RemoteInterrupt,
+    value: &serde_json::Value,
+) -> Result<(), GatewayError> {
+    if interrupt.kind == "tool_approval" {
+        if value
+            .pointer("/values/approved")
+            .and_then(serde_json::Value::as_bool)
+            .is_none()
+        {
+            return Err(GatewayError::bad_request(
+                "Approval requires values.approved boolean",
+            ));
+        }
+    } else if !value
+        .get("cancelled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && !value
+            .get("values")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(GatewayError::bad_request(
+            "Answer requires values object or cancelled=true",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_role(
+    state: &GatewayState,
+    workspace: &str,
+    role_id: Option<&str>,
+) -> Result<(), GatewayError> {
+    let Some(role_id) = role_id else {
+        return Ok(());
+    };
+    let app_state = state.app.state::<AppState>();
+    let db_path = app_state
+        .conversation_memory
+        .lock()
+        .await
+        .as_ref()
+        .map(|memory| memory.db_path.clone())
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
+    let roles = ConversationMemory::from_path(db_path)
+        .list_agent_roles(&["global".to_string(), workspace.to_string()])
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    if roles.iter().any(|role| role.id == role_id) {
+        Ok(())
+    } else {
+        Err(GatewayError::forbidden(
+            "Role is not available in this workspace",
+        ))
+    }
+}
+
+async fn ensure_enabled(state: &GatewayState) -> Result<(), GatewayError> {
+    let _ = state;
+    if load_remote_gateway_config()
+        .await
+        .map_err(GatewayError::unavailable)?
+        .enabled
+    {
+        Ok(())
+    } else {
+        Err(GatewayError::unavailable("Remote gateway is disabled"))
+    }
+}
+
+async fn authorize_read(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<GatewaySession, GatewayError> {
+    ensure_enabled(state).await?;
+    authenticate(state, headers).await
+}
+
+async fn authorize_write(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
+    let session = authorize_read(state, headers).await?;
+    validate_same_origin(headers)?;
+    let csrf = headers
+        .get("x-openagent-csrf")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !constant_time_eq(csrf.as_bytes(), session.csrf.as_bytes()) {
+        return Err(GatewayError::forbidden("Invalid CSRF token"));
+    }
+    Ok(())
+}
+
+async fn authenticate(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<GatewaySession, GatewayError> {
+    let token = cookie_value(headers, SESSION_COOKIE).ok_or_else(GatewayError::unauthorized)?;
+    let key = hash_secret(&token);
+    let now = Instant::now();
+    let mut sessions = state.sessions.lock().await;
+    sessions.retain(|_, session| session.expires_at > now);
+    sessions
+        .get(&key)
+        .cloned()
+        .ok_or_else(GatewayError::unauthorized)
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (key, value) = part.trim().split_once('=')?;
+            (key == name).then(|| value.to_string())
+        })
+}
+
+fn validate_same_origin(headers: &HeaderMap) -> Result<(), GatewayError> {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "cross-site")
+    {
+        return Err(GatewayError::forbidden(
+            "Cross-site requests are not allowed",
+        ));
+    }
+    Ok(())
+}
+
+fn forwarded_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+}
+
+async fn resolve_allowed_workspace(state: &GatewayState, id: &str) -> Result<String, GatewayError> {
+    let _ = state;
+    let config = load_remote_gateway_config()
+        .await
+        .map_err(GatewayError::unavailable)?;
+    config
+        .allowed_workspaces
+        .iter()
+        .filter_map(|path| canonical_workspace(path).ok())
+        .find(|path| workspace_id(path) == id)
+        .ok_or_else(|| GatewayError::forbidden("Workspace is not allowed"))
+}
+
+async fn ensure_workspace_allowed(app: &AppHandle, workspace: &str) -> Result<(), GatewayError> {
+    let _ = app;
+    let config = load_remote_gateway_config()
+        .await
+        .map_err(GatewayError::unavailable)?;
+    let allowed = config
+        .allowed_workspaces
+        .iter()
+        .filter_map(|path| canonical_workspace(path).ok())
+        .any(|path| workspace_id(&path) == workspace_id(workspace));
+    if allowed {
+        Ok(())
+    } else {
+        Err(GatewayError::forbidden(
+            "Conversation workspace is no longer allowed",
+        ))
+    }
+}
+
+fn canonical_workspace(path: &str) -> Result<String, String> {
+    let path = Path::new(path);
+    if !path.is_dir() {
+        return Err("Workspace path is not a directory".to_string());
+    }
+    path.canonicalize()
+        .map(|path| {
+            let value = path.to_string_lossy().into_owned();
+            #[cfg(windows)]
+            if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+                return format!(r"\\{unc}");
+            }
+            value.strip_prefix(r"\\?\").unwrap_or(&value).to_string()
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn workspace_id(path: &str) -> String {
+    let identity = workspace_identity(Path::new(path)).unwrap_or_else(|_| path.to_string());
+    format!("{:x}", Sha256::digest(identity.as_bytes()))[..24].to_string()
+}
+
+fn new_secret(length: usize) -> String {
+    let mut value = String::new();
+    while value.len() < length {
+        value.push_str(&uuid::Uuid::new_v4().simple().to_string());
+    }
+    value.truncate(length);
+    value.to_uppercase()
+}
+
+async fn load_remote_gateway_config() -> Result<crate::config::RemoteGatewayConfig, String> {
+    let path = crate::config::config_dir().join("config.toml");
+    let mut config = match tokio::fs::read_to_string(path).await {
+        Ok(content) => toml::from_str::<Config>(&content).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(error) => return Err(error.to_string()),
+    };
+    normalize_config(&mut config);
+    Ok(config.remote_gateway)
+}
+
+fn pairing_code_path() -> PathBuf {
+    crate::config::config_dir().join("remote-gateway-pairing-code")
+}
+
+async fn load_or_create_pairing_code() -> Result<String, String> {
+    let path = pairing_code_path();
+    if let Ok(code) = tokio::fs::read_to_string(&path).await {
+        let code = code.trim();
+        if code.len() == 8 && code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(code.to_uppercase());
+        }
+    }
+    let code = new_secret(8);
+    save_pairing_code(&code).await?;
+    Ok(code)
+}
+
+async fn save_pairing_code(code: &str) -> Result<(), String> {
+    let path = pairing_code_path();
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    tokio::fs::write(&path, code)
+        .await
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn hash_secret(secret: &str) -> String {
+    format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |difference, (left, right)| {
+                difference | (left ^ right)
+            })
+            == 0
+}
+
+fn with_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key("content-security-policy") {
+        headers.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    }
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    response
+}
+
+async fn apply_security_headers(response: Response) -> Response {
+    with_security_headers(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_comparison_rejects_length_and_content_changes() {
+        assert!(constant_time_eq(b"PAIR1234", b"PAIR1234"));
+        assert!(!constant_time_eq(b"PAIR1234", b"PAIR1235"));
+        assert!(!constant_time_eq(b"PAIR1234", b"PAIR123"));
+    }
+
+    #[test]
+    fn workspace_ids_do_not_expose_paths() {
+        let id = workspace_id("C:/private/project");
+        assert_eq!(id.len(), 24);
+        assert!(!id.contains("private"));
+    }
+
+    #[test]
+    fn approval_response_requires_the_desktop_payload_shape() {
+        let interrupt = RemoteInterrupt {
+            id: "call-1".into(),
+            kind: "tool_approval".into(),
+            tool_name: "terminal_exec".into(),
+            arguments: serde_json::json!({}),
+            fields: Vec::new(),
+        };
+        assert!(validate_interrupt_value(
+            &interrupt,
+            &serde_json::json!({"values":{"approved":true}})
+        )
+        .is_ok());
+        assert!(
+            validate_interrupt_value(&interrupt, &serde_json::json!({"approved":true})).is_err()
+        );
+    }
+
+    #[test]
+    fn frontend_entry_hash_only_covers_the_inline_bootstrap() {
+        let html = b"<html><script>window.start()</script></html>";
+        let expected =
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(b"window.start()"));
+        assert_eq!(index_script_hash(html).unwrap(), expected);
+    }
+
+    #[test]
+    fn remote_conversation_metadata_does_not_expose_workspace_paths() {
+        let remote = RemoteConversationMeta::from(ConversationMeta {
+            id: "conv-1".into(),
+            title: "Conversation".into(),
+            workspace: "C:/private/project".into(),
+            created_at: 1,
+            updated_at: 2,
+            pinned: false,
+            is_last_active: false,
+            parent_conv_id: None,
+            compacted_from_conv_id: None,
+            flow_kind: None,
+            flow_status: None,
+            role_id: None,
+        });
+        let json = serde_json::to_value(remote).unwrap();
+        assert!(json.get("workspace").is_none());
+        assert_eq!(json["id"], "conv-1");
+    }
+
+    #[test]
+    fn run_request_accepts_transport_neutral_attachments_and_model_binding() {
+        let request: RunRequest = serde_json::from_value(serde_json::json!({
+            "text": "inspect",
+            "user_message_id": "user-1",
+            "assistant_message_id": "assistant-1",
+            "attachments": ["C:/data/file.png"],
+            "model_binding": {"providerId": "provider-1", "model": "model-1"}
+        }))
+        .unwrap();
+        assert_eq!(request.attachments, ["C:/data/file.png"]);
+        assert_eq!(request.model_binding.unwrap().provider_id, "provider-1");
+    }
+
+    #[test]
+    fn mermaid_interrupt_is_visible_while_completion_waits_for_the_frontend() {
+        let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "mermaid-1",
+                    "name": "render_mermaid",
+                    "input": {"source": "flowchart TB\nA-->B"}
+                }],
+                "status": "completed",
+                "timestamp": 1
+            }],
+            "file_change_ids": [],
+            "phase": "before_completion"
+        }))
+        .unwrap();
+
+        let interrupts = remote_interrupts(&snapshot);
+        assert_eq!(interrupts.len(), 1);
+        assert_eq!(interrupts[0].id, "mermaid-1");
+        assert_eq!(interrupts[0].kind, "render_mermaid");
+    }
+
+    #[test]
+    fn ordinary_tools_are_not_exposed_as_interrupts_before_completion() {
+        let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "terminal-1",
+                    "name": "terminal_exec",
+                    "input": {"command": "pwd"}
+                }],
+                "status": "completed",
+                "timestamp": 1
+            }],
+            "file_change_ids": [],
+            "phase": "before_completion"
+        }))
+        .unwrap();
+
+        assert!(remote_interrupts(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn stale_mermaid_tools_are_not_exposed_after_a_terminal_checkpoint() {
+        let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "mermaid-1",
+                    "name": "render_mermaid",
+                    "input": {"source": "flowchart TB\nA-->B"}
+                }],
+                "status": "completed",
+                "timestamp": 1
+            }],
+            "file_change_ids": [],
+            "phase": "final_failed"
+        }))
+        .unwrap();
+
+        assert!(remote_interrupts(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn byte_ranges_support_open_ended_and_suffix_requests() {
+        assert_eq!(parse_remote_byte_range("bytes=2-5", 10).unwrap(), (2, 5));
+        assert_eq!(parse_remote_byte_range("bytes=7-", 10).unwrap(), (7, 9));
+        assert_eq!(parse_remote_byte_range("bytes=-3", 10).unwrap(), (7, 9));
+        assert!(parse_remote_byte_range("bytes=10-", 10).is_err());
+        assert!(parse_remote_byte_range("bytes=0-1,4-5", 10).is_err());
+    }
+
+    #[test]
+    fn media_mime_validation_keeps_image_and_video_kinds_separate() {
+        assert_eq!(
+            remote_workspace_media_mime(Path::new("preview.png"), "image"),
+            Some("image/png")
+        );
+        assert_eq!(
+            remote_workspace_media_mime(Path::new("preview.mp4"), "video"),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            remote_workspace_media_mime(Path::new("preview.mp4"), "image"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_workspace_paths_cannot_escape_the_authorized_root() {
+        let root = std::env::temp_dir().join(format!(
+            "openagent-remote-workspace-path-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let nested = root.join("nested");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        tokio::fs::write(nested.join("inside.txt"), b"inside")
+            .await
+            .unwrap();
+        let outside = root.with_extension("outside.txt");
+        tokio::fs::write(&outside, b"outside").await.unwrap();
+
+        assert!(resolve_remote_workspace_path(
+            root.to_str().unwrap(),
+            "nested/inside.txt",
+            "test",
+            true,
+        )
+        .await
+        .is_ok());
+        assert!(resolve_remote_workspace_path(
+            root.to_str().unwrap(),
+            outside.to_str().unwrap(),
+            "test",
+            true,
+        )
+        .await
+        .is_err());
+
+        tokio::fs::remove_file(outside).await.unwrap();
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+}

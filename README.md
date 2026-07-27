@@ -9,6 +9,8 @@ public application repository.
 ## Packages
 
 - `rust/openagent-runtime`: Tauri-independent input and runtime contracts.
+- `rust/openagent-app`: complete private Rust application backend, including
+  chat/flash agents, Rig integrations, checkpoints, interrupts, and Goal/Graph.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
 - `docs/architecture.md`: protocol boundary and transport invariants.
 

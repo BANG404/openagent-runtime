@@ -1,0 +1,810 @@
+use super::*;
+use bytes::Bytes;
+use rig::http_client::{
+    HttpClientExt, LazyBody, MultipartForm, Request, ReqwestClient, Response, Result as HttpResult,
+    StreamingResponse,
+};
+use rig::wasm_compat::WasmCompatSend;
+use std::future::Future;
+
+#[derive(Deserialize)]
+pub struct ProviderProbeRequest {
+    pub provider: ProviderConfig,
+}
+
+#[derive(Serialize)]
+pub struct ProviderProbeResult {
+    pub ok: bool,
+    pub message: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpenAiModelList {
+    pub(super) data: Vec<OpenAiModelItem>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpenAiModelItem {
+    pub(super) id: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AnthropicModelList {
+    pub(super) data: Vec<AnthropicModelItem>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct AnthropicModelItem {
+    pub(super) id: String,
+}
+
+// ─── Provider Helpers ─────────────────────────────────────────────────────────
+
+pub(super) fn make_anthropic_client(api_key: &str) -> Result<anthropic::Client, String> {
+    anthropic::Client::new(api_key).map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct OpenAiCompatibilityHttpClient {
+    inner: ReqwestClient,
+}
+
+fn omit_openai_image_detail<T>(request: Request<T>) -> Request<Bytes>
+where
+    T: Into<Bytes>,
+{
+    let (parts, body) = request.into_parts();
+    let body = body.into();
+    if !parts.uri.path().ends_with("/chat/completions") {
+        return Request::from_parts(parts, body);
+    }
+
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return Request::from_parts(parts, body);
+    };
+    let Some(messages) = json
+        .get_mut("messages")
+        .and_then(|value| value.as_array_mut())
+    else {
+        return Request::from_parts(parts, body);
+    };
+    for message in messages {
+        let Some(content) = message
+            .get_mut("content")
+            .and_then(|value| value.as_array_mut())
+        else {
+            continue;
+        };
+        for item in content {
+            if item.get("type").and_then(|value| value.as_str()) != Some("image_url") {
+                continue;
+            }
+            if let Some(image_url) = item
+                .get_mut("image_url")
+                .and_then(|value| value.as_object_mut())
+            {
+                image_url.remove("detail");
+            }
+        }
+    }
+
+    match serde_json::to_vec(&json) {
+        Ok(body) => Request::from_parts(parts, Bytes::from(body)),
+        Err(_) => Request::from_parts(parts, body),
+    }
+}
+
+impl HttpClientExt for OpenAiCompatibilityHttpClient {
+    fn send<T, U>(
+        &self,
+        request: Request<T>,
+    ) -> impl Future<Output = HttpResult<Response<LazyBody<U>>>> + WasmCompatSend + 'static
+    where
+        T: Into<Bytes> + WasmCompatSend,
+        U: From<Bytes> + WasmCompatSend + 'static,
+    {
+        self.inner.send(omit_openai_image_detail(request))
+    }
+
+    fn send_multipart<U>(
+        &self,
+        request: Request<MultipartForm>,
+    ) -> impl Future<Output = HttpResult<Response<LazyBody<U>>>> + WasmCompatSend + 'static
+    where
+        U: From<Bytes> + WasmCompatSend + 'static,
+    {
+        self.inner.send_multipart(request)
+    }
+
+    fn send_streaming<T>(
+        &self,
+        request: Request<T>,
+    ) -> impl Future<Output = HttpResult<StreamingResponse>> + WasmCompatSend
+    where
+        T: Into<Bytes> + WasmCompatSend,
+    {
+        self.inner.send_streaming(omit_openai_image_detail(request))
+    }
+}
+
+pub(super) fn make_openai_client(
+    api_key: &str,
+    base_url: &str,
+) -> Result<openai::CompletionsClient<OpenAiCompatibilityHttpClient>, String> {
+    let builder = openai::CompletionsClient::builder()
+        .api_key(api_key)
+        .http_client(OpenAiCompatibilityHttpClient::default());
+    let normalized_base_url = crate::config::normalize_openai_base_url(base_url);
+    let builder = builder.base_url(normalized_base_url);
+    builder.build().map_err(|e| e.to_string())
+}
+
+pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> String {
+    reasoning
+        .content
+        .iter()
+        .map(|content| match content {
+            rig::message::ReasoningContent::Text { text, .. } => text.clone(),
+            rig::message::ReasoningContent::Summary(text) => text.clone(),
+            rig::message::ReasoningContent::Encrypted(text) => text.clone(),
+            rig::message::ReasoningContent::Redacted { data } => data.clone(),
+            _ => String::new(),
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub(crate) fn split_thinking_segments(input: &str, in_thinking: &mut bool) -> Vec<(bool, String)> {
+    let mut segments = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        let needle = if *in_thinking { "</think>" } else { "<think>" };
+        let lower = rest.to_ascii_lowercase();
+        if let Some(idx) = lower.find(needle) {
+            let (before, after_start) = rest.split_at(idx);
+            if !before.is_empty() {
+                segments.push((*in_thinking, before.to_string()));
+            }
+            rest = &after_start[needle.len()..];
+            *in_thinking = !*in_thinking;
+        } else {
+            segments.push((*in_thinking, rest.to_string()));
+            break;
+        }
+    }
+    segments
+}
+
+#[cfg(test)]
+mod compatibility_http_client_tests {
+    use super::omit_openai_image_detail;
+    use rig::http_client::Request;
+
+    #[test]
+    fn chat_completion_request_omits_image_detail_only_from_image_parts() {
+        let request = Request::post("https://api.example.com/v1/chat/completions")
+            .body(
+                serde_json::to_vec(&serde_json::json!({
+                    "model": "vision",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "inspect"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data:image/png;base64,aW1hZ2U=",
+                                    "detail": "auto"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "preserve nested tool-shaped data",
+                                "metadata": {"image_url": {"detail": "keep"}}
+                            }
+                        ]
+                    }]
+                }))
+                .expect("request json"),
+            )
+            .expect("request");
+
+        let request = omit_openai_image_detail(request);
+        let json: serde_json::Value =
+            serde_json::from_slice(request.body()).expect("rewritten json");
+
+        assert!(json["messages"][0]["content"][1]["image_url"]
+            .get("detail")
+            .is_none());
+        assert_eq!(
+            json["messages"][0]["content"][2]["metadata"]["image_url"]["detail"],
+            "keep"
+        );
+    }
+
+    #[test]
+    fn non_chat_request_body_is_unchanged() {
+        let body = br#"{"image_url":{"detail":"auto"}}"#.to_vec();
+        let request = Request::post("https://api.example.com/v1/embeddings")
+            .body(body.clone())
+            .expect("request");
+
+        let request = omit_openai_image_detail(request);
+
+        assert_eq!(request.body().as_ref(), body);
+    }
+}
+
+pub(super) fn resolve_tracked_file_path(raw: &str, workspace: Option<&str>) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
+    } else if let Some(workspace) = workspace {
+        PathBuf::from(workspace).join(path)
+    } else {
+        path
+    }
+}
+
+// ─── Streaming macro with file-change tracking ────────────────────────────────
+//
+// $snapshot_q : &mut VecDeque<Option<(String, Option<String>, String)>>
+//               Each element = Option<(file_path, old_content, operation)>
+// $pending_fc : &mut Vec<FileChange>
+// $tools_used : &mut Vec<String>
+// $ck_id      : &str  (checkpoint_id for new FileChange records)
+// $cid        : &str  (conv_id)
+
+macro_rules! stream_chat_agent_tracked {
+    (
+        $app:expr, $cid:expr, $agent:expr, $prompt:expr, $prompt_text:expr, $history:expr, $cancel:expr,
+        $snapshot_q:expr, $pending_fc:expr, $tools_used:expr, $ck_id:expr, $max_turns:expr,
+        $config:expr, $fallback_agent:expr, $system_prompt:expr,
+        $context_compaction_threshold:expr, $checkpoint_writer:expr
+    ) => {{
+        async {
+            let mut history_vec: Vec<Message> = $history.collect();
+            let mut prompt_message: Message = $prompt.clone();
+
+            let mut full_response = String::new();
+            let mut was_cancelled = false;
+            let mut was_runtime_compacted = false;
+            let mut runtime_compacted_history: Option<Vec<Message>> = None;
+            let mut stream_error: Option<String> = None;
+            let mut interrupt: Option<ChatInterrupt> = None;
+            let mut in_tagged_thinking = false;
+            let mut stream_items: Vec<serde_json::Value> = Vec::new();
+            let mut cancel_rx = $cancel.subscribe();
+            let mut disconnect_rx = $cancel.subscribe_disconnect();
+            let _active_model_request = $cancel.begin_model_request();
+
+            'after_compaction: loop {
+                $checkpoint_writer
+                    .begin_request(&history_vec, &prompt_message)
+                    .await;
+                let mut stream = $agent
+                    .stream_chat(prompt_message.clone(), history_vec.clone())
+                    .max_turns($max_turns)
+                    .await;
+            loop {
+                if $cancel.is_cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                let item = tokio::select! {
+                    biased;
+                    changed = cancel_rx.changed() => {
+                        if changed.is_ok() && *cancel_rx.borrow() {
+                            was_cancelled = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = disconnect_rx.changed() => {
+                        if changed.is_ok() {
+                            stream_error = Some("Model request disconnected from OpenAgent Dev Inspector".to_string());
+                            tracing::warn!(
+                                conv_id = $cid,
+                                "debug inspector disconnected active model request"
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(item) = item else {
+                    break;
+                };
+                if $cancel.is_cancelled() {
+                    was_cancelled = true;
+                    break;
+                }
+                let item = match item {
+                    Ok(item) => item,
+                    Err(rig::agent::StreamingError::Prompt(error)) => match *error {
+                        rig::completion::PromptError::PromptCancelled { reason, .. }
+                            if reason
+                                == crate::chat_lifecycle::QUEUED_MESSAGE_HANDOFF_REASON =>
+                        {
+                            break;
+                        }
+                        rig::completion::PromptError::PromptCancelled {
+                            chat_history,
+                            reason,
+                        } if reason == crate::chat_lifecycle::CONTEXT_COMPACTION_INTERRUPT_REASON => {
+                            // Include the boundary prompt in the summary. In this path it is
+                            // commonly a ToolResult whose protocol call is being discarded;
+                            // retaining it separately would undo the compaction.
+                            let (mut history_to_compact, boundary_prompt) =
+                                $checkpoint_writer.take_staged_compaction().await
+                                    .unwrap_or((chat_history, prompt_message.clone()));
+                            if !history_to_compact.last().is_some_and(|message| {
+                                crate::commands::messages_match(message, &boundary_prompt)
+                            }) {
+                                history_to_compact.push(boundary_prompt);
+                            }
+                            let durable_uncompacted = history_to_compact.clone();
+                            let (compacted, did_compact, compaction_was_cancelled) = compact_history_middleware(
+                                Some(&$app),
+                                Some($cid),
+                                $config,
+                                $fallback_agent,
+                                history_to_compact,
+                                $system_prompt,
+                                "",
+                                true,
+                                $context_compaction_threshold,
+                                Some($cancel.clone()),
+                            ).await;
+                            if compaction_was_cancelled {
+                                was_cancelled = true;
+                                break 'after_compaction;
+                            }
+                            if !did_compact || compacted.is_empty() {
+                                stream_error = Some("Context compaction could not produce a resumable history".to_string());
+                                break 'after_compaction;
+                            }
+                            // A ToolResult is a user-role protocol message, not a user-authored
+                            // request. Replay the newest textual user message from the complete
+                            // application snapshot after the summary boundary instead.
+                            let Some(replayed_user_prompt) =
+                                $checkpoint_writer.latest_text_user_prompt().await
+                            else {
+                                stream_error = Some("Context compaction lost the turn's user prompt".to_string());
+                                break 'after_compaction;
+                            };
+                            let Some(summary) = compacted.first().cloned() else {
+                                stream_error = Some("Context compaction returned an empty summary history".to_string());
+                                break 'after_compaction;
+                            };
+                            prompt_message = replayed_user_prompt;
+                            let mut durable_history = durable_uncompacted;
+                            durable_history.push(summary.clone());
+                            $checkpoint_writer
+                                .persist_compacted(&prompt_message, &durable_history)
+                                .await
+                                .map_err(|error| format!("Failed to persist compacted checkpoint: {error}"))?;
+                            let Some((projected_history, projected_prompt)) =
+                                $checkpoint_writer.latest_request().await?
+                            else {
+                                return Err("Compacted checkpoint did not produce a provider projection".to_string());
+                            };
+                            history_vec = projected_history;
+                            prompt_message = projected_prompt;
+                            // Keep the exact compacted request prefix. A
+                            // provider may omit the synthetic system message
+                            // from FinalResponse.history, but its replayed user
+                            // prompt lets checkpoint persistence identify and
+                            // append only the newly completed suffix.
+                            let mut compacted_request = history_vec.clone();
+                            compacted_request.push(prompt_message.clone());
+                            runtime_compacted_history = Some(compacted_request);
+                            was_runtime_compacted = true;
+                            // The summary is ready and the retry can begin now. The
+                            // durable marker is written when the turn checkpoint is
+                            // finalized, but the transient progress card should not
+                            // remain visible for the rest of the agent run.
+                            emit_compaction_progress(Some(&$app), Some($cid), "done", None);
+                            continue 'after_compaction;
+                        }
+                        error => {
+                            stream_error = Some(error.to_string());
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        stream_error = Some(e.to_string());
+                        break;
+                    }
+                };
+                // A final approval from a multi-tool interrupt starts as a
+                // direct Rig ToolResult prompt. Only materialize it after the
+                // model request is under way, preserving the direct-resume
+                // path while keeping terminal checkpoint linkage intact.
+                match item {
+                    // ── Text chunk ──────────────────────────────────────────
+                    MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(
+                        Text { text: chunk, .. },
+                    )) => {
+                        for (is_thinking, part) in
+                            split_thinking_segments(&chunk, &mut in_tagged_thinking)
+                        {
+                            if part.is_empty() {
+                                continue;
+                            }
+                            if is_thinking {
+                                $checkpoint_writer.append_stream_message(
+                                    crate::checkpoint::SerializableMessage::Assistant {
+                                        id: None,
+                                        content: vec![crate::checkpoint::SerializableContent::Reasoning {
+                                            id: None,
+                                            text: part.clone(),
+                                        }],
+                                        tag: None,
+                                    },
+                                ).await;
+                                if let Some(last) = stream_items.last_mut() {
+                                    if last.get("type").and_then(|v| v.as_str()) == Some("thinking") {
+                                        if let Some(serde_json::Value::String(content)) =
+                                            last.get_mut("content")
+                                        {
+                                            content.push_str(&part);
+                                        }
+                                    } else {
+                                        stream_items.push(serde_json::json!({
+                                            "type": "thinking",
+                                            "content": part.trim_start(),
+                                        }));
+                                    }
+                                } else {
+                                    stream_items.push(serde_json::json!({
+                                        "type": "thinking",
+                                        "content": part.trim_start(),
+                                    }));
+                                }
+                                $app.emit("chat-thinking-chunk", serde_json::json!({
+                                    "conv_id": $cid,
+                                    "text": part,
+                                }))
+                                .ok();
+                            } else {
+                                full_response.push_str(&part);
+                                $checkpoint_writer.append_stream_message(
+                                    crate::checkpoint::SerializableMessage::Assistant {
+                                        id: None,
+                                        content: vec![crate::checkpoint::SerializableContent::Text {
+                                            text: part.clone(),
+                                        }],
+                                        tag: None,
+                                    },
+                                ).await;
+                                if let Some(last) = stream_items.last_mut() {
+                                    if last.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                        if let Some(serde_json::Value::String(content)) =
+                                            last.get_mut("content")
+                                        {
+                                            content.push_str(&part);
+                                        }
+                                    } else {
+                                        stream_items.push(serde_json::json!({
+                                            "type": "text",
+                                            "content": part.trim_start(),
+                                        }));
+                                    }
+                                } else {
+                                    stream_items.push(serde_json::json!({
+                                        "type": "text",
+                                        "content": part.trim_start(),
+                                    }));
+                                }
+                                $app.emit("chat-chunk", serde_json::json!({
+                                    "conv_id": $cid,
+                                    "text": part,
+                                }))
+                                .ok();
+                            }
+                        }
+                    }
+
+                    // ── Tool call ───────────────────────────────────────────
+                    MultiTurnStreamItem::StreamAssistantItem(
+                        StreamedAssistantContent::Reasoning(reasoning),
+                    ) => {
+                        let chunk = reasoning_to_stream_text(&reasoning);
+                        let reasoning_id = reasoning.id.clone();
+                        if !chunk.is_empty() {
+                            $checkpoint_writer.append_stream_message(
+                                crate::checkpoint::SerializableMessage::Assistant {
+                                    id: None,
+                                    content: vec![crate::checkpoint::SerializableContent::Reasoning {
+                                        id: reasoning_id,
+                                        text: chunk.clone(),
+                                    }],
+                                    tag: None,
+                                },
+                            ).await;
+                            if let Some(last) = stream_items.last_mut() {
+                                if last.get("type").and_then(|v| v.as_str()) == Some("thinking") {
+                                    if let Some(serde_json::Value::String(content)) =
+                                        last.get_mut("content")
+                                    {
+                                        content.push_str(&chunk);
+                                    }
+                                } else {
+                                    stream_items.push(serde_json::json!({
+                                        "type": "thinking",
+                                        "content": chunk.trim_start(),
+                                    }));
+                                }
+                            } else {
+                                stream_items.push(serde_json::json!({
+                                    "type": "thinking",
+                                    "content": chunk.trim_start(),
+                                }));
+                            }
+                            $app.emit("chat-thinking-chunk", serde_json::json!({
+                                "conv_id": $cid,
+                                "text": chunk,
+                            }))
+                            .ok();
+                        }
+                    }
+
+                    MultiTurnStreamItem::StreamAssistantItem(
+                        StreamedAssistantContent::ReasoningDelta { reasoning, id },
+                    ) => {
+                        if !reasoning.is_empty() {
+                            $checkpoint_writer.append_stream_message(
+                                crate::checkpoint::SerializableMessage::Assistant {
+                                    id: None,
+                                    content: vec![crate::checkpoint::SerializableContent::Reasoning {
+                                        id: id.clone(),
+                                        text: reasoning.clone(),
+                                    }],
+                                    tag: None,
+                                },
+                            ).await;
+                            if let Some(last) = stream_items.last_mut() {
+                                if last.get("type").and_then(|v| v.as_str()) == Some("thinking") {
+                                    if let Some(serde_json::Value::String(content)) =
+                                        last.get_mut("content")
+                                    {
+                                        content.push_str(&reasoning);
+                                    }
+                                } else {
+                                    stream_items.push(serde_json::json!({
+                                        "type": "thinking",
+                                        "content": reasoning.trim_start(),
+                                    }));
+                                }
+                            } else {
+                                stream_items.push(serde_json::json!({
+                                    "type": "thinking",
+                                    "content": reasoning.trim_start(),
+                                }));
+                            }
+                            $app.emit("chat-thinking-chunk", serde_json::json!({
+                                "conv_id": $cid,
+                                "text": reasoning,
+                            }))
+                            .ok();
+                        }
+                    }
+
+                    MultiTurnStreamItem::StreamAssistantItem(
+                        StreamedAssistantContent::ToolCall { tool_call, .. },
+                    ) => {
+                        let tc_name = tool_call.function.name.clone();
+                        let tc_args = tool_call.function.arguments.clone();
+                        if tc_name == "ask_user" {
+                            // Keep the original model payload available when serde rejects it
+                            // before AskUserTool::call can run. Checkpoints only contain a
+                            // request after successful deserialization.
+                            tracing::debug!(arguments = %tc_args, "received ask_user arguments");
+                        }
+                        $tools_used.push(tc_name.clone());
+                        $checkpoint_writer.append_stream_message(
+                            crate::checkpoint::SerializableMessage::Assistant {
+                                id: None,
+                                content: vec![crate::checkpoint::SerializableContent::ToolUse {
+                                    id: tool_call.id.clone(),
+                                    call_id: tool_call.call_id.clone(),
+                                    name: tc_name.clone(),
+                                    input: tc_args.clone(),
+                                    signature: tool_call.signature.clone(),
+                                    additional_params: tool_call.additional_params.clone(),
+                                }],
+                                tag: None,
+                            },
+                        ).await;
+                        if tc_name != "ask_user" {
+                            let args = tc_args
+                                .as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| {
+                                    serde_json::to_string_pretty(&tc_args)
+                                        .unwrap_or_else(|_| tc_args.to_string())
+                                });
+                            stream_items.push(serde_json::json!({
+                                "type": "tool_call",
+                                "name": &tc_name,
+                                "args": args,
+                            }));
+                        }
+
+                        $app.emit("chat-tool-call", serde_json::json!({
+                            "conv_id": $cid,
+                            "tool_use_id": &tool_call.id,
+                            "name": &tc_name,
+                            "args": &tc_args,
+                        }))
+                        .ok();
+
+                        // Capture pre-write file state before the tool runs
+                        if tc_name == "write_file" || tc_name == "edit_file" {
+                            let file_path = tc_args
+                                .get("file_path")
+                                .and_then(|v| v.as_str())
+                                .map(|raw| async {
+                                    let state = $app.state::<AppState>();
+                                    let workspace = state.current_workspace.lock().await.clone();
+                                    resolve_tracked_file_path(raw, workspace.as_deref())
+                                        .to_string_lossy()
+                                        .to_string()
+                                });
+                            if let Some(fp) = file_path {
+                                let fp = fp.await;
+                                let old = tokio::fs::read_to_string(&fp).await.ok();
+                                $snapshot_q.push_back(Some((fp, old, tc_name)));
+                            } else {
+                                $snapshot_q.push_back(None);
+                            }
+                        } else {
+                            $snapshot_q.push_back(None);
+                        }
+                    }
+
+                    // ── Tool result ─────────────────────────────────────────
+                    MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
+                        tool_result,
+                        ..
+                    }) => {
+                        let tool_use_id = tool_result.id.clone();
+                        let call_id = tool_result.call_id.clone();
+                        let result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
+                        let content = crate::checkpoint::tool_result_text(&result_content);
+                        $checkpoint_writer.append_stream_message(
+                            crate::checkpoint::SerializableMessage::User {
+                                content: vec![crate::checkpoint::SerializableContent::ToolResult {
+                                    tool_use_id: tool_use_id.clone(),
+                                    call_id,
+                                    content: result_content,
+                                }],
+                                tag: None,
+                            },
+                        ).await;
+                        if let Ok(envelope) =
+                            serde_json::from_str::<AskUserInterruptEnvelope>(&content)
+                        {
+                            if envelope.marker
+                                && matches!(envelope.kind.as_str(), "ask_user" | "tool_approval")
+                            {
+                                $checkpoint_writer.discard_interrupt_tool_result().await;
+                                let snapshot = $checkpoint_writer
+                                    .snapshot_live_messages(crate::checkpoint::CheckpointPhase::Interrupted)
+                                    .await;
+                                interrupt = Some(ChatInterrupt {
+                                    request: envelope.request,
+                                    history: crate::checkpoint::messages_for_provider_from_checkpoint(
+                                        &snapshot.messages,
+                                    ),
+                                });
+                                break;
+                            }
+                        }
+                        $app.emit("chat-tool-result", serde_json::json!({
+                            "conv_id": $cid,
+                            "tool_use_id": tool_use_id,
+                            "result": content,
+                        }))
+                        .ok();
+                        for item in stream_items.iter_mut().rev() {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("tool_call")
+                                && item.get("result").is_none()
+                            {
+                                item["result"] = serde_json::Value::String(content.clone());
+                                break;
+                            }
+                        }
+
+                        // Match with corresponding pre-write snapshot
+                        if let Some(Some((fp, old_content, op))) = $snapshot_q.pop_front() {
+                            let seq = $pending_fc.len() as i64;
+                            if let Ok(new_content) = tokio::fs::read_to_string(&fp).await {
+                                // Only record if the file actually changed; a failed tool call
+                                // (e.g. write_file on existing file, edit_file with missing
+                                // old_string) leaves the file untouched — skip those.
+                                let changed = old_content
+                                    .as_deref()
+                                    .map(|o| o != new_content.as_str())
+                                    .unwrap_or(true);
+                                if changed {
+                                    let new_hash = format!(
+                                        "{:x}",
+                                        sha2::Sha256::digest(new_content.as_bytes())
+                                    );
+                                    let (old_patch, old_content_z) =
+                                        if let Some(ref old) = old_content {
+                                            let patch =
+                                                diffy::create_patch(&new_content, old).to_string();
+                                            let z = zstd::encode_all(old.as_bytes(), 3).ok();
+                                            (Some(patch), z)
+                                        } else {
+                                            (None, None)
+                                        };
+                                    let new_content_z =
+                                        zstd::encode_all(new_content.as_bytes(), 3).ok();
+                                    let file_change = FileChange {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        conv_id: $cid.to_string(),
+                                        checkpoint_id: $ck_id.to_string(),
+                                        path: fp,
+                                        operation: op,
+                                        old_patch,
+                                        old_content_z,
+                                        new_content_z,
+                                        new_hash: Some(new_hash),
+                                        seq,
+                                        created_at: now_secs(),
+                                    };
+                                    $pending_fc.push(file_change.clone());
+                                    // File changes are persisted when the turn reaches a terminal
+                                    // checkpoint, but the composer banner should reflect a successful
+                                    // write as soon as its tool result arrives.
+                                    $app.emit("chat-file-change", serde_json::json!({
+                                        "conv_id": $cid,
+                                        "change": file_change,
+                                    }))
+                                    .ok();
+                                }
+                            }
+                        }
+                    }
+
+                    _ => {}
+                }
+            }
+            break;
+            }
+
+            Ok::<(String, bool, bool, Option<Vec<Message>>, Option<String>, Option<ChatInterrupt>, Vec<serde_json::Value>), String>((
+                full_response,
+                was_cancelled,
+                was_runtime_compacted,
+                runtime_compacted_history,
+                stream_error,
+                interrupt,
+                stream_items,
+            ))
+        }
+        .await
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_tracked_file_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tracked_relative_file_paths_resolve_from_workspace() {
+        let workspace = PathBuf::from("workspace-root");
+        assert_eq!(
+            resolve_tracked_file_path("nested/file.txt", workspace.to_str()),
+            workspace.join("nested/file.txt")
+        );
+    }
+}

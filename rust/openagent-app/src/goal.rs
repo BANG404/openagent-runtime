@@ -1,0 +1,565 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+
+pub fn build_goal_prompt(objective: &str, previous_output: Option<&str>) -> String {
+    let mut prompt = format!(
+        "You are running OpenAgent /goal mode.\n\nOriginal user goal:\n{objective}\n\n\
+Persisted workflow requirements:\n\
+1. Work toward the goal directly in the current workspace.\n\
+2. The checkpoint Goal starts with this objective and an empty To-Do list. Call update_goal to create stable, concrete To-Dos before claiming completion, and keep their status current as you work.\n\
+3. OpenAgent derives completion: the Goal completes only when the To-Do list is non-empty and every To-Do is completed. Use failed only for unrecoverable implementation failure, or blocked when user input/external state is required.\n\
+4. End your assistant response with a concise summary of this single execution round: what changed, verification run, and remaining work if any.\n\
+5. Do not create a todo graph file for /goal unless it is independently useful; the Goal and its To-Dos are persisted in the conversation checkpoint."
+    );
+    if let Some(output) = previous_output.filter(|value| !value.trim().is_empty()) {
+        prompt.push_str("\n\nPrevious agent output from the prior goal round:\n");
+        prompt.push_str(output);
+        prompt.push_str("\n\nContinue from that state and make concrete progress.");
+    }
+    prompt
+}
+
+pub fn build_graph_planning_prompt(objective: &str) -> String {
+    format!(
+        "You are running OpenAgent /graph planning mode.\n\nOriginal user instruction:\n{objective}\n\n\
+Create and execute an executable graph by calling create_goal_graph. The graph must include a nodes array. \
+Each node should have id and task; depends_on is optional. Independent nodes may share the same dependency level. \
+Graph status defaults to running; if you cannot create the graph in this turn, explain what is missing and the host will continue the planning context. \
+Do not create a fallback, collector, or summarizer node solely to gather outputs: create_goal_graph blocks until all graph nodes finish and returns every node's final output as the tool result. \
+After the tool result returns, summarize the graph execution briefly from that result. Do not implement graph nodes directly in this planning turn."
+    )
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Completed,
+    Failed,
+    Blocked,
+}
+
+impl RunStatus {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Blocked)
+    }
+
+    pub fn stops_graph(self) -> bool {
+        matches!(self, Self::Failed | Self::Blocked | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GoalTodo {
+    pub id: String,
+    pub task: String,
+    pub status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GoalState {
+    pub objective: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_node_id: Option<String>,
+    #[serde(default)]
+    pub todos: Vec<GoalTodo>,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub iteration: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+}
+
+impl GoalState {
+    pub fn new(objective: impl Into<String>) -> Self {
+        Self {
+            objective: objective.into(),
+            graph_node_id: None,
+            todos: Vec::new(),
+            status: RunStatus::Running,
+            iteration: 0,
+            summary: None,
+            terminal_reason: None,
+        }
+    }
+
+    pub fn for_graph_node(objective: impl Into<String>, node_id: impl Into<String>) -> Self {
+        let mut goal = Self::new(objective);
+        goal.graph_node_id = Some(node_id.into());
+        goal
+    }
+
+    pub fn reconcile_status(&mut self) {
+        if matches!(self.status, RunStatus::Failed | RunStatus::Blocked) {
+            return;
+        }
+        self.status = if !self.todos.is_empty()
+            && self
+                .todos
+                .iter()
+                .all(|todo| todo.status == TodoStatus::Completed)
+        {
+            RunStatus::Completed
+        } else {
+            RunStatus::Running
+        };
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GraphNodeState {
+    pub id: String,
+    pub task: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_conv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct GraphState {
+    pub objective: String,
+    #[serde(default)]
+    pub nodes: Vec<GraphNodeState>,
+    pub status: RunStatus,
+    #[serde(default)]
+    pub iteration: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl GraphState {
+    pub fn new(objective: impl Into<String>) -> Self {
+        Self {
+            objective: objective.into(),
+            nodes: Vec::new(),
+            status: RunStatus::Running,
+            iteration: 0,
+            summary: None,
+        }
+    }
+
+    pub fn configure(&mut self, graph: &GraphConfig) {
+        self.nodes = graph
+            .nodes
+            .iter()
+            .map(|node| GraphNodeState {
+                id: node.id.clone(),
+                task: node.task.clone(),
+                depends_on: node.depends_on.clone(),
+                status: RunStatus::Running,
+                child_conv_id: None,
+                child_checkpoint_id: None,
+                result: None,
+            })
+            .collect();
+        self.status = RunStatus::Running;
+    }
+
+    pub fn reconcile_status(&mut self) {
+        self.status = if self.nodes.is_empty() {
+            RunStatus::Running
+        } else if self
+            .nodes
+            .iter()
+            .any(|node| node.status == RunStatus::Failed)
+        {
+            RunStatus::Failed
+        } else if self
+            .nodes
+            .iter()
+            .any(|node| node.status == RunStatus::Blocked)
+        {
+            RunStatus::Blocked
+        } else if self
+            .nodes
+            .iter()
+            .all(|node| node.status == RunStatus::Completed)
+        {
+            RunStatus::Completed
+        } else {
+            RunStatus::Running
+        };
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "state", rename_all = "snake_case")]
+pub enum FlowState {
+    Goal(GoalState),
+    Graph(GraphState),
+}
+
+impl FlowState {
+    pub fn status(&self) -> RunStatus {
+        match self {
+            Self::Goal(goal) => {
+                let mut goal = goal.clone();
+                goal.reconcile_status();
+                goal.status
+            }
+            Self::Graph(graph) => {
+                let mut graph = graph.clone();
+                graph.reconcile_status();
+                graph.status
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GraphConfig {
+    pub nodes: Vec<GraphNode>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub task: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// Parse a graph supplied by a tool call and report the offending JSON field.
+///
+/// Serde's default error for a `Vec` only says "expected a sequence", which is
+/// unhelpful when a provider generated a large nested tool payload.
+pub fn parse_graph_value(value: Value) -> Result<GraphConfig, String> {
+    let graph = value
+        .as_object()
+        .ok_or_else(|| "graph must be an object".to_string())?;
+    for field in graph.keys() {
+        if field != "nodes" {
+            return Err(format!("graph.{field} is not a supported field"));
+        }
+    }
+    let nodes = graph
+        .get("nodes")
+        .ok_or_else(|| "graph.nodes is required".to_string())?;
+    let nodes = nodes
+        .as_array()
+        .ok_or_else(|| format!("graph.nodes must be an array, got {}", json_type(nodes)))?;
+
+    for (index, node) in nodes.iter().enumerate() {
+        let node = node.as_object().ok_or_else(|| {
+            format!(
+                "graph.nodes[{index}] must be an object, got {}",
+                json_type(node)
+            )
+        })?;
+        for field in node.keys() {
+            if !matches!(field.as_str(), "id" | "task" | "depends_on") {
+                return Err(format!(
+                    "graph.nodes[{index}].{field} is not a supported field"
+                ));
+            }
+        }
+        for field in ["id", "task"] {
+            match node.get(field) {
+                Some(Value::String(_)) => {}
+                Some(value) => {
+                    return Err(format!(
+                        "graph.nodes[{index}].{field} must be a string, got {}",
+                        json_type(value)
+                    ));
+                }
+                None => return Err(format!("graph.nodes[{index}].{field} is required")),
+            }
+        }
+        if let Some(depends_on) = node.get("depends_on") {
+            let dependencies = depends_on.as_array().ok_or_else(|| {
+                format!(
+                    "graph.nodes[{index}].depends_on must be an array of strings, got {}",
+                    json_type(depends_on)
+                )
+            })?;
+            for (dependency_index, dependency) in dependencies.iter().enumerate() {
+                if !dependency.is_string() {
+                    return Err(format!(
+                        "graph.nodes[{index}].depends_on[{dependency_index}] must be a string, got {}",
+                        json_type(dependency)
+                    ));
+                }
+            }
+        }
+    }
+
+    serde_json::from_value(Value::Object(graph.clone()))
+        .map_err(|error| format!("graph has invalid fields: {error}"))
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+pub fn parse_graph_config(graph_json: &str) -> Result<GraphConfig, String> {
+    let value: Value = serde_json::from_str(graph_json)
+        .map_err(|e| format!("Stored graph config is invalid JSON: {e}"))?;
+    let graph =
+        parse_graph_value(value).map_err(|e| format!("Stored graph config is invalid: {e}"))?;
+    validate_graph(&graph)?;
+    Ok(graph)
+}
+
+pub fn validate_graph(graph: &GraphConfig) -> Result<(), String> {
+    if graph.nodes.is_empty() {
+        return Err("Graph must contain at least one node".to_string());
+    }
+
+    let mut ids = HashSet::new();
+    for node in &graph.nodes {
+        let id = node.id.trim();
+        if id.is_empty() {
+            return Err("Graph node id must not be empty".to_string());
+        }
+        if id != node.id {
+            return Err(format!(
+                "Graph node id '{id}' must not have leading or trailing whitespace"
+            ));
+        }
+        if !ids.insert(id.to_string()) {
+            return Err(format!("Graph contains duplicate node id '{id}'"));
+        }
+        if node.task.trim().is_empty() {
+            return Err(format!("Graph node '{id}' task must not be empty"));
+        }
+    }
+
+    for node in &graph.nodes {
+        let node_id = node.id.trim();
+        let mut local_deps = HashSet::new();
+        for dep in &node.depends_on {
+            let dep_id = dep.trim();
+            if dep_id.is_empty() {
+                return Err(format!("Graph node '{node_id}' has an empty dependency"));
+            }
+            if dep_id != dep {
+                return Err(format!(
+                    "Graph node '{node_id}' dependency '{dep_id}' must not have leading or trailing whitespace"
+                ));
+            }
+            if dep_id == node_id {
+                return Err(format!("Graph node '{node_id}' cannot depend on itself"));
+            }
+            if !ids.contains(dep_id) {
+                return Err(format!(
+                    "Graph node '{node_id}' depends on missing node '{dep_id}'"
+                ));
+            }
+            if !local_deps.insert(dep_id.to_string()) {
+                return Err(format!(
+                    "Graph node '{node_id}' repeats dependency '{dep_id}'"
+                ));
+            }
+        }
+    }
+
+    graph_levels(graph).map(|_| ())
+}
+
+pub fn graph_levels(graph: &GraphConfig) -> Result<Vec<Vec<GraphNode>>, String> {
+    let mut remaining = graph.nodes.clone();
+    let mut completed = HashSet::new();
+    let mut levels = Vec::new();
+
+    while !remaining.is_empty() {
+        let (ready, blocked): (Vec<_>, Vec<_>) = remaining
+            .into_iter()
+            .partition(|node| node.depends_on.iter().all(|dep| completed.contains(dep)));
+        if ready.is_empty() {
+            return Err("Graph has cyclic dependencies".to_string());
+        }
+        for node in &ready {
+            completed.insert(node.id.clone());
+        }
+        levels.push(ready);
+        remaining = blocked;
+    }
+
+    Ok(levels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, depends_on: &[&str]) -> GraphNode {
+        GraphNode {
+            id: id.to_string(),
+            task: format!("task {id}"),
+            depends_on: depends_on.iter().map(|dep| dep.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn goal_completion_requires_a_non_empty_completed_todo_list() {
+        let mut goal = GoalState::new("ship checkpoint goals");
+
+        goal.reconcile_status();
+        assert_eq!(goal.status, RunStatus::Running);
+
+        goal.todos.push(GoalTodo {
+            id: "implement".into(),
+            task: "Implement checkpoint state".into(),
+            status: TodoStatus::Pending,
+            result: None,
+        });
+        goal.reconcile_status();
+        assert_eq!(goal.status, RunStatus::Running);
+
+        goal.todos[0].status = TodoStatus::Completed;
+        goal.todos[0].result = Some("cargo check passed".into());
+        goal.reconcile_status();
+        assert_eq!(goal.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn terminal_goal_status_is_not_overwritten_by_todo_reconciliation() {
+        let mut goal = GoalState::new("wait for user input");
+        goal.status = RunStatus::Blocked;
+        goal.terminal_reason = Some("needs approval".into());
+
+        goal.reconcile_status();
+
+        assert_eq!(goal.status, RunStatus::Blocked);
+    }
+
+    #[test]
+    fn graph_status_is_derived_from_node_goal_results() {
+        let config = GraphConfig {
+            nodes: vec![node("a", &[]), node("b", &["a"])],
+        };
+        let mut graph = GraphState::new("execute graph");
+        graph.configure(&config);
+        graph.nodes[0].status = RunStatus::Completed;
+        graph.reconcile_status();
+        assert_eq!(graph.status, RunStatus::Running);
+
+        graph.nodes[1].status = RunStatus::Completed;
+        graph.reconcile_status();
+        assert_eq!(graph.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn flow_state_serializes_with_an_explicit_kind() {
+        let encoded = serde_json::to_value(FlowState::Goal(GoalState::new("persist me"))).unwrap();
+
+        assert_eq!(encoded["kind"], "goal");
+        assert_eq!(encoded["state"]["objective"], "persist me");
+        assert_eq!(encoded["state"]["status"], "running");
+    }
+
+    #[test]
+    fn graph_levels_groups_independent_nodes() {
+        let graph = GraphConfig {
+            nodes: vec![node("a", &[]), node("b", &[]), node("c", &["a", "b"])],
+        };
+
+        let levels = graph_levels(&graph).unwrap();
+
+        assert_eq!(
+            levels
+                .iter()
+                .map(|level| level
+                    .iter()
+                    .map(|node| node.id.as_str())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            vec![vec!["a", "b"], vec!["c"]]
+        );
+    }
+
+    #[test]
+    fn validate_graph_rejects_duplicate_ids() {
+        let graph = GraphConfig {
+            nodes: vec![node("a", &[]), node("a", &[])],
+        };
+
+        assert!(validate_graph(&graph)
+            .unwrap_err()
+            .contains("duplicate node id"));
+    }
+
+    #[test]
+    fn validate_graph_rejects_missing_dependency() {
+        let graph = GraphConfig {
+            nodes: vec![node("a", &["missing"])],
+        };
+
+        assert!(validate_graph(&graph)
+            .unwrap_err()
+            .contains("depends on missing node"));
+    }
+
+    #[test]
+    fn validate_graph_rejects_cycles() {
+        let graph = GraphConfig {
+            nodes: vec![node("a", &["b"]), node("b", &["a"])],
+        };
+
+        assert!(validate_graph(&graph).unwrap_err().contains("cyclic"));
+    }
+
+    #[test]
+    fn parse_graph_value_names_the_nodes_field_when_an_object_is_supplied() {
+        let error = parse_graph_value(json!({ "nodes": { "plan": {} } })).unwrap_err();
+        assert_eq!(error, "graph.nodes must be an array, got object");
+    }
+
+    #[test]
+    fn parse_graph_value_names_nested_invalid_fields() {
+        let error = parse_graph_value(json!({
+            "nodes": [{ "id": "plan", "task": "Plan", "depends_on": [1] }]
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "graph.nodes[0].depends_on[0] must be a string, got number"
+        );
+    }
+}

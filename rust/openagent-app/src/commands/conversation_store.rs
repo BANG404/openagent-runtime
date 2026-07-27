@@ -1,0 +1,598 @@
+use super::*;
+
+#[tauri::command]
+pub async fn get_conversations(
+    state: State<'_, AppState>,
+    workspace: Option<String>,
+) -> Result<Vec<ConversationMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_conversations(workspace)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn get_conversation_page(
+    state: State<'_, AppState>,
+    workspace: Option<String>,
+    cursor: Option<ConversationPageCursor>,
+    limit: usize,
+    search_query: Option<String>,
+    filter_by_role: Option<bool>,
+    role_id: Option<String>,
+) -> Result<ConversationPage, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_conversation_page(
+            workspace,
+            cursor,
+            limit.clamp(1, 100),
+            search_query,
+            filter_by_role.unwrap_or(false),
+            role_id,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    } else {
+        Ok(ConversationPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn get_conversation_meta(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Option<ConversationMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    match mem.as_ref() {
+        Some(cm) => cm
+            .get_conversation(conv_id)
+            .await
+            .map_err(|error| error.to_string()),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn get_child_conversations(
+    state: State<'_, AppState>,
+    parent_conv_id: String,
+    workspace: Option<String>,
+) -> Result<Vec<ConversationMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    match mem.as_ref() {
+        Some(cm) => cm
+            .get_child_conversations(parent_conv_id, workspace)
+            .await
+            .map_err(|error| error.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub async fn create_conversation(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+    workspace: String,
+    parent_conv_id: Option<String>,
+    role_id: Option<String>,
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        let now = now_secs();
+        cm.create_active_conversation(ConversationMeta {
+            id,
+            title,
+            workspace,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            is_last_active: true,
+            parent_conv_id,
+            compacted_from_conv_id: None,
+            flow_kind: None,
+            flow_status: None,
+            role_id,
+        })
+        .await
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn update_conversation(
+    state: State<'_, AppState>,
+    conv_id: String,
+    patch: ConvPatch,
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.update_conversation(conv_id, patch)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn create_branch(
+    state: State<'_, AppState>,
+    id: String,
+    conv_id: String,
+    parent_branch_id: Option<String>,
+    forked_from_checkpoint_id: Option<String>,
+    forked_from_message_id: Option<String>,
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(cm) = mem.as_ref() {
+        let now = now_secs();
+        cm.create_branch(BranchMeta {
+            id,
+            conv_id,
+            parent_branch_id,
+            forked_from_checkpoint_id,
+            forked_from_message_id,
+            head_checkpoint_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_branches(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Vec<BranchMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    match mem.as_ref() {
+        Some(cm) => cm.get_branches(conv_id).await.map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+#[tauri::command]
+pub async fn set_branch_head(
+    state: State<'_, AppState>,
+    branch_id: String,
+    checkpoint_id: String,
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    match mem.as_ref() {
+        Some(cm) => cm
+            .set_branch_head(branch_id, checkpoint_id)
+            .await
+            .map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub async fn set_active_branch_tip(
+    state: State<'_, AppState>,
+    conv_id: String,
+    checkpoint_id: String,
+) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.set_active_branch_tip(conv_id, checkpoint_id)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_active_branch_tip(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Option<String>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_active_branch_tip(conv_id)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<(), String> {
+    state.conversation_histories.lock().await.remove(&conv_id);
+    state.conversation_snapshots.lock().await.remove(&conv_id);
+    state.session_ids.lock().await.remove(&conv_id);
+    state.title_versions.lock().await.remove(&conv_id);
+    if let Some(task) = state.title_tasks.lock().await.remove(&conv_id) {
+        task.abort();
+    }
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.delete_conversation(conv_id)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_task_traces(state: State<'_, AppState>) -> Result<Vec<TaskTrace>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_task_traces().await.map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+// ─── Checkpoint Commands ──────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn get_latest_checkpoint(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Option<crate::checkpoint::CheckpointMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        let result = cm
+            .get_latest_checkpoint(conv_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.map(|(meta, _)| meta))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub async fn get_checkpoint_metas(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Vec<crate::checkpoint::CheckpointMeta>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_checkpoint_metas(conv_id)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Return the user-facing checkpoint nodes together with their rendering data.
+/// This keeps branch state and the visible transcript atomic.
+#[tauri::command]
+pub async fn get_renderable_checkpoints(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Vec<crate::checkpoint::RenderableCheckpoint>, String> {
+    let mem = state.conversation_memory.lock().await;
+    let Some(cm) = mem.as_ref() else {
+        return Ok(Vec::new());
+    };
+    cm.get_renderable_checkpoints(conv_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn rollback_to_checkpoint(
+    state: State<'_, AppState>,
+    conv_id: String,
+    checkpoint_id: String,
+) -> Result<(), String> {
+    // The checkpoint stores state AFTER the turn (user msg + assistant response).
+    // To re-execute from that turn, we need state BEFORE it, which is in the parent checkpoint.
+    let snapshot = {
+        let mem = state.conversation_memory.lock().await;
+        if let Some(ref cm) = *mem {
+            let result = cm
+                .get_checkpoint(checkpoint_id.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            match result {
+                Some((meta, _)) => match meta.parent_checkpoint_id {
+                    Some(parent_id) => {
+                        let parent = cm
+                            .get_checkpoint(parent_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        parent.map(|(_, data)| data)
+                    }
+                    None => None, // First turn: restore to empty history
+                },
+                None => return Err(format!("Checkpoint not found: {checkpoint_id}")),
+            }
+        } else {
+            None
+        }
+    };
+    let messages = snapshot
+        .as_ref()
+        .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
+        .unwrap_or_default();
+    state
+        .conversation_histories
+        .lock()
+        .await
+        .insert(conv_id.clone(), messages);
+    let mut snapshots = state.conversation_snapshots.lock().await;
+    if let Some(snapshot) = snapshot {
+        snapshots.insert(conv_id, snapshot);
+    } else {
+        snapshots.remove(&conv_id);
+    }
+    Ok(())
+}
+
+/// Restore the agent's in-memory history to the state captured AT a given checkpoint
+/// (i.e., after that turn finished). Used when switching branches so the next
+/// `submit_agent_input` continues from the displayed branch tip rather than the
+/// most-recently-streamed branch. Pass `checkpoint_id: None` to clear history.
+#[tauri::command]
+pub async fn restore_agent_history(
+    state: State<'_, AppState>,
+    conv_id: String,
+    checkpoint_id: Option<String>,
+) -> Result<(), String> {
+    let snapshot = match checkpoint_id {
+        None => None,
+        Some(ck_id) => {
+            let mem = state.conversation_memory.lock().await;
+            if let Some(ref cm) = *mem {
+                let result = cm
+                    .get_checkpoint(ck_id.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                match result {
+                    Some((_, data)) => Some(data),
+                    None => return Err(format!("Checkpoint not found: {ck_id}")),
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let messages = snapshot
+        .as_ref()
+        .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
+        .unwrap_or_default();
+    state
+        .conversation_histories
+        .lock()
+        .await
+        .insert(conv_id.clone(), messages);
+    let mut snapshots = state.conversation_snapshots.lock().await;
+    if let Some(snapshot) = snapshot {
+        snapshots.insert(conv_id, snapshot);
+    } else {
+        snapshots.remove(&conv_id);
+    }
+    Ok(())
+}
+
+// ─── File Change Commands ─────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn get_file_changes(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Vec<FileChange>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_file_changes(conv_id)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn revert_file_change(
+    state: State<'_, AppState>,
+    change_id: String,
+) -> Result<String, String> {
+    let change = load_file_change(&state, &change_id).await?;
+    let result = apply_revert(&change).await?;
+
+    // Remove the record from SQLite so it no longer appears after restart
+    let db_path = {
+        let mem = state.conversation_memory.lock().await;
+        mem.as_ref().map(|cm| cm.db_path.clone())
+    };
+    if let Some(db_path) = db_path {
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM file_changes WHERE id = ?1",
+                rusqlite::params![change_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    Ok(result)
+}
+
+/// Revert a single file change but keep the SQLite record so it can be replayed forward later.
+/// Used when switching off a branch — files go back to their pre-branch state but we retain
+/// enough info to re-apply the branch when the user switches back.
+#[tauri::command]
+pub async fn revert_file_change_keep(
+    state: State<'_, AppState>,
+    change_id: String,
+) -> Result<String, String> {
+    let change = load_file_change(&state, &change_id).await?;
+    apply_revert(&change).await
+}
+
+/// Re-apply a file change forward — write its stored new_content_z to disk.
+/// Used when switching to a branch that previously modified this file.
+#[tauri::command]
+pub async fn apply_file_change_forward(
+    state: State<'_, AppState>,
+    change_id: String,
+) -> Result<String, String> {
+    let change = load_file_change(&state, &change_id).await?;
+    apply_forward(&change).await
+}
+
+pub(super) async fn load_file_change(
+    state: &State<'_, AppState>,
+    change_id: &str,
+) -> Result<FileChange, String> {
+    let db_path = {
+        let mem = state.conversation_memory.lock().await;
+        mem.as_ref().map(|cm| cm.db_path.clone())
+    };
+    if let Some(db_path) = db_path {
+        let change_id = change_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
+            conn.query_row(
+                "SELECT id, conv_id, checkpoint_id, path, operation, old_patch, \
+                     old_content_z, new_content_z, new_hash, seq, created_at
+             FROM file_changes WHERE id = ?1",
+                rusqlite::params![change_id],
+                |row| {
+                    Ok(FileChange {
+                        id: row.get(0)?,
+                        conv_id: row.get(1)?,
+                        checkpoint_id: row.get(2)?,
+                        path: row.get(3)?,
+                        operation: row.get(4)?,
+                        old_patch: row.get(5)?,
+                        old_content_z: row.get(6)?,
+                        new_content_z: row.get(7)?,
+                        new_hash: row.get(8)?,
+                        seq: row.get(9)?,
+                        created_at: row.get(10)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        Err("No conversation memory".to_string())
+    }
+}
+
+pub(super) async fn apply_forward(change: &FileChange) -> Result<String, String> {
+    let z = change.new_content_z.as_ref().ok_or_else(|| {
+        format!(
+            "Cannot forward-replay {}: no new content stored",
+            change.path
+        )
+    })?;
+    let bytes = zstd::decode_all(z.as_slice()).map_err(|e| format!("Decompression failed: {e}"))?;
+
+    if let Some(parent) = std::path::Path::new(&change.path).parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Cannot create parent dir for {}: {}", change.path, e))?;
+        }
+    }
+    atomic_write_bytes(&change.path, &bytes).await?;
+    Ok(format!("Applied {}", change.path))
+}
+
+pub(super) async fn apply_revert(change: &FileChange) -> Result<String, String> {
+    // New file: rollback = delete it
+    if change.old_patch.is_none() {
+        tokio::fs::remove_file(&change.path)
+            .await
+            .map_err(|e| format!("Failed to delete {}: {}", change.path, e))?;
+        return Ok(format!("Deleted {}", change.path));
+    }
+
+    let current = tokio::fs::read_to_string(&change.path)
+        .await
+        .map_err(|e| format!("Cannot read {}: {}", change.path, e))?;
+
+    let current_hash = format!("{:x}", sha2::Sha256::digest(current.as_bytes()));
+    let file_unchanged = change.new_hash.as_deref() == Some(current_hash.as_str());
+
+    // Fast path: file unchanged — patch is guaranteed to succeed
+    if file_unchanged {
+        let patch = diffy::Patch::from_str(change.old_patch.as_ref().unwrap())
+            .map_err(|e| format!("Invalid patch: {e}"))?;
+        let restored =
+            diffy::apply(&current, &patch).map_err(|e| format!("Patch apply failed: {e}"))?;
+        atomic_write_str(&change.path, &restored).await?;
+        return Ok(format!("Reverted {}", change.path));
+    }
+
+    // File drifted — try applying the patch anyway (works if non-overlapping)
+    if let Ok(patch) = diffy::Patch::from_str(change.old_patch.as_ref().unwrap()) {
+        if let Ok(restored) = diffy::apply(&current, &patch) {
+            atomic_write_str(&change.path, &restored).await?;
+            return Ok(format!("Reverted {} (fuzzy)", change.path));
+        }
+    }
+
+    // Last resort: decompress and force-restore the saved old content
+    if let Some(z) = &change.old_content_z {
+        let old_bytes =
+            zstd::decode_all(z.as_slice()).map_err(|e| format!("Decompression failed: {e}"))?;
+        atomic_write_bytes(&change.path, &old_bytes).await?;
+        return Ok(format!(
+            "Force-restored {} (external changes discarded)",
+            change.path
+        ));
+    }
+
+    Err(format!(
+        "Cannot revert {}: no fallback available",
+        change.path
+    ))
+}
+
+pub(super) async fn atomic_write_str(path: &str, content: &str) -> Result<(), String> {
+    atomic_write_bytes(path, content.as_bytes()).await
+}
+
+pub(super) async fn atomic_write_bytes(path: &str, content: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let tmp = format!("{}.tmp", path);
+    let mut f = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("Cannot create temp file: {e}"))?;
+    f.write_all(content)
+        .await
+        .map_err(|e| format!("Cannot write temp file: {e}"))?;
+    f.flush().await.map_err(|e| format!("Cannot flush: {e}"))?;
+    f.sync_all()
+        .await
+        .map_err(|e| format!("Cannot sync: {e}"))?;
+    drop(f);
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|e| format!("Cannot rename: {e}"))
+}

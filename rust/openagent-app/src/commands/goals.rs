@@ -1,0 +1,663 @@
+use super::*;
+
+const MAX_AUTONOMOUS_ITERATIONS: u32 = 50;
+
+fn emit_goal_iteration_started(
+    app: &AppHandle,
+    conv_id: &str,
+    kind: &str,
+    iteration: u32,
+    message: &str,
+    user_message_id: &str,
+    assistant_message_id: &str,
+) {
+    app.emit(
+        "goal-loop-iteration-started",
+        serde_json::json!({
+            "conv_id": conv_id,
+            "kind": kind,
+            "iteration": iteration,
+            "message": message,
+            "msg_id": user_message_id,
+            "asst_msg_id": assistant_message_id,
+            "hidden_message": true
+        }),
+    )
+    .ok();
+}
+
+pub(super) async fn start_goal_or_graph_loop(
+    app: AppHandle,
+    state: &AppState,
+    conv_id: String,
+    kind: String,
+    objective: String,
+    user_text: Option<String>,
+    parent_checkpoint_id: Option<String>,
+    branch_id: Option<String>,
+    attachment_paths: Vec<String>,
+    model_binding: Option<ChatModelBinding>,
+    user_message_id: Option<String>,
+) -> Result<(), String> {
+    app.emit(
+        "goal-run-updated",
+        serde_json::json!({ "conv_id": conv_id, "kind": kind, "status": "running" }),
+    )
+    .ok();
+
+    if kind == "graph" {
+        run_graph_loop(
+            app,
+            state,
+            conv_id,
+            objective,
+            user_text,
+            parent_checkpoint_id,
+            branch_id,
+            attachment_paths,
+            model_binding,
+            user_message_id,
+        )
+        .await
+    } else {
+        run_goal_loop(
+            app,
+            state,
+            conv_id,
+            objective,
+            user_text,
+            parent_checkpoint_id,
+            branch_id,
+            attachment_paths,
+            model_binding,
+            user_message_id,
+        )
+        .await
+    }
+}
+
+pub(super) async fn run_goal_loop(
+    app: AppHandle,
+    state: &AppState,
+    conv_id: String,
+    objective: String,
+    user_text: Option<String>,
+    parent_checkpoint_id: Option<String>,
+    branch_id: Option<String>,
+    attachment_paths: Vec<String>,
+    model_binding: Option<ChatModelBinding>,
+    user_message_id: Option<String>,
+) -> Result<(), String> {
+    let mut conv_id = conv_id;
+    let mut prompt = user_text.unwrap_or_else(|| format!("/goal {objective}"));
+    let mut parent_checkpoint_id = parent_checkpoint_id;
+    let mut first = true;
+    let mut goal = GoalState::new(objective);
+
+    for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
+        goal.iteration = iteration;
+        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let user_msg_id = if first {
+            user_message_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let display_user_msg = first.then(|| ChatMessageRecord {
+            id: user_msg_id.clone(),
+            conv_id: conv_id.clone(),
+            checkpoint_id: None,
+            role: "user".to_string(),
+            content: prompt.clone(),
+            items: None,
+            aborted: false,
+            timestamp: now_millis(),
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+        });
+        if !first {
+            emit_goal_iteration_started(
+                &app,
+                &conv_id,
+                "goal",
+                iteration,
+                &prompt,
+                &user_msg_id,
+                &assistant_msg_id,
+            );
+        }
+        let outcome = send_chat_message_inner(
+            app.clone(),
+            state,
+            conv_id.clone(),
+            "goal",
+            prompt.clone(),
+            parent_checkpoint_id.clone(),
+            branch_id.clone(),
+            if first {
+                attachment_paths.clone()
+            } else {
+                Vec::new()
+            },
+            model_binding.clone(),
+            BackendChatMessagePersistence {
+                user_msg: display_user_msg,
+                assistant_msg_id: if first { None } else { Some(assistant_msg_id) },
+                persist_assistant: !first,
+            },
+            Some(user_msg_id),
+            Some(FlowState::Goal(goal.clone())),
+            None,
+        )
+        .await?;
+
+        conv_id = outcome.conv_id.clone();
+        if let Some(current) = checkpoint_goal_state(state, &conv_id).await {
+            goal = current;
+        }
+        emit_status(&app, &conv_id, "goal", goal.status);
+        if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
+            break;
+        }
+        if goal.status.is_terminal() {
+            break;
+        }
+        if iteration == MAX_AUTONOMOUS_ITERATIONS {
+            tracing::warn!(
+                conv_id,
+                "goal remained running after the autonomous iteration limit"
+            );
+            break;
+        }
+
+        parent_checkpoint_id = latest_checkpoint_id(state, &conv_id).await;
+        prompt = build_goal_continuation_prompt(&goal, &outcome.persisted_response);
+        first = false;
+    }
+    Ok(())
+}
+
+pub(super) async fn run_graph_loop(
+    app: AppHandle,
+    state: &AppState,
+    conv_id: String,
+    objective: String,
+    user_text: Option<String>,
+    parent_checkpoint_id: Option<String>,
+    branch_id: Option<String>,
+    attachment_paths: Vec<String>,
+    model_binding: Option<ChatModelBinding>,
+    user_message_id: Option<String>,
+) -> Result<(), String> {
+    let mut conv_id = conv_id;
+    let mut prompt = user_text.unwrap_or_else(|| format!("/graph {objective}"));
+    let mut parent_checkpoint_id = parent_checkpoint_id;
+    let mut first = true;
+    let mut graph = GraphState::new(objective);
+
+    for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
+        graph.iteration = iteration;
+        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let user_msg_id = if first {
+            user_message_id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let display_user_msg = first.then(|| ChatMessageRecord {
+            id: user_msg_id.clone(),
+            conv_id: conv_id.clone(),
+            checkpoint_id: None,
+            role: "user".to_string(),
+            content: prompt.clone(),
+            items: None,
+            aborted: false,
+            timestamp: now_millis(),
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+        });
+        if !first {
+            emit_goal_iteration_started(
+                &app,
+                &conv_id,
+                "graph",
+                iteration,
+                &prompt,
+                &user_msg_id,
+                &assistant_msg_id,
+            );
+        }
+        let outcome = send_chat_message_inner(
+            app.clone(),
+            state,
+            conv_id.clone(),
+            "graph",
+            prompt.clone(),
+            parent_checkpoint_id.clone(),
+            branch_id.clone(),
+            if first {
+                attachment_paths.clone()
+            } else {
+                Vec::new()
+            },
+            model_binding.clone(),
+            BackendChatMessagePersistence {
+                user_msg: display_user_msg,
+                assistant_msg_id: if first { None } else { Some(assistant_msg_id) },
+                persist_assistant: !first,
+            },
+            Some(user_msg_id),
+            Some(FlowState::Graph(graph.clone())),
+            None,
+        )
+        .await?;
+
+        conv_id = outcome.conv_id.clone();
+        if let Some(current) = checkpoint_graph_state(state, &conv_id).await {
+            graph = current;
+        }
+        emit_status(&app, &conv_id, "graph", graph.status);
+        if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
+            break;
+        }
+        if !graph.nodes.is_empty() || graph.status.is_terminal() {
+            break;
+        }
+        if iteration == MAX_AUTONOMOUS_ITERATIONS {
+            tracing::warn!(
+                conv_id,
+                "graph planning remained running after the autonomous iteration limit"
+            );
+            break;
+        }
+
+        parent_checkpoint_id = latest_checkpoint_id(state, &conv_id).await;
+        prompt = format!(
+            "You are continuing OpenAgent /graph planning because the checkpoint Graph still has no executable nodes and remains running.\n\nOriginal user instruction:\n{}\n\nPrevious planning output:\n{}\n\nCall create_goal_graph with an executable dependency graph. Do not execute node work in this planning turn.",
+            graph.objective, outcome.persisted_response
+        );
+        first = false;
+    }
+    Ok(())
+}
+
+pub(crate) async fn execute_goal_graph_from_tool(
+    app: AppHandle,
+    conv_id: String,
+    graph_json: String,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let graph_config = parse_graph_config(&graph_json)?;
+    let levels = graph_levels(&graph_config)?;
+    let objective = checkpoint_graph_state(&state, &conv_id)
+        .await
+        .map(|graph| graph.objective)
+        .unwrap_or_default();
+    let workspace = state
+        .current_workspace
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let model_binding: Option<ChatModelBinding> = None;
+    let mut completed_outputs: Vec<(String, String)> = Vec::new();
+
+    for level in levels {
+        let dependency_outputs = checkpoint_graph_state(&state, &conv_id)
+            .await
+            .map(|graph| {
+                graph
+                    .nodes
+                    .into_iter()
+                    .filter_map(|node| node.result.map(|result| (node.id, result)))
+                    .collect::<std::collections::HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        let mut handles = Vec::new();
+        for node in level {
+            let app_clone = app.clone();
+            let model_binding = model_binding.clone();
+            let objective = objective.clone();
+            let graph_json = graph_json.clone();
+            let workspace = workspace.clone();
+            let parent_conv_id = conv_id.clone();
+            let node_id = node.id.clone();
+            let task = node.task.clone();
+            let dependency_context = node
+                .depends_on
+                .iter()
+                .filter_map(|id| {
+                    dependency_outputs
+                        .get(id)
+                        .map(|output| format!("{id}:\n{output}"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            handles.push(tokio::spawn(async move {
+                run_graph_node(
+                    app_clone,
+                    parent_conv_id,
+                    workspace,
+                    objective,
+                    graph_json,
+                    node_id,
+                    task,
+                    dependency_context,
+                    model_binding,
+                )
+                .await
+            }));
+        }
+
+        let mut level_stops_graph = false;
+        for handle in handles {
+            let result = handle.await.map_err(|error| error.to_string())??;
+            completed_outputs.push((result.node_id.clone(), result.output.clone()));
+            update_graph_node_state(&state, &conv_id, &result).await?;
+            if result.status.stops_graph() {
+                level_stops_graph = true;
+            }
+        }
+        let graph = checkpoint_graph_state(&state, &conv_id)
+            .await
+            .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
+        if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
+            writer.persist_current_snapshot_and_select().await?;
+        }
+        emit_status(&app, &conv_id, "graph", graph.status);
+        if level_stops_graph {
+            return Ok(graph_tool_result(&conv_id, &graph, &completed_outputs));
+        }
+    }
+
+    let graph = checkpoint_graph_state(&state, &conv_id)
+        .await
+        .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
+    emit_status(&app, &conv_id, "graph", graph.status);
+    Ok(graph_tool_result(&conv_id, &graph, &completed_outputs))
+}
+
+struct GraphNodeResult {
+    node_id: String,
+    output: String,
+    status: RunStatus,
+    child_conv_id: String,
+    child_checkpoint_id: Option<String>,
+}
+
+async fn run_graph_node(
+    app: AppHandle,
+    parent_conv_id: String,
+    workspace: String,
+    objective: String,
+    graph_json: String,
+    node_id: String,
+    task: String,
+    dependency_context: String,
+    model_binding: Option<ChatModelBinding>,
+) -> Result<GraphNodeResult, String> {
+    let app_for_state = app.clone();
+    let state = app_for_state.state::<AppState>();
+    let mut conv_id = uuid::Uuid::new_v4().to_string();
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let now = now_secs();
+    let mut goal = GoalState::for_graph_node(task.clone(), node_id.clone());
+    let dependency_section = if dependency_context.trim().is_empty() {
+        "This node has no dependency results.".to_string()
+    } else {
+        format!("Completed dependency results:\n{dependency_context}")
+    };
+    let mut prompt = format!(
+        "You are executing one node from an OpenAgent /graph run.\n\nOriginal user instruction:\n{objective}\n\nFull graph config:\n{graph_json}\n\nCurrent node id: {node_id}\nCurrent node objective:\n{task}\n\n{dependency_section}\n\n\
+The checkpoint Goal starts with this node objective and an empty To-Do list. Call update_goal to create stable To-Dos before claiming completion, keep each To-Do current, and execute only this node. OpenAgent completes the node only when the To-Do list is non-empty and every To-Do is completed. Use failed for unrecoverable failure or blocked when user input/external state is required."
+    );
+    {
+        let memory = state.conversation_memory.lock().await;
+        if let Some(memory) = memory.as_ref() {
+            memory
+                .create_conversation(ConversationMeta {
+                    id: conv_id.clone(),
+                    title: format!("Graph node {node_id}"),
+                    workspace: workspace.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    pinned: false,
+                    is_last_active: false,
+                    parent_conv_id: Some(parent_conv_id.clone()),
+                    compacted_from_conv_id: None,
+                    flow_kind: Some("graph-node".to_string()),
+                    flow_status: Some("running".to_string()),
+                    role_id: None,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            memory
+                .create_branch(BranchMeta {
+                    id: branch_id.clone(),
+                    conv_id: conv_id.clone(),
+                    parent_branch_id: None,
+                    forked_from_checkpoint_id: None,
+                    forked_from_message_id: None,
+                    head_checkpoint_id: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    let mut parent_checkpoint_id = None;
+    let mut final_output = String::new();
+
+    for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
+        goal.iteration = iteration;
+        let user_msg_id = uuid::Uuid::new_v4().to_string();
+        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let hidden_user_msg = ChatMessageRecord {
+            id: user_msg_id.clone(),
+            conv_id: conv_id.clone(),
+            checkpoint_id: None,
+            role: "user".to_string(),
+            content: prompt.clone(),
+            items: None,
+            aborted: false,
+            timestamp: 0,
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+        };
+        if iteration == 1 {
+            app.emit(
+                "subagent-started",
+                serde_json::json!({
+                    "parent_conv_id": parent_conv_id,
+                    "sub_conv_id": conv_id,
+                    "title": format!("Graph node {node_id}"),
+                    "task": prompt,
+                    "task_msg_id": user_msg_id,
+                    "asst_msg_id": assistant_msg_id,
+                    "branch_id": branch_id,
+                    "workspace": workspace,
+                    "hidden_task": true,
+                    "flow_kind": "graph-node"
+                }),
+            )
+            .ok();
+        } else {
+            emit_goal_iteration_started(
+                &app,
+                &conv_id,
+                "graph-node",
+                iteration,
+                &prompt,
+                &user_msg_id,
+                &assistant_msg_id,
+            );
+        }
+
+        let outcome = send_chat_message_inner(
+            app.clone(),
+            &state,
+            conv_id.clone(),
+            "graph-node",
+            hidden_user_msg.content.clone(),
+            parent_checkpoint_id.clone(),
+            Some(branch_id.clone()),
+            Vec::new(),
+            model_binding.clone(),
+            BackendChatMessagePersistence {
+                user_msg: (iteration == 1).then_some(hidden_user_msg),
+                assistant_msg_id: Some(assistant_msg_id),
+                persist_assistant: true,
+            },
+            Some(user_msg_id),
+            Some(FlowState::Goal(goal.clone())),
+            None,
+        )
+        .await?;
+        conv_id = outcome.conv_id.clone();
+        final_output = outcome.persisted_response;
+        if let Some(current) = checkpoint_goal_state(&state, &conv_id).await {
+            goal = current;
+        }
+        emit_status(&app, &conv_id, "graph-node", goal.status);
+        if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
+            break;
+        }
+        if goal.status.is_terminal() {
+            break;
+        }
+        if iteration == MAX_AUTONOMOUS_ITERATIONS {
+            tracing::warn!(
+                conv_id,
+                node_id,
+                "graph node remained running after the autonomous iteration limit"
+            );
+            break;
+        }
+
+        parent_checkpoint_id = latest_checkpoint_id(&state, &conv_id).await;
+        prompt = build_goal_continuation_prompt(&goal, &final_output);
+    }
+
+    Ok(GraphNodeResult {
+        node_id,
+        output: final_output,
+        status: goal.status,
+        child_checkpoint_id: latest_checkpoint_id(&state, &conv_id).await,
+        child_conv_id: conv_id,
+    })
+}
+
+async fn update_graph_node_state(
+    state: &AppState,
+    conv_id: &str,
+    result: &GraphNodeResult,
+) -> Result<(), String> {
+    let mut snapshots = state.conversation_snapshots.lock().await;
+    let snapshot = snapshots
+        .get_mut(conv_id)
+        .ok_or_else(|| "The parent Graph checkpoint is unavailable".to_string())?;
+    let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
+        return Err("The parent checkpoint does not contain a Graph".to_string());
+    };
+    let node = graph
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == result.node_id)
+        .ok_or_else(|| format!("Graph node '{}' is missing", result.node_id))?;
+    node.status = result.status;
+    node.result = Some(result.output.clone());
+    node.child_conv_id = Some(result.child_conv_id.clone());
+    node.child_checkpoint_id = result.child_checkpoint_id.clone();
+    graph.reconcile_status();
+    Ok(())
+}
+
+async fn checkpoint_goal_state(state: &AppState, conv_id: &str) -> Option<GoalState> {
+    let mut goal = state
+        .conversation_snapshots
+        .lock()
+        .await
+        .get(conv_id)
+        .and_then(|snapshot| match snapshot.flow.as_ref() {
+            Some(FlowState::Goal(goal)) => Some(goal.clone()),
+            _ => None,
+        })?;
+    goal.reconcile_status();
+    Some(goal)
+}
+
+async fn checkpoint_graph_state(state: &AppState, conv_id: &str) -> Option<GraphState> {
+    let mut graph = state
+        .conversation_snapshots
+        .lock()
+        .await
+        .get(conv_id)
+        .and_then(|snapshot| match snapshot.flow.as_ref() {
+            Some(FlowState::Graph(graph)) => Some(graph.clone()),
+            _ => None,
+        })?;
+    graph.reconcile_status();
+    Some(graph)
+}
+
+fn build_goal_continuation_prompt(goal: &GoalState, previous_output: &str) -> String {
+    let serialized = serde_json::to_string_pretty(goal)
+        .unwrap_or_else(|_| "{\"status\":\"running\"}".to_string());
+    let todo_instruction = if goal.todos.is_empty() {
+        "The Goal still has no To-Dos. Call update_goal now to create a concrete, stable To-Do list before continuing."
+    } else {
+        "Continue the pending or in-progress To-Dos and call update_goal whenever their state changes."
+    };
+    format!(
+        "The checkpoint Goal is still active and this user message is an OpenAgent control continuation.\n\nCurrent Goal state:\n{serialized}\n\nPrevious execution output:\n{previous_output}\n\n{todo_instruction}\nOpenAgent derives completion only after the To-Do list is non-empty and every To-Do is completed."
+    )
+}
+
+fn emit_status(app: &AppHandle, conv_id: &str, kind: &str, status: RunStatus) {
+    app.emit(
+        "goal-run-updated",
+        serde_json::json!({
+            "conv_id": conv_id,
+            "kind": kind,
+            "status": status.as_str()
+        }),
+    )
+    .ok();
+}
+
+fn graph_tool_result(
+    conv_id: &str,
+    graph: &GraphState,
+    completed_outputs: &[(String, String)],
+) -> String {
+    serde_json::json!({
+        "conv_id": conv_id,
+        "status": graph.status.as_str(),
+        "graph": graph,
+        "node_outputs": completed_outputs
+            .iter()
+            .map(|(id, output)| serde_json::json!({ "id": id, "output": output }))
+            .collect::<Vec<_>>()
+    })
+    .to_string()
+}
+
+pub(super) async fn latest_checkpoint_id(state: &AppState, conv_id: &str) -> Option<String> {
+    let memory = state.conversation_memory.lock().await;
+    let memory = memory.as_ref()?;
+    memory
+        .get_latest_checkpoint(conv_id.to_string())
+        .await
+        .ok()
+        .flatten()
+        .map(|(meta, _)| meta.checkpoint_id)
+}

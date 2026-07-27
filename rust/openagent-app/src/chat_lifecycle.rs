@@ -1,0 +1,1654 @@
+use crate::checkpoint::{
+    append_serializable_message, checkpoint_agent_messages, messages_from_serializable,
+    to_serializable, unify_checkpoint_messages, CheckpointData, CheckpointMessage,
+    CheckpointMessageStatus, CheckpointMetadataFields, CheckpointPhase, ProviderRoleReference,
+    SerializableMessage,
+};
+use crate::config::Config;
+use crate::conversation_memory::ConversationMemory;
+use crate::state::{ChatCancellation, SharedAppHandle};
+use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
+use rig::agent::{AgentHook, Flow, StepEvent, StepEventKind};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
+use tokio::sync::Mutex;
+
+/// A private control-flow reason used by the chat runner to restart Rig after
+/// replacing older in-flight messages with a compact summary.
+pub(crate) const CONTEXT_COMPACTION_INTERRUPT_REASON: &str = "openagent:context-compaction";
+/// A private control-flow reason used to stop a provider completion at its
+/// first text delta when the frontend has queued another user message.
+pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message-handoff";
+
+#[derive(Clone)]
+/// Coordinates the lifecycle of one streamed chat run.
+///
+/// It persists recovery and terminal checkpoints, stages context compaction,
+/// and materializes user-interrupt state. Tool policy lives in
+/// `crate::tool_approval`.
+pub(crate) struct ChatLifecycleHook {
+    config: Arc<Mutex<Config>>,
+    workspace: WorkspaceArc,
+    app_handle: SharedAppHandle,
+    conv_id: String,
+    checkpoint_writer: Option<PromptCheckpointWriter>,
+    turn_control: Arc<ChatCancellation>,
+    context_compaction_threshold: Arc<AtomicUsize>,
+    /// Development-only diagnostic: compact exactly once when the agent is
+    /// about to continue after a completed tool result.
+    force_compaction_after_tool_result: Arc<AtomicBool>,
+}
+
+/// Persists an application-owned recovery snapshot before every distinct Rig
+/// completion request. The state is shared by hook clones used in one turn.
+#[derive(Clone)]
+pub(crate) struct PromptCheckpointWriter {
+    conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    conversation_histories: Arc<Mutex<HashMap<String, Vec<SerializableMessage>>>>,
+    conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
+    conv_id: String,
+    branch_id: Option<String>,
+    provider_roles: Arc<Vec<ProviderRoleReference>>,
+    state: Arc<Mutex<PromptCheckpointState>>,
+    /// Stream items and compaction run on separate async paths. Serialize
+    /// snapshot read-modify-write operations so a stale ToolResult cannot
+    /// overwrite a newly appended summary and replay boundary.
+    snapshot_update_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Default)]
+struct PromptCheckpointState {
+    parent_checkpoint_id: Option<String>,
+    /// User-authored display records supplied by the command boundary. Rig
+    /// does not retain their application UUIDs, so every recovery snapshot in
+    /// this turn must reapply this metadata before it is persisted.
+    initial_display_messages: Vec<CheckpointMessage>,
+    last_fingerprint: Option<String>,
+    request_sequence: i64,
+    /// The first provider request for this writer has been seeded into the
+    /// application-owned snapshot. Later tool rounds must extend that same
+    /// snapshot rather than reconstructing a second copy of the prompt.
+    request_initialized: bool,
+    pending_compaction: Option<(Vec<rig::completion::Message>, rig::completion::Message)>,
+}
+
+impl PromptCheckpointWriter {
+    pub(crate) fn new(
+        conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+        conversation_histories: Arc<Mutex<HashMap<String, Vec<SerializableMessage>>>>,
+        conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
+        conv_id: String,
+        parent_checkpoint_id: Option<String>,
+        initial_display_messages: Vec<CheckpointMessage>,
+    ) -> Self {
+        Self {
+            conversation_memory,
+            conversation_histories,
+            conversation_snapshots,
+            conv_id,
+            branch_id: None,
+            provider_roles: Arc::new(Vec::new()),
+            state: Arc::new(Mutex::new(PromptCheckpointState {
+                parent_checkpoint_id,
+                initial_display_messages,
+                ..Default::default()
+            })),
+            snapshot_update_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn with_branch_id(mut self, branch_id: Option<String>) -> Self {
+        self.branch_id = branch_id;
+        self
+    }
+
+    pub(crate) fn with_provider_roles(mut self, roles: Vec<ProviderRoleReference>) -> Self {
+        self.provider_roles = Arc::new(roles);
+        self
+    }
+
+    pub(crate) async fn latest_checkpoint_id(&self) -> Option<String> {
+        self.state.lock().await.parent_checkpoint_id.clone()
+    }
+
+    /// Resume from a snapshot that the command boundary has already
+    /// materialized and persisted. The first provider request must extend that
+    /// application stream instead of reseeding it from the narrowed Rig
+    /// `(history, prompt)` projection.
+    pub(crate) async fn adopt_existing_snapshot(&self) {
+        self.state.lock().await.request_initialized = true;
+    }
+
+    /// Return the complete application-owned stream cache. This is the
+    /// recovery base for cancellation and transport-failure terminal
+    /// checkpoints; `latest_request` is intentionally only a provider
+    /// projection beginning at the newest compaction boundary.
+    pub(crate) async fn live_history(&self) -> Vec<rig::completion::Message> {
+        let snapshot = self
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&self.conv_id)
+            .cloned();
+        snapshot
+            .map(|snapshot| {
+                messages_from_serializable(&checkpoint_agent_messages(&snapshot.messages))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Seed the canonical in-memory checkpoint stream before Rig starts the
+    /// first completion request. Stream items subsequently reduce directly
+    /// into this snapshot; there is no private message stream to reconcile.
+    pub(crate) async fn begin_request(
+        &self,
+        history: &[rig::completion::Message],
+        prompt: &rig::completion::Message,
+    ) {
+        let should_initialize = {
+            let mut state = self.state.lock().await;
+            if state.request_initialized {
+                false
+            } else {
+                state.request_initialized = true;
+                true
+            }
+        };
+        if !should_initialize {
+            return;
+        }
+
+        let mut messages = history.to_vec();
+        messages.push(prompt.clone());
+        self.replace_snapshot_agent_messages(
+            messages
+                .into_iter()
+                .map(|message| to_serializable(&message))
+                .collect(),
+            None,
+        )
+        .await;
+    }
+
+    /// Seed the application-owned prompt before its provider-only projection is
+    /// created. This keeps slash-command source text and attachments durable
+    /// even when the model receives a host-expanded instruction instead.
+    pub(crate) async fn seed_initial_prompt(&self, prompt: SerializableMessage) {
+        let should_initialize = {
+            let mut state = self.state.lock().await;
+            if state.request_initialized {
+                false
+            } else {
+                state.request_initialized = true;
+                true
+            }
+        };
+        if !should_initialize {
+            return;
+        }
+        let initial_display_messages = self.state.lock().await.initial_display_messages.clone();
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot =
+                snapshots
+                    .entry(self.conv_id.clone())
+                    .or_insert_with(|| CheckpointData {
+                        messages: Vec::new(),
+                        file_change_ids: Vec::new(),
+                        phase: None,
+                        flow: None,
+                    });
+            let mut prompt_record = Some(CheckpointMessage::from_provider(prompt));
+            for display in initial_display_messages {
+                if let Some(existing) = snapshot
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == display.id)
+                {
+                    if let Some(prompt) = prompt_record.take() {
+                        existing.content = prompt.content;
+                    }
+                    continue;
+                }
+                let display_text = display.content.iter().find_map(|content| match content {
+                    crate::checkpoint::SerializableContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                });
+                if let Some(prompt) = prompt_record.as_mut().filter(|prompt| {
+                    prompt.role == display.role
+                        && prompt.content.iter().find_map(|content| match content {
+                            crate::checkpoint::SerializableContent::Text { text } => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        }) == display_text
+                }) {
+                    prompt.apply_display(display);
+                } else {
+                    snapshot.messages.push(display);
+                }
+            }
+            if let Some(prompt) = prompt_record {
+                snapshot.messages.push(prompt);
+            }
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
+    pub(crate) async fn tag_latest_text_user(&self, tag: crate::checkpoint::AgentMessageTag) {
+        let _update = self.snapshot_update_lock.lock().await;
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
+                return;
+            };
+            if let Some(message) = snapshot.messages.iter_mut().rev().find(|message| {
+                message.role == "user"
+                    && message.content.iter().any(|content| {
+                        matches!(content, crate::checkpoint::SerializableContent::Text { .. })
+                    })
+            }) {
+                if !message.tags.contains(&tag) {
+                    message.tags.push(tag);
+                }
+            }
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
+    /// An `ask_user` or approval interrupt is delivered to the stream as a
+    /// synthetic tool result. It exists only to stop the current request: the
+    /// resume command supplies the real tool result after the user responds.
+    /// Keep that implementation detail out of the durable checkpoint while
+    /// retaining the assistant tool call that precedes it.
+    pub(crate) async fn discard_interrupt_tool_result(&self) {
+        let _update = self.snapshot_update_lock.lock().await;
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
+                return;
+            };
+            snapshot.messages.retain(|message| {
+                !(message.role == "user" && message.content.iter().any(is_interrupt_tool_result))
+            });
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
+    /// Materialize the reducer state as the canonical checkpoint payload
+    /// before an outer chat path consumes it. This keeps interrupted turns on
+    /// the same `CheckpointData` cache path as persisted recovery and terminal
+    /// snapshots; provider messages are always derived from this payload.
+    pub(crate) async fn snapshot_live_messages(&self, phase: CheckpointPhase) -> CheckpointData {
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot =
+                snapshots
+                    .entry(self.conv_id.clone())
+                    .or_insert_with(|| CheckpointData {
+                        messages: Vec::new(),
+                        file_change_ids: Vec::new(),
+                        phase: None,
+                        flow: None,
+                    });
+            snapshot.phase = Some(phase);
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+        snapshot
+    }
+
+    /// Restore the exact request most recently persisted by the prompt hook.
+    /// Automatic retries use this instead of rebuilding the turn from the
+    /// original user message, which would discard completed in-flight tool
+    /// rounds.
+    pub(crate) async fn latest_request(
+        &self,
+    ) -> Result<Option<(Vec<rig::completion::Message>, rig::completion::Message)>, String> {
+        let Some(checkpoint_id) = self.latest_checkpoint_id().await else {
+            return Ok(None);
+        };
+        let memory = self.conversation_memory.lock().await;
+        let Some(cm) = memory.as_ref() else {
+            return Ok(None);
+        };
+        let Some((_, checkpoint)) = cm
+            .get_checkpoint(checkpoint_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(
+            crate::checkpoint::request_for_provider_from_checkpoint_with_roles(
+                &checkpoint.messages,
+                &self.provider_roles,
+            ),
+        )
+    }
+
+    /// Discard an unsuccessful attempt's in-memory StreamItems before an
+    /// automatic retry. The latest before-completion checkpoint is the exact
+    /// event boundary from which the retry starts; no payload alignment is
+    /// involved.
+    pub(crate) async fn restore_latest_checkpoint_snapshot(&self) -> Result<(), String> {
+        let Some(checkpoint_id) = self.latest_checkpoint_id().await else {
+            return Err("Cannot restore a retry without a recovery checkpoint".to_string());
+        };
+        let memory = self.conversation_memory.lock().await;
+        let Some(cm) = memory.as_ref() else {
+            return Err("Conversation memory is not initialised".to_string());
+        };
+        let Some((_, checkpoint)) = cm
+            .get_checkpoint(checkpoint_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Err("Retry recovery checkpoint no longer exists".to_string());
+        };
+        drop(memory);
+        self.conversation_snapshots
+            .lock()
+            .await
+            .insert(self.conv_id.clone(), checkpoint.clone());
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&checkpoint.messages),
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn stage_compaction(
+        &self,
+        prompt: &rig::completion::Message,
+        history: &[rig::completion::Message],
+    ) {
+        self.state.lock().await.pending_compaction = Some((history.to_vec(), prompt.clone()));
+    }
+
+    pub(crate) async fn take_staged_compaction(
+        &self,
+    ) -> Option<(Vec<rig::completion::Message>, rig::completion::Message)> {
+        self.state.lock().await.pending_compaction.take()
+    }
+
+    pub(crate) async fn persist(
+        &self,
+        _prompt: &rig::completion::Message,
+        _history: &[rig::completion::Message],
+    ) -> Result<(), String> {
+        self.persist_current_snapshot().await
+    }
+
+    /// Persist the current canonical snapshot without reconstructing provider
+    /// messages. Long-running checkpoint-owned tools use this after updating
+    /// Flow state so recovery does not depend on the tool eventually returning.
+    pub(crate) async fn persist_current_snapshot(&self) -> Result<(), String> {
+        let snapshot = self
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&self.conv_id)
+            .cloned()
+            .ok_or_else(|| "Cannot persist an empty conversation snapshot".to_string())?;
+        let fingerprint = serde_json::to_string(&(
+            &snapshot.messages,
+            &snapshot.file_change_ids,
+            &snapshot.flow,
+        ))
+        .map_err(|error| error.to_string())?;
+
+        let (checkpoint_id, parent_checkpoint_id) = {
+            let mut state = self.state.lock().await;
+            // Retries can re-enter with the same request state. It is already
+            // durable, so do not add duplicate internal checkpoints.
+            if state.last_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                return Ok(());
+            }
+            state.request_sequence += 1;
+            (
+                uuid::Uuid::new_v4().to_string(),
+                state.parent_checkpoint_id.clone(),
+            )
+        };
+
+        let step = snapshot
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count() as i64;
+        let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
+            step,
+            tools_used: Vec::new(),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        let data = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&self.conv_id)
+                .ok_or_else(|| "Cannot persist an empty conversation snapshot".to_string())?;
+            snapshot.phase = Some(CheckpointPhase::BeforeCompletion);
+            snapshot.clone()
+        };
+
+        let memory = self.conversation_memory.lock().await;
+        // Conversation persistence is optional during application setup. Keep
+        // the existing no-memory behaviour rather than blocking chat startup.
+        let Some(cm) = memory.as_ref() else {
+            return Ok(());
+        };
+        cm.create_checkpoint(
+            self.conv_id.clone(),
+            checkpoint_id.clone(),
+            parent_checkpoint_id,
+            metadata_json,
+            &data,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().await;
+        state.parent_checkpoint_id = Some(checkpoint_id);
+        state.last_fingerprint = Some(fingerprint);
+        Ok(())
+    }
+
+    /// Persist long-running tool progress and make that recovery point the
+    /// selected branch tip immediately. This is intentionally separate from
+    /// ordinary before-completion checkpoints, which are selected by the
+    /// terminal chat path.
+    pub(crate) async fn persist_current_snapshot_and_select(&self) -> Result<(), String> {
+        self.persist_current_snapshot().await?;
+        let Some(checkpoint_id) = self.latest_checkpoint_id().await else {
+            return Ok(());
+        };
+        let memory = self.conversation_memory.lock().await;
+        let Some(memory) = memory.as_ref() else {
+            return Ok(());
+        };
+        if let Some(branch_id) = self.branch_id.as_ref() {
+            memory
+                .set_branch_head(branch_id.clone(), checkpoint_id.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        memory
+            .set_active_branch_tip(self.conv_id.clone(), checkpoint_id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn snapshot_agent_messages(&self) -> Vec<SerializableMessage> {
+        self.conversation_snapshots
+            .lock()
+            .await
+            .get(&self.conv_id)
+            .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
+            .unwrap_or_default()
+    }
+
+    /// Return the user-authored prompt to replay after an in-flight context
+    /// compaction. Rig represents tool results with the user role, so the
+    /// current provider prompt cannot be used for this purpose when a tool
+    /// loop is being resumed.
+    pub(crate) async fn latest_text_user_prompt(&self) -> Option<rig::completion::Message> {
+        latest_text_user_prompt(&self.snapshot_agent_messages().await, &self.provider_roles)
+    }
+
+    async fn replace_snapshot_agent_messages(
+        &self,
+        messages: Vec<SerializableMessage>,
+        phase: Option<CheckpointPhase>,
+    ) -> CheckpointData {
+        let initial_display_messages = self.state.lock().await.initial_display_messages.clone();
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let previous = snapshots.get(&self.conv_id).cloned();
+            let mut display_messages: Vec<CheckpointMessage> = previous
+                .as_ref()
+                .map(|snapshot| {
+                    snapshot
+                        .messages
+                        .iter()
+                        .filter(|message| message.timestamp > 0)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for display in initial_display_messages {
+                if !display_messages
+                    .iter()
+                    .any(|existing| existing.id == display.id)
+                {
+                    display_messages.push(display);
+                }
+            }
+            let snapshot = CheckpointData {
+                messages: unify_checkpoint_messages(
+                    messages.clone(),
+                    display_messages,
+                    previous
+                        .as_ref()
+                        .map(|snapshot| snapshot.messages.as_slice())
+                        .unwrap_or(&[]),
+                ),
+                file_change_ids: previous
+                    .as_ref()
+                    .map(|snapshot| snapshot.file_change_ids.clone())
+                    .unwrap_or_default(),
+                phase: phase.or_else(|| previous.as_ref().and_then(|snapshot| snapshot.phase)),
+                flow: previous.and_then(|snapshot| snapshot.flow),
+            };
+            snapshots.insert(self.conv_id.clone(), snapshot.clone());
+            snapshot
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+        snapshot
+    }
+
+    /// Reduce a streaming item into the active assistant/user message instead
+    /// of turning each transport chunk into an application message.
+    pub(crate) async fn append_stream_message(&self, message: SerializableMessage) {
+        let _update = self.snapshot_update_lock.lock().await;
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot =
+                snapshots
+                    .entry(self.conv_id.clone())
+                    .or_insert_with(|| CheckpointData {
+                        messages: Vec::new(),
+                        file_change_ids: Vec::new(),
+                        phase: None,
+                        flow: None,
+                    });
+            append_serializable_message(&mut snapshot.messages, message);
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
+    /// Persist the canonical application snapshot for every terminal phase.
+    /// Stream completion, cancellation, failure, and interruption all use this
+    /// path; provider-returned histories are never merged into the snapshot.
+    pub(crate) async fn persist_terminal_snapshot(
+        &self,
+        phase: CheckpointPhase,
+        failure_reason: Option<String>,
+        file_change_ids: Vec<String>,
+        tools_used: Vec<String>,
+    ) -> Result<(String, CheckpointData, i64), String> {
+        let _update = self.snapshot_update_lock.lock().await;
+        let data = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&self.conv_id)
+                .ok_or_else(|| "Cannot persist an empty conversation snapshot".to_string())?;
+            snapshot.phase = Some(phase);
+            snapshot.file_change_ids.extend(file_change_ids);
+            if phase == CheckpointPhase::FinalCancelled {
+                for message in snapshot.messages.iter_mut().rev() {
+                    if message.role != "assistant" {
+                        break;
+                    }
+                    message.status = CheckpointMessageStatus::Aborted;
+                }
+            }
+            let runtime_content = match phase {
+                CheckpointPhase::FinalFailed => {
+                    Some(crate::checkpoint::SerializableContent::RuntimeError {
+                        reason: failure_reason
+                            .unwrap_or_else(|| "The agent run failed.".to_string()),
+                    })
+                }
+                CheckpointPhase::FinalCancelled => {
+                    Some(crate::checkpoint::SerializableContent::RuntimeInterrupted {
+                        reason: "The agent run was interrupted.".to_string(),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(content) = runtime_content {
+                snapshot.messages.push(CheckpointMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: "assistant".to_string(),
+                    content: vec![content],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64,
+                    first_token_at: None,
+                    completed_at: None,
+                    tags: Vec::new(),
+                });
+            }
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&data.messages),
+        );
+        let step = data
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count() as i64;
+        let parent_checkpoint_id = self.state.lock().await.parent_checkpoint_id.clone();
+        let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
+            step,
+            tools_used,
+            ..Default::default()
+        })
+        .map_err(|error| error.to_string())?;
+        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let memory = self.conversation_memory.lock().await;
+        if let Some(cm) = memory.as_ref() {
+            cm.create_checkpoint(
+                self.conv_id.clone(),
+                checkpoint_id.clone(),
+                parent_checkpoint_id,
+                metadata_json,
+                &data,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        let mut state = self.state.lock().await;
+        state.parent_checkpoint_id = Some(checkpoint_id.clone());
+        Ok((checkpoint_id, data, step))
+    }
+
+    pub(crate) async fn persist_compacted(
+        &self,
+        replayed_prompt: &rig::completion::Message,
+        full_history_and_summary: &[rig::completion::Message],
+    ) -> Result<(), String> {
+        let _update = self.snapshot_update_lock.lock().await;
+        let summary = full_history_and_summary
+            .iter()
+            .rev()
+            .map(to_serializable)
+            .find(|message| {
+                matches!(
+                    message,
+                    SerializableMessage::System { content, .. }
+                        if crate::checkpoint::is_context_compaction_system_message(content)
+                )
+            })
+            .ok_or_else(|| "Compacted history did not contain a system boundary".to_string())?;
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&self.conv_id)
+                .ok_or_else(|| "Cannot compact an empty application snapshot".to_string())?;
+            let replay_content = snapshot
+                .messages
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == "user"
+                        && message.content.iter().any(|content| {
+                            matches!(content, crate::checkpoint::SerializableContent::Text { .. })
+                        })
+                })
+                .map(|message| message.content.clone())
+                .ok_or_else(|| {
+                    "Compaction snapshot did not contain a textual user prompt".to_string()
+                })?;
+            let summary_start = snapshot.messages.len();
+            append_serializable_message(&mut snapshot.messages, summary);
+            append_serializable_message(
+                &mut snapshot.messages,
+                SerializableMessage::User {
+                    content: replay_content,
+                    tag: Some(crate::checkpoint::AgentMessageTag::ContextCompaction),
+                },
+            );
+            let Some(summary_message) = snapshot.messages.get_mut(summary_start) else {
+                return Err("Compaction summary was not appended".to_string());
+            };
+            if !summary_message
+                .tags
+                .contains(&crate::checkpoint::AgentMessageTag::ContextCompaction)
+            {
+                summary_message
+                    .tags
+                    .push(crate::checkpoint::AgentMessageTag::ContextCompaction);
+            }
+            let Some(replay_message) = snapshot.messages.get_mut(summary_start + 1) else {
+                return Err("Compaction replay was not appended".to_string());
+            };
+            if !replay_message
+                .tags
+                .contains(&crate::checkpoint::AgentMessageTag::ContextCompaction)
+            {
+                replay_message
+                    .tags
+                    .push(crate::checkpoint::AgentMessageTag::ContextCompaction);
+            }
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+        self.persist(replayed_prompt, full_history_and_summary)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Select the newest user message that contains actual text, excluding
+/// protocol `ToolResult`s which Rig also exposes with the user role.
+fn latest_text_user_prompt(
+    messages: &[SerializableMessage],
+    roles: &[ProviderRoleReference],
+) -> Option<rig::completion::Message> {
+    let message = messages
+        .iter()
+        .rev()
+        .find(|message| crate::checkpoint::is_text_user_message(message))?
+        .clone();
+    crate::checkpoint::request_for_provider_from_serializable_with_roles(&[message], roles)
+        .map(|(_, prompt)| prompt)
+}
+
+/// Rig messages do not carry application-owned checkpoint tags. Recognize the
+/// durable summary marker as well so an in-flight request that resumes from a
+/// compaction boundary does not compact that boundary again before new tool
+/// context has accumulated.
+fn latest_context_compaction_boundary(messages: &[SerializableMessage]) -> Option<usize> {
+    messages.iter().rposition(|message| {
+        matches!(
+            message,
+            SerializableMessage::System { content, tag }
+                if *tag == Some(crate::checkpoint::AgentMessageTag::ContextCompaction)
+                    || crate::checkpoint::is_context_compaction_system_message(content)
+        )
+    })
+}
+
+fn is_interrupt_tool_result(item: &crate::checkpoint::SerializableContent) -> bool {
+    let crate::checkpoint::SerializableContent::ToolResult { content, .. } = item else {
+        return false;
+    };
+    serde_json::from_str::<AskUserInterruptEnvelope>(&crate::checkpoint::tool_result_text(content))
+        .map(|envelope| {
+            envelope.marker && matches!(envelope.kind.as_str(), "ask_user" | "tool_approval")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn request_from_checkpoint(
+    checkpoint: CheckpointData,
+) -> Option<(Vec<rig::completion::Message>, rig::completion::Message)> {
+    crate::checkpoint::request_for_provider_from_checkpoint(&checkpoint.messages)
+}
+
+impl ChatLifecycleHook {
+    pub(crate) fn new(
+        config: Arc<Mutex<Config>>,
+        workspace: WorkspaceArc,
+        app_handle: SharedAppHandle,
+        conv_id: String,
+        checkpoint_writer: Option<PromptCheckpointWriter>,
+        force_compaction_after_tool_result: bool,
+        context_compaction_threshold: usize,
+        turn_control: Arc<ChatCancellation>,
+    ) -> Self {
+        Self {
+            config,
+            workspace,
+            app_handle,
+            conv_id,
+            checkpoint_writer,
+            turn_control,
+            context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
+            force_compaction_after_tool_result: Arc::new(AtomicBool::new(
+                force_compaction_after_tool_result,
+            )),
+        }
+    }
+
+    fn should_handoff_text_delta(&self) -> bool {
+        self.turn_control.has_queued_message_pending()
+    }
+
+    pub(crate) fn set_context_compaction_threshold(&self, threshold: usize) {
+        self.context_compaction_threshold
+            .store(threshold, Ordering::SeqCst);
+    }
+}
+
+impl<M> AgentHook<M> for ChatLifecycleHook
+where
+    M: rig::completion::CompletionModel,
+{
+    async fn on_event(&self, _ctx: &rig::agent::HookContext, event: StepEvent<'_, M>) -> Flow {
+        if matches!(event, StepEvent::TextDelta { .. }) && self.should_handoff_text_delta() {
+            return Flow::terminate(QUEUED_MESSAGE_HANDOFF_REASON);
+        }
+        if matches!(event, StepEvent::StreamResponseFinish { .. }) {
+            return Flow::cont();
+        }
+        let (prompt, history) = match event {
+            StepEvent::ToolCall {
+                tool_name,
+                tool_call_id,
+                args,
+                ..
+            } => {
+                let config = self.config.lock().await.clone();
+                return match crate::tool_approval::classify(
+                    &config,
+                    &self.workspace,
+                    &self.config,
+                    tool_name,
+                    args,
+                ).await {
+                    crate::tool_approval::ApprovalDecision::Allow => Flow::cont(),
+                    crate::tool_approval::ApprovalDecision::Deny(reason) => Flow::skip(format!(
+                        "Tool call denied because the tool approval task is disabled: {reason}"
+                    )),
+                    crate::tool_approval::ApprovalDecision::Require(reason) => crate::tool_approval::approval_interrupt(
+                        &self.app_handle, tool_name, tool_call_id, args, &reason)
+                        .map(Flow::skip)
+                        .unwrap_or_else(|| {
+                            Flow::skip(format!(
+                                "Tool call requires approval but no interactive chat is available: {reason}"
+                            ))
+                        }),
+                };
+            }
+            StepEvent::CompletionCall {
+                prompt, history, ..
+            } => {
+                // Rig emits this event for every model request, including the
+                // follow-up request after a tool result. Notify the webview
+                // here rather than at stream creation so its thinking status
+                // accurately spans every request round.
+                if let Some(app) = self.app_handle.get() {
+                    app.emit(
+                        "chat-response-started",
+                        serde_json::json!({ "conv_id": self.conv_id }),
+                    )
+                    .ok();
+                }
+                (prompt, history)
+            }
+            _ => return Flow::cont(),
+        };
+        let config = self.config.lock().await.clone();
+        let mut messages = history.to_vec();
+        if !messages.last().is_some_and(|message| {
+            crate::checkpoint::to_serializable(message)
+                .has_same_payload(&crate::checkpoint::to_serializable(prompt))
+        }) {
+            messages.push(prompt.clone());
+        }
+        let runtime_messages = messages
+            .iter()
+            .map(crate::checkpoint::to_serializable)
+            .collect::<Vec<_>>();
+        let latest_compaction_boundary = latest_context_compaction_boundary(&runtime_messages);
+        let has_tool_result_after_boundary = latest_compaction_boundary.is_some_and(|index| {
+            runtime_messages.iter().skip(index + 1).any(|message| {
+                matches!(
+                    message,
+                    crate::checkpoint::SerializableMessage::User { content, .. }
+                        if content.iter().any(|item| matches!(
+                            item,
+                            crate::checkpoint::SerializableContent::ToolResult { .. }
+                        ))
+                )
+            })
+        });
+        let force_after_tool_result = self
+            .force_compaction_after_tool_result
+            .load(Ordering::SeqCst)
+            && runtime_messages.iter().any(|message| match message {
+                crate::checkpoint::SerializableMessage::System { .. } => false,
+                crate::checkpoint::SerializableMessage::User { content, .. } => {
+                    content.iter().any(|item| {
+                        matches!(
+                            item,
+                            crate::checkpoint::SerializableContent::ToolResult { .. }
+                        )
+                    })
+                }
+                crate::checkpoint::SerializableMessage::Assistant { .. } => false,
+            });
+        let should_compact = if force_after_tool_result {
+            self.force_compaction_after_tool_result
+                .store(false, Ordering::SeqCst);
+            true
+        } else if config.context_compaction_enabled
+            && (latest_compaction_boundary.is_none() || has_tool_result_after_boundary)
+            && runtime_messages.len() >= 3
+            && crate::context_compaction::estimate_tokens(&runtime_messages, "")
+                >= self.context_compaction_threshold.load(Ordering::SeqCst)
+        {
+            true
+        } else {
+            false
+        };
+        // The stream reducer owns every tool result before Rig starts this
+        // completion. Persist the canonical snapshot as-is; `prompt` is only
+        // a provider projection and must not be materialized a second time.
+        if should_compact {
+            if let Some(writer) = &self.checkpoint_writer {
+                if let Err(error) = writer.persist(prompt, history).await {
+                    return Flow::terminate(format!(
+                        "openagent:checkpoint-persistence-failed: {error}"
+                    ));
+                }
+                writer.stage_compaction(prompt, history).await;
+            }
+            return Flow::terminate(CONTEXT_COMPACTION_INTERRUPT_REASON);
+        }
+        if let Some(writer) = &self.checkpoint_writer {
+            if let Err(error) = writer.persist(prompt, history).await {
+                return Flow::terminate(format!(
+                    "openagent:checkpoint-persistence-failed: {error}"
+                ));
+            }
+        }
+        Flow::cont()
+    }
+
+    fn observes(&self, kind: StepEventKind) -> bool {
+        matches!(kind, StepEventKind::TextDelta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_interrupt_tool_result, latest_context_compaction_boundary, latest_text_user_prompt,
+        request_from_checkpoint, ChatLifecycleHook, PromptCheckpointWriter,
+    };
+    use crate::checkpoint::{
+        checkpoint_agent_messages, messages_from_serializable, AgentMessageTag, AttachmentKind,
+        BranchMeta, CheckpointData, CheckpointMessage, CheckpointMessageStatus, CheckpointPhase,
+        ConversationMeta, SerializableContent, SerializableMessage,
+    };
+    use crate::conversation_memory::ConversationMemory;
+    use crate::state::ChatCancellation;
+    use serde_json::json;
+    use std::{collections::HashMap, sync::Arc};
+    use tokio::sync::Mutex;
+
+    #[test]
+    fn text_delta_handoff_follows_frontend_queue_state() {
+        let turn_control = Arc::new(ChatCancellation::new());
+        let hook = ChatLifecycleHook::new(
+            Arc::new(Mutex::new(crate::config::Config::default())),
+            Arc::new(Mutex::new(None)),
+            Arc::new(tokio::sync::OnceCell::new()),
+            "conversation".into(),
+            None,
+            false,
+            24_000,
+            turn_control.clone(),
+        );
+
+        assert!(!hook.should_handoff_text_delta());
+        turn_control.set_queued_message_pending(true);
+        assert!(hook.should_handoff_text_delta());
+        turn_control.set_queued_message_pending(false);
+        assert!(!hook.should_handoff_text_delta());
+    }
+
+    #[tokio::test]
+    async fn selected_tool_progress_advances_branch_and_active_tips() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "openagent-selected-tool-progress-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(data_dir.clone()).expect("test database");
+        memory
+            .create_conversation(ConversationMeta {
+                id: "conversation".into(),
+                title: "graph".into(),
+                workspace: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .expect("conversation");
+        memory
+            .create_branch(BranchMeta {
+                id: "branch".into(),
+                conv_id: "conversation".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .expect("branch");
+        let memory = Arc::new(Mutex::new(Some(memory)));
+        let snapshots = Arc::new(Mutex::new(HashMap::from([(
+            "conversation".to_string(),
+            CheckpointData {
+                messages: Vec::new(),
+                file_change_ids: Vec::new(),
+                phase: None,
+                flow: Some(crate::goal::FlowState::Graph(crate::goal::GraphState::new(
+                    "run graph",
+                ))),
+            },
+        )])));
+        let writer = PromptCheckpointWriter::new(
+            memory.clone(),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots,
+            "conversation".into(),
+            None,
+            Vec::new(),
+        )
+        .with_branch_id(Some("branch".into()));
+
+        writer
+            .persist_current_snapshot_and_select()
+            .await
+            .expect("persist selected progress");
+        let checkpoint_id = writer.latest_checkpoint_id().await.expect("checkpoint id");
+        let guard = memory.lock().await;
+        let stored_memory = guard.as_ref().expect("memory");
+        assert_eq!(
+            stored_memory
+                .get_active_branch_tip("conversation".into())
+                .await
+                .expect("active tip")
+                .as_deref(),
+            Some(checkpoint_id.as_str())
+        );
+        assert_eq!(
+            stored_memory
+                .get_branches("conversation".into())
+                .await
+                .expect("branches")[0]
+                .head_checkpoint_id
+                .as_deref(),
+            Some(checkpoint_id.as_str())
+        );
+        drop(guard);
+        drop(writer);
+        drop(memory);
+        std::fs::remove_dir_all(data_dir).expect("remove test database");
+    }
+
+    #[tokio::test]
+    async fn recovery_snapshots_preserve_the_command_user_message_id() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            vec![CheckpointMessage {
+                id: "stable-user-id".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 10,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+        );
+
+        writer
+            .begin_request(&[], &rig::completion::Message::user("hello"))
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::ToolUse {
+                    id: "ask-1".into(),
+                    call_id: None,
+                    name: "ask_user".into(),
+                    input: json!({}),
+                    signature: None,
+                    additional_params: None,
+                }],
+                tag: None,
+            })
+            .await;
+
+        let snapshots = snapshots.lock().await;
+        let snapshot = snapshots.get("conversation").expect("active snapshot");
+        let user = snapshot
+            .messages
+            .iter()
+            .find(|message| message.role == "user")
+            .expect("user message");
+        assert_eq!(user.id, "stable-user-id");
+        assert_eq!(user.timestamp, 10);
+    }
+
+    #[tokio::test]
+    async fn initial_user_prompt_preserves_attachments_and_display_metadata() {
+        use rig::message::UserContent;
+
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let attachment_items = serde_json::json!([
+            {
+                "type": "attachment",
+                "attachment": {
+                    "path": "C:\\workspace\\screenshot.png",
+                    "name": "screenshot.png",
+                    "kind": "image"
+                }
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "path": "C:\\workspace\\notes.pdf",
+                    "name": "notes.pdf",
+                    "kind": "document"
+                }
+            }
+        ])
+        .to_string();
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            vec![CheckpointMessage {
+                id: "stable-user-id".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "inspect these".into(),
+                }],
+                items: Some(attachment_items.clone()),
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 10,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+        );
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![
+                    SerializableContent::Text {
+                        text: "inspect these".into(),
+                    },
+                    SerializableContent::Attachment {
+                        blob_id: "sha256:image".into(),
+                        name: "screenshot.png".into(),
+                        mime_type: "image/png".into(),
+                        kind: AttachmentKind::Image,
+                        data: b"image".to_vec(),
+                    },
+                    SerializableContent::Attachment {
+                        blob_id: "sha256:document".into(),
+                        name: "notes.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        kind: AttachmentKind::Document,
+                        data: b"document".to_vec(),
+                    },
+                ],
+                tag: None,
+            })
+            .await;
+
+        let snapshot = snapshots
+            .lock()
+            .await
+            .get("conversation")
+            .cloned()
+            .expect("seeded snapshot");
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].id, "stable-user-id");
+        assert_eq!(
+            snapshot.messages[0].items.as_deref(),
+            Some(attachment_items.as_str())
+        );
+        assert_eq!(
+            checkpoint_agent_messages(&snapshot.messages).len(),
+            1,
+            "one Rig user message must retain all attachment content"
+        );
+
+        let (_, prompt) = request_from_checkpoint(snapshot.clone()).expect("provider request");
+        let rig::completion::Message::User { content } = prompt else {
+            panic!("expected user prompt");
+        };
+        assert_eq!(content.len(), 3);
+        assert!(matches!(content.iter().nth(1), Some(UserContent::Image(_))));
+        assert!(matches!(
+            content.iter().nth(2),
+            Some(UserContent::Document(_))
+        ));
+
+        let persisted = serde_json::to_value(snapshot).expect("checkpoint json");
+        assert_eq!(persisted["messages"][0]["items"], attachment_items);
+        assert_eq!(persisted["messages"][0]["content"][1]["type"], "attachment");
+        assert_eq!(persisted["messages"][0]["content"][2]["name"], "notes.pdf");
+        assert!(persisted["messages"][0]["content"][1].get("data").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_persists_the_same_stream_snapshot_without_history_merge() {
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            "conversation".into(),
+            None,
+            vec![CheckpointMessage {
+                id: "stable-user-id".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 10,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+        );
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "partial".into(),
+                }],
+                tag: None,
+            })
+            .await;
+
+        let (_, checkpoint, _) = writer
+            .persist_terminal_snapshot(
+                CheckpointPhase::FinalCancelled,
+                None,
+                vec!["change-1".into()],
+                Vec::new(),
+            )
+            .await
+            .expect("cancelled snapshot");
+
+        assert_eq!(checkpoint.phase, Some(CheckpointPhase::FinalCancelled));
+        assert_eq!(checkpoint.file_change_ids, vec!["change-1"]);
+        assert_eq!(checkpoint.messages.len(), 3);
+        assert_eq!(checkpoint.messages[0].id, "stable-user-id");
+        assert_eq!(
+            checkpoint.messages[1].status,
+            CheckpointMessageStatus::Aborted
+        );
+        assert!(matches!(
+            &checkpoint.messages[1].content[0],
+            SerializableContent::Text { text } if text == "partial"
+        ));
+        assert!(matches!(
+            &checkpoint.messages[2].content[0],
+            SerializableContent::RuntimeInterrupted { reason }
+                if reason == "The agent run was interrupted."
+        ));
+        assert_eq!(
+            checkpoint_agent_messages(&checkpoint.messages).len(),
+            2,
+            "the UI-only interruption must not enter provider history"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_persists_a_ui_only_runtime_error_reason() {
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            "conversation".into(),
+            None,
+            vec![CheckpointMessage {
+                id: "stable-user-id".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 10,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+        );
+        let reason = "[1/2] primary\nupstream unavailable\n\n[2/2] fallback\ninvalid payload";
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                tag: None,
+            })
+            .await;
+
+        let (_, checkpoint, _) = writer
+            .persist_terminal_snapshot(
+                CheckpointPhase::FinalFailed,
+                Some(reason.into()),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+            .expect("failed snapshot");
+
+        assert_eq!(checkpoint.phase, Some(CheckpointPhase::FinalFailed));
+        assert_eq!(checkpoint.messages.len(), 2);
+        assert!(matches!(
+            &checkpoint.messages[1].content[0],
+            SerializableContent::RuntimeError {
+                reason: persisted_reason
+            } if persisted_reason == reason
+        ));
+        assert_eq!(
+            checkpoint_agent_messages(&checkpoint.messages).len(),
+            1,
+            "the UI-only error must not enter provider history"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "openagent-preflight-compaction-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(data_dir.clone()).expect("test database");
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(Some(memory))),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            vec![CheckpointMessage {
+                id: "stable-user-id".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "continue".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 10,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+        );
+        let prompt = rig::completion::Message::user("continue");
+        writer.begin_request(&[], &prompt).await;
+        writer.persist(&prompt, &[]).await.expect("persist prompt");
+
+        let summary = messages_from_serializable(&[SerializableMessage::System {
+            content: "Base prompt\n\n## Compacted Conversation Context\n\nsummary".into(),
+            tag: Some(AgentMessageTag::ContextCompaction),
+        }])
+        .pop()
+        .expect("summary message");
+        writer
+            .persist_compacted(&prompt, std::slice::from_ref(&summary))
+            .await
+            .expect("persist compacted request");
+        let compacted_checkpoint_id = writer
+            .latest_checkpoint_id()
+            .await
+            .expect("compacted checkpoint");
+        writer
+            .persist(&prompt, std::slice::from_ref(&summary))
+            .await
+            .expect("repeat compacted request");
+        assert_eq!(
+            writer.latest_checkpoint_id().await.as_deref(),
+            Some(compacted_checkpoint_id.as_str()),
+            "the provider hook must not persist the same compacted snapshot twice"
+        );
+
+        let snapshots = snapshots.lock().await;
+        let messages = &snapshots
+            .get("conversation")
+            .expect("active snapshot")
+            .messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].id, "stable-user-id");
+        assert!(messages[0].tags.is_empty());
+        assert_eq!(messages[1].role, "system");
+        assert_eq!(messages[1].tags, vec![AgentMessageTag::ContextCompaction]);
+        assert_eq!(messages[2].role, "user");
+        assert_ne!(messages[2].id, messages[0].id);
+        assert_eq!(messages[2].tags, vec![AgentMessageTag::ContextCompaction]);
+        drop(snapshots);
+        drop(writer);
+        std::fs::remove_dir_all(data_dir).expect("remove test database");
+    }
+
+    #[test]
+    fn identifies_untagged_compaction_summary_after_rig_round_trip() {
+        let messages = vec![
+            SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "older request".into(),
+                }],
+                tag: None,
+            },
+            // Tags are intentionally absent after conversion through Rig.
+            SerializableMessage::System {
+                content: "## Compacted Conversation Context\n\nsummary".into(),
+                tag: None,
+            },
+            SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "replayed request".into(),
+                }],
+                tag: None,
+            },
+        ];
+
+        assert_eq!(latest_context_compaction_boundary(&messages), Some(1));
+    }
+
+    #[test]
+    fn identifies_synthetic_interrupt_tool_results() {
+        let item = SerializableContent::ToolResult {
+            tool_use_id: "tool-1".into(),
+            call_id: None,
+            content: vec![rig::message::ToolResultContent::text(
+                serde_json::json!({
+                    "__openagent_interrupt": true,
+                    "kind": "ask_user",
+                    "request": {
+                        "request_id": "request-1",
+                        "conv_id": null,
+                        "kind": "ask_user",
+                        "title": null,
+                        "description": null,
+                        "fields": [],
+                        "submit_label": null,
+                        "cancel_label": null
+                    }
+                })
+                .to_string(),
+            )],
+        };
+
+        assert!(is_interrupt_tool_result(&item));
+    }
+
+    #[test]
+    fn compaction_replay_prompt_skips_trailing_tool_result() {
+        let messages = vec![
+            SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "user-authored request".into(),
+                }],
+                tag: None,
+            },
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::ToolUse {
+                    id: "call-1".into(),
+                    call_id: None,
+                    name: "read_file".into(),
+                    input: json!({"path": "src/lib.rs"}),
+                    signature: None,
+                    additional_params: None,
+                }],
+                tag: None,
+            },
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    call_id: None,
+                    content: vec![rig::message::ToolResultContent::text("file contents")],
+                }],
+                tag: None,
+            },
+        ];
+
+        let prompt = latest_text_user_prompt(&messages, &[]).expect("textual user prompt");
+        let serialized = serde_json::to_value(crate::checkpoint::to_serializable(&prompt))
+            .expect("serializable prompt");
+        assert_eq!(serialized["content"][0]["text"], "user-authored request");
+    }
+
+    #[test]
+    fn restores_history_and_prompt_from_before_completion_checkpoint() {
+        let checkpoint = CheckpointData {
+            messages: crate::checkpoint::unify_checkpoint_messages(
+                vec![
+                    SerializableMessage::User {
+                        content: vec![SerializableContent::Text {
+                            text: "original request".into(),
+                        }],
+                        tag: None,
+                    },
+                    SerializableMessage::Assistant {
+                        id: None,
+                        content: vec![SerializableContent::Text {
+                            text: "completed tool round".into(),
+                        }],
+                        tag: None,
+                    },
+                    SerializableMessage::User {
+                        content: vec![SerializableContent::Text {
+                            text: "latest provider prompt".into(),
+                        }],
+                        tag: None,
+                    },
+                ],
+                Vec::new(),
+                &[],
+            ),
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        };
+
+        let (history, prompt) = request_from_checkpoint(checkpoint).expect("request snapshot");
+
+        assert_eq!(history.len(), 2);
+        let serialized = serde_json::to_value(crate::checkpoint::to_serializable(&prompt))
+            .expect("serializable prompt");
+        assert_eq!(serialized["role"], "user");
+        assert_eq!(serialized["content"][0]["text"], "latest provider prompt");
+    }
+
+    #[test]
+    fn retry_restores_the_complete_system_compaction_boundary() {
+        let summary = "This summary replaces older checkpoint messages.\n\nKeep exact state.";
+        let checkpoint = CheckpointData {
+            messages: crate::checkpoint::unify_checkpoint_messages(
+                vec![
+                    SerializableMessage::User {
+                        content: vec![SerializableContent::Text {
+                            text: "old request".into(),
+                        }],
+                        tag: None,
+                    },
+                    SerializableMessage::System {
+                        content: summary.into(),
+                        tag: Some(AgentMessageTag::ContextCompaction),
+                    },
+                    SerializableMessage::User {
+                        content: vec![SerializableContent::Text {
+                            text: "latest provider prompt".into(),
+                        }],
+                        tag: None,
+                    },
+                ],
+                Vec::new(),
+                &[],
+            ),
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        };
+
+        let (history, prompt) = request_from_checkpoint(checkpoint).expect("request snapshot");
+
+        assert_eq!(
+            history,
+            vec![rig::completion::Message::System {
+                content: summary.into(),
+            }]
+        );
+        assert!(matches!(prompt, rig::completion::Message::User { .. }));
+    }
+}

@@ -1,0 +1,2979 @@
+use super::*;
+
+fn emit_flash_task_failed(
+    app_handle: &crate::state::SharedAppHandle,
+    task_kind: &str,
+    conv_id: Option<&str>,
+    error: impl Into<String>,
+) {
+    if let Some(app) = app_handle.get() {
+        app.emit(
+            "flash-task-failed",
+            serde_json::json!({
+                "task_kind": task_kind,
+                "conv_id": conv_id,
+                "error": error.into(),
+            }),
+        )
+        .ok();
+    }
+}
+
+#[tauri::command]
+pub async fn clear_conversation(state: State<'_, AppState>, conv_id: String) -> Result<(), String> {
+    state.conversation_histories.lock().await.remove(&conv_id);
+    state.conversation_snapshots.lock().await.remove(&conv_id);
+    state.session_ids.lock().await.remove(&conv_id);
+    state.title_versions.lock().await.remove(&conv_id);
+    if let Some(task) = state.title_tasks.lock().await.remove(&conv_id) {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_chat_message(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<(), String> {
+    // Wake the selected conversation immediately. Descendant discovery reads
+    // SQLite and must not delay cancellation of an in-flight model request.
+    if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
+        flag.cancel();
+    }
+
+    // Sub-agent conversations are persisted with their parent id.  Resolve the
+    // complete descendant tree so cancelling a parent cannot leave any active
+    // delegated work running in the background.
+    let mut cancelled_ids = std::collections::HashSet::from([conv_id.clone()]);
+    if let Some(cm) = state.conversation_memory.lock().await.as_ref() {
+        let conversations = cm
+            .get_conversations(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        loop {
+            let mut found_child = false;
+            for conversation in &conversations {
+                if conversation
+                    .parent_conv_id
+                    .as_ref()
+                    .is_some_and(|parent_id| cancelled_ids.contains(parent_id))
+                    && cancelled_ids.insert(conversation.id.clone())
+                {
+                    found_child = true;
+                }
+            }
+            if !found_child {
+                break;
+            }
+        }
+    }
+
+    let flags = state.cancel_flags.lock().await;
+    for id in cancelled_ids {
+        if id == conv_id {
+            continue;
+        }
+        if let Some(flag) = flags.get(&id) {
+            flag.cancel();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_chat_queue_pending(
+    state: State<'_, AppState>,
+    conv_id: String,
+    pending: bool,
+) -> Result<(), String> {
+    let flag = {
+        let mut flags = state.cancel_flags.lock().await;
+        flags
+            .entry(conv_id)
+            .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()))
+            .clone()
+    };
+    flag.set_queued_message_pending(pending);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn debug_disconnect_model_requests(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = state;
+        return Err("Model request fault injection is only available in debug builds".to_string());
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let flags = state.cancel_flags.lock().await;
+        let active = flags
+            .iter()
+            .filter(|(_, flag)| flag.is_model_request_active())
+            .map(|(conv_id, flag)| {
+                flag.disconnect_model_request();
+                conv_id.clone()
+            })
+            .collect::<Vec<_>>();
+
+        if active.is_empty() {
+            return Err("No active model request to disconnect".to_string());
+        }
+
+        Ok(active)
+    }
+}
+
+// ─── Memory Agent Commands ────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn trigger_memory_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: Option<String>,
+) -> Result<(), String> {
+    if state.is_memory_syncing.load(Ordering::SeqCst) {
+        return Err(t(&app, "memory_agent_running"));
+    }
+
+    let history = {
+        let histories = state.conversation_histories.lock().await;
+        if let Some(id) = conv_id.as_ref() {
+            histories.get(id).cloned().unwrap_or_default()
+        } else {
+            histories
+                .values()
+                .max_by_key(|h| h.len())
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let history = messages_from_serializable(&history);
+    let config = state.config.lock().await.clone();
+    let workspace = state.current_workspace.lock().await.clone();
+    let lock = state.memory_lock.clone();
+    let syncing = state.is_memory_syncing.clone();
+    let cm_arc = state.conversation_memory.clone();
+    let em_arc = state.embedding_model.clone();
+    let app_handle = state.app_handle.clone();
+
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        agent = "memory_flash_agent",
+        trigger = "manual",
+        conversation_id = conv_id.as_deref().unwrap_or("latest"),
+        "agent triggered"
+    );
+
+    tokio::spawn(async move {
+        if syncing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let _guard = lock.write().await;
+            run_memory_flash_agent(
+                &config,
+                &history,
+                workspace.as_deref(),
+                cm_arc,
+                em_arc,
+                app_handle,
+                conv_id.as_deref(),
+            )
+            .await;
+            syncing.store(false, Ordering::SeqCst);
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_memory_status(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.is_memory_syncing.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+pub async fn trigger_flash_agent(
+    _app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: Option<String>,
+) -> Result<(), String> {
+    let history = {
+        let histories = state.conversation_histories.lock().await;
+        if let Some(id) = conv_id.as_ref() {
+            histories.get(id).cloned().unwrap_or_default()
+        } else {
+            histories
+                .values()
+                .max_by_key(|h| h.len())
+                .cloned()
+                .unwrap_or_default()
+        }
+    };
+    let history = messages_from_serializable(&history);
+    let config = state.config.lock().await.clone();
+    let workspace = state.current_workspace.lock().await.clone();
+    schedule_flash_agents(&state, config, history, workspace, false, conv_id, "manual").await;
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_flash_status(state: State<'_, AppState>) -> Result<bool, String> {
+    get_memory_status(state).await
+}
+
+#[tauri::command]
+pub async fn list_scheduled_chat_hooks(
+    state: State<'_, AppState>,
+) -> Result<Vec<ScheduledChatHookRecord>, String> {
+    let hooks = state.scheduled_chat_hooks.lock().await;
+    let mut records = hooks
+        .values()
+        .map(|item| item.record.clone())
+        .collect::<Vec<_>>();
+    records.sort_by_key(|record| record.next_run_at);
+    Ok(records)
+}
+
+#[tauri::command]
+pub async fn cancel_scheduled_chat_hook(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let mut hooks = state.scheduled_chat_hooks.lock().await;
+    if let Some(item) = hooks.remove(&id) {
+        item.handle.abort();
+        drop(hooks);
+        crate::tools::persist_scheduled_chat_hooks(&state)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err(format!("Unknown scheduled chat hook: {id}"))
+    }
+}
+
+#[tauri::command]
+pub async fn schedule_chat_hook(
+    state: State<'_, AppState>,
+    args: ScheduleChatHookArgs,
+) -> Result<String, String> {
+    ScheduleChatHookTool {
+        app_handle: state.app_handle.clone(),
+    }
+    .call(args)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+// ─── Memory Files ─────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn get_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<String, String> {
+    let path = memory_path(&app, &state, &scope).await?;
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    content: String,
+) -> Result<(), String> {
+    let path = memory_path(&app, &state, &scope).await?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryBackup {
+    pub version: u32,
+    pub scope: String,
+    pub workspace: Option<String>,
+    pub user_memory: String,
+    pub agent_memories: Vec<MemoryBackupAgentEntry>,
+    pub exported_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryBackupAgentEntry {
+    pub id: String,
+    pub scope: String,
+    pub content: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub embedding_dimension: Option<usize>,
+    #[serde(default)]
+    pub embedding_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryImportResult {
+    pub user_memory_imported: bool,
+    pub agent_memories_imported: usize,
+}
+
+#[tauri::command]
+pub async fn export_memory_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<String, String> {
+    let user_memory = get_memory(app.clone(), state.clone(), scope.clone()).await?;
+    let agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    let agent_memories = {
+        let mem = state.conversation_memory.lock().await;
+        if let Some(ref cm) = *mem {
+            cm.get_agent_memories_with_vectors(&agent_scope, 10_000)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|item| {
+                    let embedding_dimension = item
+                        .vector
+                        .as_ref()
+                        .and_then(|vector| vector_dimension(vector));
+                    let embedding_base64 = item
+                        .vector
+                        .map(|vector| base64::engine::general_purpose::STANDARD.encode(vector));
+                    MemoryBackupAgentEntry {
+                        id: item.entry.id,
+                        scope: item.entry.scope,
+                        content: item.entry.content,
+                        created_at: item.entry.created_at,
+                        updated_at: item.entry.updated_at,
+                        embedding_dimension,
+                        embedding_base64,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let workspace = state.current_workspace.lock().await.clone();
+    let backup = MemoryBackup {
+        version: 1,
+        scope,
+        workspace,
+        user_memory,
+        agent_memories,
+        exported_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or_default(),
+    };
+    serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_memory_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    content: String,
+    replace: bool,
+) -> Result<MemoryImportResult, String> {
+    let backup: MemoryBackup =
+        serde_json::from_str(&content).map_err(|e| format!("Invalid memory backup JSON: {e}"))?;
+    if backup.version != 1 {
+        return Err(format!(
+            "Unsupported memory backup version: {}",
+            backup.version
+        ));
+    }
+
+    let target_agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    if replace {
+        clear_memory(app.clone(), state.clone(), scope.clone()).await?;
+    }
+
+    let existing_user_memory = if replace {
+        String::new()
+    } else {
+        get_memory(app.clone(), state.clone(), scope.clone()).await?
+    };
+    let next_user_memory = merge_user_memory(existing_user_memory, backup.user_memory);
+    save_memory(app, state.clone(), scope, next_user_memory).await?;
+
+    let entries = backup
+        .agent_memories
+        .into_iter()
+        .map(|mut entry| {
+            let vector = entry
+                .embedding_base64
+                .take()
+                .map(|encoded| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded.as_bytes())
+                        .map_err(|e| format!("Invalid memory embedding: {e}"))
+                })
+                .transpose()?;
+            if let Some(ref vector) = vector {
+                if entry.embedding_dimension.is_some()
+                    && vector_dimension(vector) != entry.embedding_dimension
+                {
+                    return Err(
+                        "Memory embedding dimension does not match vector length".to_string()
+                    );
+                }
+            }
+            entry.scope = target_agent_scope.clone();
+            if !replace {
+                entry.id = uuid::Uuid::new_v4().to_string();
+            }
+            Ok(AgentMemoryImportEntry {
+                entry: AgentMemoryEntry {
+                    id: entry.id,
+                    scope: entry.scope,
+                    content: entry.content,
+                    created_at: entry.created_at,
+                    updated_at: entry.updated_at,
+                    last_accessed_at: entry.updated_at,
+                    last_confirmed_at: entry.updated_at,
+                    status: "active".to_string(),
+                    source_conv_id: None,
+                    source_message_id: None,
+                },
+                vector,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let agent_memories_imported = {
+        let mem = state.conversation_memory.lock().await;
+        if let Some(ref cm) = *mem {
+            cm.insert_agent_memories(entries)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            0
+        }
+    };
+
+    Ok(MemoryImportResult {
+        user_memory_imported: true,
+        agent_memories_imported,
+    })
+}
+
+#[tauri::command]
+pub async fn clear_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<(), String> {
+    save_memory(app.clone(), state.clone(), scope.clone(), String::new()).await?;
+    let agent_scope = agent_memory_scope(&app, &state, &scope).await?;
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.delete_agent_memories_by_scope(&agent_scope)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn merge_user_memory(existing: String, incoming: String) -> String {
+    let existing = existing.trim_end();
+    let incoming = incoming.trim();
+    match (existing.is_empty(), incoming.is_empty()) {
+        (_, true) => existing.to_string(),
+        (true, false) => incoming.to_string(),
+        (false, false) => format!("{existing}\n\n{incoming}"),
+    }
+}
+
+fn vector_dimension(vector: &[u8]) -> Option<usize> {
+    if vector.is_empty() || vector.len() % std::mem::size_of::<f32>() != 0 {
+        None
+    } else {
+        Some(vector.len() / std::mem::size_of::<f32>())
+    }
+}
+
+pub(super) async fn memory_path(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    scope: &str,
+) -> Result<std::path::PathBuf, String> {
+    match scope {
+        "global" => Ok(config::global_memory_path()),
+        "local" => {
+            let ws = state.current_workspace.lock().await.clone();
+            match ws {
+                Some(wp) => Ok(std::path::Path::new(&wp).join(".agents").join("memory.md")),
+                None => Err(t(app, "no_workspace_set")),
+            }
+        }
+        _ => Err(t(app, "invalid_scope")),
+    }
+}
+
+pub(super) async fn agent_memory_scope(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    scope: &str,
+) -> Result<String, String> {
+    match scope {
+        "global" => Ok("global".to_string()),
+        "local" => state
+            .current_workspace
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| t(app, "no_workspace_set")),
+        _ => Err(t(app, "invalid_scope")),
+    }
+}
+
+// ─── Agent Memory Commands ────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn get_agent_memories(
+    state: State<'_, AppState>,
+    scope: String,
+    query: Option<String>,
+) -> Result<Vec<AgentMemoryEntry>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_agent_memories(&scope, query.as_deref(), 100)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn delete_agent_memory(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.delete_agent_memory(&id).await.map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+// ─── Project Drafts ───────────────────────────────────────────────────────────
+
+#[derive(Clone, Serialize)]
+pub struct DraftFileEntry {
+    pub category: String,
+    pub name: String,
+    pub path: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DraftCategoryEntry {
+    pub name: String,
+    pub drafts: Vec<DraftFileEntry>,
+}
+
+#[tauri::command]
+pub async fn list_project_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<Vec<DraftCategoryEntry>, String> {
+    let root = drafts_root(&app, &state, &scope).await?;
+    if !tokio::fs::try_exists(&root)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(Vec::new());
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let mut categories = Vec::new();
+        let entries = std::fs::read_dir(&root).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if !file_type.is_dir() {
+                continue;
+            }
+
+            let category = entry.file_name().to_string_lossy().to_string();
+            let mut drafts = Vec::new();
+            for file in std::fs::read_dir(entry.path()).map_err(|e| e.to_string())? {
+                let file = file.map_err(|e| e.to_string())?;
+                let file_type = file.file_type().map_err(|e| e.to_string())?;
+                if !file_type.is_file() {
+                    continue;
+                }
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let updated_at = file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or_default();
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                drafts.push(DraftFileEntry {
+                    category: category.clone(),
+                    name,
+                    path: rel,
+                    updated_at,
+                });
+            }
+            drafts.sort_by(|a, b| {
+                b.updated_at
+                    .cmp(&a.updated_at)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            categories.push(DraftCategoryEntry {
+                name: category,
+                drafts,
+            });
+        }
+        categories.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(categories)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn ensure_project_drafts_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<String, String> {
+    let root = drafts_root(&app, &state, &scope).await?;
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(root.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn get_project_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    path: String,
+) -> Result<String, String> {
+    let root = drafts_root(&app, &state, &scope).await?;
+    let target = resolve_draft_path(&app, &root, &path)?;
+    match tokio::fs::read_to_string(target).await {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_project_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    category: String,
+    name: String,
+    content: String,
+) -> Result<DraftFileEntry, String> {
+    let root = drafts_root(&app, &state, &scope).await?;
+    let default_category = t(&app, "default_draft_category");
+    let default_title = t(&app, "default_draft_title");
+    let category = safe_draft_segment(&app, &category, &default_category)?;
+    let name = safe_draft_segment(&app, &name, &default_title)?;
+    let target = root.join(&category).join(format!("{name}.md"));
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // On Windows, canonicalizing an existing root adds the `\\?\` prefix.
+    // Canonicalize the newly created parent as well before comparing paths,
+    // otherwise a new category is incorrectly treated as escaping the root.
+    ensure_inside(&app, &root, &target)?;
+    tokio::fs::write(&target, content)
+        .await
+        .map_err(|e| e.to_string())?;
+    let updated_at = tokio::fs::metadata(&target)
+        .await
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now_secs);
+    let path = target
+        .strip_prefix(&root)
+        .unwrap_or(&target)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok(DraftFileEntry {
+        category,
+        name,
+        path,
+        updated_at,
+    })
+}
+
+#[tauri::command]
+pub async fn delete_project_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    path: String,
+) -> Result<(), String> {
+    let root = drafts_root(&app, &state, &scope).await?;
+    let target = resolve_draft_path(&app, &root, &path)?;
+    if tokio::fs::try_exists(&target)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        tokio::fs::remove_file(&target)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(parent) = target.parent() {
+        let is_empty = match tokio::fs::read_dir(parent).await {
+            Ok(mut entries) => entries.next_entry().await.ok().flatten().is_none(),
+            Err(_) => false,
+        };
+        if is_empty && parent != root {
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn drafts_root(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    scope: &str,
+) -> Result<PathBuf, String> {
+    match scope {
+        "global" => Ok(config::config_dir().join("drafts")),
+        "local" => {
+            let workspace = state.current_workspace.lock().await.clone();
+            workspace
+                .map(|path| PathBuf::from(path).join(".agents").join("drafts"))
+                .ok_or_else(|| t(app, "no_workspace_set"))
+        }
+        _ => Err(t(app, "invalid_scope")),
+    }
+}
+
+#[tauri::command]
+pub async fn get_design_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<String, String> {
+    let path = design_document_path(&app, &state, &scope).await?;
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn save_design_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: String,
+    content: String,
+) -> Result<(), String> {
+    let path = design_document_path(&app, &state, &scope).await?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::write(path, content)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(super) async fn design_document_path(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    scope: &str,
+) -> Result<PathBuf, String> {
+    match scope {
+        "global" => Ok(config::config_dir().join("DESIGN.md")),
+        "local" => {
+            let workspace = state.current_workspace.lock().await.clone();
+            workspace
+                .map(|path| PathBuf::from(path).join("DESIGN.md"))
+                .ok_or_else(|| t(app, "no_workspace_set"))
+        }
+        _ => Err(t(app, "invalid_scope")),
+    }
+}
+
+pub(super) fn safe_draft_segment(
+    app: &AppHandle,
+    input: &str,
+    fallback: &str,
+) -> Result<String, String> {
+    let trimmed = input.trim();
+    let value = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    if value == "." || value == ".." || value.contains('/') || value.contains('\\') {
+        return Err(t(app, "invalid_draft_name"));
+    }
+    let safe = value
+        .chars()
+        .map(|c| {
+            if matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    Ok(safe)
+}
+
+pub(super) fn resolve_draft_path(
+    app: &AppHandle,
+    root: &Path,
+    rel: &str,
+) -> Result<PathBuf, String> {
+    let rel = rel.trim().trim_start_matches(['/', '\\']);
+    if rel.is_empty() || Path::new(rel).is_absolute() {
+        return Err(t(app, "invalid_draft_path"));
+    }
+    if rel.split(['/', '\\']).any(|part| part == "..") {
+        return Err(t(app, "invalid_draft_path"));
+    }
+    let target = root.join(rel);
+    ensure_inside(app, root, &target)?;
+    if target.extension().and_then(|e| e.to_str()) != Some("md") {
+        return Err(t(app, "draft_path_must_be_markdown"));
+    }
+    Ok(target)
+}
+
+pub(super) fn ensure_inside(app: &AppHandle, root: &Path, target: &Path) -> Result<(), String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let parent = target.parent().unwrap_or(target);
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    if parent.starts_with(root) {
+        Ok(())
+    } else {
+        Err(t(app, "draft_path_escapes_workspace"))
+    }
+}
+
+// ─── Flash Agent Runners ──────────────────────────────────────────────────────
+
+pub(crate) fn effective_flash_agent_config(config: &Config) -> Result<AgentConfig, String> {
+    crate::config::agent_for_binding(config, &config.defaults.flash_model)
+}
+
+pub(super) fn append_user_flash_prompt(
+    task: String,
+    agent_config: &FlashAgentConfig,
+    language: &str,
+) -> String {
+    let prompt = agent_config.prompt.trim();
+    if prompt.is_empty() {
+        return task;
+    }
+    if language == "en" {
+        format!("{task}\n\n## Additional User Instructions\n{prompt}")
+    } else {
+        format!("{task}\n\n## 用户补充提示词\n{prompt}")
+    }
+}
+
+const STRUCTURED_TOOL_MAX_TURNS: usize = 4;
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct TitleResponse {
+    /// Concise conversation title with no markdown, prefix, quotes, or ending punctuation.
+    title: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct MemorySearchQueryResponse {
+    /// A concise, standalone semantic query used only to retrieve relevant agent memory.
+    query: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct SkillCategoryResponse {
+    /// One category assignment for every supplied uncategorized skill id.
+    assignments: Vec<SkillCategoryAssignment>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct SkillCategoryAssignment {
+    /// Stable id copied exactly from the skill input.
+    skill_id: String,
+    /// Concise category name. Reuse an existing category whenever it fits.
+    category: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct MemoryFlashResponse {
+    /// New long-term memories to persist. Empty when no new durable facts are present.
+    #[serde(default)]
+    memories: Vec<MemoryFlashEntry>,
+    /// Existing memory entry ids that should be removed because they are stale, contradicted, or superseded.
+    #[serde(default)]
+    delete_memory_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct NewConversationSummaryResponse {
+    /// One warm, conversational greeting for the empty new-conversation page.
+    summary: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct MemoryFlashEntry {
+    /// Memory scope. Use global for user-wide facts and project for current-workspace facts.
+    scope: MemoryFlashScope,
+    /// Concise, self-contained memory statement. One independent fact only.
+    content: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum MemoryFlashScope {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct HookFlashResponse {
+    /// Scheduled chat hooks to create. Empty when no explicit delayed or recurring task is requested.
+    hooks: Vec<HookFlashEntry>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+struct HookFlashEntry {
+    /// User message to send to the chat agent when the hook fires.
+    message: String,
+    /// One-shot relative delay in minutes.
+    #[serde(default)]
+    delay_minutes: Option<u64>,
+    /// One-shot concrete time, RFC3339 or local 'YYYY-MM-DD HH:MM[:SS]'.
+    #[serde(default)]
+    run_at: Option<String>,
+    /// Recurring schedule type.
+    #[serde(default)]
+    recurrence: Option<String>,
+    /// Repeat every N minutes when recurrence is interval_minutes.
+    #[serde(default)]
+    interval_minutes: Option<u64>,
+    /// Local time 'HH:MM' or 'HH:MM:SS' for daily/weekdays/weekly recurrence.
+    #[serde(default)]
+    time_of_day: Option<String>,
+    /// Days for weekly recurrence. Accepts mon/tue/.../sun, full names, or 1-7.
+    #[serde(default)]
+    weekdays: Option<Vec<String>>,
+    /// Optional target conversation id. Omit to create a new conversation each time.
+    #[serde(default)]
+    conv_id: Option<String>,
+    /// Optional saved role id for the scheduled conversation.
+    #[serde(default)]
+    role_id: Option<String>,
+}
+
+crate::structured_output::structured_capture_tool!(
+    SubmitTitleResponseTool,
+    "submit_title_response",
+    TitleResponse,
+    "Submit the final structured conversation title. Call this tool exactly once when the title is ready.",
+    validate_title_response
+);
+crate::structured_output::structured_capture_tool!(
+    SubmitNewConversationSummaryTool,
+    "submit_new_conversation_summary",
+    NewConversationSummaryResponse,
+    "Submit the structured new-conversation summary exactly once.",
+    validate_new_conversation_summary
+);
+crate::structured_output::structured_capture_tool!(
+    SubmitMemorySearchQueryTool,
+    "submit_memory_search_query",
+    MemorySearchQueryResponse,
+    "Submit the rewritten memory search query exactly once.",
+    validate_memory_search_query_response
+);
+crate::structured_output::structured_capture_tool!(
+    SubmitSkillCategoryResponseTool,
+    "submit_skill_category_response",
+    SkillCategoryResponse,
+    "Submit exactly one category assignment for every supplied skill id.",
+    validate_skill_category_response
+);
+crate::structured_output::structured_capture_tool!(
+    SubmitMemoryFlashResponseTool,
+    "submit_memory_flash_response",
+    MemoryFlashResponse,
+    "Submit the final structured memory task result. Call this tool exactly once. Include new memories to save, stale memory ids to delete, and a concise homepage reminder when useful.",
+    validate_memory_flash_response
+);
+crate::structured_output::structured_capture_tool!(
+    SubmitHookFlashResponseTool,
+    "submit_hook_flash_response",
+    HookFlashResponse,
+    "Submit the final structured scheduled-hook detection result. Call this tool exactly once, using an empty hooks array when no hook should be created.",
+    validate_hook_flash_response
+);
+
+use crate::structured_output::CaptureStructuredToolHook;
+
+fn validate_title_response(response: &TitleResponse) -> Result<(), String> {
+    if response.title.trim().is_empty() {
+        Err("title must not be empty".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_memory_search_query_response(
+    response: &MemorySearchQueryResponse,
+) -> Result<(), String> {
+    if response.query.trim().is_empty() {
+        Err("memory search query must not be empty".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_skill_category_response(response: &SkillCategoryResponse) -> Result<(), String> {
+    if response.assignments.is_empty() {
+        return Err("skill category assignments must not be empty".to_string());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for assignment in &response.assignments {
+        let skill_id = assignment.skill_id.trim();
+        let category = assignment.category.trim();
+        if skill_id.is_empty() || category.is_empty() {
+            return Err("skill ids and categories must not be empty".to_string());
+        }
+        if !ids.insert(skill_id) {
+            return Err(format!(
+                "duplicate skill category assignment for {skill_id}"
+            ));
+        }
+        if category.chars().count() > 80 || category.contains(['\n', '\r']) {
+            return Err(
+                "skill categories must be single-line values up to 80 characters".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod skill_category_tests {
+    use super::{
+        build_skill_category_task, validate_skill_category_response, SkillCategoryAssignment,
+        SkillCategoryResponse,
+    };
+    use crate::skills::SkillMetadata;
+
+    #[test]
+    fn category_task_exposes_existing_taxonomy_and_stable_missing_ids() {
+        let skills = vec![
+            SkillMetadata {
+                name: "documents".to_string(),
+                description: "Create documents".to_string(),
+                category: Some("productivity".to_string()),
+                dir_name: "documents".to_string(),
+                path: "global/documents".to_string(),
+                scope: "global".to_string(),
+            },
+            SkillMetadata {
+                name: "browser".to_string(),
+                description: "Browse pages".to_string(),
+                category: None,
+                dir_name: "browser".to_string(),
+                path: "global/browser".to_string(),
+                scope: "global".to_string(),
+            },
+        ];
+
+        let task = build_skill_category_task(&skills, "en");
+        assert!(task.contains("\"category\": \"productivity\""));
+        assert!(task.contains("\"skill_id\": \"skill-1\""));
+        assert!(task.contains("\"name\": \"browser\""));
+    }
+
+    #[test]
+    fn category_response_rejects_duplicate_ids_and_multiline_categories() {
+        let duplicate = SkillCategoryResponse {
+            assignments: vec![
+                SkillCategoryAssignment {
+                    skill_id: "skill-1".to_string(),
+                    category: "web".to_string(),
+                },
+                SkillCategoryAssignment {
+                    skill_id: "skill-1".to_string(),
+                    category: "research".to_string(),
+                },
+            ],
+        };
+        assert!(validate_skill_category_response(&duplicate).is_err());
+
+        let multiline = SkillCategoryResponse {
+            assignments: vec![SkillCategoryAssignment {
+                skill_id: "skill-1".to_string(),
+                category: "web\nresearch".to_string(),
+            }],
+        };
+        assert!(validate_skill_category_response(&multiline).is_err());
+    }
+}
+
+fn validate_memory_flash_response(response: &MemoryFlashResponse) -> Result<(), String> {
+    for entry in &response.memories {
+        if entry.content.trim().is_empty() {
+            return Err("memory content must not be empty".to_string());
+        }
+    }
+    for id in &response.delete_memory_ids {
+        if id.trim().is_empty() {
+            return Err("delete_memory_ids must not contain empty ids".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_new_conversation_summary(
+    response: &NewConversationSummaryResponse,
+) -> Result<(), String> {
+    let summary = response.summary.trim();
+    if summary.is_empty() || summary.chars().count() > 90 {
+        return Err("new conversation greeting must be 1 to 90 characters".to_string());
+    }
+    if summary.contains('\n') || summary.contains('\r') {
+        return Err("new conversation greeting must be a single line".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn validates_new_conversation_greeting_length_and_shape() {
+    assert!(
+        validate_new_conversation_summary(&NewConversationSummaryResponse {
+            summary: "还记得我们在打磨 OpenAgent。今天想从哪里接着来？".to_string(),
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_new_conversation_summary(&NewConversationSummaryResponse {
+            summary: "第一句\n第二句".to_string(),
+        })
+        .is_err()
+    );
+    assert!(
+        validate_new_conversation_summary(&NewConversationSummaryResponse {
+            summary: "a".repeat(91),
+        })
+        .is_err()
+    );
+}
+
+fn validate_hook_flash_response(response: &HookFlashResponse) -> Result<(), String> {
+    for hook in &response.hooks {
+        if hook.message.trim().is_empty() {
+            return Err("hook message must not be empty".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn request_structured_tool_output<T, ToolT>(
+    agent_config: &AgentConfig,
+    preamble: &str,
+    prompt: &str,
+    tool: ToolT,
+    tool_name: &'static str,
+    validate: fn(&T) -> Result<(), String>,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned + Send + Sync + 'static,
+    ToolT: Tool + Clone + 'static,
+{
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let hook = CaptureStructuredToolHook::<T>::new(tool_name, captured.clone(), validate);
+
+    let prompt_result = match agent_config.provider.as_str() {
+        "openai" => {
+            let client = make_openai_client(&agent_config.api_key, &agent_config.base_url)?;
+            client
+                .agent(agent_config.model.as_str())
+                .preamble(preamble)
+                .tool(tool.clone())
+                .build()
+                .prompt(prompt)
+                .max_turns(STRUCTURED_TOOL_MAX_TURNS)
+                .add_hook(hook.clone())
+                .await
+        }
+        _ => {
+            let client = make_anthropic_client(&agent_config.api_key)?;
+            client
+                .agent(agent_config.model.as_str())
+                .preamble(preamble)
+                .tool(tool)
+                .build()
+                .prompt(prompt)
+                .max_turns(STRUCTURED_TOOL_MAX_TURNS)
+                .add_hook(hook)
+                .await
+        }
+    };
+
+    let captured = captured.lock().ok().and_then(|captured| captured.clone());
+    if let Some(raw) = captured {
+        return serde_json::from_str::<T>(&raw)
+            .map_err(|error| format!("failed to parse captured structured tool output: {error}"));
+    }
+
+    match prompt_result {
+        Ok(raw) => Err(format!(
+            "model ended without a valid {tool_name} tool call; final response: {raw}"
+        )),
+        Err(error) => Err(format!(
+            "model failed to produce a valid {tool_name} tool call within {STRUCTURED_TOOL_MAX_TURNS} turns: {error}"
+        )),
+    }
+}
+
+/// Run a flash-agent structured request against its selected model and then
+/// each configured flash fallback. Each model receives the configured number
+/// of attempts before the next model is tried.
+async fn persist_structured_task_trace(
+    task_kind: &str,
+    model: &str,
+    preamble: &str,
+    prompt: &str,
+    tools: String,
+    result: Result<String, String>,
+) {
+    let (completion, status, error) = match result {
+        Ok(completion) => (Some(completion), "completed", None),
+        Err(error) => (None, "failed", Some(error)),
+    };
+    let trace = TaskTrace {
+        id: uuid::Uuid::new_v4().to_string(),
+        conv_id: crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok(),
+        session_id: None,
+        checkpoint_id: None,
+        task_kind: task_kind.to_string(),
+        model: model.to_string(),
+        system_prompt: preamble.to_string(),
+        tools,
+        prompt: prompt.to_string(),
+        completion,
+        status: status.to_string(),
+        error,
+        created_at: now_secs(),
+    };
+    if let Err(error) = ConversationMemory::from_path(config::config_dir().join("messages.db"))
+        .save_task_trace(trace)
+        .await
+    {
+        tracing::warn!(error = %error, "failed to persist structured task trace");
+    }
+}
+
+fn structured_task_kind(tool_name: &str) -> String {
+    match tool_name {
+        "submit_title_response" => "title".to_string(),
+        "submit_memory_search_query" => "memory_query_rewrite".to_string(),
+        "submit_skill_category_response" => "skill_category".to_string(),
+        "submit_memory_flash_response" => "memory".to_string(),
+        "submit_hook_flash_response" => "hook".to_string(),
+        "submit_compaction_summary" => "context_compaction".to_string(),
+        "submit_approval_response" => "tool_approval".to_string(),
+        _ => format!("structured:{tool_name}"),
+    }
+}
+
+/// Best-effort query expansion for agent-memory lookup. A failed flash request
+/// must never prevent the interactive chat turn from continuing.
+pub(super) async fn rewrite_memory_search_query(config: &Config, message: &str) -> String {
+    let original = message.trim();
+    if original.is_empty() || !config.memory_retrieval_enabled {
+        return original.to_string();
+    }
+
+    let Ok(agent) = effective_flash_agent_config(config) else {
+        return original.to_string();
+    };
+    let preamble = build_memory_search_query_preamble(&config.language);
+    let task = build_memory_search_query_task(original, &config.language);
+    match request_flash_structured_tool_output::<MemorySearchQueryResponse, _>(
+        config,
+        &agent,
+        preamble,
+        &task,
+        SubmitMemorySearchQueryTool,
+        SubmitMemorySearchQueryTool::NAME,
+        validate_memory_search_query_response,
+    )
+    .await
+    {
+        Ok(response) if !response.query.trim().is_empty() => response.query.trim().to_string(),
+        Ok(_) => original.to_string(),
+        Err(error) => {
+            tracing::debug!(error = %error, "memory search query rewrite failed; using original user message");
+            original.to_string()
+        }
+    }
+}
+
+fn build_skill_category_task(skills: &[SkillMetadata], language: &str) -> String {
+    let existing = skills
+        .iter()
+        .filter_map(|skill| {
+            skill.category.as_deref().map(|category| {
+                serde_json::json!({
+                    "category": category,
+                    "name": skill.name,
+                    "description": skill.description,
+                    "scope": skill.scope,
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let uncategorized = skills
+        .iter()
+        .enumerate()
+        .filter(|(_, skill)| skill.category.is_none())
+        .map(|(index, skill)| {
+            serde_json::json!({
+                "skill_id": format!("skill-{index}"),
+                "name": skill.name,
+                "description": skill.description,
+                "scope": skill.scope,
+            })
+        })
+        .collect::<Vec<_>>();
+    let catalog = serde_json::to_string_pretty(&serde_json::json!({
+        "existing_categorized_skills": existing,
+        "uncategorized_skills": uncategorized,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+
+    if language == "en" {
+        format!(
+            "Assign a concise discovery category to every item in `uncategorized_skills`.\n\n\
+Rules:\n\
+1. Reuse categories from `existing_categorized_skills` whenever their meaning fits.\n\
+2. Create a new category only when no existing category is suitable.\n\
+3. Keep categories stable, broad, and short; do not use the skill name as its own category.\n\
+4. Copy every `skill_id` exactly and submit exactly one assignment per id.\n\
+5. Categories organize skill discovery only; do not rewrite descriptions or infer permissions.\n\n\
+Skill catalog:\n{catalog}"
+        )
+    } else {
+        format!(
+            "请为 `uncategorized_skills` 中的每个技能分配一个简洁的发现分组。\n\n\
+规则：\n\
+1. 含义合适时优先复用 `existing_categorized_skills` 中已有的分组。\n\
+2. 只有现有分组都不适用时才新建分组。\n\
+3. 分组名称应稳定、宽泛、简短，不要直接把技能名称当作独立分组。\n\
+4. 原样复制每个 `skill_id`，每个 id 必须且只能提交一次。\n\
+5. 分组仅用于技能发现，不要改写描述或推断权限。\n\n\
+技能目录：\n{catalog}"
+        )
+    }
+}
+
+fn skill_category_preamble(language: &str) -> &'static str {
+    if language == "en" {
+        "You organize an Agent Skills catalog for compact progressive disclosure. Use the supplied taxonomy and skill descriptions, then call submit_skill_category_response exactly once. Do not answer in plain text."
+    } else {
+        "你负责整理 Agent Skills 目录，以便进行紧凑的渐进披露。请参考已有分类和技能描述，并且只调用一次 submit_skill_category_response。不要直接输出文本。"
+    }
+}
+
+pub(crate) async fn categorize_skills_with_flash(
+    config: &Config,
+    skills: &mut [SkillMetadata],
+    cancellation: Option<&Arc<crate::state::ChatCancellation>>,
+) -> Result<(), String> {
+    let missing_ids = skills
+        .iter()
+        .enumerate()
+        .filter(|(_, skill)| skill.category.is_none())
+        .map(|(index, _)| format!("skill-{index}"))
+        .collect::<Vec<_>>();
+    if missing_ids.is_empty() || !config.flash_agents.skill_category.enabled {
+        return Ok(());
+    }
+
+    let agent = effective_flash_agent_config(config)?;
+    if agent.api_key.trim().is_empty() {
+        return Err("flash model API key is not configured".to_string());
+    }
+    let task = append_user_flash_prompt(
+        build_skill_category_task(skills, &config.language),
+        &config.flash_agents.skill_category,
+        &config.language,
+    );
+    let request = request_flash_structured_tool_output::<SkillCategoryResponse, _>(
+        config,
+        &agent,
+        skill_category_preamble(&config.language),
+        &task,
+        SubmitSkillCategoryResponseTool,
+        SubmitSkillCategoryResponseTool::NAME,
+        validate_skill_category_response,
+    );
+    let response = if let Some(cancellation) = cancellation {
+        if cancellation.is_cancelled() {
+            return Err("skill category flash task cancelled".to_string());
+        }
+        let mut receiver = cancellation.subscribe();
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => response?,
+            _ = async {
+                loop {
+                    if *receiver.borrow() {
+                        break;
+                    }
+                    if receiver.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => return Err("skill category flash task cancelled".to_string()),
+        }
+    } else {
+        request.await?
+    };
+
+    let mut assignments = response
+        .assignments
+        .into_iter()
+        .map(|assignment| {
+            (
+                assignment.skill_id.trim().to_string(),
+                assignment.category.trim().to_string(),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let missing_assignment = missing_ids
+        .iter()
+        .find(|skill_id| !assignments.contains_key(*skill_id));
+    if let Some(skill_id) = missing_assignment {
+        return Err(format!(
+            "flash task omitted category assignment for {skill_id}"
+        ));
+    }
+    if assignments.len() != missing_ids.len() {
+        return Err("flash task returned unknown skill category ids".to_string());
+    }
+
+    for (index, skill) in skills.iter_mut().enumerate() {
+        if skill.category.is_none() {
+            skill.category = assignments.remove(&format!("skill-{index}"));
+        }
+    }
+    Ok(())
+}
+
+static SKILL_CATEGORY_TASK_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn spawn_skill_category_persistence(
+    app: AppHandle,
+    config: Arc<tokio::sync::Mutex<Config>>,
+    workspace: Option<String>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let task_lock = SKILL_CATEGORY_TASK_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+        let _guard = task_lock.lock().await;
+        let config = config.lock().await.clone();
+        if !config.flash_agents.skill_category.enabled {
+            return;
+        }
+
+        let mut categorized = skills::load_all_skills(workspace.as_deref()).await;
+        if categorized.iter().all(|skill| skill.category.is_some()) {
+            return;
+        }
+        if let Err(error) = categorize_skills_with_flash(&config, &mut categorized, None).await {
+            tracing::warn!(
+                workspace = workspace.as_deref().unwrap_or(""),
+                %error,
+                "background skill category task failed"
+            );
+            return;
+        }
+
+        match skills::persist_skill_categories(&categorized).await {
+            Ok(0) => {}
+            Ok(updated_count) => {
+                tracing::info!(
+                    workspace = workspace.as_deref().unwrap_or(""),
+                    updated_count,
+                    "background skill categories persisted"
+                );
+                app.emit(
+                    "skills-updated",
+                    serde_json::json!({
+                        "workspace": workspace,
+                        "updated_count": updated_count,
+                    }),
+                )
+                .ok();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    workspace = workspace.as_deref().unwrap_or(""),
+                    %error,
+                    "failed to persist background skill categories"
+                );
+            }
+        }
+    });
+}
+
+pub(crate) async fn request_flash_structured_tool_output<T, ToolT>(
+    config: &Config,
+    initial_agent: &AgentConfig,
+    preamble: &str,
+    prompt: &str,
+    tool: ToolT,
+    tool_name: &'static str,
+    validate: fn(&T) -> Result<(), String>,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Send + Sync + 'static,
+    ToolT: Tool + Clone + 'static,
+{
+    let tools = rig::completion::ToolDefinition {
+        name: tool.name(),
+        description: tool.description(),
+        parameters: tool.parameters(),
+    };
+    let tools = serde_json::to_string_pretty(&vec![tools]).unwrap_or_else(|_| "[]".to_string());
+    let attempts_per_model = config.model_retry.retry_count.saturating_add(1).max(1);
+    let retry_delay = std::time::Duration::from_millis(config.model_retry.retry_delay_ms);
+    let attempt_agents = flash_model_attempt_queue(config, initial_agent.clone());
+    let total_attempts = attempt_agents.len().saturating_mul(attempts_per_model);
+    let mut attempt_number = 0;
+    let mut last_error = None;
+
+    for agent in attempt_agents {
+        for _ in 0..attempts_per_model {
+            attempt_number += 1;
+            match request_structured_tool_output(
+                &agent,
+                preamble,
+                prompt,
+                tool.clone(),
+                tool_name,
+                validate,
+            )
+            .await
+            {
+                Ok(response) => {
+                    let completion = serde_json::to_string(&response).unwrap_or_default();
+                    persist_structured_task_trace(
+                        &structured_task_kind(tool_name),
+                        agent.model.as_str(),
+                        preamble,
+                        prompt,
+                        tools.clone(),
+                        Ok(completion),
+                    )
+                    .await;
+                    return Ok(response);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt_number < total_attempts && !retry_delay.is_zero() {
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                }
+            }
+        }
+    }
+
+    let error = last_error.unwrap_or_else(|| "no flash retry model is available".to_string());
+    persist_structured_task_trace(
+        &structured_task_kind(tool_name),
+        initial_agent.model.as_str(),
+        preamble,
+        prompt,
+        tools,
+        Err(error.clone()),
+    )
+    .await;
+    Err(error)
+}
+
+pub(super) async fn run_flash_agents(
+    config: &Config,
+    history: &[Message],
+    workspace: Option<&str>,
+    conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
+    embedding_model: EmbeddingModel,
+    app_handle: crate::state::SharedAppHandle,
+    skip_hook_agent: bool,
+    conv_id: Option<&str>,
+    trigger: &'static str,
+) {
+    if config.flash_agents.memory.enabled {
+        tracing::info!(
+            target: "openagent::app",
+            parent: None,
+            agent = "memory_flash_agent",
+            trigger,
+            conversation_id = conv_id.unwrap_or("latest"),
+            "agent triggered"
+        );
+        run_memory_flash_agent(
+            config,
+            history,
+            workspace,
+            conversation_memory.clone(),
+            embedding_model.clone(),
+            app_handle.clone(),
+            conv_id,
+        )
+        .await;
+    }
+
+    if config.flash_agents.hook.enabled && !skip_hook_agent {
+        tracing::info!(
+            target: "openagent::app",
+            parent: None,
+            agent = "hook_flash_agent",
+            trigger,
+            conversation_id = conv_id.unwrap_or("latest"),
+            "agent triggered"
+        );
+        run_hook_flash_agent(config, history, workspace, app_handle).await;
+    }
+}
+
+pub(super) async fn schedule_flash_agents(
+    state: &AppState,
+    config: Config,
+    history: Vec<Message>,
+    workspace: Option<String>,
+    skip_hook_agent: bool,
+    conv_id: Option<String>,
+    trigger: &'static str,
+) {
+    {
+        let mut pending = state.pending_flash_agent_run.lock().await;
+        *pending = Some(PendingFlashAgentRun {
+            config,
+            history,
+            workspace,
+            skip_hook_agent,
+            conv_id,
+            trigger,
+        });
+    }
+
+    if state
+        .is_memory_syncing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let lock = state.memory_lock.clone();
+    let syncing = state.is_memory_syncing.clone();
+    let pending = state.pending_flash_agent_run.clone();
+    let cm_arc = state.conversation_memory.clone();
+    let em_arc = state.embedding_model.clone();
+    let app_handle = state.app_handle.clone();
+
+    tokio::spawn(async move {
+        loop {
+            while let Some(request) = { pending.lock().await.take() } {
+                let _guard = lock.write().await;
+                run_flash_agents(
+                    &request.config,
+                    &request.history,
+                    request.workspace.as_deref(),
+                    cm_arc.clone(),
+                    em_arc.clone(),
+                    app_handle.clone(),
+                    request.skip_hook_agent,
+                    request.conv_id.as_deref(),
+                    request.trigger,
+                )
+                .await;
+            }
+
+            syncing.store(false, Ordering::SeqCst);
+
+            if pending.lock().await.is_none() {
+                break;
+            }
+
+            if syncing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn parse_title_response(raw: &str, language: &str) -> Option<String> {
+    if let Ok(response) = serde_json::from_str::<TitleResponse>(structured_json_candidate(raw)) {
+        return normalize_generated_title(&response.title, language);
+    }
+    normalize_generated_title(raw, language)
+}
+
+#[cfg(test)]
+fn parse_memory_flash_response(raw: &str) -> Result<MemoryFlashResponse, String> {
+    serde_json::from_str::<MemoryFlashResponse>(structured_json_candidate(raw))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+fn parse_hook_flash_response(raw: &str) -> Result<HookFlashResponse, String> {
+    serde_json::from_str::<HookFlashResponse>(structured_json_candidate(raw))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+fn structured_json_candidate(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return trimmed;
+    }
+    match (trimmed.find('{'), trimmed.rfind('}')) {
+        (Some(start), Some(end)) if start < end => &trimmed[start..=end],
+        _ => trimmed,
+    }
+}
+
+async fn embed_memory_content(embedding_model: EmbeddingModel, content: String) -> Option<Vec<u8>> {
+    let model_opt = embedding_model.lock().await.clone();
+    let Some(model) = model_opt else {
+        return None;
+    };
+    tokio::task::spawn_blocking(move || {
+        model
+            .embed(vec![content.as_str()], None)
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .map(|e| e.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn persist_memory_flash_entries(
+    db_path: PathBuf,
+    workspace: Option<&str>,
+    embedding_model: EmbeddingModel,
+    entries: Vec<MemoryFlashEntry>,
+    source: Option<(String, String)>,
+) -> bool {
+    let memory = ConversationMemory::from_path(db_path);
+    let mut changed = false;
+    for entry in entries.into_iter().take(20) {
+        let content = normalize_agent_memory_content(&entry.content);
+        if content.is_empty() {
+            continue;
+        }
+        let scope = match entry.scope {
+            MemoryFlashScope::Global => "global".to_string(),
+            MemoryFlashScope::Project => workspace
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "global".to_string()),
+        };
+        let vector_blob = embed_memory_content(embedding_model.clone(), content.clone()).await;
+        match memory
+            .save_agent_memory_with_similarity_filter(
+                scope,
+                content,
+                vector_blob,
+                0.94,
+                source.clone(),
+            )
+            .await
+        {
+            Ok(AgentMemorySaveOutcome::Saved { id }) => {
+                changed = true;
+                tracing::debug!(memory_id = %id, "memory flash agent saved structured memory");
+            }
+            Ok(AgentMemorySaveOutcome::DuplicateExact { id, scope }) => {
+                tracing::debug!(
+                    memory_id = %id,
+                    scope = %scope,
+                    "memory flash agent skipped exact duplicate memory"
+                );
+            }
+            Ok(AgentMemorySaveOutcome::MergedSimilar {
+                id,
+                scope,
+                similarity,
+            }) => {
+                tracing::debug!(
+                    memory_id = %id,
+                    scope = %scope,
+                    similarity = similarity,
+                    "memory flash agent skipped highly similar memory"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "memory flash agent failed to save memory");
+            }
+        }
+    }
+    changed
+}
+
+async fn delete_memory_flash_entries(db_path: PathBuf, ids: Vec<String>) -> bool {
+    let memory = ConversationMemory::from_path(db_path);
+    let mut changed = false;
+    for id in ids.into_iter().take(50) {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        match memory.delete_agent_memory(&id).await {
+            Ok(()) => {
+                changed = true;
+                tracing::debug!(memory_id = %id, "memory flash agent deleted stale memory");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    memory_id = %id,
+                    error = %error,
+                    "memory flash agent failed to delete stale memory"
+                );
+            }
+        }
+    }
+    changed
+}
+
+async fn refresh_new_conversation_summary(
+    config: &Config,
+    db_path: PathBuf,
+    workspace: Option<&str>,
+    app_handle: crate::state::SharedAppHandle,
+) {
+    if !config.flash_agents.new_conversation_summary.enabled {
+        return;
+    }
+    let Ok(effective) = effective_flash_agent_config(config) else {
+        return;
+    };
+    let memory = ConversationMemory::from_path(db_path);
+    let mut memories = if let Some(workspace) = workspace.filter(|value| !value.trim().is_empty()) {
+        memory
+            .get_agent_memories(workspace, None, 50)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    memories.extend(
+        memory
+            .get_agent_memories("global", None, 50)
+            .await
+            .unwrap_or_default(),
+    );
+    memories.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    let mut seen_memory_content = std::collections::HashSet::new();
+    memories.retain(|entry| seen_memory_content.insert(entry.content.trim().to_string()));
+    let memories = memories.into_iter().take(100).collect::<Vec<_>>();
+    if memories.is_empty() {
+        if let Some(app) = app_handle.get() {
+            app.emit(
+                "memory-homepage-reminder-updated",
+                serde_json::json!({ "workspace": workspace.unwrap_or(""), "reminder": "" }),
+            )
+            .ok();
+        }
+        return;
+    }
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        agent = "new_conversation_summary_agent",
+        trigger = "memory_updated",
+        "agent triggered"
+    );
+    let memory_list = memories
+        .iter()
+        .map(|entry| format!("- [{}] {}", entry.scope, entry.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let task = append_user_flash_prompt(
+        if config.language == "en" {
+            format!(
+                "Write one warm, human opening line for an empty new-conversation page. \
+It should sound like a familiar collaborator greeting the user, not like a profile, memory \
+summary, status report, or recommendation list. When it feels natural, weave in one gentle, \
+low-sensitivity memory cue—such as the user's working style, communication preference, or a \
+current workspace focus—so the greeting feels recognizably meant for them. Phrase it with \
+warmth and ease, never as surveillance or a claim that you know the user completely; using no \
+specific fact is also fine. Invite the user to begin naturally. Use one sentence, one line, and \
+no more than 90 characters. Do not enumerate identities, projects, routines, preferences, or \
+interests, and never expose private or sensitive details. Do not mention memory, dates, times, \
+recency, or generation time.\n\n## Private context (never summarize or list)\n{memory_list}"
+            )
+        } else {
+            format!(
+                "请为新建对话的空白页写一句有人情味的开场白，像熟悉用户的搭档自然打招呼，\
+不要写成用户画像、记忆摘要、状态汇报或推荐清单。合适时可自然揉进一个低敏的记忆特征，\
+例如用户习惯的协作方式、表达偏好或当前工作区关注点，让这句话明显是为对方而写；语气要亲切\
+松弛，不要显得在监视用户或自称完全了解用户，也可以不引用具体事实。自然邀请用户开始即可。\
+只写一句、单行、不超过 36 个汉字。不要罗列身份、项目、日常安排、偏好或兴趣，不得暴露私密\
+或敏感细节；不要提及“记忆”以及日期、时间、新近程度或生成时间。\
+\n\n## 私有参考（禁止总结或罗列）\n{memory_list}"
+            )
+        },
+        &config.flash_agents.new_conversation_summary,
+        &config.language,
+    );
+    let preamble = if config.language == "en" {
+        "You write a single warm, personal greeting for a familiar collaborator. Supplied memory may inspire one subtle, low-sensitivity personal cue, but is private context and never content to summarize or expose. Call the tool exactly once.".to_string()
+    } else {
+        "你为熟悉的搭档写一句温暖、亲切且有一点个人感的开场白。所提供的记忆可启发一个低敏、含蓄的个人特征，但只是私有参考，绝不能被总结或暴露。请恰好调用一次工具。"
+            .to_string()
+    };
+    let Ok(response) = request_flash_structured_tool_output::<NewConversationSummaryResponse, _>(
+        config,
+        &effective,
+        &preamble,
+        &task,
+        SubmitNewConversationSummaryTool,
+        SubmitNewConversationSummaryTool::NAME,
+        validate_new_conversation_summary,
+    )
+    .await
+    else {
+        return;
+    };
+    if let Some(app) = app_handle.get() {
+        app.emit(
+            "memory-homepage-reminder-updated",
+            serde_json::json!({
+                "workspace": workspace.unwrap_or(""),
+                "reminder": response.summary.trim(),
+            }),
+        )
+        .ok();
+    }
+}
+
+fn hook_entry_to_args(entry: HookFlashEntry) -> ScheduleChatHookArgs {
+    let normalized = normalize_hook_recurrence(
+        entry.recurrence.as_deref(),
+        entry.time_of_day,
+        entry.weekdays,
+    );
+    ScheduleChatHookArgs {
+        message: entry.message,
+        delay_minutes: entry.delay_minutes,
+        run_at: entry.run_at,
+        recurrence: normalized.recurrence,
+        interval_minutes: entry.interval_minutes,
+        time_of_day: normalized.time_of_day,
+        weekdays: normalized.weekdays,
+        conv_id: entry.conv_id,
+        role_id: entry.role_id,
+    }
+}
+
+struct NormalizedHookRecurrence {
+    recurrence: Option<String>,
+    time_of_day: Option<String>,
+    weekdays: Option<Vec<String>>,
+}
+
+fn normalize_hook_recurrence(
+    recurrence: Option<&str>,
+    time_of_day: Option<String>,
+    weekdays: Option<Vec<String>>,
+) -> NormalizedHookRecurrence {
+    let Some(raw) = recurrence.map(str::trim).filter(|value| !value.is_empty()) else {
+        return NormalizedHookRecurrence {
+            recurrence: None,
+            time_of_day,
+            weekdays,
+        };
+    };
+    let lower = raw.to_ascii_lowercase();
+
+    let mut normalized = match lower.as_str() {
+        "interval_minutes" | "daily" | "weekdays" | "weekly" => Some(lower.clone()),
+        _ if lower.contains("freq=weekly") || lower.contains("byday=") => {
+            Some("weekly".to_string())
+        }
+        _ if lower.contains("freq=daily") => Some("daily".to_string()),
+        _ if lower.contains("weekday") => Some("weekdays".to_string()),
+        _ if lower.contains("weekly") => Some("weekly".to_string()),
+        _ if lower.contains("daily") => Some("daily".to_string()),
+        _ if lower.contains("interval") || lower.contains("minute") => {
+            Some("interval_minutes".to_string())
+        }
+        _ => None,
+    };
+
+    let mut inferred_time = time_of_day;
+    if inferred_time.is_none() {
+        inferred_time = parse_rrule_time(raw).or_else(|| parse_cron_time(raw));
+    }
+
+    let mut inferred_weekdays = weekdays;
+    if inferred_weekdays.is_none() {
+        inferred_weekdays = parse_rrule_weekdays(raw).or_else(|| parse_cron_weekdays(raw));
+    }
+
+    if normalized.as_deref() == Some("weekly") && inferred_weekdays.is_none() {
+        inferred_weekdays = Some(vec!["mon".to_string()]);
+    }
+    if normalized.as_deref() == Some("weekdays") && inferred_weekdays.is_none() {
+        inferred_weekdays = Some(vec![
+            "mon".to_string(),
+            "tue".to_string(),
+            "wed".to_string(),
+            "thu".to_string(),
+            "fri".to_string(),
+        ]);
+    }
+    if normalized.is_none() && (inferred_time.is_some() || inferred_weekdays.is_some()) {
+        normalized = Some("weekly".to_string());
+    }
+
+    NormalizedHookRecurrence {
+        recurrence: normalized,
+        time_of_day: inferred_time,
+        weekdays: inferred_weekdays,
+    }
+}
+
+fn parse_rrule_time(raw: &str) -> Option<String> {
+    let hour = parse_rrule_number(raw, "BYHOUR=")?;
+    let minute = parse_rrule_number(raw, "BYMINUTE=").unwrap_or(0);
+    Some(format!("{hour:02}:{minute:02}"))
+}
+
+fn parse_rrule_number(raw: &str, key: &str) -> Option<u64> {
+    let (_, tail) = raw.split_once(key)?;
+    let number = tail
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    number.parse().ok()
+}
+
+fn parse_rrule_weekdays(raw: &str) -> Option<Vec<String>> {
+    let (_, tail) = raw.split_once("BYDAY=")?;
+    let days = tail
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(normalize_weekday)
+        .collect::<Vec<_>>();
+    (!days.is_empty()).then_some(days)
+}
+
+fn parse_cron_time(raw: &str) -> Option<String> {
+    let parts = raw.split_whitespace().collect::<Vec<_>>();
+    if parts.len() != 5 {
+        return None;
+    }
+    let minute = parts[0].parse::<u64>().ok()?;
+    let hour = parts[1].parse::<u64>().ok()?;
+    Some(format!("{hour:02}:{minute:02}"))
+}
+
+fn parse_cron_weekdays(raw: &str) -> Option<Vec<String>> {
+    let parts = raw.split_whitespace().collect::<Vec<_>>();
+    if parts.len() != 5 {
+        return None;
+    }
+    let days = parts[4]
+        .split(',')
+        .filter_map(normalize_weekday)
+        .collect::<Vec<_>>();
+    (!days.is_empty()).then_some(days)
+}
+
+fn normalize_weekday(value: &str) -> Option<String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "mon" | "mo" | "monday" => Some("mon".to_string()),
+        "2" | "tue" | "tu" | "tuesday" => Some("tue".to_string()),
+        "3" | "wed" | "we" | "wednesday" => Some("wed".to_string()),
+        "4" | "thu" | "th" | "thursday" => Some("thu".to_string()),
+        "5" | "fri" | "fr" | "friday" => Some("fri".to_string()),
+        "6" | "sat" | "sa" | "saturday" => Some("sat".to_string()),
+        "0" | "7" | "sun" | "su" | "sunday" => Some("sun".to_string()),
+        _ => None,
+    }
+}
+
+fn hook_schedule_signature(args: &ScheduleChatHookArgs) -> String {
+    let weekdays = args
+        .weekdays
+        .as_ref()
+        .map(|days| days.join(",").to_lowercase())
+        .unwrap_or_default();
+    format!(
+        "delay={:?}|run_at={:?}|recurrence={:?}|interval={:?}|time={:?}|weekdays={}|conv={:?}|role={:?}",
+        args.delay_minutes,
+        args.run_at,
+        args.recurrence,
+        args.interval_minutes,
+        args.time_of_day,
+        weekdays,
+        args.conv_id,
+        args.role_id
+    )
+}
+
+fn high_text_similarity(a: &str, b: &str) -> bool {
+    let a = normalize_agent_memory_content(a);
+    let b = normalize_agent_memory_content(b);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+
+    let a_words = a
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    let b_words = b
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    if a_words.is_empty() || b_words.is_empty() {
+        return false;
+    }
+    let overlap = a_words.intersection(&b_words).count() as f32;
+    let score = 2.0 * overlap / (a_words.len() + b_words.len()) as f32;
+    score >= 0.94
+}
+
+async fn has_similar_existing_hook(
+    app_handle: &crate::state::SharedAppHandle,
+    args: &ScheduleChatHookArgs,
+) -> bool {
+    let Some(app) = app_handle.get() else {
+        return false;
+    };
+    let state = app.state::<AppState>();
+    let signature = hook_schedule_signature(args);
+    let hooks = state.scheduled_chat_hooks.lock().await;
+    hooks.values().any(|item| {
+        hook_schedule_signature(&item.args) == signature
+            && high_text_similarity(&item.args.message, &args.message)
+    })
+}
+
+pub(super) fn normalize_generated_title(raw: &str, language: &str) -> Option<String> {
+    let line = raw.lines().find(|line| !line.trim().is_empty())?.trim();
+    let mut title = line
+        .trim_start_matches(['#', '*', '-', '>', '`'])
+        .trim()
+        .to_string();
+
+    for prefix in [
+        "标题：",
+        "标题:",
+        "对话标题：",
+        "对话标题:",
+        "Title:",
+        "Conversation title:",
+        "Here is the title:",
+    ] {
+        if title.to_lowercase().starts_with(&prefix.to_lowercase()) {
+            title = title[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+
+    title = title
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+        .trim()
+        .trim_end_matches(['。', '.', '！', '!', '？', '?', '：', ':'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if title.is_empty() || title.contains('\n') || title.starts_with('{') || title.starts_with('[')
+    {
+        return None;
+    }
+
+    let max_chars = if language == "zh" { 24 } else { 48 };
+    Some(title.chars().take(max_chars).collect())
+}
+
+pub(super) async fn schedule_title_flash_agent(
+    config: Config,
+    history: Vec<Message>,
+    conv_id: String,
+    conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
+    app_handle: crate::state::SharedAppHandle,
+    versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    tasks: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>>,
+    trigger: &'static str,
+) {
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        agent = "title_flash_agent",
+        trigger,
+        conversation_id = %conv_id,
+        "agent triggered"
+    );
+    let version = {
+        let mut current = versions.lock().await;
+        let version = current.entry(conv_id.clone()).or_insert(0);
+        *version += 1;
+        *version
+    };
+
+    let task_conv_id = conv_id.clone();
+    let handle = tokio::spawn(async move {
+        run_title_flash_agent(
+            &config,
+            &history,
+            &conv_id,
+            version,
+            versions,
+            conversation_memory,
+            app_handle,
+        )
+        .await;
+    });
+    let mut active = tasks.lock().await;
+    if let Some(previous) = active.insert(task_conv_id, handle) {
+        previous.abort();
+    }
+}
+
+#[tracing::instrument(skip_all, fields(
+    gen_ai.operation.name = "title_flash_agent",
+    conversation.id = conv_id,
+    gen_ai.request.model = tracing::field::Empty,
+    gen_ai.system = tracing::field::Empty,
+    gen_ai.prompt = tracing::field::Empty,
+    gen_ai.completion = tracing::field::Empty,
+))]
+pub(super) async fn run_title_flash_agent(
+    config: &Config,
+    history: &[Message],
+    conv_id: &str,
+    version: u64,
+    versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
+    app_handle: crate::state::SharedAppHandle,
+) {
+    if history.is_empty() {
+        return;
+    }
+    let Ok(effective) = effective_flash_agent_config(config) else {
+        return;
+    };
+    if effective.api_key.is_empty() {
+        return;
+    }
+
+    let task = append_user_flash_prompt(
+        build_title_agent_task(history, &config.language),
+        &config.flash_agents.title,
+        &config.language,
+    );
+    let preamble = build_title_agent_preamble(&config.language);
+    let model_str = effective.model.as_str();
+    {
+        let span = tracing::Span::current();
+        span.record("gen_ai.request.model", model_str);
+        span.record("gen_ai.system", &preamble);
+        span.record("gen_ai.prompt", task.as_str());
+    }
+    let result = request_flash_structured_tool_output::<TitleResponse, _>(
+        config,
+        &effective,
+        preamble,
+        &task,
+        SubmitTitleResponseTool,
+        SubmitTitleResponseTool::NAME,
+        validate_title_response,
+    )
+    .await;
+
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(
+                conversation_id = conv_id,
+                error = %error,
+                "title agent request failed"
+            );
+            emit_flash_task_failed(&app_handle, "title", Some(conv_id), error);
+            return;
+        }
+    };
+    let raw_title = serde_json::to_string(&response).unwrap_or_default();
+    tracing::Span::current().record("gen_ai.completion", raw_title.as_str());
+    let Some(title) = normalize_generated_title(&response.title, &config.language) else {
+        tracing::warn!(
+            conversation_id = conv_id,
+            "title agent returned an invalid title"
+        );
+        return;
+    };
+
+    // Keep the version guard until the conditional database write completes.
+    // A newer root-branch request cannot be registered between validation and
+    // persistence, so an older result cannot become the final stored title.
+    let current = versions.lock().await;
+    if current.get(conv_id).copied() != Some(version) {
+        return;
+    }
+
+    let updated = {
+        let mem = conversation_memory.lock().await;
+        if let Some(ref cm) = *mem {
+            cm.update_auto_title_if_allowed(conv_id.to_string(), title.clone(), now_secs())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    };
+    if !updated {
+        return;
+    }
+    drop(current);
+    if let Some(app) = app_handle.get() {
+        app.emit(
+            "conversation-title-updated",
+            serde_json::json!({ "conv_id": conv_id, "title": title }),
+        )
+        .ok();
+    }
+}
+
+#[cfg(test)]
+mod title_agent_tests {
+    use super::{normalize_generated_title, parse_title_response};
+
+    #[test]
+    fn normalizes_common_title_wrappers() {
+        assert_eq!(
+            normalize_generated_title("## 标题：修复 Title Agent 调度问题。\n解释", "zh"),
+            Some("修复 Title Agent 调度问题".into())
+        );
+        assert_eq!(
+            normalize_generated_title("Title: Improve conversation naming.", "en"),
+            Some("Improve conversation naming".into())
+        );
+    }
+
+    #[test]
+    fn applies_language_specific_limits() {
+        assert_eq!(
+            normalize_generated_title(&"中".repeat(40), "zh")
+                .unwrap()
+                .chars()
+                .count(),
+            24
+        );
+        assert_eq!(
+            normalize_generated_title(&"a".repeat(80), "en")
+                .unwrap()
+                .chars()
+                .count(),
+            48
+        );
+    }
+
+    #[test]
+    fn parses_structured_title_response() {
+        assert_eq!(
+            parse_title_response(r#"{"title":"Title: Improve conversation naming."}"#, "en"),
+            Some("Improve conversation naming".into())
+        );
+    }
+
+    #[test]
+    fn parses_structured_memory_response() {
+        let response = super::parse_memory_flash_response(
+            r#"{"memories":[{"scope":"global","content":"User prefers concise answers."}]}"#,
+        )
+        .expect("structured memory response");
+        assert_eq!(response.memories.len(), 1);
+        assert!(matches!(
+            response.memories[0].scope,
+            super::MemoryFlashScope::Global
+        ));
+        assert_eq!(
+            response.memories[0].content,
+            "User prefers concise answers."
+        );
+    }
+
+    #[test]
+    fn converts_structured_hook_response_to_schedule_args() {
+        let response = super::parse_hook_flash_response(
+            r#"{"hooks":[{"message":"Run tests","recurrence":"weekly","time_of_day":"09:00","weekdays":["mon"]}]}"#,
+        )
+        .expect("structured hook response");
+        let args = super::hook_entry_to_args(response.hooks.into_iter().next().unwrap());
+        assert_eq!(args.message, "Run tests");
+        assert_eq!(args.recurrence.as_deref(), Some("weekly"));
+        assert_eq!(args.time_of_day.as_deref(), Some("09:00"));
+        assert_eq!(args.weekdays, Some(vec!["mon".to_string()]));
+    }
+
+    #[test]
+    fn detects_high_hook_text_similarity() {
+        assert!(super::high_text_similarity(
+            "Run the test suite",
+            "Run the test suite"
+        ));
+        assert!(!super::high_text_similarity(
+            "Run the test suite",
+            "Review the release notes"
+        ));
+    }
+}
+
+#[tracing::instrument(skip_all, fields(
+    gen_ai.operation.name = "memory_flash_agent",
+    workspace = workspace.unwrap_or("global"),
+    gen_ai.request.model = tracing::field::Empty,
+    gen_ai.system = tracing::field::Empty,
+    gen_ai.tools = "",
+    gen_ai.prompt = tracing::field::Empty,
+    gen_ai.completion = tracing::field::Empty,
+))]
+pub(super) async fn run_memory_flash_agent(
+    config: &Config,
+    history: &[Message],
+    workspace: Option<&str>,
+    conversation_memory: Arc<tokio::sync::Mutex<Option<ConversationMemory>>>,
+    embedding_model: EmbeddingModel,
+    app_handle: crate::state::SharedAppHandle,
+    conv_id: Option<&str>,
+) {
+    if history.is_empty() {
+        return;
+    }
+
+    let Ok(effective) = effective_flash_agent_config(config) else {
+        return;
+    };
+
+    if effective.api_key.is_empty() {
+        return;
+    }
+
+    let db_path = {
+        let mem = conversation_memory.lock().await;
+        mem.as_ref().map(|cm| cm.db_path.clone())
+    };
+
+    let global_user_memory = tokio::fs::read_to_string(config::global_memory_path())
+        .await
+        .unwrap_or_default();
+    let local_user_memory = if let Some(wp) = workspace {
+        tokio::fs::read_to_string(std::path::Path::new(wp).join(".agents").join("memory.md"))
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    // Maintenance receives only memories relevant to this conversation, never an arbitrary
+    // "most recent" window. This makes stale decisions discoverable without flooding the LLM.
+    let maintenance_query = history
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(
+                content
+                    .iter()
+                    .filter_map(|item| match item {
+                        UserContent::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(6_000)
+        .collect::<String>();
+    let maintenance_embedding =
+        embed_memory_content(embedding_model.clone(), maintenance_query.clone())
+            .await
+            .map(|blob| {
+                blob.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<_>>()
+            });
+
+    let (global_agent_memories, project_agent_memories) = if let Some(ref dbp) = db_path {
+        let tmp = ConversationMemory::from_path(dbp.clone());
+        let global = tmp
+            .hybrid_search_agent_memories(
+                &maintenance_query,
+                maintenance_embedding.clone(),
+                vec!["global".to_string()],
+                30,
+            )
+            .await
+            .unwrap_or_default();
+        let project = if let Some(ws) = workspace {
+            tmp.hybrid_search_agent_memories(
+                &maintenance_query,
+                maintenance_embedding,
+                vec![ws.to_string()],
+                30,
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (global, project)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let task = append_user_flash_prompt(
+        build_memory_agent_task(
+            history,
+            workspace,
+            &global_user_memory,
+            &local_user_memory,
+            &global_agent_memories,
+            &project_agent_memories,
+            &config.language,
+        ),
+        &config.flash_agents.memory,
+        &config.language,
+    );
+
+    let preamble = build_memory_agent_preamble(&config.language);
+
+    {
+        let span = tracing::Span::current();
+        span.record("gen_ai.request.model", effective.model.as_str());
+        span.record("gen_ai.system", &preamble);
+        span.record("gen_ai.prompt", task.as_str());
+    }
+
+    let result: Result<(), String> = async {
+        if let Some(ref dbp) = db_path {
+            let response = request_flash_structured_tool_output::<MemoryFlashResponse, _>(
+                config,
+                &effective,
+                &preamble,
+                &task,
+                SubmitMemoryFlashResponseTool,
+                SubmitMemoryFlashResponseTool::NAME,
+                validate_memory_flash_response,
+            )
+            .await?;
+            let raw = serde_json::to_string(&response).unwrap_or_default();
+            tracing::Span::current().record("gen_ai.completion", raw.as_str());
+            let deleted = if !response.delete_memory_ids.is_empty() {
+                delete_memory_flash_entries(dbp.clone(), response.delete_memory_ids).await
+            } else {
+                false
+            };
+            let saved = persist_memory_flash_entries(
+                dbp.clone(),
+                workspace,
+                embedding_model.clone(),
+                response.memories,
+                if let Some(conv_id) = conv_id {
+                    let memory = ConversationMemory::from_path(dbp.clone());
+                    memory
+                        .get_latest_checkpoint(conv_id.to_string())
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, data)| {
+                            data.messages
+                                .into_iter()
+                                .rev()
+                                .find(|message| message.timestamp > 0 && message.role == "user")
+                        })
+                        .map(|message| (conv_id.to_string(), message.id))
+                } else {
+                    None
+                },
+            )
+            .await;
+            if saved || deleted {
+                refresh_new_conversation_summary(
+                    config,
+                    dbp.clone(),
+                    workspace,
+                    app_handle.clone(),
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(error = %error, "memory flash agent request failed");
+        emit_flash_task_failed(&app_handle, "memory", conv_id, error);
+    }
+}
+
+#[tracing::instrument(skip_all, fields(
+    gen_ai.operation.name = "hook_flash_agent",
+    workspace = workspace.unwrap_or("global"),
+    gen_ai.request.model = tracing::field::Empty,
+    gen_ai.system = tracing::field::Empty,
+    gen_ai.tools = "",
+    gen_ai.prompt = tracing::field::Empty,
+    gen_ai.completion = tracing::field::Empty,
+))]
+pub(super) async fn run_hook_flash_agent(
+    config: &Config,
+    history: &[Message],
+    workspace: Option<&str>,
+    app_handle: crate::state::SharedAppHandle,
+) {
+    if history.is_empty() {
+        return;
+    }
+
+    let Ok(effective) = effective_flash_agent_config(config) else {
+        return;
+    };
+    if effective.api_key.is_empty() {
+        return;
+    }
+
+    let task = append_user_flash_prompt(
+        build_hook_agent_task(history, workspace, &config.language),
+        &config.flash_agents.hook,
+        &config.language,
+    );
+    let preamble = build_hook_agent_preamble(&config.language);
+
+    {
+        let span = tracing::Span::current();
+        span.record("gen_ai.request.model", effective.model.as_str());
+        span.record("gen_ai.system", preamble);
+        span.record("gen_ai.prompt", task.as_str());
+    }
+
+    let result: Result<(), String> = async {
+        let response = request_flash_structured_tool_output::<HookFlashResponse, _>(
+            config,
+            &effective,
+            preamble,
+            &task,
+            SubmitHookFlashResponseTool,
+            SubmitHookFlashResponseTool::NAME,
+            validate_hook_flash_response,
+        )
+        .await?;
+        let raw = serde_json::to_string(&response).unwrap_or_default();
+        tracing::Span::current().record("gen_ai.completion", raw.as_str());
+        let hook_tool = ScheduleChatHookTool {
+            app_handle: app_handle.clone(),
+        };
+        for hook in response.hooks.into_iter().take(5) {
+            let args = hook_entry_to_args(hook);
+            if has_similar_existing_hook(&hook_tool.app_handle, &args).await {
+                tracing::debug!("hook flash agent skipped highly similar scheduled hook");
+                continue;
+            }
+            if let Err(error) = hook_tool.call(args).await {
+                tracing::warn!(error = %error, "hook flash agent failed to schedule hook");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(error = %error, "hook flash agent request failed");
+        emit_flash_task_failed(&app_handle, "hook", None, error);
+    }
+}
+
+#[cfg(test)]
+mod structured_output_env_tests {
+    use super::*;
+    use crate::context_compaction::{build_summary_task, CompactionSummaryResponse};
+    use serde::de::DeserializeOwned;
+    use std::path::Path;
+
+    struct StructuredOutputTestConfig {
+        provider: String,
+        model: String,
+        api_key: String,
+        base_url: String,
+    }
+
+    fn load_dotenv_for_tests() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let _ = dotenvy::from_path(manifest_dir.join("../.env"));
+        let _ = dotenvy::from_path(manifest_dir.join(".env"));
+    }
+
+    fn env_var(names: &[&str]) -> Option<String> {
+        names
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn structured_output_test_config() -> Result<Option<StructuredOutputTestConfig>, String> {
+        load_dotenv_for_tests();
+        if env_var(&[
+            "OPENAGENT_STRUCTURED_OUTPUT_TESTS",
+            "OPENAGENT_TEST_STRUCTURED_OUTPUT",
+        ])
+        .as_deref()
+            != Some("1")
+        {
+            eprintln!(
+                "skipping structured output integration test; set OPENAGENT_STRUCTURED_OUTPUT_TESTS=1"
+            );
+            return Ok(None);
+        }
+
+        let provider = env_var(&[
+            "OPENAGENT_STRUCTURED_OUTPUT_PROVIDER",
+            "OPENAGENT_TEST_PROVIDER",
+        ])
+        .unwrap_or_else(|| "openai".to_string())
+        .to_ascii_lowercase();
+        let model = env_var(&["OPENAGENT_STRUCTURED_OUTPUT_MODEL", "OPENAGENT_TEST_MODEL"])
+            .ok_or_else(|| {
+                "OPENAGENT_STRUCTURED_OUTPUT_MODEL or OPENAGENT_TEST_MODEL must be set".to_string()
+            })?;
+        let api_key = match provider.as_str() {
+            "openai" => env_var(&["OPENAGENT_STRUCTURED_OUTPUT_API_KEY", "OPENAI_API_KEY"]),
+            "anthropic" => env_var(&["OPENAGENT_STRUCTURED_OUTPUT_API_KEY", "ANTHROPIC_API_KEY"]),
+            other => return Err(format!("unsupported structured output provider: {other}")),
+        }
+        .ok_or_else(|| {
+            "OPENAGENT_STRUCTURED_OUTPUT_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY must be set"
+                .to_string()
+        })?;
+        let base_url = env_var(&[
+            "OPENAGENT_STRUCTURED_OUTPUT_BASE_URL",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE_URL",
+            "OPENAI_API_BASE",
+        ])
+        .unwrap_or_default();
+
+        Ok(Some(StructuredOutputTestConfig {
+            provider,
+            model,
+            api_key,
+            base_url,
+        }))
+    }
+
+    async fn request_structured_output<T, ToolT>(
+        config: &StructuredOutputTestConfig,
+        preamble: &str,
+        prompt: &str,
+        tool: ToolT,
+        tool_name: &'static str,
+        validate: fn(&T) -> Result<(), String>,
+    ) -> Result<T, String>
+    where
+        T: DeserializeOwned + Send + Sync + 'static,
+        ToolT: Tool + Clone + 'static,
+    {
+        let agent_config = AgentConfig {
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            api_key: config.api_key.clone(),
+            base_url: config.base_url.clone(),
+        };
+        request_structured_tool_output(&agent_config, preamble, prompt, tool, tool_name, validate)
+            .await
+    }
+
+    fn user(text: &str) -> Message {
+        Message::User {
+            content: OneOrMany::one(UserContent::Text(Text {
+                text: text.to_string(),
+                additional_params: None,
+            })),
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message::Assistant {
+            id: None,
+            content: OneOrMany::one(AssistantContent::Text(Text {
+                text: text.to_string(),
+                additional_params: None,
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn env_configured_provider_supports_all_structured_output_tasks() -> Result<(), String> {
+        let Some(config) = structured_output_test_config()? else {
+            return Ok(());
+        };
+
+        let title_history = vec![
+            user("Please add a recurring background task feature."),
+            assistant("I will inspect the scheduler and add the missing path."),
+        ];
+        let title: TitleResponse = request_structured_output(
+            &config,
+            build_title_agent_preamble("en"),
+            &build_title_agent_task(&title_history, "en"),
+            SubmitTitleResponseTool,
+            SubmitTitleResponseTool::NAME,
+            validate_title_response,
+        )
+        .await?;
+        if normalize_generated_title(&title.title, "en").is_none() {
+            return Err(format!(
+                "title task returned an invalid title: {}",
+                title.title
+            ));
+        }
+
+        let memory_history = vec![
+            user("For this project, always keep Svelte components under 300 lines."),
+            assistant("Understood. I will keep that project convention in mind."),
+        ];
+        let memory: MemoryFlashResponse = request_structured_output(
+            &config,
+            &build_memory_agent_preamble("en"),
+            &build_memory_agent_task(
+                &memory_history,
+                Some("C:/work/openagent"),
+                "",
+                "",
+                &[],
+                &[],
+                "en",
+            ),
+            SubmitMemoryFlashResponseTool,
+            SubmitMemoryFlashResponseTool::NAME,
+            validate_memory_flash_response,
+        )
+        .await?;
+        for entry in &memory.memories {
+            if entry.content.trim().is_empty() {
+                return Err("memory task returned an empty memory content".to_string());
+            }
+        }
+
+        let hook_history = vec![user(
+            "Every Monday at 09:00, remind me to review the release checklist.",
+        )];
+        let hook: HookFlashResponse = request_structured_output(
+            &config,
+            build_hook_agent_preamble("en"),
+            &build_hook_agent_task(&hook_history, Some("C:/work/openagent"), "en"),
+            SubmitHookFlashResponseTool,
+            SubmitHookFlashResponseTool::NAME,
+            validate_hook_flash_response,
+        )
+        .await?;
+        for entry in &hook.hooks {
+            if entry.message.trim().is_empty() {
+                return Err("hook task returned an empty hook message".to_string());
+            }
+        }
+
+        let summary: CompactionSummaryResponse = request_structured_output(
+            &config,
+            crate::context_compaction::build_summary_preamble("en"),
+            &build_summary_task(
+                "[user]\nAdd structured-output tests.\n\n[assistant]\nImplemented an env-driven integration test.\n\n",
+                "en",
+                "",
+            ),
+            crate::context_compaction::SubmitCompactionSummaryTool {
+                max_summary_tokens: 1_000,
+            },
+            crate::context_compaction::SubmitCompactionSummaryTool::NAME,
+            crate::context_compaction::validate_compaction_summary_response,
+        )
+        .await?;
+        if summary.summary.trim().is_empty() {
+            return Err("compaction task returned an empty summary".to_string());
+        }
+
+        Ok(())
+    }
+}

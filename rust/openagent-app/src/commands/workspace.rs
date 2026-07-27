@@ -1,0 +1,985 @@
+use super::*;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OnceCell;
+
+const WORKSPACE_WINDOW_OPEN_EVENT: &str = "workspace-window-open-request";
+static WORKSPACE_WINDOW_ENDPOINT: OnceCell<Arc<WorkspaceWindowEndpoint>> = OnceCell::const_new();
+
+#[derive(Clone, Deserialize, Serialize, Default)]
+pub struct WorkspaceLaunchContext {
+    pub workspace: Option<String>,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WorkspaceWindowRegistration {
+    workspace: String,
+    port: u16,
+    pid: u32,
+    token: String,
+}
+
+struct WorkspaceWindowEndpoint {
+    port: u16,
+    token: String,
+    registration: StdMutex<Option<(PathBuf, String)>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WorkspaceWindowRequest {
+    Activate {
+        context: WorkspaceLaunchContext,
+    },
+    Remote {
+        token: String,
+        action: RemoteWorkspaceAction,
+    },
+    RemoteStateStream {
+        token: String,
+        conv_id: String,
+    },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum RemoteWorkspaceAction {
+    Submit {
+        conv_id: String,
+        text: String,
+        parent_checkpoint_id: Option<String>,
+        branch_id: String,
+        user_message_id: String,
+        assistant_message_id: String,
+        attachments: Vec<String>,
+        model_binding: Option<openagent_runtime::ChatModelBinding>,
+        await_outcome: bool,
+    },
+    Resume {
+        conv_id: String,
+        interrupt_id: String,
+        response: String,
+        branch_id: Option<String>,
+    },
+    Cancel {
+        conv_id: String,
+    },
+    Delete {
+        conv_id: String,
+    },
+    SwitchBranch {
+        conv_id: String,
+        checkpoint_id: String,
+    },
+    RevertFileChange {
+        conv_id: String,
+        change_id: String,
+    },
+    ForkSubmit {
+        conv_id: String,
+        text: String,
+        parent_checkpoint_id: Option<String>,
+        parent_branch_id: String,
+        branch_id: String,
+        forked_from_message_id: String,
+        attachments: Vec<RemoteAttachmentInput>,
+        model_binding: Option<openagent_runtime::ChatModelBinding>,
+        user_message_id: String,
+        assistant_message_id: String,
+    },
+    SubmitInterruptResponse {
+        conv_id: String,
+        interrupt_id: String,
+        response: String,
+    },
+    OpenPath {
+        conv_id: String,
+        path: String,
+    },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct RemoteAttachmentInput {
+    pub locator: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WorkspaceWindowResponse {
+    ok: bool,
+    error: Option<String>,
+    value: Option<serde_json::Value>,
+}
+
+fn launch_arg(name: &str) -> Option<String> {
+    let mut args = std::env::args_os();
+    while let Some(arg) = args.next() {
+        if arg == name {
+            return args
+                .next()
+                .map(|value| value.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub fn is_workspace_window_process() -> bool {
+    std::env::args_os().any(|arg| arg == "--openagent-workspace-window")
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceContext {
+    pub path: Option<String>,
+    pub git_branch: Option<String>,
+    pub has_agent_dir: bool,
+    pub environment: WorkspaceEnvironment,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceEnvironment {
+    Local,
+    Wsl {
+        distribution: String,
+        linux_path: String,
+    },
+}
+
+#[derive(Serialize)]
+pub struct StartupConversationBundle {
+    pub checkpoints: Vec<crate::checkpoint::RenderableCheckpoint>,
+    pub active_branch_tip: Option<String>,
+    pub branches: Vec<BranchMeta>,
+    pub file_changes: Vec<FileChange>,
+}
+
+#[derive(Serialize)]
+pub struct StartupBootstrap {
+    pub config: Config,
+    pub workspace_path: String,
+    pub workspace: WorkspaceContext,
+    pub launch_context: WorkspaceLaunchContext,
+    pub conversations: Vec<ConversationMeta>,
+    pub conversation_next_cursor: Option<ConversationPageCursor>,
+    pub active_conv_id: Option<String>,
+    pub active_conversation: Option<StartupConversationBundle>,
+}
+
+async fn workspace_context_for_path(workspace: Option<String>) -> WorkspaceContext {
+    let git_branch = if let Some(ref wp) = workspace {
+        get_git_branch(wp).await
+    } else {
+        None
+    };
+    let has_agent_dir = match workspace.as_deref() {
+        Some(wp) => tokio::fs::try_exists(std::path::Path::new(wp).join(".agents"))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    let environment = workspace
+        .as_deref()
+        .and_then(|path| crate::wsl::parse_windows_path(std::path::Path::new(path)))
+        .map(|wsl| WorkspaceEnvironment::Wsl {
+            distribution: wsl.distribution,
+            linux_path: wsl.linux_path,
+        })
+        .unwrap_or(WorkspaceEnvironment::Local);
+    WorkspaceContext {
+        path: workspace,
+        git_branch,
+        has_agent_dir,
+        environment,
+    }
+}
+
+#[tauri::command]
+pub async fn list_wsl_distributions() -> Result<Vec<crate::wsl::WslDistribution>, String> {
+    crate::wsl::list_distributions().await
+}
+
+#[tauri::command]
+pub async fn get_wsl_home(distribution: String) -> Result<crate::wsl::WslWorkspaceTarget, String> {
+    crate::wsl::resolve_home(&distribution).await
+}
+
+#[tauri::command]
+pub async fn resolve_wsl_workspace(
+    distribution: String,
+    linux_path: String,
+) -> Result<crate::wsl::WslWorkspaceTarget, String> {
+    crate::wsl::resolve_workspace(&distribution, &linux_path).await
+}
+
+fn startup_conversation_candidates(
+    launch_id: Option<&str>,
+    durable_id: Option<&str>,
+) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(2);
+    for id in [launch_id, durable_id].into_iter().flatten() {
+        if !candidates.iter().any(|candidate| candidate == id) {
+            candidates.push(id.to_string());
+        }
+    }
+    candidates
+}
+
+fn append_recoverable_workspaces(
+    recent_workspaces: &mut Vec<RecentWorkspace>,
+    recoverable_paths: Vec<String>,
+) -> bool {
+    let mut changed = false;
+    for path in recoverable_paths {
+        if recent_workspaces
+            .iter()
+            .any(|workspace| workspace.path == path)
+        {
+            continue;
+        }
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&path)
+            .to_string();
+        recent_workspaces.push(RecentWorkspace { path, name });
+        changed = true;
+    }
+    changed
+}
+
+async fn startup_conversation_bundle(
+    memory: &ConversationMemory,
+    conv_id: &str,
+) -> Result<StartupConversationBundle, String> {
+    let (checkpoints, active_branch_tip, branches, file_changes) = tokio::try_join!(
+        memory.get_renderable_checkpoints(conv_id.to_string()),
+        memory.get_active_branch_tip(conv_id.to_string()),
+        memory.get_branches(conv_id.to_string()),
+        memory.get_file_changes(conv_id.to_string()),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(StartupConversationBundle {
+        checkpoints,
+        active_branch_tip,
+        branches,
+        file_changes,
+    })
+}
+
+#[tauri::command]
+pub async fn get_startup_bootstrap(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StartupBootstrap, String> {
+    let started_at = std::time::Instant::now();
+    let launch_context = get_workspace_launch_context();
+    let mut config = state.config.lock().await.clone();
+    let workspace_path = launch_context
+        .workspace
+        .clone()
+        .filter(|path| !path.is_empty())
+        .or_else(|| (!config.workspace.is_empty()).then(|| config.workspace.clone()))
+        .or_else(|| dirs::home_dir().map(|path| path.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    config.workspace = workspace_path.clone();
+
+    let workspace_value = (!workspace_path.is_empty()).then(|| workspace_path.clone());
+    *state.current_workspace.lock().await = workspace_value.clone();
+    super::memory_drafts_agents::spawn_skill_category_persistence(
+        app.clone(),
+        state.config.clone(),
+        workspace_value.clone(),
+    );
+    if let Err(error) = register_workspace_window(app, workspace_value.as_deref()).await {
+        tracing::warn!(%error, "failed to register workspace window during startup");
+    }
+
+    let workspace_task = tokio::spawn(workspace_context_for_path(workspace_value.clone()));
+    let memory = state.conversation_memory.lock().await;
+    let (mut conversations, conversation_next_cursor, durable_active_id) = match memory.as_ref() {
+        Some(memory) => {
+            let (page, active_id) = tokio::try_join!(
+                memory.get_conversation_page(
+                    (!workspace_path.is_empty()).then(|| workspace_path.clone()),
+                    None,
+                    30,
+                    None,
+                    false,
+                    None,
+                ),
+                memory.get_active_conv_id(workspace_path.clone()),
+            )
+            .map_err(|error| error.to_string())?;
+            (page.items, page.next_cursor, active_id)
+        }
+        None => (Vec::new(), None, None),
+    };
+    let mut active_meta = None;
+    if let Some(memory) = memory.as_ref() {
+        for candidate in startup_conversation_candidates(
+            launch_context.conversation_id.as_deref(),
+            durable_active_id.as_deref(),
+        ) {
+            let meta = memory
+                .get_conversation(candidate)
+                .await
+                .map_err(|error| error.to_string())?;
+            if meta
+                .as_ref()
+                .is_some_and(|value| value.workspace == workspace_path)
+            {
+                active_meta = meta;
+                break;
+            }
+        }
+    }
+    let mut active_conv_id = active_meta.as_ref().map(|meta| meta.id.clone());
+    if let (Some(memory), Some(meta)) = (memory.as_ref(), active_meta) {
+        let mut lineage = Some(meta);
+        let mut visited = std::collections::HashSet::new();
+        while let Some(meta) = lineage {
+            if !visited.insert(meta.id.clone()) {
+                break;
+            }
+            let parent_id = meta.parent_conv_id.clone();
+            if !conversations
+                .iter()
+                .any(|conversation| conversation.id == meta.id)
+            {
+                conversations.push(meta);
+            }
+            lineage = match parent_id {
+                Some(parent_id) => memory
+                    .get_conversation(parent_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .filter(|value| value.workspace == workspace_path),
+                None => None,
+            };
+        }
+    }
+
+    if launch_context.conversation_id.is_some() && active_conv_id != durable_active_id {
+        if let Some(memory) = memory.as_ref() {
+            memory
+                .set_active_conversation(workspace_path.clone(), active_conv_id.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    let active_conversation = match (memory.as_ref(), active_conv_id.as_deref()) {
+        (Some(memory), Some(conv_id)) => match startup_conversation_bundle(memory, conv_id).await {
+            Ok(bundle) => Some(bundle),
+            Err(error) => {
+                tracing::warn!(
+                    target: "openagent::startup",
+                    conversation_id = %conv_id,
+                    %error,
+                    "active conversation could not be restored; continuing with the new-conversation surface"
+                );
+                active_conv_id = None;
+                None
+            }
+        },
+        _ => None,
+    };
+    let recovered_workspaces = match memory.as_ref() {
+        Some(memory) => memory
+            .get_existing_conversation_workspaces()
+            .await
+            .map_err(|error| error.to_string())?,
+        None => Vec::new(),
+    };
+    drop(memory);
+    if append_recoverable_workspaces(&mut config.recent_workspaces, recovered_workspaces) {
+        state.config.lock().await.recent_workspaces = config.recent_workspaces.clone();
+    }
+    let workspace = workspace_task.await.map_err(|error| error.to_string())?;
+
+    if let (Some(conv_id), Some(bundle)) = (active_conv_id.as_ref(), active_conversation.as_ref()) {
+        let active_data = bundle.active_branch_tip.as_deref().and_then(|tip| {
+            bundle
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.meta.checkpoint_id == tip)
+                .map(|checkpoint| &checkpoint.data)
+        });
+        let messages = active_data
+            .map(|data| checkpoint_agent_messages(&data.messages))
+            .unwrap_or_default();
+        state
+            .conversation_histories
+            .lock()
+            .await
+            .insert(conv_id.clone(), messages);
+    }
+
+    tracing::info!(
+        target: "openagent::startup",
+        elapsed_ms = started_at.elapsed().as_millis() as u64,
+        conversation_count = conversations.len(),
+        checkpoint_count = active_conversation
+            .as_ref()
+            .map_or(0, |bundle| bundle.checkpoints.len()),
+        "startup bootstrap ready"
+    );
+
+    Ok(StartupBootstrap {
+        config,
+        workspace_path,
+        workspace,
+        launch_context,
+        conversations,
+        conversation_next_cursor,
+        active_conv_id,
+        active_conversation,
+    })
+}
+
+#[tauri::command]
+pub async fn set_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<(), String> {
+    *state.current_workspace.lock().await = path.clone();
+    super::memory_drafts_agents::spawn_skill_category_persistence(
+        app.clone(),
+        state.config.clone(),
+        path.clone(),
+    );
+    if let Err(error) = register_workspace_window(app, path.as_deref()).await {
+        tracing::warn!(%error, "failed to register workspace window");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_workspace_context(state: State<'_, AppState>) -> Result<WorkspaceContext, String> {
+    let workspace = state.current_workspace.lock().await.clone();
+    Ok(workspace_context_for_path(workspace).await)
+}
+
+#[tauri::command]
+pub fn get_workspace_launch_context() -> WorkspaceLaunchContext {
+    WorkspaceLaunchContext {
+        workspace: launch_arg("--openagent-workspace"),
+        conversation_id: launch_arg("--openagent-conversation"),
+        message_id: launch_arg("--openagent-message"),
+    }
+}
+
+#[tauri::command]
+pub async fn open_workspace_window(
+    path: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+) -> Result<(), String> {
+    let workspace = std::path::Path::new(&path);
+    if !workspace.is_dir() {
+        return Err("Workspace path is not a directory".to_string());
+    }
+
+    let workspace_identity = workspace_identity(workspace)?;
+    let request = WorkspaceLaunchContext {
+        workspace: Some(path.clone()),
+        conversation_id: conversation_id.filter(|value| !value.is_empty()),
+        message_id: message_id.filter(|value| !value.is_empty()),
+    };
+    if activate_registered_workspace(&workspace_identity, &request).await {
+        return Ok(());
+    }
+
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .arg("--openagent-workspace-window")
+        .arg("--openagent-workspace")
+        .arg(&path);
+    if let Some(conversation_id) = request.conversation_id {
+        command.arg("--openagent-conversation").arg(conversation_id);
+    }
+    if let Some(message_id) = request.message_id {
+        command.arg("--openagent-message").arg(message_id);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+pub(super) fn workspace_identity(path: &Path) -> Result<String, String> {
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    Ok(canonical_workspace_identity(&canonical))
+}
+
+fn canonical_workspace_identity(canonical: &Path) -> String {
+    #[cfg(target_os = "windows")]
+    if let Some(wsl) = crate::wsl::parse_windows_path(canonical) {
+        return format!("wsl:{}:{}", wsl.distribution.to_lowercase(), wsl.linux_path);
+    }
+
+    let identity = canonical.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        identity
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&identity)
+            .to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        identity
+    }
+}
+
+fn workspace_registration_path(identity: &str) -> PathBuf {
+    let digest = sha2::Sha256::digest(identity.as_bytes());
+    config::config_dir()
+        .join("workspace-windows")
+        .join(format!("{digest:x}.json"))
+}
+
+async fn register_workspace_window(app: AppHandle, path: Option<&str>) -> Result<(), String> {
+    let endpoint = WORKSPACE_WINDOW_ENDPOINT
+        .get_or_try_init(|| async {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|error| error.to_string())?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            let endpoint = Arc::new(WorkspaceWindowEndpoint {
+                port,
+                token: uuid::Uuid::new_v4().to_string(),
+                registration: StdMutex::new(None),
+            });
+            tauri::async_runtime::spawn(serve_workspace_window_requests(listener, app));
+            Ok::<_, String>(endpoint)
+        })
+        .await?
+        .clone();
+
+    let next = path
+        .map(Path::new)
+        .map(workspace_identity)
+        .transpose()?
+        .map(|identity| {
+            let registration_path = workspace_registration_path(&identity);
+            (registration_path, identity)
+        });
+
+    let previous = {
+        let mut registration = endpoint
+            .registration
+            .lock()
+            .map_err(|_| "Workspace window registration lock was poisoned".to_string())?;
+        std::mem::replace(&mut *registration, next.clone())
+    };
+    if let Some((path, identity)) = previous {
+        remove_owned_registration(&path, &identity, endpoint.port).await;
+    }
+
+    if let Some((registration_path, identity)) = next {
+        if let Some(parent) = registration_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        let registration = WorkspaceWindowRegistration {
+            workspace: identity,
+            port: endpoint.port,
+            pid: std::process::id(),
+            token: endpoint.token.clone(),
+        };
+        let serialized = serde_json::to_vec(&registration).map_err(|error| error.to_string())?;
+        tokio::fs::write(registration_path, serialized)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn serve_workspace_window_requests(listener: TcpListener, app: AppHandle) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut payload = Vec::new();
+            if (&mut stream)
+                .take(1024 * 1024)
+                .read_to_end(&mut payload)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let Ok(request) = serde_json::from_slice::<WorkspaceWindowRequest>(&payload) else {
+                return;
+            };
+            let response = match request {
+                WorkspaceWindowRequest::Activate { context } => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    let _ = app.emit_to("main", WORKSPACE_WINDOW_OPEN_EVENT, context);
+                    WorkspaceWindowResponse {
+                        ok: true,
+                        error: None,
+                        value: None,
+                    }
+                }
+                WorkspaceWindowRequest::Remote { token, action } => {
+                    let valid = WORKSPACE_WINDOW_ENDPOINT.get().is_some_and(|endpoint| {
+                        constant_time_eq(token.as_bytes(), endpoint.token.as_bytes())
+                    });
+                    if !valid {
+                        WorkspaceWindowResponse {
+                            ok: false,
+                            error: Some("Unauthorized workspace request".to_string()),
+                            value: None,
+                        }
+                    } else {
+                        match super::remote_gateway::handle_workspace_action(app.clone(), action)
+                            .await
+                        {
+                            Ok(value) => WorkspaceWindowResponse {
+                                ok: true,
+                                error: None,
+                                value,
+                            },
+                            Err(error) => WorkspaceWindowResponse {
+                                ok: false,
+                                error: Some(error),
+                                value: None,
+                            },
+                        }
+                    }
+                }
+                WorkspaceWindowRequest::RemoteStateStream { token, conv_id } => {
+                    let valid = WORKSPACE_WINDOW_ENDPOINT.get().is_some_and(|endpoint| {
+                        constant_time_eq(token.as_bytes(), endpoint.token.as_bytes())
+                    });
+                    if !valid {
+                        WorkspaceWindowResponse {
+                            ok: false,
+                            error: Some("Unauthorized workspace request".to_string()),
+                            value: None,
+                        }
+                    } else {
+                        super::remote_gateway::stream_local_conversation_states(
+                            app.clone(),
+                            conv_id,
+                            stream,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            if let Ok(bytes) = serde_json::to_vec(&response) {
+                let _ = stream.write_all(&bytes).await;
+            }
+        });
+    }
+}
+
+async fn activate_registered_workspace(identity: &str, request: &WorkspaceLaunchContext) -> bool {
+    let registration_path = workspace_registration_path(identity);
+    let Ok(serialized) = tokio::fs::read(&registration_path).await else {
+        return false;
+    };
+    let Ok(registration) = serde_json::from_slice::<WorkspaceWindowRegistration>(&serialized)
+    else {
+        remove_registration_if_unchanged(&registration_path, &serialized).await;
+        return false;
+    };
+    if registration.workspace != identity {
+        remove_registration_if_unchanged(&registration_path, &serialized).await;
+        return false;
+    }
+
+    let activated = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+        let mut stream = TcpStream::connect(("127.0.0.1", registration.port)).await?;
+        let payload = serde_json::to_vec(&WorkspaceWindowRequest::Activate {
+            context: request.clone(),
+        })
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        stream.write_all(&payload).await?;
+        stream.shutdown().await?;
+        let mut response = Vec::new();
+        stream.take(16 * 1024).read_to_end(&mut response).await?;
+        let response = serde_json::from_slice::<WorkspaceWindowResponse>(&response)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok::<_, std::io::Error>(response.ok)
+    })
+    .await
+    .is_ok_and(|result| result.unwrap_or(false));
+
+    if !activated {
+        remove_registration_if_unchanged(&registration_path, &serialized).await;
+    }
+    activated
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
+async fn registered_workspace(identity: &str) -> Result<WorkspaceWindowRegistration, String> {
+    let registration_path = workspace_registration_path(identity);
+    let serialized = tokio::fs::read(&registration_path)
+        .await
+        .map_err(|_| "Workspace process is not registered".to_string())?;
+    let registration = serde_json::from_slice::<WorkspaceWindowRegistration>(&serialized)
+        .map_err(|_| "Workspace registration is stale".to_string())?;
+    if registration.workspace != identity {
+        return Err("Workspace registration does not match the requested workspace".to_string());
+    }
+    Ok(registration)
+}
+
+async fn registered_or_open_workspace(path: &str) -> Result<WorkspaceWindowRegistration, String> {
+    let identity = workspace_identity(Path::new(path))?;
+    let mut registration = registered_workspace(&identity).await.ok();
+    if registration.is_none() {
+        open_workspace_window(path.to_string(), None, None).await?;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            registration = registered_workspace(&identity).await.ok();
+            if registration.is_some() {
+                break;
+            }
+        }
+    }
+    registration.ok_or_else(|| "Workspace process did not become ready".to_string())
+}
+
+pub(super) async fn send_remote_workspace_action(
+    path: &str,
+    action: RemoteWorkspaceAction,
+) -> Result<Option<serde_json::Value>, String> {
+    let registration = registered_or_open_workspace(path).await?;
+    let timeout = if matches!(
+        &action,
+        RemoteWorkspaceAction::Submit {
+            await_outcome: true,
+            ..
+        }
+    ) {
+        std::time::Duration::from_secs(10 * 60)
+    } else {
+        std::time::Duration::from_secs(5)
+    };
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect(("127.0.0.1", registration.port))
+            .await
+            .map_err(|error| error.to_string())?;
+        let payload = serde_json::to_vec(&WorkspaceWindowRequest::Remote {
+            token: registration.token,
+            action,
+        })
+        .map_err(|error| error.to_string())?;
+        stream
+            .write_all(&payload)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.shutdown().await.map_err(|error| error.to_string())?;
+        let mut response = Vec::new();
+        stream
+            .take(64 * 1024)
+            .read_to_end(&mut response)
+            .await
+            .map_err(|error| error.to_string())?;
+        let response: WorkspaceWindowResponse =
+            serde_json::from_slice(&response).map_err(|error| error.to_string())?;
+        if response.ok {
+            Ok(response.value)
+        } else {
+            Err(response
+                .error
+                .unwrap_or_else(|| "Workspace request failed".to_string()))
+        }
+    })
+    .await
+    .map_err(|_| "Workspace request timed out".to_string())?
+}
+
+pub(super) async fn open_remote_workspace_state_stream(
+    path: &str,
+    conv_id: &str,
+) -> Result<TcpStream, String> {
+    let registration = registered_or_open_workspace(path).await?;
+    let mut stream = TcpStream::connect(("127.0.0.1", registration.port))
+        .await
+        .map_err(|error| error.to_string())?;
+    let payload = serde_json::to_vec(&WorkspaceWindowRequest::RemoteStateStream {
+        token: registration.token,
+        conv_id: conv_id.to_string(),
+    })
+    .map_err(|error| error.to_string())?;
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|error| error.to_string())?;
+    stream.shutdown().await.map_err(|error| error.to_string())?;
+    Ok(stream)
+}
+
+async fn remove_owned_registration(path: &Path, identity: &str, port: u16) {
+    let Ok(serialized) = tokio::fs::read(path).await else {
+        return;
+    };
+    let Ok(registration) = serde_json::from_slice::<WorkspaceWindowRegistration>(&serialized)
+    else {
+        return;
+    };
+    if registration.workspace == identity
+        && registration.port == port
+        && registration.pid == std::process::id()
+    {
+        remove_registration_if_unchanged(path, &serialized).await;
+    }
+}
+
+async fn remove_registration_if_unchanged(path: &Path, expected: &[u8]) {
+    if tokio::fs::read(path)
+        .await
+        .is_ok_and(|current| current == expected)
+    {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+#[tauri::command]
+pub async fn get_conversation_workspace(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Option<String>, String> {
+    let memory = state.conversation_memory.lock().await;
+    let Some(memory) = memory.as_ref() else {
+        return Ok(None);
+    };
+    memory
+        .get_conversation(conv_id)
+        .await
+        .map(|conversation| conversation.map(|item| item.workspace))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_selection_preserves_explicit_new_conversation_state() {
+        assert!(startup_conversation_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn startup_selection_checks_launch_context_before_durable_state() {
+        assert_eq!(
+            startup_conversation_candidates(Some("launch"), Some("active")),
+            vec!["launch".to_string(), "active".to_string()],
+        );
+    }
+
+    #[test]
+    fn recoverable_workspaces_are_appended_without_discarding_existing_entries() {
+        let mut recent = vec![RecentWorkspace {
+            path: "/projects/current".to_string(),
+            name: "current".to_string(),
+        }];
+
+        assert!(append_recoverable_workspaces(
+            &mut recent,
+            vec![
+                "/projects/current".to_string(),
+                "/projects/recovered".to_string(),
+            ],
+        ));
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].path, "/projects/current");
+        assert_eq!(recent[1].path, "/projects/recovered");
+        assert_eq!(recent[1].name, "recovered");
+    }
+
+    #[test]
+    fn recovery_reports_no_change_when_every_workspace_is_already_present() {
+        let mut recent = vec![RecentWorkspace {
+            path: "/projects/current".to_string(),
+            name: "current".to_string(),
+        }];
+
+        assert!(!append_recoverable_workspaces(
+            &mut recent,
+            vec!["/projects/current".to_string()],
+        ));
+        assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn remote_workspace_protocol_carries_run_capabilities_and_state_streams() {
+        let action = RemoteWorkspaceAction::Submit {
+            conv_id: "conv-1".into(),
+            text: "inspect".into(),
+            parent_checkpoint_id: None,
+            branch_id: "branch-1".into(),
+            user_message_id: "user-1".into(),
+            assistant_message_id: "assistant-1".into(),
+            attachments: vec!["C:/data/file.png".into()],
+            model_binding: Some(openagent_runtime::ChatModelBinding {
+                provider_id: "provider-1".into(),
+                model: "model-1".into(),
+            }),
+            await_outcome: false,
+        };
+        let action_json = serde_json::to_value(action).unwrap();
+        assert_eq!(action_json["attachments"][0], "C:/data/file.png");
+        assert_eq!(action_json["model_binding"]["model"], "model-1");
+
+        let stream = WorkspaceWindowRequest::RemoteStateStream {
+            token: "secret".into(),
+            conv_id: "conv-1".into(),
+        };
+        let stream_json = serde_json::to_value(stream).unwrap();
+        assert_eq!(stream_json["kind"], "remote_state_stream");
+        assert_eq!(stream_json["conv_id"], "conv-1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_workspace_identity_preserves_linux_path_case() {
+        assert_eq!(
+            canonical_workspace_identity(Path::new(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\Project"
+            )),
+            "wsl:ubuntu:/home/alice/Project"
+        );
+    }
+}

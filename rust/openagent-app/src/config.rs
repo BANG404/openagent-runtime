@@ -1,0 +1,750 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AgentConfig {
+    pub provider: String,
+    pub model: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Optional per-model context compaction thresholds. Missing entries use
+    /// the global `context_compaction_threshold`.
+    #[serde(default)]
+    pub model_context_compaction_thresholds: std::collections::HashMap<String, usize>,
+}
+
+/// Normalizes an OpenAI-compatible API base to the versioned API root expected
+/// by the chat-completions client. The settings UI accepts a host, an API root,
+/// or a full chat-completions URL, but Rig always appends `/chat/completions`.
+pub(crate) fn normalize_openai_base_url(base_url: &str) -> String {
+    let mut base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return "https://api.openai.com/v1".to_string();
+    }
+    if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        base = prefix;
+    }
+    if let Some(prefix) = base.strip_suffix("/models") {
+        base = prefix;
+    }
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DefaultModelBinding {
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    #[default]
+    Http,
+    Stdio,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: McpTransport,
+    // HTTP transport
+    #[serde(default)]
+    pub url: String,
+    /// Bearer token — sent as `Authorization: Bearer <token>`
+    #[serde(default)]
+    pub bearer_token: String,
+    /// Arbitrary extra HTTP request headers
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    // Stdio transport
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+}
+
+impl McpServerConfig {
+    pub fn is_configured(&self) -> bool {
+        match self.transport {
+            McpTransport::Http => !self.url.trim().is_empty(),
+            McpTransport::Stdio => !self.command.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct McpSettings {
+    #[serde(default)]
+    pub servers: Vec<McpServerConfig>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchProvider {
+    /// Brave Search API.
+    Brave,
+    /// Tavily Search API.
+    Tavily,
+    /// Self-hosted SearXNG instance (JSON output).
+    Searxng,
+}
+
+impl Default for WebSearchProvider {
+    fn default() -> Self {
+        WebSearchProvider::Brave
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct WebSearchConfig {
+    #[serde(default)]
+    pub provider: WebSearchProvider,
+    #[serde(default)]
+    pub brave_api_key: String,
+    #[serde(default)]
+    pub tavily_api_key: String,
+    #[serde(default)]
+    pub searxng_base_url: String,
+}
+
+impl WebSearchConfig {
+    /// Whether the selected provider has the minimum configuration needed to search.
+    pub fn is_configured(&self) -> bool {
+        match self.provider {
+            WebSearchProvider::Brave => !self.brave_api_key.trim().is_empty(),
+            WebSearchProvider::Tavily => !self.tavily_api_key.trim().is_empty(),
+            WebSearchProvider::Searxng => !self.searxng_base_url.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct DefaultModelsConfig {
+    #[serde(default)]
+    pub chat_model: DefaultModelBinding,
+    #[serde(default)]
+    pub flash_model: DefaultModelBinding,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ModelRetryConfig {
+    #[serde(default = "default_model_retry_count")]
+    pub retry_count: usize,
+    #[serde(default = "default_model_retry_delay_ms")]
+    pub retry_delay_ms: u64,
+    /// Fallbacks used for interactive chat requests.
+    #[serde(default)]
+    pub chat_queue: Vec<DefaultModelBinding>,
+    /// Fallbacks used by title, memory, skill-category, hook, approval, and compaction agents.
+    #[serde(default)]
+    pub flash_queue: Vec<DefaultModelBinding>,
+}
+
+fn default_model_retry_count() -> usize {
+    3
+}
+
+fn default_model_retry_delay_ms() -> u64 {
+    1_000
+}
+
+impl Default for ModelRetryConfig {
+    fn default() -> Self {
+        Self {
+            retry_count: default_model_retry_count(),
+            retry_delay_ms: default_model_retry_delay_ms(),
+            chat_queue: Vec::new(),
+            flash_queue: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FlashAgentConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+impl Default for FlashAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt: String::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct FlashAgentsConfig {
+    #[serde(default)]
+    pub title: FlashAgentConfig,
+    #[serde(default)]
+    pub memory: FlashAgentConfig,
+    /// Assigns and persists compact discovery categories for skills that do not declare one.
+    #[serde(default)]
+    pub skill_category: FlashAgentConfig,
+    /// Generates the personalized empty new-conversation greeting after memory changes.
+    #[serde(default)]
+    pub new_conversation_summary: FlashAgentConfig,
+    #[serde(default)]
+    pub hook: FlashAgentConfig,
+    #[serde(default)]
+    pub tool_approval: FlashAgentConfig,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    #[default]
+    Manual,
+    Auto,
+    Off,
+    Sandbox,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct HtmlPreviewConfig {
+    #[serde(default = "default_html_preview_fixed_height")]
+    pub fixed_height: usize,
+}
+
+impl Default for HtmlPreviewConfig {
+    fn default() -> Self {
+        Self {
+            fixed_height: default_html_preview_fixed_height(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FetchConfig {
+    #[serde(default = "default_fetch_page_size")]
+    pub page_size: usize,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            page_size: default_fetch_page_size(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RecentWorkspace {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct RemoteGatewayConfig {
+    /// The loopback gateway is inert until explicitly enabled in Settings.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Canonical workspace paths that paired remote devices may select.
+    #[serde(default)]
+    pub allowed_workspaces: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_agent_turn_limit_enabled")]
+    pub agent_turn_limit_enabled: bool,
+    #[serde(default = "default_agent_max_turns")]
+    pub agent_max_turns: usize,
+    #[serde(default = "default_context_compaction_enabled")]
+    pub context_compaction_enabled: bool,
+    #[serde(default = "default_context_compaction_threshold")]
+    pub context_compaction_threshold: usize,
+    #[serde(default)]
+    pub context_compaction_prompt: String,
+    /// Use the flash model to turn the latest user message into a focused
+    /// semantic query before retrieving structured agent memory.
+    #[serde(default = "default_memory_retrieval_enabled")]
+    pub memory_retrieval_enabled: bool,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub defaults: DefaultModelsConfig,
+    #[serde(default)]
+    pub model_retry: ModelRetryConfig,
+    #[serde(default)]
+    pub flash_agents: FlashAgentsConfig,
+    /// How tool calls are approved: manually, by the flash model, never gated,
+    /// or sandboxed for filesystem and terminal tools.
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
+    #[serde(default)]
+    pub mcp: McpSettings,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub web_search: WebSearchConfig,
+    #[serde(default)]
+    pub html_preview: HtmlPreviewConfig,
+    #[serde(default)]
+    pub fetch: FetchConfig,
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default = "default_enabled")]
+    pub mention_palette_show_global_drafts: bool,
+    /// What selecting another workspace from the title-bar menu should do.
+    /// `ask` is the first-run state; the user's first decision becomes the
+    /// persisted default and can be changed later in General settings.
+    #[serde(default = "default_workspace_open_mode")]
+    pub workspace_open_mode: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub recent_workspaces: Vec<RecentWorkspace>,
+    #[serde(default)]
+    pub remote_gateway: RemoteGatewayConfig,
+}
+
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_language() -> String {
+    "zh".to_string()
+}
+
+fn default_workspace_open_mode() -> String {
+    "ask".to_string()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_agent_turn_limit_enabled() -> bool {
+    false
+}
+
+fn default_agent_max_turns() -> usize {
+    10
+}
+
+pub fn configured_agent_max_turns(config: &Config) -> usize {
+    if config.agent_turn_limit_enabled {
+        config.agent_max_turns
+    } else {
+        usize::MAX - 1
+    }
+}
+
+fn default_context_compaction_enabled() -> bool {
+    true
+}
+
+fn default_memory_retrieval_enabled() -> bool {
+    true
+}
+
+fn default_context_compaction_threshold() -> usize {
+    24_000
+}
+
+fn default_html_preview_fixed_height() -> usize {
+    480
+}
+
+fn default_fetch_page_size() -> usize {
+    12_000
+}
+
+pub fn normalize_config(config: &mut Config) {
+    if !matches!(
+        config.workspace_open_mode.as_str(),
+        "ask" | "new_window" | "current_window"
+    ) {
+        config.workspace_open_mode = default_workspace_open_mode();
+    }
+    config.flash_agents.tool_approval.enabled = matches!(
+        config.approval_mode,
+        ApprovalMode::Auto | ApprovalMode::Sandbox
+    );
+    if config.agent_max_turns == 0 {
+        config.agent_max_turns = default_agent_max_turns();
+    }
+    config.agent_max_turns = config.agent_max_turns.min(1000);
+    if config.context_compaction_threshold == 0 {
+        config.context_compaction_threshold = default_context_compaction_threshold();
+    }
+    config.context_compaction_threshold =
+        config.context_compaction_threshold.clamp(1_000, 1_000_000);
+    if config.html_preview.fixed_height == 0 {
+        config.html_preview.fixed_height = default_html_preview_fixed_height();
+    }
+    config.html_preview.fixed_height = config.html_preview.fixed_height.clamp(160, 1200);
+    if config.fetch.page_size == 0 {
+        config.fetch.page_size = default_fetch_page_size();
+    }
+    config.fetch.page_size = config.fetch.page_size.clamp(1_000, 50_000);
+    config.model_retry.retry_count = config.model_retry.retry_count.min(10);
+    config.model_retry.retry_delay_ms = config.model_retry.retry_delay_ms.min(60_000);
+    config
+        .remote_gateway
+        .allowed_workspaces
+        .retain(|path| !path.trim().is_empty());
+    config.remote_gateway.allowed_workspaces.sort();
+    config.remote_gateway.allowed_workspaces.dedup();
+    for provider in &mut config.providers {
+        if provider.name.trim().is_empty() {
+            provider.name = if provider.provider == "anthropic" {
+                "Anthropic".to_string()
+            } else {
+                "OpenAI Compatible".to_string()
+            };
+        }
+        provider.models.retain(|model| !model.trim().is_empty());
+        provider.models.sort();
+        provider.models.dedup();
+        provider
+            .model_context_compaction_thresholds
+            .retain(|model, _| provider.models.iter().any(|configured| configured == model));
+        for threshold in provider.model_context_compaction_thresholds.values_mut() {
+            *threshold = (*threshold).clamp(1_000, 1_000_000);
+        }
+        if provider.models.is_empty() {
+            provider.enabled = false;
+        }
+    }
+    for server in &mut config.mcp.servers {
+        if !server.is_configured() {
+            server.enabled = false;
+        }
+    }
+
+    let is_valid_binding = |binding: &DefaultModelBinding| {
+        config.providers.iter().any(|provider| {
+            provider.enabled
+                && provider.id == binding.provider_id
+                && provider.models.iter().any(|model| model == &binding.model)
+        })
+    };
+    let first_available_binding = || {
+        config
+            .providers
+            .iter()
+            .filter(|provider| provider.enabled)
+            .find_map(|provider| {
+                provider.models.first().map(|model| DefaultModelBinding {
+                    provider_id: provider.id.clone(),
+                    model: model.clone(),
+                })
+            })
+            .unwrap_or_default()
+    };
+
+    if !is_valid_binding(&config.defaults.chat_model) {
+        config.defaults.chat_model = first_available_binding();
+    }
+    if !is_valid_binding(&config.defaults.flash_model) {
+        config.defaults.flash_model = first_available_binding();
+    }
+    config.model_retry.chat_queue.retain(&is_valid_binding);
+    config.model_retry.flash_queue.retain(&is_valid_binding);
+}
+
+/// Resolve a model binding through the configured provider registry.
+pub fn agent_for_binding(
+    config: &Config,
+    binding: &DefaultModelBinding,
+) -> Result<AgentConfig, String> {
+    let provider = config
+        .providers
+        .iter()
+        .find(|provider| provider.id == binding.provider_id && provider.enabled)
+        .ok_or_else(|| "Selected model provider is unavailable".to_string())?;
+    if binding.model.trim().is_empty()
+        || !provider.models.iter().any(|model| model == &binding.model)
+    {
+        return Err("Selected model is unavailable".to_string());
+    }
+    Ok(AgentConfig {
+        provider: provider.provider.clone(),
+        model: binding.model.clone(),
+        api_key: provider.api_key.clone(),
+        base_url: provider.base_url.clone(),
+    })
+}
+
+/// Resolve the context compaction threshold for a concrete model binding.
+/// A model-specific value takes precedence; otherwise the global threshold is
+/// used. Normalization clamps both values before runtime use.
+pub fn context_compaction_threshold_for_binding(
+    config: &Config,
+    binding: &DefaultModelBinding,
+) -> usize {
+    config
+        .providers
+        .iter()
+        .find(|provider| provider.id == binding.provider_id)
+        .and_then(|provider| {
+            provider
+                .model_context_compaction_thresholds
+                .get(&binding.model)
+        })
+        .copied()
+        .unwrap_or(config.context_compaction_threshold)
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut config = Config {
+            agent_turn_limit_enabled: default_agent_turn_limit_enabled(),
+            agent_max_turns: default_agent_max_turns(),
+            context_compaction_enabled: default_context_compaction_enabled(),
+            context_compaction_threshold: default_context_compaction_threshold(),
+            context_compaction_prompt: String::new(),
+            memory_retrieval_enabled: default_memory_retrieval_enabled(),
+            // A fresh install should not imply that a provider or model exists.
+            // Users add only the services they actually have credentials for.
+            providers: Vec::new(),
+            defaults: DefaultModelsConfig::default(),
+            model_retry: ModelRetryConfig::default(),
+            flash_agents: FlashAgentsConfig::default(),
+            approval_mode: ApprovalMode::Sandbox,
+            mcp: McpSettings::default(),
+            theme: "system".to_string(),
+            language: "zh".to_string(),
+            web_search: WebSearchConfig::default(),
+            html_preview: HtmlPreviewConfig::default(),
+            fetch: FetchConfig::default(),
+            launch_on_startup: false,
+            mention_palette_show_global_drafts: true,
+            workspace_open_mode: default_workspace_open_mode(),
+            workspace: String::new(),
+            recent_workspaces: Vec::new(),
+            remote_gateway: RemoteGatewayConfig::default(),
+        };
+        normalize_config(&mut config);
+        config
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("OPENAGENT_CONFIG_DIR") {
+        return PathBuf::from(path);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string())))
+        .join("openagent")
+}
+
+pub fn global_memory_path() -> PathBuf {
+    config_dir().join("memory.md")
+}
+
+pub fn load_config() -> Result<Config> {
+    let path = config_dir().join("config.toml");
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let mut config: Config = toml::from_str(&content)?;
+    normalize_config(&mut config);
+    Ok(config)
+}
+
+pub fn save_config(config: &Config) -> Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut normalized = config.clone();
+    normalize_config(&mut normalized);
+    let content = toml::to_string_pretty(&normalized)?;
+    std::fs::write(dir.join("config.toml"), content)?;
+    Ok(())
+}
+
+pub fn ensure_global_memory() -> Result<()> {
+    std::fs::create_dir_all(config_dir())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        configured_agent_max_turns, context_compaction_threshold_for_binding, normalize_config,
+        normalize_openai_base_url, Config, DefaultModelBinding, McpServerConfig, McpTransport,
+        ProviderConfig,
+    };
+    use std::collections::HashMap;
+
+    #[test]
+    fn agent_turn_limit_is_disabled_by_default() {
+        assert!(!Config::default().agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn missing_agent_turn_limit_setting_is_disabled() {
+        let config: Config = toml::from_str("").expect("empty config should use field defaults");
+
+        assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn configured_agent_max_turns_honors_enabled_and_disabled_settings() {
+        let mut config = Config::default();
+        config.agent_max_turns = 37;
+
+        assert_eq!(configured_agent_max_turns(&config), usize::MAX - 1);
+
+        config.agent_turn_limit_enabled = true;
+        assert_eq!(configured_agent_max_turns(&config), 37);
+    }
+
+    #[test]
+    fn normalization_disables_incomplete_services_and_repairs_model_bindings() {
+        let mut config = Config::default();
+        config.providers = vec![
+            ProviderConfig {
+                id: "empty".into(),
+                name: "Empty".into(),
+                provider: "openai".into(),
+                api_key: "key".into(),
+                base_url: String::new(),
+                enabled: true,
+                models: vec![],
+                model_context_compaction_thresholds: HashMap::new(),
+            },
+            ProviderConfig {
+                id: "ready".into(),
+                name: "Ready".into(),
+                provider: "openai".into(),
+                api_key: "key".into(),
+                base_url: String::new(),
+                enabled: true,
+                models: vec!["model-b".into(), "model-a".into(), "model-a".into()],
+                model_context_compaction_thresholds: HashMap::new(),
+            },
+        ];
+        config.defaults.chat_model = DefaultModelBinding {
+            provider_id: "empty".into(),
+            model: "invented".into(),
+        };
+        config.defaults.flash_model = config.defaults.chat_model.clone();
+        config.model_retry.chat_queue = vec![config.defaults.chat_model.clone()];
+        config.mcp.servers = vec![McpServerConfig {
+            id: "incomplete".into(),
+            name: "Incomplete".into(),
+            enabled: true,
+            transport: McpTransport::Http,
+            url: String::new(),
+            bearer_token: String::new(),
+            headers: HashMap::new(),
+            command: String::new(),
+            args: vec![],
+            env: HashMap::new(),
+        }];
+
+        normalize_config(&mut config);
+
+        assert!(!config.providers[0].enabled);
+        assert_eq!(config.providers[0].models, Vec::<String>::new());
+        assert_eq!(config.providers[1].models, vec!["model-a", "model-b"]);
+        assert_eq!(config.defaults.chat_model.provider_id, "ready");
+        assert_eq!(config.defaults.chat_model.model, "model-a");
+        assert_eq!(config.defaults.flash_model, config.defaults.chat_model);
+        assert!(config.model_retry.chat_queue.is_empty());
+        assert!(!config.mcp.servers[0].enabled);
+    }
+
+    #[test]
+    fn normalizes_openai_compatible_api_roots() {
+        assert_eq!(
+            normalize_openai_base_url("https://api.example.com"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://api.example.com/v1/"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_openai_base_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(normalize_openai_base_url(""), "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn model_compaction_threshold_overrides_global_and_falls_back_when_missing() {
+        let mut config = Config::default();
+        config.context_compaction_threshold = 24_000;
+        config.providers = vec![ProviderConfig {
+            id: "provider".into(),
+            name: "Provider".into(),
+            provider: "openai".into(),
+            api_key: "key".into(),
+            base_url: String::new(),
+            enabled: true,
+            models: vec!["custom".into(), "fallback".into()],
+            model_context_compaction_thresholds: HashMap::from([
+                ("custom".into(), 48_000),
+                ("removed".into(), 96_000),
+            ]),
+        }];
+
+        normalize_config(&mut config);
+
+        assert_eq!(
+            context_compaction_threshold_for_binding(
+                &config,
+                &DefaultModelBinding {
+                    provider_id: "provider".into(),
+                    model: "custom".into(),
+                },
+            ),
+            48_000
+        );
+        assert_eq!(
+            context_compaction_threshold_for_binding(
+                &config,
+                &DefaultModelBinding {
+                    provider_id: "provider".into(),
+                    model: "fallback".into(),
+                },
+            ),
+            24_000
+        );
+        assert!(!config.providers[0]
+            .model_context_compaction_thresholds
+            .contains_key("removed"));
+    }
+}

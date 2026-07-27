@@ -1,0 +1,2260 @@
+use base64::Engine;
+use rig::completion::Message;
+use rig::message::{
+    AssistantContent, Document, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType,
+    Reasoning, ReasoningContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent,
+    UserContent,
+};
+use rig::OneOrMany;
+use serde::{Deserialize, Deserializer, Serialize};
+
+// ─── Conversation metadata ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMeta {
+    pub id: String,
+    pub title: String,
+    pub workspace: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub pinned: bool,
+    #[serde(default)]
+    pub is_last_active: bool,
+    #[serde(default)]
+    pub parent_conv_id: Option<String>,
+    #[serde(default)]
+    pub compacted_from_conv_id: Option<String>,
+    #[serde(default)]
+    pub flow_kind: Option<String>,
+    #[serde(default)]
+    pub flow_status: Option<String>,
+    #[serde(default)]
+    pub role_id: Option<String>,
+}
+
+/// A user-visible linear history within a conversation. Checkpoints belong to
+/// a branch for recovery, but checkpoint ancestry is deliberately not used as
+/// the UI branch graph: a single user action can create several checkpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchMeta {
+    pub id: String,
+    pub conv_id: String,
+    #[serde(default)]
+    pub parent_branch_id: Option<String>,
+    #[serde(default)]
+    pub forked_from_checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub forked_from_message_id: Option<String>,
+    #[serde(default)]
+    pub head_checkpoint_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConvPatch {
+    pub title: Option<String>,
+    #[serde(default)]
+    pub title_source: Option<String>,
+    pub pinned: Option<bool>,
+    pub updated_at: Option<i64>,
+}
+
+// ─── Chat messages (user-visible display layer) ───────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub conv_id: String,
+    pub checkpoint_id: Option<String>,
+    pub role: String,
+    pub content: String,
+    /// JSON-serialized StreamItem[] — full ordered display sequence
+    pub items: Option<String>,
+    pub aborted: bool,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub first_token_at: Option<i64>,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    /// Debug-only model context captured for the user message that started this turn.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// JSON-serialized complete tool definitions available for this turn.
+    #[serde(default)]
+    pub tools: Option<String>,
+}
+
+/// A locally persisted, read-only record of a background model task. These are
+/// intentionally separate from user-visible chat messages so developer tooling
+/// can inspect maintenance work without changing the conversation transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTrace {
+    pub id: String,
+    pub conv_id: Option<String>,
+    /// Runtime session that triggered this request.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Checkpoint produced by the turn that owns this request.
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    pub task_kind: String,
+    pub model: String,
+    pub system_prompt: String,
+    /// JSON-serialized complete tool definitions available to the task agent.
+    #[serde(default)]
+    pub tools: String,
+    pub prompt: String,
+    pub completion: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+// ─── Checkpoint (agent state snapshot) ───────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointMeta {
+    pub thread_id: String,
+    pub checkpoint_id: String,
+    pub parent_checkpoint_id: Option<String>,
+    /// JSON-serialized CheckpointMetadataFields
+    pub metadata: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RenderableCheckpoint {
+    pub meta: CheckpointMeta,
+    pub data: CheckpointData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CheckpointMetadataFields {
+    pub step: i64,
+    pub tools_used: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointPhase {
+    /// A durable snapshot immediately before Rig sends a completion request.
+    BeforeCompletion,
+    Interrupted,
+    FinalCompleted,
+    FinalCancelled,
+    FinalFailed,
+}
+
+/// The payload stored in checkpoints.checkpoint (JSON-serialized).
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointData {
+    /// The single durable message stream used for both provider restoration and
+    /// product rendering.
+    pub messages: Vec<CheckpointMessage>,
+    pub file_change_ids: Vec<String>,
+    /// Terminal or recovery status for this complete message snapshot.
+    #[serde(default)]
+    pub phase: Option<CheckpointPhase>,
+    /// Branch-local autonomous flow state. This snapshot field is the sole
+    /// authority for Goal and Graph progress; provider prompts and UI badges
+    /// are projections of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::goal::FlowState>,
+}
+
+impl<'de> Deserialize<'de> for CheckpointData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawCheckpointData {
+            messages: Vec<serde_json::Value>,
+            file_change_ids: Vec<String>,
+            #[serde(default)]
+            phase: Option<CheckpointPhase>,
+            #[serde(default)]
+            flow: Option<crate::goal::FlowState>,
+        }
+
+        let raw = RawCheckpointData::deserialize(deserializer)?;
+        let mut messages = raw
+            .messages
+            .into_iter()
+            .map(|value| serde_json::from_value(value).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<CheckpointMessage>, _>>()?;
+        // Keep restoration and rendering on the same one-replay-per-boundary
+        // invariant as newly persisted snapshots.
+        normalize_context_compaction_boundaries(&mut messages);
+        ensure_unique_checkpoint_message_ids(&mut messages);
+        Ok(Self {
+            messages,
+            file_change_ids: raw.file_change_ids,
+            phase: raw.phase,
+            flow: raw.flow,
+        })
+    }
+}
+
+/// One application-owned message shared by persistence, provider restoration,
+/// branching, compaction, and UI rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointMessage {
+    pub id: String,
+    pub role: String,
+    /// Ordered provider-compatible content belonging to this one logical
+    /// application message.
+    pub content: Vec<SerializableContent>,
+    /// JSON-serialized UI-only StreamItem metadata. Attachment presentation is
+    /// carried by Attachment content instead of this side channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<String>,
+    #[serde(default)]
+    pub status: CheckpointMessageStatus,
+    pub timestamp: i64,
+    #[serde(default)]
+    pub first_token_at: Option<i64>,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub tags: Vec<AgentMessageTag>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMessageStatus {
+    #[default]
+    Completed,
+    Aborted,
+}
+
+impl CheckpointMessage {
+    pub fn from_chat_record(record: &ChatMessageRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            role: record.role.clone(),
+            content: vec![SerializableContent::Text {
+                text: record.content.clone(),
+            }],
+            items: record.items.clone(),
+            status: record
+                .aborted
+                .then_some(CheckpointMessageStatus::Aborted)
+                .unwrap_or_default(),
+            timestamp: record.timestamp,
+            first_token_at: record.first_token_at,
+            completed_at: record.completed_at,
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl CheckpointMessage {
+    pub(crate) fn from_provider(message: SerializableMessage) -> Self {
+        let (role, content, tag) = match message {
+            SerializableMessage::User { content, tag } => ("user", content, tag),
+            SerializableMessage::Assistant { content, tag, .. } => ("assistant", content, tag),
+            SerializableMessage::System { content, tag } => (
+                "system",
+                vec![SerializableContent::Text { text: content }],
+                tag,
+            ),
+        };
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: role.to_string(),
+            content,
+            items: None,
+            status: CheckpointMessageStatus::Completed,
+            timestamp: 0,
+            first_token_at: None,
+            completed_at: None,
+            tags: tag.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn apply_display(&mut self, display: CheckpointMessage) {
+        self.id = display.id;
+        self.items = display.items;
+        self.status = display.status;
+        self.timestamp = display.timestamp;
+        self.first_token_at = display.first_token_at;
+        self.completed_at = display.completed_at;
+        for tag in display.tags {
+            if !self.tags.contains(&tag) {
+                self.tags.push(tag);
+            }
+        }
+    }
+}
+
+/// Append one runtime event to the application-owned checkpoint stream.
+///
+/// Provider histories are projections and are never merged back into a live
+/// snapshot. Streaming text/reasoning fragments extend only the matching
+/// trailing logical message; tool calls, tool results, prompts, and compaction
+/// boundaries retain their durable provider-message order.
+pub(crate) fn append_serializable_message(
+    messages: &mut Vec<CheckpointMessage>,
+    message: SerializableMessage,
+) {
+    let mut incoming = CheckpointMessage::from_provider(message);
+    if let Some(previous) = messages
+        .last_mut()
+        .filter(|previous| previous.role == "assistant" && incoming.role == "assistant")
+    {
+        for part in incoming.content.drain(..) {
+            match (previous.content.last_mut(), part) {
+                (
+                    Some(SerializableContent::Text { text }),
+                    SerializableContent::Text { text: fragment },
+                ) => text.push_str(&fragment),
+                (
+                    Some(SerializableContent::Reasoning { id, text }),
+                    SerializableContent::Reasoning {
+                        id: incoming_id,
+                        text: fragment,
+                    },
+                ) if *id == incoming_id => text.push_str(&fragment),
+                (_, part) => previous.content.push(part),
+            }
+        }
+        return;
+    }
+    messages.push(incoming);
+}
+
+// ─── Serializable message types (mirror of rig::completion::Message) ──────────
+
+/// OpenAgent-owned semantics layered on top of provider-compatible messages.
+/// The transient field carries tags across Rig round-trips before messages are
+/// flattened into `CheckpointMessage`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageTag {
+    ContextCompaction,
+    GoalBootstrap,
+    GraphBootstrap,
+    GoalContinuation,
+    GraphContinuation,
+    GraphNodeBootstrap,
+    GraphNodeContinuation,
+}
+
+pub const CONTEXT_COMPACTION_MARKER: &str = "## Compacted Conversation Context";
+const LEGACY_CONTEXT_COMPACTION_PREFIX: &str = "This summary replaces older checkpoint messages.";
+
+pub fn is_context_compaction_system_message(content: &str) -> bool {
+    content.contains(CONTEXT_COMPACTION_MARKER)
+        || content.starts_with(LEGACY_CONTEXT_COMPACTION_PREFIX)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "role")]
+pub enum SerializableMessage {
+    #[serde(rename = "system")]
+    System {
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<AgentMessageTag>,
+    },
+    #[serde(rename = "user")]
+    User {
+        content: Vec<SerializableContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<AgentMessageTag>,
+    },
+    #[serde(rename = "assistant")]
+    Assistant {
+        id: Option<String>,
+        content: Vec<SerializableContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<AgentMessageTag>,
+    },
+}
+
+impl SerializableMessage {
+    #[cfg(test)]
+    pub fn tag(&self) -> Option<AgentMessageTag> {
+        match self {
+            Self::System { tag, .. } | Self::User { tag, .. } | Self::Assistant { tag, .. } => *tag,
+        }
+    }
+
+    pub fn set_tag(&mut self, value: AgentMessageTag) {
+        match self {
+            Self::System { tag, .. } | Self::User { tag, .. } | Self::Assistant { tag, .. } => {
+                *tag = Some(value)
+            }
+        }
+    }
+
+    pub fn has_same_payload(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::System { content: left, .. }, Self::System { content: right, .. }) => {
+                left == right
+            }
+            (Self::User { content: left, .. }, Self::User { content: right, .. }) => {
+                serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
+            }
+            (
+                Self::Assistant {
+                    id: left_id,
+                    content: left,
+                    ..
+                },
+                Self::Assistant {
+                    id: right_id,
+                    content: right,
+                    ..
+                },
+            ) => {
+                left_id == right_id
+                    && serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Tag a context-compaction system boundary after a provider round-trip.
+pub fn tag_context_compaction_summary(messages: &mut [SerializableMessage]) -> bool {
+    let Some(message) = messages.iter_mut().rev().find(|message| {
+        matches!(message, SerializableMessage::System { content, .. } if is_context_compaction_system_message(content))
+    }) else {
+        return false;
+    };
+    message.set_tag(AgentMessageTag::ContextCompaction);
+    true
+}
+
+/// Tag the complete durable compaction boundary: its summary system message and
+/// the first replayed user prompt after it. Provider runtime messages cannot
+/// carry these tags, so every application-owned persistence path must restore
+/// both sides together.
+pub fn tag_context_compaction_boundary(messages: &mut [SerializableMessage]) -> bool {
+    if !tag_context_compaction_summary(messages) {
+        return false;
+    }
+    let Some(boundary_index) = messages.iter().rposition(|message| {
+        matches!(
+            message,
+            SerializableMessage::System {
+                tag: Some(AgentMessageTag::ContextCompaction),
+                ..
+            }
+        )
+    }) else {
+        return false;
+    };
+    if let Some(prompt) = messages
+        .iter_mut()
+        .skip(boundary_index + 1)
+        // Rig represents protocol ToolResults as user-role messages. A
+        // compaction boundary must be followed by the replayed *textual* user
+        // prompt, never by a tool result that happened to arrive immediately
+        // before or after the boundary.
+        .find(|message| is_text_user_message(message))
+    {
+        prompt.set_tag(AgentMessageTag::ContextCompaction);
+    }
+    true
+}
+
+pub fn is_text_user_message(message: &SerializableMessage) -> bool {
+    matches!(message,
+        SerializableMessage::User { content, .. }
+            if content.iter().any(|item| matches!(item, SerializableContent::Text { .. }))
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type")]
+pub enum SerializableContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    /// Durable product-only terminal state. These records render in the
+    /// transcript but are never projected back to a model provider.
+    #[serde(rename = "runtime_error")]
+    RuntimeError { reason: String },
+    #[serde(rename = "runtime_interrupted")]
+    RuntimeInterrupted { reason: String },
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        #[serde(default)]
+        call_id: Option<String>,
+        name: String,
+        input: serde_json::Value,
+        #[serde(default)]
+        signature: Option<String>,
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        call_id: Option<String>,
+        content: Vec<ToolResultContent>,
+    },
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        #[serde(default)]
+        id: Option<String>,
+        text: String,
+    },
+    #[serde(rename = "attachment")]
+    Attachment {
+        blob_id: String,
+        name: String,
+        mime_type: String,
+        kind: AttachmentKind,
+        /// Hydrated from attachment_blobs when a checkpoint is loaded. The
+        /// bytes never enter checkpoint JSON.
+        #[serde(skip)]
+        data: Vec<u8>,
+    },
+    #[serde(rename = "multimodal")]
+    Multimodal { content: UserContent },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+}
+
+fn attachment_user_content(mime_type: &str, kind: AttachmentKind, data: &[u8]) -> UserContent {
+    match kind {
+        AttachmentKind::Image => {
+            let media_type = match mime_type {
+                "image/jpeg" => ImageMediaType::JPEG,
+                "image/gif" => ImageMediaType::GIF,
+                "image/webp" => ImageMediaType::WEBP,
+                _ => ImageMediaType::PNG,
+            };
+            UserContent::Image(Image {
+                data: DocumentSourceKind::Base64(
+                    base64::engine::general_purpose::STANDARD.encode(data),
+                ),
+                media_type: Some(media_type),
+                detail: None,
+                additional_params: None,
+            })
+        }
+        AttachmentKind::Document if mime_type == "application/pdf" => {
+            UserContent::Document(Document {
+                data: DocumentSourceKind::Base64(
+                    base64::engine::general_purpose::STANDARD.encode(data),
+                ),
+                media_type: Some(DocumentMediaType::PDF),
+                additional_params: None,
+            })
+        }
+        AttachmentKind::Document => UserContent::document(
+            String::from_utf8_lossy(data).into_owned(),
+            Some(DocumentMediaType::TXT),
+        ),
+    }
+}
+
+pub fn checkpoint_message_text(content: &[SerializableContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            SerializableContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub fn checkpoint_message_display_text(message: &CheckpointMessage) -> String {
+    if message.role == "user" {
+        return message
+            .content
+            .iter()
+            .find_map(|content| match content {
+                SerializableContent::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+    }
+    checkpoint_message_text(&message.content)
+}
+
+/// Return the textual portion of a Rig tool result without discarding its
+/// non-text content from the durable representation.
+pub fn tool_result_text(content: &[ToolResultContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolResultContent::Text(text) => Some(text.text.as_str()),
+            ToolResultContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Attach this checkpoint node's rendering metadata to the matching messages in
+/// the complete provider history.
+pub fn unify_checkpoint_messages(
+    provider_messages: Vec<SerializableMessage>,
+    display_messages: Vec<CheckpointMessage>,
+    previous_messages: &[CheckpointMessage],
+) -> Vec<CheckpointMessage> {
+    let mut messages = provider_messages
+        .into_iter()
+        .map(CheckpointMessage::from_provider)
+        .collect::<Vec<_>>();
+
+    // A provider projection may start at a compaction boundary and therefore
+    // omit an older user-authored message whose replay has the same payload.
+    // `previous_messages` is the prior complete application snapshot, so keep
+    // every non-replay textual user record from it. Otherwise the replay can
+    // satisfy payload reconciliation temporarily, then normalization removes
+    // the original stable UUID from every subsequent recovery checkpoint.
+    fn user_authored_text(message: &CheckpointMessage) -> Option<&str> {
+        (message.role == "user" && !message.tags.contains(&AgentMessageTag::ContextCompaction))
+            .then(|| {
+                message.content.iter().find_map(|content| match content {
+                    SerializableContent::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+            })
+            .flatten()
+    }
+    let mut previous_user_counts = std::collections::HashMap::new();
+    for text in previous_messages.iter().filter_map(user_authored_text) {
+        *previous_user_counts.entry(text).or_insert(0usize) += 1;
+    }
+    let mut current_user_counts = std::collections::HashMap::new();
+    for text in messages.iter().filter_map(user_authored_text) {
+        *current_user_counts
+            .entry(text.to_string())
+            .or_insert(0usize) += 1;
+    }
+    for (previous_index, previous) in previous_messages.iter().enumerate() {
+        let Some(text) = user_authored_text(previous) else {
+            continue;
+        };
+        let expected = previous_user_counts.get(text).copied().unwrap_or_default();
+        let current = current_user_counts.get(text).copied().unwrap_or_default();
+        if current < expected {
+            messages.insert(previous_index.min(messages.len()), previous.clone());
+            current_user_counts.insert(text.to_string(), current + 1);
+        }
+    }
+
+    // Provider histories do not retain application message identities. Reuse
+    // IDs from the prior complete checkpoint by ordered payload alignment, then
+    // assign UUIDs only to genuinely new provider messages. A system prompt
+    // inserted ahead of the transcript can therefore never turn an earlier
+    // user's ID into the new system message's ID.
+    let mut next_previous = 0;
+    for message in &mut messages {
+        if let Some((offset, previous)) = previous_messages
+            .iter()
+            .enumerate()
+            .skip(next_previous)
+            .find(|(_, previous)| {
+                previous.role == message.role && previous.content == message.content
+            })
+        {
+            message.id = previous.id.clone();
+            next_previous = offset + 1;
+        }
+    }
+
+    for display in display_messages {
+        let exact = messages.iter().rposition(|message| {
+            message.timestamp == 0
+                && message.role == display.role
+                && message.content == display.content
+                // A compaction replay can deliberately have the same payload
+                // as the original user message. Its identity belongs to the
+                // new boundary, so never transfer the original display UUID
+                // onto it merely because the text matches.
+                && !message
+                    .tags
+                    .contains(&AgentMessageTag::ContextCompaction)
+        });
+        let bootstrap = messages.iter().rposition(|message| {
+            message.timestamp == 0
+                && message.role == "user"
+                && display.role == "user"
+                && message.tags.iter().any(|tag| {
+                    matches!(
+                        tag,
+                        AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap
+                    )
+                })
+        });
+        if let Some(index) = exact.or(bootstrap) {
+            if bootstrap == Some(index) {
+                let display_text = display.content.iter().find_map(|content| match content {
+                    SerializableContent::Text { text } => Some(text.clone()),
+                    _ => None,
+                });
+                if let (Some(text), Some(first_text)) = (
+                    display_text,
+                    messages[index]
+                        .content
+                        .iter_mut()
+                        .find(|content| matches!(content, SerializableContent::Text { .. })),
+                ) {
+                    *first_text = SerializableContent::Text { text };
+                }
+            }
+            messages[index].apply_display(display);
+        } else {
+            messages.push(display);
+        }
+    }
+    normalize_context_compaction_boundaries(&mut messages);
+    ensure_unique_checkpoint_message_ids(&mut messages);
+    messages
+}
+
+/// Keep the provider projection and the durable rendering stream aligned: a
+/// tagged compaction summary is always immediately followed by exactly one
+/// tagged textual user replay. Provider-history merging can otherwise leave
+/// the replay at the end of the retained full transcript, or repeatedly append
+/// the same replay on successive interrupted recovery snapshots.
+fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>) {
+    let summary_indexes = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            (message.role == "system" && message.tags.contains(&AgentMessageTag::ContextCompaction))
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+
+    let is_tagged_text_user = |message: &CheckpointMessage| {
+        message.role == "user"
+            && message
+                .content
+                .iter()
+                .any(|content| matches!(content, SerializableContent::Text { .. }))
+            && message.tags.contains(&AgentMessageTag::ContextCompaction)
+    };
+    let is_text_user = |message: &CheckpointMessage| {
+        message.role == "user"
+            && message
+                .content
+                .iter()
+                .any(|content| matches!(content, SerializableContent::Text { .. }))
+    };
+
+    let mut normalized = Vec::with_capacity(messages.len());
+    let mut cursor = 0;
+    for (summary_position, summary_index) in summary_indexes.iter().copied().enumerate() {
+        let next_summary = summary_indexes
+            .get(summary_position + 1)
+            .copied()
+            .unwrap_or(messages.len());
+
+        // Tagged text users outside a summary's interval are orphaned replays.
+        // Do not preserve them merely because their display ID was made unique.
+        normalized.extend(
+            messages[cursor..summary_index]
+                .iter()
+                .filter(|message| !is_tagged_text_user(message))
+                .cloned(),
+        );
+        normalized.push(messages[summary_index].clone());
+
+        // Prefer the first tagged replay in this boundary's own interval. A
+        // provider can omit its application tag, in which case recover only
+        // the final textual user prompt from that same interval.
+        let replay_index = (summary_index + 1..next_summary)
+            .find(|&index| is_tagged_text_user(&messages[index]))
+            .or_else(|| {
+                (summary_index + 1..next_summary)
+                    .rev()
+                    .find(|&index| is_text_user(&messages[index]))
+            });
+
+        if let Some(replay_index) = replay_index {
+            let mut replay = messages[replay_index].clone();
+            if !replay.tags.contains(&AgentMessageTag::ContextCompaction) {
+                replay.tags.push(AgentMessageTag::ContextCompaction);
+            }
+            normalized.push(replay);
+        }
+
+        normalized.extend(
+            messages[summary_index + 1..next_summary]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, message)| {
+                    let index = summary_index + 1 + offset;
+                    (Some(index) != replay_index && !is_tagged_text_user(message))
+                        .then(|| message.clone())
+                }),
+        );
+        cursor = next_summary;
+    }
+    normalized.extend(
+        messages[cursor..]
+            .iter()
+            .filter(|message| !is_tagged_text_user(message))
+            .cloned(),
+    );
+    *messages = normalized;
+}
+
+/// Display metadata may carry an old generated id onto a different provider
+/// message. Preserve the first stable id and make only colliding later ids
+/// unique so Svelte keyed rendering cannot collapse distinct messages.
+fn ensure_unique_checkpoint_message_ids(messages: &mut [CheckpointMessage]) {
+    let mut used = std::collections::HashSet::new();
+    for message in messages {
+        if used.insert(message.id.clone()) {
+            continue;
+        }
+        let base = message.id.clone();
+        let mut duplicate = 1;
+        loop {
+            let candidate = format!("{base}:duplicate-{duplicate}");
+            if used.insert(candidate.clone()) {
+                message.id = candidate;
+                break;
+            }
+            duplicate += 1;
+        }
+    }
+}
+
+pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<SerializableMessage> {
+    messages
+        .iter()
+        .filter(|message| {
+            !message.content.iter().any(|content| {
+                matches!(
+                    content,
+                    SerializableContent::RuntimeError { .. }
+                        | SerializableContent::RuntimeInterrupted { .. }
+                )
+            })
+        })
+        .filter_map(|message| {
+            let tag = message.tags.first().copied();
+            let content = match tag {
+                Some(AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap) => {
+                    let text = message
+                        .content
+                        .iter()
+                        .find_map(|content| match content {
+                            SerializableContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let objective = flow_command_objective(text, tag).unwrap_or(text);
+                    let prompt = match tag {
+                        Some(AgentMessageTag::GoalBootstrap) => {
+                            crate::goal::build_goal_prompt(&objective, None)
+                        }
+                        Some(AgentMessageTag::GraphBootstrap) => {
+                            crate::goal::build_graph_planning_prompt(&objective)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let mut content = message.content.clone();
+                    if let Some(first_text) = content
+                        .iter_mut()
+                        .find(|content| matches!(content, SerializableContent::Text { .. }))
+                    {
+                        *first_text = SerializableContent::Text { text: prompt };
+                    }
+                    content
+                }
+                _ => message.content.clone(),
+            };
+            match message.role.as_str() {
+                "system" => Some(SerializableMessage::System {
+                    content: checkpoint_message_text(&content),
+                    tag,
+                }),
+                "user" => Some(SerializableMessage::User { content, tag }),
+                "assistant" => Some(SerializableMessage::Assistant {
+                    id: Some(message.id.clone()),
+                    content,
+                    tag,
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub fn checkpoint_has_tag(messages: &[CheckpointMessage], tag: AgentMessageTag) -> bool {
+    messages.iter().any(|message| message.tags.contains(&tag))
+}
+
+// ─── File change record ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileChange {
+    pub id: String,
+    pub conv_id: String,
+    pub checkpoint_id: String,
+    pub path: String,
+    /// "write" | "edit"
+    pub operation: String,
+    /// Reverse unified diff (new → old). None = new file (rollback = delete)
+    pub old_patch: Option<String>,
+    /// zstd-compressed old content; fallback when patch fails
+    pub old_content_z: Option<Vec<u8>>,
+    /// zstd-compressed new content; used to replay this change when switching branches forward
+    pub new_content_z: Option<Vec<u8>>,
+    /// SHA-256 of new_content, used to detect file drift before applying patch
+    pub new_hash: Option<String>,
+    /// Write order within this checkpoint (for deterministic rollback ordering)
+    pub seq: i64,
+    pub created_at: i64,
+}
+
+// ─── Conversion helpers ───────────────────────────────────────────────────────
+
+/// Convert a rig Message to our serializable representation (full fidelity).
+pub fn to_serializable(msg: &Message) -> SerializableMessage {
+    match msg {
+        Message::User { content } => {
+            let items = content
+                .iter()
+                .map(|c| match c {
+                    UserContent::Text(t) => SerializableContent::Text {
+                        text: t.text.clone(),
+                    },
+                    UserContent::ToolResult(tr) => SerializableContent::ToolResult {
+                        tool_use_id: tr.id.clone(),
+                        call_id: tr.call_id.clone(),
+                        content: tr.content.iter().cloned().collect(),
+                    },
+                    other => SerializableContent::Multimodal {
+                        content: other.clone(),
+                    },
+                })
+                .collect();
+            SerializableMessage::User {
+                content: items,
+                tag: None,
+            }
+        }
+        Message::Assistant { id, content } => {
+            let items = content
+                .iter()
+                .map(|c| match c {
+                    AssistantContent::Text(t) => SerializableContent::Text {
+                        text: t.text.clone(),
+                    },
+                    AssistantContent::Reasoning(reasoning) => SerializableContent::Reasoning {
+                        id: reasoning.id.clone(),
+                        text: reasoning_to_text(reasoning),
+                    },
+                    AssistantContent::ToolCall(tc) => SerializableContent::ToolUse {
+                        id: tc.id.clone(),
+                        call_id: tc.call_id.clone(),
+                        name: tc.function.name.clone(),
+                        input: tc.function.arguments.clone(),
+                        signature: tc.signature.clone(),
+                        additional_params: tc.additional_params.clone(),
+                    },
+                    _ => SerializableContent::Text {
+                        text: "[unsupported content]".to_string(),
+                    },
+                })
+                .collect();
+            SerializableMessage::Assistant {
+                id: id.clone(),
+                content: items,
+                tag: None,
+            }
+        }
+        Message::System { content } => SerializableMessage::System {
+            content: content.clone(),
+            tag: is_context_compaction_system_message(content)
+                .then_some(AgentMessageTag::ContextCompaction),
+        },
+    }
+}
+
+/// Restore Rig messages from the unified checkpoint stream.
+pub fn messages_from_checkpoint(messages: &[CheckpointMessage]) -> Vec<Message> {
+    messages_from_serializable(&checkpoint_agent_messages(messages))
+}
+
+/// Return the provider-safe suffix beginning at the newest compaction boundary.
+///
+/// Checkpoints retain the complete application transcript. This projection is
+/// deliberately only for a provider request: older tool rounds remain durable
+/// for rendering, branching, rollback, and later compaction summaries.
+pub fn messages_for_provider_from_checkpoint(messages: &[CheckpointMessage]) -> Vec<Message> {
+    messages_for_provider_from_serializable(&checkpoint_agent_messages(messages))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRoleReference {
+    pub name: String,
+    pub description: String,
+}
+
+/// Build a provider request while keeping role mentions out of the durable
+/// checkpoint payload. The caller supplies roles in resolution priority order.
+pub fn request_for_provider_from_checkpoint_with_roles(
+    messages: &[CheckpointMessage],
+    roles: &[ProviderRoleReference],
+) -> Option<(Vec<Message>, Message)> {
+    request_for_provider_from_serializable_with_roles(&checkpoint_agent_messages(messages), roles)
+}
+
+/// Project the complete application-owned checkpoint stream into the request
+/// shape expected by Rig. The checkpoint remains untouched: consecutive
+/// trailing tool-result messages are combined only in the provider prompt and
+/// removed from its history projection.
+#[cfg(test)]
+pub fn request_for_provider_from_checkpoint(
+    messages: &[CheckpointMessage],
+) -> Option<(Vec<Message>, Message)> {
+    request_for_provider_from_serializable(&checkpoint_agent_messages(messages))
+}
+
+/// Restore the complete application-owned message stream.
+pub fn messages_from_serializable(messages: &[SerializableMessage]) -> Vec<Message> {
+    messages_to_rig(messages)
+}
+
+/// Restore only the provider-safe suffix from transient serializable messages.
+pub fn messages_for_provider_from_serializable(messages: &[SerializableMessage]) -> Vec<Message> {
+    let projected = project_flow_command_prompts(messages);
+    let messages = projected.as_slice();
+    let messages = messages
+        .iter()
+        .rposition(|message| {
+            matches!(
+                message,
+                SerializableMessage::System {
+                    tag: Some(AgentMessageTag::ContextCompaction),
+                    ..
+                }
+            )
+        })
+        .map(|index| &messages[index..])
+        .unwrap_or(messages);
+    messages_to_rig(messages)
+}
+
+/// Split an application message stream into Rig's `(history, prompt)` request.
+///
+/// Provider protocols represent the results for one assistant tool-call batch
+/// as a single user prompt. OpenAgent deliberately stores each approved result
+/// as its own durable message, so aggregate a contiguous trailing result batch
+/// here without changing the checkpoint snapshot.
+#[cfg(test)]
+pub fn request_for_provider_from_serializable(
+    messages: &[SerializableMessage],
+) -> Option<(Vec<Message>, Message)> {
+    let (history, prompt) = serializable_request_for_provider(messages)?;
+    Some((
+        messages_to_rig(&history),
+        messages_to_rig(std::slice::from_ref(&prompt)).pop()?,
+    ))
+}
+
+pub fn request_for_provider_from_serializable_with_roles(
+    messages: &[SerializableMessage],
+    roles: &[ProviderRoleReference],
+) -> Option<(Vec<Message>, Message)> {
+    let (history, prompt) = serializable_request_for_provider_with_roles(messages, roles)?;
+    Some((
+        messages_to_rig(&history),
+        messages_to_rig(std::slice::from_ref(&prompt)).pop()?,
+    ))
+}
+
+/// Provider request projection that retains attachment blob references for
+/// diagnostics instead of expanding them back into inline Base64.
+#[cfg(test)]
+pub fn serializable_request_for_provider(
+    messages: &[SerializableMessage],
+) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
+    let projected = project_flow_command_prompts(messages);
+    serializable_request_from_projected(&projected)
+}
+
+pub fn serializable_request_for_provider_with_roles(
+    messages: &[SerializableMessage],
+    roles: &[ProviderRoleReference],
+) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
+    let projected = project_role_mentions(&project_flow_command_prompts(messages), roles);
+    serializable_request_from_projected(&projected)
+}
+
+fn serializable_request_from_projected(
+    projected: &[SerializableMessage],
+) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
+    let messages = projected;
+    let boundary_index = messages.iter().rposition(|message| {
+        matches!(
+            message,
+            SerializableMessage::System { content, tag }
+                if *tag == Some(AgentMessageTag::ContextCompaction)
+                    || is_context_compaction_system_message(content)
+        )
+    });
+    let suffix = boundary_index
+        .map(|index| &messages[index..])
+        .unwrap_or(messages);
+
+    // A compacted request is valid only when its application-injected system
+    // boundary is immediately followed by the textual user prompt it replays.
+    // Rig round-trips discard application tags, so validate the payload and
+    // adjacency rather than requiring the replay tag here. Without this guard
+    // a damaged checkpoint would select the system summary itself as `prompt`
+    // and providers commonly reject it as empty chat content.
+    if boundary_index.is_some() && !suffix.get(1).is_some_and(is_text_user_message) {
+        return None;
+    }
+
+    // Validate only the provider-visible suffix. Tool calls before the newest
+    // compaction boundary are durable UI history and their results must not be
+    // reintroduced into this request. Inside the suffix, every result must
+    // match a call and every call must be resolved before another completion.
+    let tool_calls = suffix
+        .iter()
+        .filter_map(|message| match message {
+            SerializableMessage::Assistant { content, .. } => Some(content),
+            _ => None,
+        })
+        .flat_map(|content| content.iter())
+        .filter_map(|item| match item {
+            SerializableContent::ToolUse { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let tool_results = suffix
+        .iter()
+        .filter_map(|message| match message {
+            SerializableMessage::User { content, .. } => Some(content),
+            _ => None,
+        })
+        .flat_map(|content| content.iter())
+        .filter_map(|item| match item {
+            SerializableContent::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    if tool_calls != tool_results {
+        return None;
+    }
+
+    let trailing_result_start = suffix
+        .iter()
+        .rposition(|message| {
+            !matches!(
+                message,
+                SerializableMessage::User { content, .. }
+                    if !content.is_empty()
+                        && content
+                            .iter()
+                            .all(|item| matches!(item, SerializableContent::ToolResult { .. }))
+            )
+        })
+        .map_or(0, |index| index + 1);
+
+    if trailing_result_start < suffix.len() {
+        let results = suffix[trailing_result_start..]
+            .iter()
+            .flat_map(|message| match message {
+                SerializableMessage::User { content, .. } => content.clone(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let history = suffix[..trailing_result_start].to_vec();
+        let prompt = SerializableMessage::User {
+            content: results,
+            tag: None,
+        };
+        return Some((history, prompt));
+    }
+
+    let (prompt, history) = suffix.split_last()?;
+    Some((history.to_vec(), prompt.clone()))
+}
+
+fn project_role_mentions(
+    messages: &[SerializableMessage],
+    roles: &[ProviderRoleReference],
+) -> Vec<SerializableMessage> {
+    if roles.is_empty() {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            let SerializableMessage::User { content, .. } = &mut message else {
+                return message;
+            };
+            if content.iter().any(|item| {
+                matches!(
+                    item,
+                    SerializableContent::Text { text }
+                        if text.starts_with("<mentioned_roles>\n")
+                )
+            }) {
+                return message;
+            }
+            let mentions = content
+                .iter()
+                .filter_map(|item| match item {
+                    SerializableContent::Text { text } => Some(
+                        openagent_runtime::extract_mentions(text)
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>();
+            if mentions.is_empty() {
+                return message;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mapped = mentions
+                .into_iter()
+                .filter_map(|mention| {
+                    let mention_key = mention.to_lowercase();
+                    let role = roles
+                        .iter()
+                        .find(|role| role.name.to_lowercase() == mention_key)?;
+                    let key = role.name.to_lowercase();
+                    seen.insert(key).then(|| {
+                        serde_json::json!({
+                            "name": role.name,
+                            "description": role.description.chars().take(50).collect::<String>(),
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !mapped.is_empty() {
+                content.push(SerializableContent::Text {
+                    text: format!(
+                        "<mentioned_roles>\n{}\n</mentioned_roles>",
+                        serde_json::to_string(&mapped).unwrap_or_else(|_| "[]".to_string())
+                    ),
+                });
+            }
+            message
+        })
+        .collect()
+}
+
+fn flow_command_objective(text: &str, tag: Option<AgentMessageTag>) -> Option<&str> {
+    let expected = match tag {
+        Some(AgentMessageTag::GoalBootstrap) => "goal",
+        Some(AgentMessageTag::GraphBootstrap) => "graph",
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    let command = trimmed.strip_prefix('/')?;
+    let split_at = command.find(char::is_whitespace).unwrap_or(command.len());
+    let (name, objective) = command.split_at(split_at);
+    name.eq_ignore_ascii_case(expected)
+        .then(|| objective.trim())
+}
+
+fn project_flow_command_prompts(messages: &[SerializableMessage]) -> Vec<SerializableMessage> {
+    messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            let SerializableMessage::User { content, tag } = &mut message else {
+                return message;
+            };
+            let inferred_tag = content.iter().find_map(|item| {
+                let SerializableContent::Text { text } = item else {
+                    return None;
+                };
+                if text
+                    .get(..5)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("/goal"))
+                {
+                    Some(AgentMessageTag::GoalBootstrap)
+                } else if text
+                    .get(..6)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("/graph"))
+                {
+                    Some(AgentMessageTag::GraphBootstrap)
+                } else {
+                    None
+                }
+            });
+            let flow_tag = match tag.or(inferred_tag) {
+                Some(tag @ (AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap)) => {
+                    tag
+                }
+                _ => return message,
+            };
+            for item in content {
+                let SerializableContent::Text { text } = item else {
+                    continue;
+                };
+                let Some(objective) = flow_command_objective(text, Some(flow_tag)) else {
+                    continue;
+                };
+                *text = match flow_tag {
+                    AgentMessageTag::GoalBootstrap => {
+                        crate::goal::build_goal_prompt(objective, None)
+                    }
+                    AgentMessageTag::GraphBootstrap => {
+                        crate::goal::build_graph_planning_prompt(objective)
+                    }
+                    _ => unreachable!(),
+                };
+                *tag = Some(flow_tag);
+                break;
+            }
+            message
+        })
+        .collect()
+}
+
+fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|msg| match msg {
+            SerializableMessage::System { content, .. } => Message::System {
+                content: content.clone(),
+            },
+            SerializableMessage::User { content, .. } => {
+                let items = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        SerializableContent::Text { text } if !text.is_empty() => {
+                            Some(UserContent::Text(Text::new(text.clone())))
+                        }
+                        SerializableContent::ToolResult {
+                            tool_use_id,
+                            call_id,
+                            content,
+                        } => Some(UserContent::ToolResult(ToolResult {
+                            id: tool_use_id.clone(),
+                            call_id: call_id.clone(),
+                            content: OneOrMany::many(content.clone()).unwrap_or_else(|_| {
+                                OneOrMany::one(ToolResultContent::text(String::new()))
+                            }),
+                        })),
+                        SerializableContent::ToolUse { name, input, .. } => {
+                            Some(UserContent::Text(Text {
+                                text: format!("[Tool: {}] {}", name, input),
+                                additional_params: None,
+                            }))
+                        }
+                        SerializableContent::Reasoning { .. } => None,
+                        SerializableContent::Attachment {
+                            mime_type,
+                            kind,
+                            data,
+                            ..
+                        } => Some(attachment_user_content(mime_type, *kind, data)),
+                        SerializableContent::Multimodal { content } => Some(content.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                Message::User {
+                    content: OneOrMany::many(items).unwrap_or_else(|_| {
+                        OneOrMany::one(UserContent::Text(Text {
+                            text: String::new(),
+                            additional_params: None,
+                        }))
+                    }),
+                }
+            }
+            SerializableMessage::Assistant { id, content, .. } => {
+                let items = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        SerializableContent::Text { text } if !text.is_empty() => {
+                            Some(AssistantContent::Text(Text::new(text.clone())))
+                        }
+                        SerializableContent::Reasoning { id, text } if !text.is_empty() => {
+                            Some(AssistantContent::Reasoning(
+                                Reasoning::new(text).optional_id(id.clone()),
+                            ))
+                        }
+                        SerializableContent::ToolUse {
+                            id,
+                            call_id,
+                            name,
+                            input,
+                            signature,
+                            additional_params,
+                        } => Some(AssistantContent::ToolCall(ToolCall {
+                            id: id.clone(),
+                            call_id: call_id.clone(),
+                            function: ToolFunction {
+                                name: name.clone(),
+                                arguments: input.clone(),
+                            },
+                            signature: signature.clone(),
+                            additional_params: additional_params.clone(),
+                        })),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                Message::Assistant {
+                    id: id.clone(),
+                    content: OneOrMany::many(items).unwrap_or_else(|_| {
+                        OneOrMany::one(AssistantContent::Text(Text {
+                            text: String::new(),
+                            additional_params: None,
+                        }))
+                    }),
+                }
+            }
+        })
+        .collect()
+}
+
+fn reasoning_to_text(reasoning: &Reasoning) -> String {
+    reasoning
+        .content
+        .iter()
+        .map(|content| match content {
+            ReasoningContent::Text { text, .. } => text.clone(),
+            ReasoningContent::Summary(text) => text.clone(),
+            ReasoningContent::Encrypted(text) => text.clone(),
+            ReasoningContent::Redacted { data } => data.clone(),
+            _ => String::new(),
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[cfg(test)]
+mod checkpoint_message_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_serializes_one_flat_structured_message_stream() {
+        let data = CheckpointData {
+            messages: unify_checkpoint_messages(
+                vec![system_message(
+                    "summary",
+                    Some(AgentMessageTag::ContextCompaction),
+                )],
+                Vec::new(),
+                &[],
+            ),
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        };
+        let json = serde_json::to_value(data).unwrap();
+
+        assert!(json.get("agent_messages").is_none());
+        assert_eq!(json["messages"][0]["tags"][0], "context_compaction");
+        assert_eq!(json["messages"][0]["role"], "system");
+        assert_eq!(json["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(json["messages"][0]["content"][0]["text"], "summary");
+        assert!(json["messages"][0].get("provider_message").is_none());
+        assert!(json["messages"][0].get("visible").is_none());
+    }
+
+    #[test]
+    fn checkpoint_round_trip_preserves_branch_local_goal_state() {
+        let checkpoint = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::BeforeCompletion),
+            flow: Some(crate::goal::FlowState::Goal(crate::goal::GoalState::new(
+                "finish the migration",
+            ))),
+        };
+
+        let encoded = serde_json::to_string(&checkpoint).expect("serialize checkpoint");
+        let decoded: CheckpointData =
+            serde_json::from_str(&encoded).expect("deserialize checkpoint");
+
+        assert!(matches!(
+            decoded.flow,
+            Some(crate::goal::FlowState::Goal(crate::goal::GoalState {
+                objective,
+                ..
+            })) if objective == "finish the migration"
+        ));
+    }
+
+    #[test]
+    fn attachment_projection_omits_optional_image_detail() {
+        let content = attachment_user_content("image/png", AttachmentKind::Image, b"image");
+
+        let UserContent::Image(image) = content else {
+            panic!("expected image content");
+        };
+        assert_eq!(image.media_type, Some(ImageMediaType::PNG));
+        assert_eq!(image.detail, None);
+    }
+
+    #[test]
+    fn role_mentions_are_mapped_only_in_the_provider_projection() {
+        let source = vec![SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "请让 @\"代码 审查\" 检查，也参考 @src/lib.rs".to_string(),
+            }],
+            tag: None,
+        }];
+        let original = source.clone();
+        let roles = vec![ProviderRoleReference {
+            name: "代码 审查".to_string(),
+            description: "界".repeat(60),
+        }];
+
+        let (_, prompt) =
+            serializable_request_for_provider_with_roles(&source, &roles).expect("request");
+        let SerializableMessage::User { content, .. } = prompt else {
+            panic!("expected user prompt");
+        };
+        let SerializableContent::Text { text: mapped } = &content[1] else {
+            panic!("expected mapped role context");
+        };
+
+        assert!(source[0].has_same_payload(&original[0]));
+        assert!(mapped.contains("\"name\":\"代码 审查\""));
+        assert!(mapped.contains(&format!("\"description\":\"{}\"", "界".repeat(50))));
+        assert!(!mapped.contains(&"界".repeat(51)));
+    }
+
+    #[test]
+    fn bootstrap_display_record_replaces_expanded_prompt_in_the_single_message() {
+        let provider = vec![SerializableMessage::User {
+            content: vec![
+                SerializableContent::Text {
+                    text: "expanded goal instructions".into(),
+                },
+                SerializableContent::Attachment {
+                    blob_id: "sha256:diagram".into(),
+                    name: "diagram.png".into(),
+                    mime_type: "image/png".into(),
+                    kind: AttachmentKind::Image,
+                    data: b"image".to_vec(),
+                },
+            ],
+            tag: Some(AgentMessageTag::GoalBootstrap),
+        }];
+        let display = vec![CheckpointMessage {
+            id: "user-message".into(),
+            role: "user".into(),
+            content: vec![SerializableContent::Text {
+                text: "/goal ship it".into(),
+            }],
+            items: None,
+            status: CheckpointMessageStatus::Completed,
+            timestamp: 10,
+            first_token_at: None,
+            completed_at: None,
+            tags: Vec::new(),
+        }];
+
+        let messages = unify_checkpoint_messages(provider, display, &[]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            checkpoint_message_text(&messages[0].content),
+            "/goal ship it"
+        );
+        assert_eq!(messages[0].tags, [AgentMessageTag::GoalBootstrap]);
+        assert_eq!(messages[0].timestamp, 10);
+        let runtime = checkpoint_agent_messages(&messages);
+        let SerializableMessage::User { content, .. } = &runtime[0] else {
+            panic!("expected user message");
+        };
+        assert_eq!(content.len(), 2);
+        assert!(matches!(content[1], SerializableContent::Attachment { .. }));
+        assert!(checkpoint_message_text(content).contains("OpenAgent /goal mode"));
+        assert!(checkpoint_message_text(content).contains("Original user goal:\nship it"));
+        assert!(!checkpoint_message_text(content).contains("Original user goal:\n/goal"));
+    }
+
+    #[test]
+    fn provider_request_projects_prefixed_goal_without_mutating_checkpoint_message() {
+        let source = user_message("/goal ship it", None);
+
+        let (_, prompt) = request_for_provider_from_serializable(std::slice::from_ref(&source))
+            .expect("goal request");
+        let projected = to_serializable(&prompt);
+
+        let SerializableMessage::User { content, tag } = projected else {
+            panic!("expected projected user prompt");
+        };
+        let text = checkpoint_message_text(&content);
+        assert!(text.contains("OpenAgent /goal mode"));
+        assert!(text.contains("Original user goal:\nship it"));
+        assert_eq!(tag, None, "application tags do not cross the Rig boundary");
+        assert_eq!(
+            checkpoint_message_text(match &source {
+                SerializableMessage::User { content, .. } => content,
+                _ => unreachable!(),
+            }),
+            "/goal ship it"
+        );
+    }
+
+    #[test]
+    fn provider_request_does_not_project_slash_after_leading_whitespace() {
+        let source = user_message(" /goal ship it", None);
+
+        let (_, prompt) = request_for_provider_from_serializable(std::slice::from_ref(&source))
+            .expect("chat request");
+        let projected = to_serializable(&prompt);
+
+        let SerializableMessage::User { content, .. } = projected else {
+            panic!("expected user prompt");
+        };
+        assert_eq!(checkpoint_message_text(&content), " /goal ship it");
+    }
+
+    #[test]
+    fn provider_history_projects_prefixed_graph_and_preserves_other_content() {
+        let source = vec![
+            user_message("/graph plan and execute", None),
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text { text: "ok".into() }],
+                tag: None,
+            },
+        ];
+
+        let provider = messages_for_provider_from_serializable(&source);
+        let projected = provider.iter().map(to_serializable).collect::<Vec<_>>();
+        let SerializableMessage::User { content, .. } = &projected[0] else {
+            panic!("expected projected user prompt");
+        };
+        assert!(checkpoint_message_text(content).contains("OpenAgent /graph planning mode"));
+        assert!(checkpoint_message_text(content)
+            .contains("Original user instruction:\nplan and execute"));
+        assert_eq!(
+            checkpoint_message_text(match &source[0] {
+                SerializableMessage::User { content, .. } => content,
+                _ => unreachable!(),
+            }),
+            "/graph plan and execute"
+        );
+    }
+
+    #[test]
+    fn provider_prefix_insertion_preserves_existing_application_message_ids() {
+        let provider = vec![
+            SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "branch root".into(),
+                }],
+                tag: None,
+            },
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "reply".into(),
+                }],
+                tag: None,
+            },
+        ];
+        let mut previous = unify_checkpoint_messages(provider.clone(), Vec::new(), &[]);
+        previous[0].id = "stable-user-id".into();
+        previous[1].id = "stable-assistant-id".into();
+
+        let next = unify_checkpoint_messages(
+            std::iter::once(SerializableMessage::System {
+                content: "request system prompt".into(),
+                tag: None,
+            })
+            .chain(provider)
+            .collect(),
+            Vec::new(),
+            &previous,
+        );
+
+        assert_ne!(next[0].id, "stable-user-id");
+        assert_eq!(next[1].id, "stable-user-id");
+        assert_eq!(next[2].id, "stable-assistant-id");
+    }
+
+    fn user_message(text: &str, tag: Option<AgentMessageTag>) -> SerializableMessage {
+        SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: text.to_string(),
+            }],
+            tag,
+        }
+    }
+
+    fn system_message(text: &str, tag: Option<AgentMessageTag>) -> SerializableMessage {
+        SerializableMessage::System {
+            content: text.to_string(),
+            tag,
+        }
+    }
+
+    #[test]
+    fn old_serializable_message_without_tag_remains_readable() {
+        let message: SerializableMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "hello" }]
+        }))
+        .unwrap();
+
+        assert_eq!(message.tag(), None);
+    }
+
+    #[test]
+    fn logical_messages_restore_in_persisted_order() {
+        let provider = vec![
+            user_message("hello", None),
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "done".into(),
+                }],
+                tag: None,
+            },
+        ];
+        let messages = unify_checkpoint_messages(provider, Vec::new(), &[]);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages_from_checkpoint(&messages).len(), 2);
+    }
+
+    #[test]
+    fn stream_events_append_without_rebuilding_existing_snapshot_messages() {
+        let original = CheckpointMessage {
+            id: "stable-user-id".into(),
+            role: "user".into(),
+            content: vec![SerializableContent::Text {
+                text: "request".into(),
+            }],
+            items: None,
+            status: CheckpointMessageStatus::Completed,
+            timestamp: 42,
+            first_token_at: None,
+            completed_at: None,
+            tags: Vec::new(),
+        };
+        let mut messages = vec![original.clone()];
+
+        append_serializable_message(
+            &mut messages,
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "repeat".into(),
+                }],
+                tag: None,
+            },
+        );
+        append_serializable_message(
+            &mut messages,
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "repeat".into(),
+                }],
+                tag: None,
+            },
+        );
+        append_serializable_message(
+            &mut messages,
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "tool-1".into(),
+                    call_id: None,
+                    content: vec![ToolResultContent::text("done")],
+                }],
+                tag: None,
+            },
+        );
+
+        assert_eq!(messages[0].id, original.id);
+        assert_eq!(messages[0].timestamp, 42);
+        assert!(matches!(
+            &messages[1].content[0],
+            SerializableContent::Text { text } if text == "repeatrepeat"
+        ));
+        assert!(matches!(
+            &messages[2].content[0],
+            SerializableContent::ToolResult { tool_use_id, .. } if tool_use_id == "tool-1"
+        ));
+    }
+
+    #[test]
+    fn unmatched_display_user_is_appended_to_the_logical_stream() {
+        // Some streaming adapters return only the assistant addition, omitting
+        // the prompt that was supplied separately to stream_chat.
+        let provider = vec![SerializableMessage::Assistant {
+            id: None,
+            content: vec![SerializableContent::Text {
+                text: "done".into(),
+            }],
+            tag: None,
+        }];
+        let display = vec![
+            CheckpointMessage {
+                id: "user".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 1,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            },
+            CheckpointMessage {
+                id: "assistant".into(),
+                role: "assistant".into(),
+                content: vec![SerializableContent::Text {
+                    text: "done".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 3,
+                first_token_at: None,
+                completed_at: Some(3),
+                tags: Vec::new(),
+            },
+        ];
+
+        let messages = unify_checkpoint_messages(provider, display, &[]);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["assistant", "user"],
+        );
+    }
+
+    #[test]
+    fn identical_compaction_replay_keeps_a_distinct_stable_id() {
+        let original = user_message("same request", None);
+        let summary = system_message(
+            "## Compacted Conversation Context\n\nsummary",
+            Some(AgentMessageTag::ContextCompaction),
+        );
+        let replay = user_message("same request", Some(AgentMessageTag::ContextCompaction));
+        let display = CheckpointMessage {
+            id: "original-user-id".into(),
+            role: "user".into(),
+            content: vec![SerializableContent::Text {
+                text: "same request".into(),
+            }],
+            items: None,
+            status: CheckpointMessageStatus::Completed,
+            timestamp: 42,
+            first_token_at: None,
+            completed_at: None,
+            tags: Vec::new(),
+        };
+
+        let messages =
+            unify_checkpoint_messages(vec![original, summary, replay], vec![display], &[]);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].id, "original-user-id");
+        assert_ne!(messages[2].id, messages[0].id);
+        assert_eq!(messages[2].tags, vec![AgentMessageTag::ContextCompaction]);
+
+        let provider = checkpoint_agent_messages(&messages);
+        let display = messages
+            .iter()
+            .filter(|message| message.timestamp > 0)
+            .cloned()
+            .collect();
+        let reconciled = unify_checkpoint_messages(provider, display, &messages);
+        assert_eq!(reconciled.len(), 3);
+        assert_eq!(reconciled[0].id, messages[0].id);
+        assert_eq!(reconciled[2].id, messages[2].id);
+
+        let encoded = serde_json::to_string(&CheckpointData {
+            messages: reconciled,
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::BeforeCompletion),
+            flow: None,
+        })
+        .expect("serialize checkpoint");
+        let restored: CheckpointData =
+            serde_json::from_str(&encoded).expect("deserialize checkpoint");
+        assert_eq!(restored.messages.len(), 3);
+        assert_eq!(restored.messages[0].id, "original-user-id");
+        assert_ne!(restored.messages[2].id, restored.messages[0].id);
+        assert_eq!(
+            restored.messages[2].tags,
+            vec![AgentMessageTag::ContextCompaction]
+        );
+    }
+
+    #[test]
+    fn narrowed_compaction_projection_cannot_replace_original_user_with_replay() {
+        let original = user_message("same request", None);
+        let summary = system_message(
+            "## Compacted Conversation Context\n\nsummary",
+            Some(AgentMessageTag::ContextCompaction),
+        );
+        let replay = user_message("same request", Some(AgentMessageTag::ContextCompaction));
+        let mut previous = unify_checkpoint_messages(
+            vec![original, summary.clone(), replay.clone()],
+            Vec::new(),
+            &[],
+        );
+        previous[0].id = "original-user-id".into();
+        previous[0].timestamp = 42;
+        previous[2].id = "replay-user-id".into();
+
+        // Provider requests legitimately start at the newest compaction
+        // boundary. Persisting that narrowed suffix must not replace the
+        // complete application snapshot or its original user UUID.
+        let reconciled = unify_checkpoint_messages(vec![summary, replay], Vec::new(), &previous);
+
+        assert_eq!(reconciled.len(), 3);
+        assert_eq!(reconciled[0].id, "original-user-id");
+        assert_eq!(reconciled[0].timestamp, 42);
+        assert!(reconciled[0].tags.is_empty());
+        assert_eq!(reconciled[1].role, "system");
+        assert_eq!(reconciled[2].id, "replay-user-id");
+        assert_eq!(reconciled[2].tags, vec![AgentMessageTag::ContextCompaction]);
+    }
+
+    #[test]
+    fn compaction_normalization_keeps_one_replay_per_boundary() {
+        let mut messages = vec![
+            CheckpointMessage::from_provider(user_message(
+                "same request",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(system_message(
+                "## Compacted Conversation Context\n\nfirst summary",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(user_message(
+                "same request",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(user_message(
+                "same request",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(system_message(
+                "## Compacted Conversation Context\n\nsecond summary",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(user_message(
+                "same request",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+            CheckpointMessage::from_provider(user_message(
+                "same request",
+                Some(AgentMessageTag::ContextCompaction),
+            )),
+        ];
+        for (index, message) in messages.iter_mut().enumerate() {
+            message.id = format!("message-{index}");
+        }
+
+        normalize_context_compaction_boundaries(&mut messages);
+
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].role == "system");
+        assert!(messages[1].role == "user");
+        assert!(messages[2].role == "system");
+        assert!(messages[3].role == "user");
+        assert!(messages
+            .iter()
+            .all(|message| { message.tags.contains(&AgentMessageTag::ContextCompaction) }));
+    }
+
+    #[test]
+    fn agent_message_tag_round_trips_but_is_not_sent_to_rig() {
+        let tagged = user_message("continue", Some(AgentMessageTag::GoalContinuation));
+        let json = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(json["tag"], "goal_continuation");
+
+        let rig_messages = messages_from_serializable(&[tagged]);
+        let provider_message = to_serializable(&rig_messages[0]);
+        assert_eq!(provider_message.tag(), None);
+    }
+
+    #[test]
+    fn checkpoint_history_keeps_messages_before_the_latest_compaction_summary() {
+        let messages = vec![
+            user_message("old", None),
+            system_message("first summary", Some(AgentMessageTag::ContextCompaction)),
+            user_message("newer", None),
+            system_message("latest summary", Some(AgentMessageTag::ContextCompaction)),
+            user_message("continue", None),
+        ];
+
+        let restored = messages_from_serializable(&messages)
+            .iter()
+            .map(to_serializable)
+            .collect::<Vec<_>>();
+
+        assert_eq!(restored.len(), 5);
+        assert!(restored[0].has_same_payload(&user_message("old", None)));
+        assert!(restored[3].has_same_payload(&system_message("latest summary", None)));
+    }
+
+    #[test]
+    fn provider_history_starts_at_the_latest_compaction_summary() {
+        let messages = vec![
+            user_message("old", None),
+            system_message("first summary", Some(AgentMessageTag::ContextCompaction)),
+            user_message("newer", None),
+            system_message("latest summary", Some(AgentMessageTag::ContextCompaction)),
+            // The prompt replayed after compaction shares the compaction label,
+            // but only the tagged system message defines the provider boundary.
+            user_message("continue", Some(AgentMessageTag::ContextCompaction)),
+        ];
+
+        let restored = messages_for_provider_from_serializable(&messages)
+            .iter()
+            .map(to_serializable)
+            .collect::<Vec<_>>();
+
+        assert_eq!(restored.len(), 2);
+        assert!(restored[0].has_same_payload(&system_message("latest summary", None)));
+        assert!(restored[1].has_same_payload(&user_message("continue", None)));
+    }
+
+    #[test]
+    fn provider_request_combines_trailing_tool_results_without_changing_checkpoint() {
+        let tool_call = |id: &str| SerializableContent::ToolUse {
+            id: id.to_string(),
+            call_id: None,
+            name: "fetch".to_string(),
+            input: serde_json::json!({ "url": "https://example.com" }),
+            signature: None,
+            additional_params: None,
+        };
+        let tool_result = |id: &str| SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: id.to_string(),
+                call_id: None,
+                content: vec![ToolResultContent::text(format!("result for {id}"))],
+            }],
+            tag: None,
+        };
+        let messages = vec![
+            user_message("old request", None),
+            system_message("latest summary", Some(AgentMessageTag::ContextCompaction)),
+            user_message("old request", Some(AgentMessageTag::ContextCompaction)),
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![tool_call("call-1"), tool_call("call-2")],
+                tag: None,
+            },
+            tool_result("call-1"),
+            tool_result("call-2"),
+        ];
+
+        let (history, prompt) =
+            request_for_provider_from_serializable(&messages).expect("provider request");
+
+        assert_eq!(messages.len(), 6);
+        assert_eq!(history.len(), 3);
+        assert!(matches!(history[0], Message::System { .. }));
+        assert!(matches!(history[1], Message::User { .. }));
+        assert!(matches!(history[2], Message::Assistant { .. }));
+        let Message::User { content } = prompt else {
+            panic!("tool results must form the user prompt");
+        };
+        assert_eq!(content.len(), 2);
+        assert!(content
+            .iter()
+            .all(|item| matches!(item, UserContent::ToolResult(_))));
+    }
+
+    #[test]
+    fn tool_result_image_survives_checkpoint_json_and_provider_projection() {
+        use rig::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
+
+        let image = Image {
+            data: DocumentSourceKind::Base64("aW1hZ2UtYnl0ZXM=".into()),
+            media_type: Some(ImageMediaType::PNG),
+            detail: Some(ImageDetail::High),
+            additional_params: Some(serde_json::json!({ "source": "tool" })),
+        };
+        let result_content = vec![
+            ToolResultContent::text("screenshot"),
+            ToolResultContent::Image(image.clone()),
+        ];
+        let messages = vec![
+            user_message("inspect the page", None),
+            SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::ToolUse {
+                    id: "call-1".into(),
+                    call_id: Some("provider-call-1".into()),
+                    name: "browser_screenshot".into(),
+                    input: serde_json::json!({}),
+                    signature: None,
+                    additional_params: None,
+                }],
+                tag: None,
+            },
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    call_id: Some("provider-call-1".into()),
+                    content: result_content.clone(),
+                }],
+                tag: None,
+            },
+        ];
+
+        let checkpoint = CheckpointData {
+            messages: messages
+                .iter()
+                .cloned()
+                .map(CheckpointMessage::from_provider)
+                .collect(),
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::BeforeCompletion),
+            flow: None,
+        };
+        let persisted = serde_json::to_value(&checkpoint).expect("checkpoint json");
+        assert_eq!(
+            persisted["messages"][2]["content"][0]["content"][1]["type"],
+            "image"
+        );
+        assert_eq!(
+            persisted["messages"][2]["content"][0]["content"][1]["data"]["value"],
+            "aW1hZ2UtYnl0ZXM="
+        );
+
+        let (_, prompt) =
+            request_for_provider_from_checkpoint(&checkpoint.messages).expect("provider request");
+        let Message::User { content } = prompt else {
+            panic!("tool result must be the provider prompt");
+        };
+        let UserContent::ToolResult(result) = content.first() else {
+            panic!("provider prompt must contain the tool result");
+        };
+        assert_eq!(result.id, "call-1");
+        assert_eq!(result.call_id.as_deref(), Some("provider-call-1"));
+        assert_eq!(
+            result.content.iter().cloned().collect::<Vec<_>>(),
+            result_content
+        );
+    }
+
+    #[test]
+    fn provider_request_rejects_unmatched_tool_protocol_messages() {
+        let call = SerializableMessage::Assistant {
+            id: None,
+            content: vec![SerializableContent::ToolUse {
+                id: "call-1".to_string(),
+                call_id: None,
+                name: "fetch".to_string(),
+                input: serde_json::json!({}),
+                signature: None,
+                additional_params: None,
+            }],
+            tag: None,
+        };
+        assert!(request_for_provider_from_serializable(&[call]).is_none());
+
+        let orphan = SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: "call-before-compaction".to_string(),
+                call_id: None,
+                content: vec![ToolResultContent::text("orphaned result")],
+            }],
+            tag: None,
+        };
+        assert!(request_for_provider_from_serializable(&[
+            system_message("summary", Some(AgentMessageTag::ContextCompaction)),
+            orphan,
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn provider_request_rejects_compaction_boundary_without_text_replay() {
+        let summary = system_message(
+            "## Compacted Conversation Context\n\nsummary",
+            Some(AgentMessageTag::ContextCompaction),
+        );
+
+        assert!(request_for_provider_from_serializable(std::slice::from_ref(&summary)).is_none());
+        assert!(request_for_provider_from_serializable(&[
+            summary,
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "call-before-compaction".into(),
+                    call_id: None,
+                    content: vec![ToolResultContent::text("orphaned result")],
+                }],
+                tag: None,
+            },
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn compaction_summary_tag_survives_payload_normalization() {
+        let mut messages = vec![
+            user_message("ordinary user message", None),
+            system_message(
+                "This summary replaces older checkpoint messages.\n\nA normalized summary.",
+                None,
+            ),
+        ];
+
+        assert!(tag_context_compaction_summary(&mut messages));
+        assert_eq!(messages[0].tag(), None);
+        assert_eq!(messages[1].tag(), Some(AgentMessageTag::ContextCompaction));
+    }
+
+    #[test]
+    fn compaction_boundary_tags_the_replayed_user_prompt() {
+        let mut messages = vec![
+            system_message(
+                "This summary replaces older checkpoint messages.\n\nA normalized summary.",
+                None,
+            ),
+            user_message("continue the original request", None),
+        ];
+
+        assert!(tag_context_compaction_boundary(&mut messages));
+        assert_eq!(messages[0].tag(), Some(AgentMessageTag::ContextCompaction));
+        assert_eq!(messages[1].tag(), Some(AgentMessageTag::ContextCompaction));
+    }
+
+    #[test]
+    fn compaction_boundary_skips_tool_results_when_tagging_replayed_prompt() {
+        let mut messages = vec![
+            system_message(
+                "This summary replaces older checkpoint messages.\n\nA normalized summary.",
+                None,
+            ),
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    call_id: None,
+                    content: vec![ToolResultContent::text("tool output")],
+                }],
+                tag: None,
+            },
+            user_message("continue the original request", None),
+        ];
+
+        assert!(tag_context_compaction_boundary(&mut messages));
+        assert_eq!(messages[1].tag(), None);
+        assert_eq!(messages[2].tag(), Some(AgentMessageTag::ContextCompaction));
+    }
+}

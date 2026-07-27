@@ -1,0 +1,3267 @@
+use crate::checkpoint::{checkpoint_message_display_text, CheckpointData};
+use crate::config::{self, ApprovalMode, Config, WebSearchProvider};
+use crate::conversation_memory::{
+    normalize_agent_memory_content, AgentMemoryEntry, AgentMemorySaveOutcome, ConversationMemory,
+};
+use crate::goal::{
+    parse_graph_value, validate_graph, FlowState, GoalState, GoalTodo, GraphConfig, GraphState,
+    RunStatus, TodoStatus,
+};
+use crate::state::{
+    AppState, InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
+    ScheduledChatHookState, SharedAppHandle,
+};
+use glob::Pattern;
+use rig::tool::Tool;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use spider::page::Page;
+use spider::website::Website;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{Emitter, Manager};
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
+use walkdir::WalkDir;
+
+/// Shared handle to the currently-active workspace path. Tools read this on every
+/// call so that path resolution always reflects the latest user selection.
+pub type WorkspaceArc = Arc<Mutex<Option<String>>>;
+
+/// Close JSON Schema object definitions before they are sent to a model
+/// provider. Schemars intentionally leaves objects open unless a Rust type
+/// opts into `deny_unknown_fields`; tool calls should never silently accept
+/// invented argument names.
+pub(crate) fn complete_tool_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    fn close_objects(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    close_objects(value);
+                }
+            }
+            serde_json::Value::Object(object) => {
+                for value in object.values_mut() {
+                    close_objects(value);
+                }
+                if object.contains_key("properties") && !object.contains_key("additionalProperties")
+                {
+                    object.insert(
+                        "additionalProperties".to_string(),
+                        serde_json::Value::Bool(false),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    close_objects(&mut schema);
+    schema
+}
+
+tokio::task_local! {
+    /// Conversation id for the in-flight chat turn. `submit_agent_input` scopes
+    /// the agent invocation with this so per-conv tools (currently `ask_user`)
+    /// can include it in events without threading the id through tool args.
+    pub static ACTIVE_CONV_ID: String;
+    /// Checkpoint writer for the in-flight outer run. Long-running tools can
+    /// durably advance checkpoint-owned state before performing nested work.
+    pub static ACTIVE_CHECKPOINT_WRITER: crate::chat_lifecycle::PromptCheckpointWriter;
+    /// True only while replaying one exact tool call that the user approved.
+    /// This lets sandbox path guards honor that single-use approval without
+    /// changing the persisted sandbox configuration.
+    pub static APPROVED_TOOL_CALL: bool;
+}
+
+/// Normalize a path to use `/` as the separator, even on Windows.
+/// Used for glob pattern matching, which expects a single forward-slash convention.
+fn to_forward_slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// Resolve a path supplied by the agent against the current workspace.
+///
+/// - When no workspace is set, the raw path is returned unchanged (back-compat).
+/// - With a workspace:
+///   - Relative paths are joined to the workspace root.
+///   - The result is canonicalized and must remain inside the workspace root.
+///   - Non-existent targets (e.g. `write_file` on a new file) are checked via
+///     their canonicalized parent — the file name is appended afterwards.
+pub(crate) async fn resolve_workspace_path(
+    raw: &str,
+    workspace: &WorkspaceArc,
+    config: &Arc<Mutex<Config>>,
+) -> Result<PathBuf, ToolCallError> {
+    let sandbox_mode = config.lock().await.approval_mode == ApprovalMode::Sandbox;
+    let approved = APPROVED_TOOL_CALL
+        .try_with(|approved| *approved)
+        .unwrap_or(false);
+    let ws_opt = workspace.lock().await.clone();
+    let Some(ws) = ws_opt else {
+        return if sandbox_mode && !approved {
+            Err(ToolCallError(
+                "Sandbox mode requires an active workspace before accessing paths".to_string(),
+            ))
+        } else {
+            Ok(PathBuf::from(raw))
+        };
+    };
+
+    let ws_root = PathBuf::from(&ws);
+    let candidate = crate::wsl::resolve_input_path(&ws_root, raw);
+
+    if !sandbox_mode || approved {
+        return Ok(candidate);
+    }
+
+    let ws_canon = fs::canonicalize(&ws_root)
+        .await
+        .unwrap_or_else(|_| ws_root.clone());
+
+    let target_canon = match fs::canonicalize(&candidate).await {
+        Ok(p) => p,
+        Err(_) => {
+            if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+                match fs::canonicalize(parent).await {
+                    Ok(p) => p.join(name),
+                    Err(_) => candidate.clone(),
+                }
+            } else {
+                candidate.clone()
+            }
+        }
+    };
+
+    if !target_canon.starts_with(&ws_canon) {
+        return Err(ToolCallError(format!(
+            "Path '{}' escapes the workspace root '{}'",
+            target_canon.display(),
+            ws_canon.display()
+        )));
+    }
+
+    Ok(target_canon)
+}
+
+// ─── Shared error type ────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub struct ToolCallError(pub String);
+
+// Time utility helper (needs unix_now_secs)
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+impl std::fmt::Display for ToolCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolCallError {}
+
+impl From<String> for ToolCallError {
+    fn from(s: String) -> Self {
+        ToolCallError(s)
+    }
+}
+
+impl From<std::io::Error> for ToolCallError {
+    fn from(e: std::io::Error) -> Self {
+        ToolCallError(e.to_string())
+    }
+}
+
+// ─── Atomic write helper ──────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SearchConversationMessagesArgs {
+    pub query: Option<String>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub struct SearchConversationMessagesTool {
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateGoalArgs {
+    pub objective: String,
+    pub summary: Option<String>,
+}
+
+pub struct CreateGoalTool {
+    pub app_handle: SharedAppHandle,
+}
+
+impl Tool for CreateGoalTool {
+    const NAME: &'static str = "create_goal";
+    type Error = ToolCallError;
+    type Args = CreateGoalArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Create a checkpoint-owned OpenAgent Goal for the current conversation when ongoing goal tracking is useful. Use this proactively for multi-step work discovered from context, then call update_goal to create and maintain its To-Dos."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["objective"],
+            "properties": {
+                "objective": {
+                    "type": "string",
+                    "description": "Clear objective the current conversation should track."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Optional initial note explaining why this goal was created or what has been observed so far."
+                }
+            }
+        })
+    }
+    async fn call(&self, args: CreateGoalArgs) -> Result<String, ToolCallError> {
+        let objective = args.objective.trim().to_string();
+        if objective.is_empty() {
+            return Err(ToolCallError("objective must not be empty".to_string()));
+        }
+        if args
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.trim().is_empty())
+        {
+            return Err(ToolCallError(
+                "summary must not be empty when provided".to_string(),
+            ));
+        }
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let app = self
+            .app_handle
+            .get()
+            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
+        let state = app.state::<AppState>();
+        let mut goal = GoalState::new(objective.clone());
+        goal.summary = args.summary.clone();
+        {
+            let mut snapshots = state.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .entry(conv_id.clone())
+                .or_insert_with(|| CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: None,
+                    flow: None,
+                });
+            if snapshot
+                .flow
+                .as_ref()
+                .is_some_and(|flow| !flow.status().is_terminal())
+            {
+                return Err(ToolCallError(
+                    "The active checkpoint already has a running Goal or Graph".to_string(),
+                ));
+            }
+            snapshot.flow = Some(FlowState::Goal(goal));
+        }
+        app.emit(
+            "goal-run-updated",
+            serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": "running" }),
+        )
+        .ok();
+
+        Ok(serde_json::json!({
+            "conv_id": conv_id,
+            "kind": "goal",
+            "objective": objective,
+            "status": "running",
+            "summary": args.summary
+        })
+        .to_string())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GoalTodoUpdate {
+    pub id: String,
+    pub task: Option<String>,
+    pub status: Option<String>,
+    pub result: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateGoalArgs {
+    #[serde(default)]
+    pub todos: Vec<GoalTodoUpdate>,
+    pub status: Option<String>,
+    pub summary: Option<String>,
+}
+
+pub struct UpdateGoalTool {
+    pub app_handle: SharedAppHandle,
+}
+
+impl Tool for UpdateGoalTool {
+    const NAME: &'static str = "update_goal";
+    type Error = ToolCallError;
+    type Args = UpdateGoalArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Create or update stable To-Dos in the current checkpoint Goal. OpenAgent derives completed only when the To-Do list is non-empty and every To-Do is completed. Set failed only for unrecoverable failure or blocked when user input or external state is required."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["todos"],
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "description": "Atomic additions or updates. New ids require task; existing ids may update status/result without repeating task.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id"],
+                        "properties": {
+                            "id": { "type": "string", "minLength": 1 },
+                            "task": { "type": "string", "minLength": 1 },
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"]
+                            },
+                            "result": {
+                                "type": "string",
+                                "description": "Concise result or verification evidence, especially when completing a To-Do."
+                            }
+                        }
+                    }
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["running", "completed", "failed", "blocked"],
+                    "description": "Optional terminal intent. completed is accepted only when all persisted To-Dos are completed."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise result of this single execution round, evidence, remaining work, or summary."
+                }
+            }
+        })
+    }
+    async fn call(&self, args: UpdateGoalArgs) -> Result<String, ToolCallError> {
+        if args.todos.is_empty() && args.status.is_none() && args.summary.is_none() {
+            return Err(ToolCallError(
+                "Provide at least one To-Do update, status, or summary".to_string(),
+            ));
+        }
+        if args
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.trim().is_empty())
+        {
+            return Err(ToolCallError(
+                "summary must not be empty when provided".to_string(),
+            ));
+        }
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let app = self
+            .app_handle
+            .get()
+            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?;
+        let state = app.state::<AppState>();
+        let goal = {
+            let mut snapshots = state.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&conv_id)
+                .ok_or_else(|| ToolCallError("The active checkpoint is unavailable".to_string()))?;
+            let Some(FlowState::Goal(current)) = snapshot.flow.as_ref() else {
+                return Err(ToolCallError(
+                    "The active checkpoint does not contain a Goal".to_string(),
+                ));
+            };
+            let mut next = current.clone();
+            for update in args.todos {
+                let id = update.id.trim();
+                if id.is_empty() || id != update.id {
+                    return Err(ToolCallError(
+                        "To-Do id must be non-empty without surrounding whitespace".to_string(),
+                    ));
+                }
+                let status = update
+                    .status
+                    .as_deref()
+                    .map(parse_todo_status)
+                    .transpose()?;
+                if update
+                    .result
+                    .as_deref()
+                    .is_some_and(|result| result.trim().is_empty())
+                {
+                    return Err(ToolCallError(
+                        "To-Do result must not be empty when provided".to_string(),
+                    ));
+                }
+                if let Some(todo) = next.todos.iter_mut().find(|todo| todo.id == id) {
+                    if let Some(task) = update.task {
+                        let task = task.trim();
+                        if task.is_empty() {
+                            return Err(ToolCallError("To-Do task must not be empty".to_string()));
+                        }
+                        todo.task = task.to_string();
+                    }
+                    if let Some(status) = status {
+                        todo.status = status;
+                    }
+                    if let Some(result) = update.result {
+                        todo.result = Some(result);
+                    }
+                } else {
+                    let task = update
+                        .task
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|task| !task.is_empty())
+                        .ok_or_else(|| {
+                            ToolCallError(format!("New To-Do '{id}' requires a non-empty task"))
+                        })?;
+                    next.todos.push(GoalTodo {
+                        id: id.to_string(),
+                        task: task.to_string(),
+                        status: status.unwrap_or(TodoStatus::Pending),
+                        result: update.result,
+                    });
+                }
+            }
+            if let Some(summary) = args.summary {
+                next.summary = Some(summary);
+            }
+            let requested_status = args
+                .status
+                .as_deref()
+                .map(|status| {
+                    RunStatus::parse(status).ok_or_else(|| {
+                        ToolCallError(
+                            "status must be one of running, completed, failed, blocked".to_string(),
+                        )
+                    })
+                })
+                .transpose()?;
+            match requested_status {
+                Some(RunStatus::Failed | RunStatus::Blocked) => {
+                    next.status = requested_status.expect("matched terminal status");
+                    next.terminal_reason = next.summary.clone();
+                }
+                _ => {
+                    next.status = RunStatus::Running;
+                    next.terminal_reason = None;
+                    next.reconcile_status();
+                    if requested_status == Some(RunStatus::Completed)
+                        && next.status != RunStatus::Completed
+                    {
+                        return Err(ToolCallError(
+                            "Goal cannot complete until it has at least one To-Do and every To-Do is completed"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            snapshot.flow = Some(FlowState::Goal(next.clone()));
+            next
+        };
+        let status = goal.status.as_str();
+        app.emit(
+            "goal-run-updated",
+            serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": status }),
+        )
+        .ok();
+        Ok(serde_json::json!({
+            "conv_id": conv_id,
+            "goal": goal
+        })
+        .to_string())
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateGoalGraphArgs {
+    pub objective: Option<String>,
+    pub graph: serde_json::Value,
+}
+
+pub struct CreateGoalGraphTool {
+    pub app_handle: SharedAppHandle,
+}
+
+impl Tool for CreateGoalGraphTool {
+    const NAME: &'static str = "create_goal_graph";
+    type Error = ToolCallError;
+    type Args = CreateGoalGraphArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Create and execute an OpenAgent /graph run. Use this proactively when the agent determines the task should be decomposed into dependency-aware graph nodes, even when the user did not type /graph. This call blocks until every dependency level has finished. The tool result contains the final output from every graph node, so do not add fallback/summarizer nodes just to collect results."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["graph"],
+            "properties": {
+                "objective": {
+                    "type": "string",
+                    "description": "Optional objective for the graph run. Required when no current goal/graph run exists; otherwise the existing objective is reused."
+                },
+                "graph": {
+                    "type": "object",
+                    "description": "Executable graph config.",
+                    "required": ["nodes"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "nodes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "Dependency-aware graph nodes.",
+                            "items": {
+                                "type": "object",
+                                "required": ["id", "task"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "id": { "type": "string", "minLength": 1 },
+                                    "task": { "type": "string", "minLength": 1 },
+                                    "depends_on": {
+                                        "type": "array",
+                                        "items": { "type": "string", "minLength": 1 },
+                                        "default": []
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    async fn call(&self, args: CreateGoalGraphArgs) -> Result<String, ToolCallError> {
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let graph_config: GraphConfig = parse_graph_value(args.graph.clone())
+            .map_err(|e| ToolCallError(format!("Invalid graph config: {e}")))?;
+        validate_graph(&graph_config).map_err(ToolCallError)?;
+        let graph = serde_json::to_string_pretty(&args.graph)
+            .map_err(|e| ToolCallError(format!("Invalid graph config: {e}")))?;
+        let app = self
+            .app_handle
+            .get()
+            .ok_or_else(|| ToolCallError("AppHandle not initialized".to_string()))?
+            .clone();
+        let state = app.state::<AppState>();
+        let existing_objective = state
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&conv_id)
+            .and_then(|snapshot| snapshot.flow.as_ref())
+            .map(|flow| match flow {
+                FlowState::Goal(goal) => goal.objective.clone(),
+                FlowState::Graph(graph) => graph.objective.clone(),
+            });
+        let objective = args
+            .objective
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or(existing_objective)
+            .unwrap_or_else(|| {
+                graph_config
+                    .nodes
+                    .iter()
+                    .map(|node| node.task.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        {
+            let mut snapshots = state.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&conv_id)
+                .ok_or_else(|| ToolCallError("The active checkpoint is unavailable".to_string()))?;
+            let iteration = match snapshot.flow.as_ref() {
+                Some(FlowState::Graph(existing)) => existing.iteration,
+                _ => 0,
+            };
+            let mut graph_state = GraphState::new(objective);
+            graph_state.iteration = iteration;
+            graph_state.configure(&graph_config);
+            snapshot.flow = Some(FlowState::Graph(graph_state));
+        }
+        ACTIVE_CHECKPOINT_WRITER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ToolCallError("No active checkpoint writer for Graph execution".to_string())
+            })?
+            .persist_current_snapshot_and_select()
+            .await
+            .map_err(ToolCallError)?;
+        app.emit(
+            "goal-run-updated",
+            serde_json::json!({ "conv_id": conv_id, "kind": "graph", "status": "running" }),
+        )
+        .ok();
+        crate::commands::execute_goal_graph_from_tool(app, conv_id, graph)
+            .await
+            .map_err(ToolCallError)
+    }
+}
+
+fn parse_todo_status(status: &str) -> Result<TodoStatus, ToolCallError> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "pending" => Ok(TodoStatus::Pending),
+        "in_progress" => Ok(TodoStatus::InProgress),
+        "completed" => Ok(TodoStatus::Completed),
+        _ => Err(ToolCallError(
+            "To-Do status must be one of pending, in_progress, completed".to_string(),
+        )),
+    }
+}
+
+impl Tool for SearchConversationMessagesTool {
+    const NAME: &'static str = "search_conversation_messages";
+    type Error = ToolCallError;
+    type Args = SearchConversationMessagesArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Search or page through the current conversation's complete user-visible messages. Use this when a checkpoint summary omits exact wording, identifiers, earlier decisions, or other details."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "description": "Optional case-insensitive text to search for. Omit to list messages." },
+                "offset": { "type": "integer", "minimum": 0, "description": "Zero-based offset within matched messages." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum messages to return (default 20)." }
+            }
+        })
+    }
+    async fn call(&self, args: SearchConversationMessagesArgs) -> Result<String, ToolCallError> {
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let mut messages = {
+            let memory = self.conversation_memory.lock().await;
+            let memory = memory
+                .as_ref()
+                .ok_or_else(|| ToolCallError("Conversation storage is unavailable".to_string()))?;
+            let mut lineage = Vec::new();
+            let mut current = Some(conv_id);
+            let mut visited = std::collections::HashSet::new();
+            while let Some(id) = current {
+                if !visited.insert(id.clone()) {
+                    break;
+                }
+                let metas = memory
+                    .get_checkpoint_metas(id.clone())
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                for meta in metas {
+                    if let Some((_, data)) = memory
+                        .get_checkpoint(meta.checkpoint_id.clone())
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?
+                    {
+                        lineage.extend(
+                            data.messages
+                                .into_iter()
+                                .filter(|message| message.timestamp > 0)
+                                .map(|message| (meta.checkpoint_id.clone(), message)),
+                        );
+                    }
+                }
+                current = memory
+                    .get_conversation(id)
+                    .await
+                    .map_err(|e| ToolCallError(e.to_string()))?
+                    .and_then(|meta| meta.compacted_from_conv_id);
+            }
+            lineage
+        };
+        messages.sort_by_key(|(_, message)| message.timestamp);
+
+        let query = args
+            .query
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty());
+        let matched = messages
+            .into_iter()
+            .filter(|(_, message)| {
+                query
+                    .as_ref()
+                    .map(|query| {
+                        checkpoint_message_display_text(message)
+                            .to_lowercase()
+                            .contains(query)
+                    })
+                    .unwrap_or(true)
+            })
+            .collect::<Vec<_>>();
+        let total = matched.len();
+        let offset = args.offset.unwrap_or(0).min(total);
+        let limit = args.limit.unwrap_or(20).clamp(1, 100);
+        let results = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(checkpoint_id, message)| {
+                serde_json::json!({
+                    "id": message.id,
+                    "role": message.role,
+                    "content": checkpoint_message_display_text(&message),
+                    "checkpoint_id": checkpoint_id,
+                    "status": message.status,
+                    "timestamp": message.timestamp
+                })
+            })
+            .collect::<Vec<_>>();
+
+        serde_json::to_string_pretty(&serde_json::json!({
+            "total": total,
+            "offset": offset,
+            "returned": results.len(),
+            "has_more": offset + results.len() < total,
+            "messages": results
+        }))
+        .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+async fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ToolCallError> {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    {
+        let mut f = fs::File::create(&tmp)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot create temp file: {}", e)))?;
+        f.write_all(content)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot write temp file: {}", e)))?;
+        f.flush()
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot flush temp file: {}", e)))?;
+        f.sync_all()
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot sync temp file: {}", e)))?;
+    }
+    fs::rename(&tmp, path)
+        .await
+        .map_err(|e| ToolCallError(format!("Cannot rename temp file: {}", e)))?;
+    Ok(())
+}
+
+// ─── get_skill_descriptions ───────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SkillDescriptionRequest {
+    pub category: String,
+    pub skill_names: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct GetSkillDescriptionsArgs {
+    pub requests: Vec<SkillDescriptionRequest>,
+}
+
+#[derive(Serialize)]
+struct SkillDescriptionResult {
+    category: String,
+    name: String,
+    description: String,
+    scope: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct MissingSkillDescription {
+    category: String,
+    name: String,
+}
+
+pub struct GetSkillDescriptionsTool {
+    pub workspace: WorkspaceArc,
+}
+
+impl Tool for GetSkillDescriptionsTool {
+    const NAME: &'static str = "get_skill_descriptions";
+    type Error = ToolCallError;
+    type Args = GetSkillDescriptionsArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Retrieve discovery details for one or more available skills by category and skill name. Returns each matching skill's description, scope, and SKILL.md path. Use this before reading full skill instructions."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "requests": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "One or more category/name lookups.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "description": "Category exactly as shown in the available Skills catalog."
+                            },
+                            "skill_names": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": { "type": "string" },
+                                "description": "One or more skill names from this category."
+                            }
+                        },
+                        "required": ["category", "skill_names"]
+                    }
+                }
+            },
+            "required": ["requests"]
+        })
+    }
+
+    async fn call(&self, args: GetSkillDescriptionsArgs) -> Result<String, ToolCallError> {
+        if args.requests.is_empty() {
+            return Err(ToolCallError(
+                "At least one skill description request is required".to_string(),
+            ));
+        }
+        let workspace = self.workspace.lock().await.clone();
+        let skills = crate::skills::load_skills_for_lookup(workspace.as_deref()).await;
+        let mut found = Vec::new();
+        let mut not_found = Vec::new();
+
+        for request in args.requests {
+            let requested_category = request.category.trim();
+            if requested_category.is_empty() || request.skill_names.is_empty() {
+                return Err(ToolCallError(
+                    "Every request requires a category and at least one skill name".to_string(),
+                ));
+            }
+            for requested_name in request.skill_names {
+                let requested_name = requested_name.trim();
+                if requested_name.is_empty() {
+                    return Err(ToolCallError("Skill names must not be empty".to_string()));
+                }
+                let mut matched = false;
+                for skill in &skills {
+                    let category_matches = skill
+                        .category
+                        .as_deref()
+                        .is_some_and(|category| category.eq_ignore_ascii_case(requested_category));
+                    if category_matches && skill.name.eq_ignore_ascii_case(requested_name) {
+                        matched = true;
+                        found.push(SkillDescriptionResult {
+                            category: skill.category.clone().unwrap_or_default(),
+                            name: skill.name.clone(),
+                            description: skill.description.clone(),
+                            scope: skill.scope.clone(),
+                            path: Path::new(&skill.path)
+                                .join("SKILL.md")
+                                .to_string_lossy()
+                                .to_string(),
+                        });
+                    }
+                }
+                if !matched {
+                    not_found.push(MissingSkillDescription {
+                        category: requested_category.to_string(),
+                        name: requested_name.to_string(),
+                    });
+                }
+            }
+        }
+
+        serde_json::to_string_pretty(&serde_json::json!({
+            "skills": found,
+            "not_found": not_found,
+        }))
+        .map_err(|error| ToolCallError(format!("Failed to serialize skill descriptions: {error}")))
+    }
+}
+
+// ─── read_file ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ReadFileArgs {
+    pub file_path: String,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub struct ReadFileTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for ReadFileTool {
+    const NAME: &'static str = "read_file";
+    type Error = ToolCallError;
+    type Args = ReadFileArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Read file contents with line numbers. Use offset/limit for pagination. Relative paths resolve against the current workspace."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file_path": { "type": "string", "description": "Path to file (relative paths resolve against the workspace)" },
+                "offset": { "type": "integer", "description": "Start line (0-indexed)" },
+                "limit": { "type": "integer", "description": "Max lines to read (default 2000)" }
+            },
+            "required": ["file_path"]
+        })
+    }
+    async fn call(&self, args: ReadFileArgs) -> Result<String, ToolCallError> {
+        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        let content = fs::read_to_string(&path)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot read {}: {}", path.display(), e)))?;
+
+        let lines: Vec<&str> = content.lines().collect();
+        let total = lines.len();
+        let offset = args.offset.unwrap_or(0);
+        let limit = args.limit.unwrap_or(2000);
+
+        let numbered: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(limit)
+            .map(|(i, line)| format!("{}| {}", i + 1, line))
+            .collect();
+
+        let body = numbered.join("\n");
+        if offset + limit < total {
+            Ok(format!(
+                "{}\n\n... ({} more lines, use offset={} to continue)",
+                body,
+                total - offset - limit,
+                offset + limit
+            ))
+        } else {
+            Ok(body)
+        }
+    }
+}
+
+// ─── write_file ───────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct WriteFileArgs {
+    pub file_path: String,
+    pub content: String,
+}
+
+pub struct WriteFileTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for WriteFileTool {
+    const NAME: &'static str = "write_file";
+    type Error = ToolCallError;
+    type Args = WriteFileArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Create a new file. Returns error if file already exists — use edit_file for existing files. Relative paths resolve against the current workspace."
+                    .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file_path": { "type": "string", "description": "Path to new file (relative paths resolve against the workspace)" },
+                "content": { "type": "string", "description": "File content" }
+            },
+            "required": ["file_path", "content"]
+        })
+    }
+    async fn call(&self, args: WriteFileArgs) -> Result<String, ToolCallError> {
+        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        if path.exists() {
+            return Err(ToolCallError(format!(
+                "{} already exists — use edit_file to modify it",
+                path.display()
+            )));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ToolCallError(format!("Cannot create directories: {}", e)))?;
+        }
+        atomic_write(&path, args.content.as_bytes()).await?;
+        Ok(format!("Created {}", path.display()))
+    }
+}
+
+// ─── edit_file ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct EditFileArgs {
+    pub file_path: String,
+    pub old_string: String,
+    pub new_string: String,
+    pub replace_all: Option<bool>,
+}
+
+pub struct EditFileTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for EditFileTool {
+    const NAME: &'static str = "edit_file";
+    type Error = ToolCallError;
+    type Args = EditFileArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Replace exact string in a file. If old_string appears multiple times and replace_all is false, returns error. Relative paths resolve against the current workspace.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file_path": { "type": "string", "description": "Path to file (relative paths resolve against the workspace)" },
+                "old_string": { "type": "string", "description": "Exact text to replace" },
+                "new_string": { "type": "string", "description": "Replacement text" },
+                "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)" }
+            },
+            "required": ["file_path", "old_string", "new_string"]
+        })
+    }
+    async fn call(&self, args: EditFileArgs) -> Result<String, ToolCallError> {
+        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        let content = fs::read_to_string(&path)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot read {}: {}", path.display(), e)))?;
+
+        if !content.contains(args.old_string.as_str()) {
+            return Err(ToolCallError(format!(
+                "old_string not found in {}",
+                path.display()
+            )));
+        }
+
+        let replace_all = args.replace_all.unwrap_or(false);
+        let count = content.matches(args.old_string.as_str()).count();
+
+        if count > 1 && !replace_all {
+            return Err(ToolCallError(format!(
+                "old_string appears {} times — add more context to make it unique, or set replace_all=true",
+                count
+            )));
+        }
+
+        let new_content = if replace_all {
+            content.replace(args.old_string.as_str(), &args.new_string)
+        } else {
+            content.replacen(args.old_string.as_str(), &args.new_string, 1)
+        };
+
+        atomic_write(&path, new_content.as_bytes()).await?;
+
+        Ok(format!(
+            "Replaced {} occurrence(s) in {}",
+            if replace_all { count } else { 1 },
+            path.display()
+        ))
+    }
+}
+
+// ─── ls ───────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct LsArgs {
+    pub path: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LsEntry {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+pub struct LsTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for LsTool {
+    const NAME: &'static str = "ls";
+    type Error = ToolCallError;
+    type Args = LsArgs;
+    type Output = Vec<LsEntry>;
+
+    fn description(&self) -> String {
+        "List directory contents (non-recursive). Directories appear first. Defaults to the workspace root; relative paths resolve against the workspace."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "description": "Directory to list (default: workspace root, or '.' if no workspace)" }
+            }
+        })
+    }
+    async fn call(&self, args: LsArgs) -> Result<Vec<LsEntry>, ToolCallError> {
+        let raw = args.path.as_deref().unwrap_or(".");
+        let path = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
+        let mut entries = Vec::new();
+
+        let mut dir = fs::read_dir(&path)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot read {}: {}", path.display(), e)))?;
+
+        while let Some(entry) = dir
+            .next_entry()
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))?
+        {
+            let ft = entry
+                .file_type()
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?;
+            entries.push(LsEntry {
+                path: entry.path().to_string_lossy().to_string(),
+                is_dir: ft.is_dir(),
+            });
+        }
+
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.path.cmp(&b.path)));
+        Ok(entries)
+    }
+}
+
+// ─── glob ─────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct GlobArgs {
+    pub pattern: String,
+    pub path: Option<String>,
+}
+
+pub struct GlobTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for GlobTool {
+    const NAME: &'static str = "glob";
+    type Error = ToolCallError;
+    type Args = GlobArgs;
+    type Output = Vec<String>;
+
+    fn description(&self) -> String {
+        "Find files matching a glob pattern (supports *, **, ?, [abc]). Defaults to the workspace root."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "pattern": { "type": "string", "description": "Glob pattern e.g. **/*.rs" },
+                "path": { "type": "string", "description": "Root directory (default: workspace root, or '.' if no workspace)" }
+            },
+            "required": ["pattern"]
+        })
+    }
+    async fn call(&self, args: GlobArgs) -> Result<Vec<String>, ToolCallError> {
+        let raw = args.path.as_deref().unwrap_or(".");
+        let root = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
+        let root_fwd = to_forward_slash(&root);
+        let full_pattern = if args.pattern.starts_with('/') || args.pattern.contains(":/") {
+            args.pattern.replace('\\', "/")
+        } else {
+            format!(
+                "{}/{}",
+                root_fwd.trim_end_matches('/'),
+                args.pattern.replace('\\', "/")
+            )
+        };
+
+        let pat = Pattern::new(&full_pattern)
+            .map_err(|e| ToolCallError(format!("Invalid glob pattern: {}", e)))?;
+
+        let results: Vec<String> = WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| to_forward_slash(e.path()))
+            .filter(|p| pat.matches(p))
+            .collect();
+
+        Ok(results)
+    }
+}
+
+// ─── grep ─────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct GrepArgs {
+    pub pattern: String,
+    pub path: String,
+    pub glob: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct GrepMatch {
+    pub file: String,
+    pub line: usize,
+    pub content: String,
+}
+
+pub struct GrepTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for GrepTool {
+    const NAME: &'static str = "grep";
+    type Error = ToolCallError;
+    type Args = GrepArgs;
+    type Output = Vec<GrepMatch>;
+
+    fn description(&self) -> String {
+        "Search for literal text in files. Uses ripgrep if available. Returns file, line number, and matched content. Relative paths resolve against the workspace.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "pattern": { "type": "string", "description": "Literal text to search for" },
+                "path": { "type": "string", "description": "File or directory to search (relative paths resolve against the workspace)" },
+                "glob": { "type": "string", "description": "File filter e.g. *.rs or src/**/*.ts" }
+            },
+            "required": ["pattern", "path"]
+        })
+    }
+    async fn call(&self, args: GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
+        let resolved = resolve_workspace_path(&args.path, &self.workspace, &self.config).await?;
+        let resolved_args = GrepArgs {
+            pattern: args.pattern,
+            path: resolved.to_string_lossy().to_string(),
+            glob: args.glob,
+        };
+        if let Ok(rg) = which::which("rg") {
+            return grep_with_rg(&rg, &resolved_args).await;
+        }
+        grep_native(&resolved_args).await
+    }
+}
+
+async fn grep_with_rg(
+    rg: &std::path::Path,
+    args: &GrepArgs,
+) -> Result<Vec<GrepMatch>, ToolCallError> {
+    // Use --json so paths containing ':' (e.g. Windows drive letters) parse correctly.
+    let mut cmd = tokio::process::Command::new(rg);
+    cmd.args(["--json", "--fixed-strings", "--max-count", "100"]);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Some(g) = &args.glob {
+        cmd.args(["--glob", g]);
+    }
+    cmd.arg(&args.pattern).arg(&args.path);
+
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| ToolCallError(e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+            continue;
+        }
+        let data = match v.get("data") {
+            Some(d) => d,
+            None => continue,
+        };
+        let file = data
+            .pointer("/path/text")
+            .and_then(|p| p.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let line_no = data
+            .get("line_number")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0) as usize;
+        let content = data
+            .pointer("/lines/text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim_end_matches('\n')
+            .to_string();
+        if file.is_empty() || line_no == 0 {
+            continue;
+        }
+        results.push(GrepMatch {
+            file,
+            line: line_no,
+            content,
+        });
+    }
+    Ok(results)
+}
+
+// ─── save_agent_memory ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SaveAgentMemoryArgs {
+    pub scope: String,
+    pub content: String,
+}
+
+pub struct SaveAgentMemoryTool {
+    pub db_path: PathBuf,
+    /// The resolved workspace path, used to map scope "project" → actual DB scope key.
+    /// If None, "project" falls back to "global".
+    pub workspace_path: Option<String>,
+    pub embedding_model: crate::state::EmbeddingModel,
+}
+
+impl Tool for SaveAgentMemoryTool {
+    const NAME: &'static str = "save_agent_memory";
+    type Error = ToolCallError;
+    type Args = SaveAgentMemoryArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Persist a new memory entry. Call once per distinct fact. Do NOT duplicate existing entries or contradict user-written memory.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        let scope_desc = if self.workspace_path.is_some() {
+            "Memory scope: 'global' for user-wide facts (preferences, habits, skills that apply across all projects); 'project' for facts specific to the current workspace/project."
+        } else {
+            "Memory scope: use 'global' (no workspace is active, so 'project' also resolves to global)."
+        };
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "project"],
+                    "description": scope_desc
+                },
+                "content": {
+                    "type": "string",
+                    "description": "A concise, self-contained memory statement (one fact per call)."
+                }
+            },
+            "required": ["scope", "content"]
+        })
+    }
+    async fn call(&self, args: SaveAgentMemoryArgs) -> Result<String, ToolCallError> {
+        let content = args.content;
+        let normalized_content = normalize_agent_memory_content(&content);
+        if normalized_content.is_empty() {
+            return Err(ToolCallError("Memory content is empty".into()));
+        }
+        let scope = match args.scope.as_str() {
+            "project" => self
+                .workspace_path
+                .clone()
+                .unwrap_or_else(|| "global".to_string()),
+            _ => "global".to_string(),
+        };
+
+        let model_opt = self.embedding_model.lock().await.clone();
+        let content_for_embed = content.clone();
+        let vector_blob: Option<Vec<u8>> = if let Some(model) = model_opt {
+            tokio::task::spawn_blocking(move || {
+                model
+                    .embed(vec![content_for_embed.as_str()], None)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|e| e.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
+        let outcome = ConversationMemory::from_path(self.db_path.clone())
+            .save_agent_memory_with_similarity_filter(scope, content, vector_blob, 0.94, None)
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))?;
+
+        Ok(match outcome {
+            AgentMemorySaveOutcome::Saved { id } => format!("Memory saved (id: {id})"),
+            AgentMemorySaveOutcome::DuplicateExact { id, scope } => {
+                format!("Memory already exists (id: {id}, scope: {scope})")
+            }
+            AgentMemorySaveOutcome::MergedSimilar {
+                id,
+                scope,
+                similarity,
+            } => format!(
+                "Memory skipped as too similar to existing memory (id: {id}, scope: {scope}, similarity: {similarity:.3})"
+            ),
+        })
+    }
+}
+
+// ─── websearch ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SearchAgentMemoryArgs {
+    pub query: String,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub struct SearchAgentMemoryTool {
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub workspace: WorkspaceArc,
+    pub embedding_model: crate::state::EmbeddingModel,
+}
+
+impl Tool for SearchAgentMemoryTool {
+    const NAME: &'static str = "search_agent_memory";
+    type Error = ToolCallError;
+    type Args = SearchAgentMemoryArgs;
+    type Output = Vec<AgentMemoryEntry>;
+
+    fn description(&self) -> String {
+        "RAG search long-term agent memories. Use this to retrieve user-wide or project-specific memory before answering, planning, or updating memory.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "description": "Search query describing the memory needed." },
+                "scopes": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["global", "project", "all"] },
+                    "description": "Memory scopes to search. Defaults to global and current project. 'all' searches every stored scope."
+                },
+                "limit": { "type": "integer", "description": "Maximum memories to return (default 5, max 20)." }
+            },
+            "required": ["query"]
+        })
+    }
+    async fn call(
+        &self,
+        args: SearchAgentMemoryArgs,
+    ) -> Result<Vec<AgentMemoryEntry>, ToolCallError> {
+        let query = args.query.trim().to_string();
+        if query.is_empty() {
+            return Err(ToolCallError("query is empty".into()));
+        }
+
+        let requested = args.scopes.unwrap_or_default();
+        let search_all = requested.iter().any(|s| s == "all");
+        let mut scopes = Vec::new();
+        if !search_all {
+            if requested.is_empty() || requested.iter().any(|s| s == "global") {
+                scopes.push("global".to_string());
+            }
+            if requested.is_empty() || requested.iter().any(|s| s == "project") {
+                if let Some(wp) = self.workspace.lock().await.clone() {
+                    scopes.push(wp);
+                }
+            }
+        }
+
+        let limit = args.limit.unwrap_or(5).clamp(1, 20);
+        let db_path = {
+            let mem = self.conversation_memory.lock().await;
+            mem.as_ref().map(|cm| cm.db_path.clone())
+        };
+        let Some(db_path) = db_path else {
+            return Ok(Vec::new());
+        };
+        let cm = ConversationMemory::from_path(db_path);
+
+        if search_all {
+            scopes = cm
+                .active_agent_memory_scopes()
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?;
+        }
+
+        let query_embedding: Option<Vec<f32>> = {
+            let model_opt = self.embedding_model.lock().await.clone();
+            if let Some(model) = model_opt {
+                let q = query.clone();
+                tokio::task::spawn_blocking(move || {
+                    model
+                        .embed(vec![q.as_str()], None)
+                        .ok()
+                        .and_then(|v| v.into_iter().next())
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        };
+
+        cm.hybrid_search_agent_memories(&query, query_embedding, scopes, limit)
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateAgentMemoryAction {
+    Save,
+    Update,
+    Delete,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateAgentMemoryArgs {
+    pub action: UpdateAgentMemoryAction,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+pub struct UpdateAgentMemoryTool {
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub workspace: WorkspaceArc,
+    pub embedding_model: crate::state::EmbeddingModel,
+}
+
+impl Tool for UpdateAgentMemoryTool {
+    const NAME: &'static str = "update_agent_memory";
+    type Error = ToolCallError;
+    type Args = UpdateAgentMemoryArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Create, update, or delete structured long-term agent memory. Prefer search_agent_memory first to avoid duplicates. Use one concise independent fact per save/update.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "action": { "type": "string", "enum": ["save", "update", "delete"] },
+                "id": { "type": "string", "description": "Required for update and delete." },
+                "scope": { "type": "string", "enum": ["global", "project"], "description": "Required for save; optional for update." },
+                "content": { "type": "string", "description": "Required for save and update." }
+            },
+            "required": ["action"]
+        })
+    }
+    async fn call(&self, args: UpdateAgentMemoryArgs) -> Result<String, ToolCallError> {
+        match args.action {
+            UpdateAgentMemoryAction::Save => {
+                let scope = args.scope.unwrap_or_else(|| "global".to_string());
+                let content = args
+                    .content
+                    .ok_or_else(|| ToolCallError("content is required for save".into()))?;
+                let (db_path, workspace_path) = {
+                    let mem = self.conversation_memory.lock().await;
+                    let db_path = mem.as_ref().map(|cm| cm.db_path.clone()).ok_or_else(|| {
+                        ToolCallError("Conversation memory is not initialised".into())
+                    })?;
+                    (db_path, self.workspace.lock().await.clone())
+                };
+                SaveAgentMemoryTool {
+                    db_path,
+                    workspace_path,
+                    embedding_model: self.embedding_model.clone(),
+                }
+                .call(SaveAgentMemoryArgs { scope, content })
+                .await
+            }
+            UpdateAgentMemoryAction::Delete => {
+                let id = args
+                    .id
+                    .ok_or_else(|| ToolCallError("id is required for delete".into()))?;
+                let db_path = {
+                    let mem = self.conversation_memory.lock().await;
+                    mem.as_ref().map(|cm| cm.db_path.clone()).ok_or_else(|| {
+                        ToolCallError("Conversation memory is not initialised".into())
+                    })?
+                };
+                tokio::task::spawn_blocking(move || {
+                    let conn =
+                        Connection::open(&db_path).map_err(|e| ToolCallError(e.to_string()))?;
+                    let changed = conn
+                        .execute("DELETE FROM agent_memories WHERE id = ?1", params![id])
+                        .map_err(|e| ToolCallError(e.to_string()))?;
+                    Ok::<String, ToolCallError>(format!("Deleted {changed} memory record(s)"))
+                })
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?
+            }
+            UpdateAgentMemoryAction::Update => {
+                let id = args
+                    .id
+                    .ok_or_else(|| ToolCallError("id is required for update".into()))?;
+                let content = args
+                    .content
+                    .ok_or_else(|| ToolCallError("content is required for update".into()))?;
+                let normalized = normalize_agent_memory_content(&content);
+                if normalized.is_empty() {
+                    return Err(ToolCallError("Memory content is empty".into()));
+                }
+                let scope = args.scope.map(|s| match s.as_str() {
+                    "project" => "project".to_string(),
+                    _ => "global".to_string(),
+                });
+                let scope = match scope {
+                    Some(s) if s == "project" => Some(
+                        self.workspace
+                            .lock()
+                            .await
+                            .clone()
+                            .unwrap_or_else(|| "global".to_string()),
+                    ),
+                    other => other,
+                };
+
+                let model_opt = self.embedding_model.lock().await.clone();
+                let content_for_embed = content.clone();
+                let vector_blob: Option<Vec<u8>> = if let Some(model) = model_opt {
+                    tokio::task::spawn_blocking(move || {
+                        model
+                            .embed(vec![content_for_embed.as_str()], None)
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                            .map(|e| e.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+
+                let db_path = {
+                    let mem = self.conversation_memory.lock().await;
+                    mem.as_ref().map(|cm| cm.db_path.clone()).ok_or_else(|| {
+                        ToolCallError("Conversation memory is not initialised".into())
+                    })?
+                };
+                tokio::task::spawn_blocking(move || {
+                    let conn = Connection::open(&db_path).map_err(|e| ToolCallError(e.to_string()))?;
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let changed = if let Some(scope) = scope {
+                        conn.execute(
+                            "UPDATE agent_memories SET scope = ?1, content = ?2, vector = ?3, updated_at = ?4 WHERE id = ?5",
+                            params![scope, content, vector_blob, ts, id],
+                        )
+                    } else {
+                        conn.execute(
+                            "UPDATE agent_memories SET content = ?1, vector = ?2, updated_at = ?3 WHERE id = ?4",
+                            params![content, vector_blob, ts, id],
+                        )
+                    }
+                    .map_err(|e| ToolCallError(e.to_string()))?;
+                    Ok::<String, ToolCallError>(format!("Updated {changed} memory record(s)"))
+                })
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ScheduleChatHookArgs {
+    pub message: String,
+    #[serde(default)]
+    pub delay_minutes: Option<u64>,
+    #[serde(default)]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub recurrence: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<u64>,
+    #[serde(default)]
+    pub time_of_day: Option<String>,
+    #[serde(default)]
+    pub weekdays: Option<Vec<String>>,
+    #[serde(default)]
+    pub conv_id: Option<String>,
+    #[serde(default)]
+    pub role_id: Option<String>,
+}
+
+pub struct ScheduleChatHookTool {
+    pub app_handle: SharedAppHandle,
+}
+
+#[derive(Clone)]
+enum ChatHookSchedule {
+    Once(Duration),
+    Interval(Duration),
+    Calendar {
+        weekdays: Vec<chrono::Weekday>,
+        time: chrono::NaiveTime,
+    },
+}
+
+impl ChatHookSchedule {
+    fn is_recurring(&self) -> bool {
+        !matches!(self, ChatHookSchedule::Once(_))
+    }
+
+    fn next_delay(&self) -> Duration {
+        match self {
+            ChatHookSchedule::Once(delay) | ChatHookSchedule::Interval(delay) => *delay,
+            ChatHookSchedule::Calendar { weekdays, time } => next_calendar_delay(weekdays, *time),
+        }
+    }
+}
+
+fn parse_run_at_delay(run_at: &str) -> Result<Duration, ToolCallError> {
+    use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+
+    let now = Local::now();
+    let target: DateTime<Local> = if let Ok(dt) = DateTime::parse_from_rfc3339(run_at) {
+        dt.with_timezone(&Local)
+    } else if let Ok(ndt) = NaiveDateTime::parse_from_str(run_at, "%Y-%m-%d %H:%M:%S") {
+        Local.from_local_datetime(&ndt).single().ok_or_else(|| {
+            ToolCallError("run_at is ambiguous or invalid in local timezone".into())
+        })?
+    } else if let Ok(ndt) = NaiveDateTime::parse_from_str(run_at, "%Y-%m-%d %H:%M") {
+        Local.from_local_datetime(&ndt).single().ok_or_else(|| {
+            ToolCallError("run_at is ambiguous or invalid in local timezone".into())
+        })?
+    } else {
+        return Err(ToolCallError(
+            "run_at must be RFC3339 or 'YYYY-MM-DD HH:MM[:SS]'".into(),
+        ));
+    };
+
+    let delta = target.signed_duration_since(now);
+    Ok(delta.to_std().unwrap_or_else(|_| Duration::from_secs(0)))
+}
+
+fn parse_time_of_day(raw: &str) -> Result<chrono::NaiveTime, ToolCallError> {
+    chrono::NaiveTime::parse_from_str(raw, "%H:%M:%S")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(raw, "%H:%M"))
+        .map_err(|_| ToolCallError("time_of_day must be 'HH:MM' or 'HH:MM:SS'".into()))
+}
+
+fn parse_weekday(raw: &str) -> Result<chrono::Weekday, ToolCallError> {
+    match raw.trim().to_lowercase().as_str() {
+        "mon" | "monday" | "1" => Ok(chrono::Weekday::Mon),
+        "tue" | "tues" | "tuesday" | "2" => Ok(chrono::Weekday::Tue),
+        "wed" | "wednesday" | "3" => Ok(chrono::Weekday::Wed),
+        "thu" | "thur" | "thurs" | "thursday" | "4" => Ok(chrono::Weekday::Thu),
+        "fri" | "friday" | "5" => Ok(chrono::Weekday::Fri),
+        "sat" | "saturday" | "6" => Ok(chrono::Weekday::Sat),
+        "sun" | "sunday" | "7" => Ok(chrono::Weekday::Sun),
+        other => Err(ToolCallError(format!("Invalid weekday: {other}"))),
+    }
+}
+
+fn next_calendar_delay(weekdays: &[chrono::Weekday], time: chrono::NaiveTime) -> Duration {
+    use chrono::{Datelike, Local, TimeZone};
+
+    let now = Local::now();
+    let today = now.date_naive();
+    for offset in 0..=14 {
+        let date = today + chrono::Duration::days(offset);
+        if !weekdays.contains(&date.weekday()) {
+            continue;
+        }
+        let naive = date.and_time(time);
+        let target = match Local.from_local_datetime(&naive) {
+            chrono::LocalResult::Single(dt) => dt,
+            chrono::LocalResult::Ambiguous(earliest, _) => earliest,
+            chrono::LocalResult::None => continue,
+        };
+        if target > now {
+            return target
+                .signed_duration_since(now)
+                .to_std()
+                .unwrap_or_else(|_| Duration::from_secs(0));
+        }
+    }
+    Duration::from_secs(24 * 60 * 60)
+}
+
+fn build_chat_hook_schedule(
+    args: &ScheduleChatHookArgs,
+) -> Result<(ChatHookSchedule, String), ToolCallError> {
+    match args.recurrence.as_deref() {
+        Some("interval_minutes") => {
+            let minutes = args
+                .interval_minutes
+                .or(args.delay_minutes)
+                .ok_or_else(|| ToolCallError("interval_minutes is required".into()))?;
+            if minutes == 0 {
+                return Err(ToolCallError(
+                    "interval_minutes must be greater than 0".into(),
+                ));
+            }
+            Ok((
+                ChatHookSchedule::Interval(Duration::from_secs(minutes.saturating_mul(60))),
+                format!("every {minutes} minute(s)"),
+            ))
+        }
+        Some("daily") => {
+            let raw_time = args.time_of_day.as_deref().ok_or_else(|| {
+                ToolCallError("time_of_day is required for daily recurrence".into())
+            })?;
+            let time = parse_time_of_day(raw_time)?;
+            Ok((
+                ChatHookSchedule::Calendar {
+                    weekdays: vec![
+                        chrono::Weekday::Mon,
+                        chrono::Weekday::Tue,
+                        chrono::Weekday::Wed,
+                        chrono::Weekday::Thu,
+                        chrono::Weekday::Fri,
+                        chrono::Weekday::Sat,
+                        chrono::Weekday::Sun,
+                    ],
+                    time,
+                },
+                format!("daily at {raw_time}"),
+            ))
+        }
+        Some("weekdays") => {
+            let raw_time = args.time_of_day.as_deref().ok_or_else(|| {
+                ToolCallError("time_of_day is required for weekdays recurrence".into())
+            })?;
+            let time = parse_time_of_day(raw_time)?;
+            Ok((
+                ChatHookSchedule::Calendar {
+                    weekdays: vec![
+                        chrono::Weekday::Mon,
+                        chrono::Weekday::Tue,
+                        chrono::Weekday::Wed,
+                        chrono::Weekday::Thu,
+                        chrono::Weekday::Fri,
+                    ],
+                    time,
+                },
+                format!("weekdays at {raw_time}"),
+            ))
+        }
+        Some("weekly") => {
+            let raw_time = args.time_of_day.as_deref().ok_or_else(|| {
+                ToolCallError("time_of_day is required for weekly recurrence".into())
+            })?;
+            let raw_days = args.weekdays.as_ref().ok_or_else(|| {
+                ToolCallError("weekdays is required for weekly recurrence".into())
+            })?;
+            let mut weekdays = Vec::new();
+            for day in raw_days {
+                let parsed = parse_weekday(day)?;
+                if !weekdays.contains(&parsed) {
+                    weekdays.push(parsed);
+                }
+            }
+            if weekdays.is_empty() {
+                return Err(ToolCallError("weekdays cannot be empty".into()));
+            }
+            let time = parse_time_of_day(raw_time)?;
+            Ok((
+                ChatHookSchedule::Calendar { weekdays, time },
+                format!("weekly on {:?} at {raw_time}", raw_days),
+            ))
+        }
+        Some(other) => Err(ToolCallError(format!(
+            "Unsupported recurrence '{other}'. Use interval_minutes, daily, weekdays, or weekly"
+        ))),
+        None => {
+            let delay = if let Some(minutes) = args.delay_minutes {
+                Duration::from_secs(minutes.saturating_mul(60))
+            } else if let Some(run_at) = args.run_at.as_deref() {
+                parse_run_at_delay(run_at)?
+            } else {
+                return Err(ToolCallError(
+                    "delay_minutes, run_at, or recurrence is required".into(),
+                ));
+            };
+            Ok((
+                ChatHookSchedule::Once(delay),
+                format!("once in {} seconds", delay.as_secs()),
+            ))
+        }
+    }
+}
+
+fn scheduled_chat_hooks_path() -> PathBuf {
+    config::config_dir().join("scheduled_chat_hooks.json")
+}
+
+pub async fn persist_scheduled_chat_hooks(
+    state: &crate::state::AppState,
+) -> Result<(), ToolCallError> {
+    let definitions = {
+        let hooks = state.scheduled_chat_hooks.lock().await;
+        let mut definitions = hooks
+            .values()
+            .map(|item| ScheduledChatHookDefinition {
+                record: item.record.clone(),
+                args: item.args.clone(),
+            })
+            .collect::<Vec<_>>();
+        definitions.sort_by_key(|definition| definition.record.next_run_at);
+        definitions
+    };
+
+    let path = scheduled_chat_hooks_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let content = serde_json::to_vec_pretty(&definitions)
+        .map_err(|e| ToolCallError(format!("Cannot serialize scheduled hooks: {e}")))?;
+    atomic_write(&path, &content).await
+}
+
+async fn load_persisted_scheduled_chat_hooks(
+) -> Result<Vec<ScheduledChatHookDefinition>, ToolCallError> {
+    let path = scheduled_chat_hooks_path();
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&path)
+        .await
+        .map_err(|e| ToolCallError(format!("Cannot read {}: {e}", path.display())))?;
+    serde_json::from_str(&content)
+        .map_err(|e| ToolCallError(format!("Cannot parse {}: {e}", path.display())))
+}
+
+fn spawn_scheduled_chat_hook(
+    app: tauri::AppHandle,
+    hook_id: String,
+    conv_id: Option<String>,
+    role_id: Option<String>,
+    message: String,
+    schedule: ChatHookSchedule,
+    recurring: bool,
+    first_delay: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut next_delay = first_delay;
+        loop {
+            tokio::time::sleep(next_delay).await;
+            if let Err(err) = crate::commands::run_background_chat_hook(
+                app.clone(),
+                conv_id.clone(),
+                role_id.clone(),
+                message.clone(),
+            )
+            .await
+            {
+                let _ = app.emit(
+                    "scheduled-chat-hook-error",
+                    serde_json::json!({
+                        "hook_id": hook_id,
+                        "error": err,
+                    }),
+                );
+            }
+            if !recurring {
+                break;
+            }
+            next_delay = schedule.next_delay();
+            if let Some(state) = app.try_state::<crate::state::AppState>() {
+                {
+                    let mut hooks = state.scheduled_chat_hooks.lock().await;
+                    if let Some(item) = hooks.get_mut(&hook_id) {
+                        item.record.next_run_at = unix_now_secs() + next_delay.as_secs() as i64;
+                    }
+                }
+                let _ = persist_scheduled_chat_hooks(&state).await;
+            }
+        }
+        if !recurring {
+            if let Some(state) = app.try_state::<crate::state::AppState>() {
+                {
+                    let mut hooks = state.scheduled_chat_hooks.lock().await;
+                    hooks.remove(&hook_id);
+                }
+                let _ = persist_scheduled_chat_hooks(&state).await;
+            }
+        }
+    })
+}
+
+async fn register_scheduled_chat_hook(
+    app: tauri::AppHandle,
+    mut args: ScheduleChatHookArgs,
+    hook_id: Option<String>,
+    created_at: Option<i64>,
+    first_delay_override: Option<Duration>,
+    persist: bool,
+) -> Result<(String, String), ToolCallError> {
+    let message = args.message.trim().to_string();
+    if message.is_empty() {
+        return Err(ToolCallError("message is empty".into()));
+    }
+    args.message = message.clone();
+
+    let (schedule, schedule_desc) = build_chat_hook_schedule(&args)?;
+    let hook_id = hook_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let conv_id = args.conv_id.clone().filter(|id| !id.trim().is_empty());
+    args.conv_id = conv_id.clone();
+    let role_id = args.role_id.clone().filter(|id| !id.trim().is_empty());
+    if let Some(role_id) = role_id.as_deref() {
+        let state = app.state::<crate::state::AppState>();
+        let db_path = {
+            let memory = state.conversation_memory.lock().await;
+            memory.as_ref().map(|value| value.db_path.clone())
+        };
+        let role_exists = if let Some(db_path) = db_path {
+            crate::conversation_memory::ConversationMemory::from_path(db_path)
+                .get_agent_role(role_id)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+                .is_some()
+        } else {
+            false
+        };
+        if !role_exists {
+            return Err(ToolCallError(format!("Unknown role id: {role_id}")));
+        }
+    }
+    args.role_id = role_id.clone();
+
+    let recurring = schedule.is_recurring();
+    let first_delay = first_delay_override.unwrap_or_else(|| schedule.next_delay());
+    let created_at = created_at.unwrap_or_else(unix_now_secs);
+    let record = ScheduledChatHookRecord {
+        id: hook_id.clone(),
+        message: message.clone(),
+        conv_id: conv_id.clone(),
+        role_id: role_id.clone(),
+        schedule: schedule_desc.clone(),
+        recurring,
+        created_at,
+        next_run_at: unix_now_secs() + first_delay.as_secs() as i64,
+    };
+
+    let handle = spawn_scheduled_chat_hook(
+        app.clone(),
+        hook_id.clone(),
+        conv_id,
+        role_id,
+        message,
+        schedule,
+        recurring,
+        first_delay,
+    );
+    let state = app.state::<crate::state::AppState>();
+    {
+        let mut hooks = state.scheduled_chat_hooks.lock().await;
+        hooks.insert(
+            hook_id.clone(),
+            ScheduledChatHookState {
+                record,
+                args,
+                handle,
+            },
+        );
+    }
+    if persist {
+        persist_scheduled_chat_hooks(&state).await?;
+    }
+
+    Ok((hook_id, schedule_desc))
+}
+
+pub async fn restore_scheduled_chat_hooks(app: tauri::AppHandle) -> Result<usize, ToolCallError> {
+    let definitions = load_persisted_scheduled_chat_hooks().await?;
+    let now = unix_now_secs();
+    let mut restored = 0usize;
+
+    for definition in definitions {
+        let first_delay = if definition.record.next_run_at <= now {
+            Duration::from_secs(0)
+        } else {
+            Duration::from_secs((definition.record.next_run_at - now) as u64)
+        };
+        let mut args = definition.args;
+        args.conv_id = definition.record.conv_id.clone();
+        if register_scheduled_chat_hook(
+            app.clone(),
+            args,
+            Some(definition.record.id),
+            Some(definition.record.created_at),
+            Some(first_delay),
+            false,
+        )
+        .await
+        .is_ok()
+        {
+            restored += 1;
+        }
+    }
+
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        persist_scheduled_chat_hooks(&state).await?;
+    }
+
+    Ok(restored)
+}
+
+impl Tool for ScheduleChatHookTool {
+    const NAME: &'static str = "schedule_chat_hook";
+    type Error = ToolCallError;
+    type Args = ScheduleChatHookArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Schedule a user message that will later trigger the chat agent in the background. Supports one-shot schedules with delay_minutes/run_at and recurring schedules with recurrence=interval_minutes|daily|weekdays|weekly.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "message": { "type": "string", "description": "User message to send to the chat agent when the hook fires." },
+                "delay_minutes": { "type": "integer", "description": "One-shot relative delay in minutes. Also accepted as the interval when recurrence='interval_minutes'." },
+                "run_at": { "type": "string", "description": "One-shot concrete time, RFC3339 or local 'YYYY-MM-DD HH:MM[:SS]'." },
+                "recurrence": { "type": "string", "enum": ["interval_minutes", "daily", "weekdays", "weekly"], "description": "Recurring schedule type. Omit for one-shot scheduling." },
+                "interval_minutes": { "type": "integer", "description": "Repeat every N minutes when recurrence='interval_minutes'." },
+                "time_of_day": { "type": "string", "description": "Local time 'HH:MM' or 'HH:MM:SS' for daily/weekdays/weekly recurrence." },
+                "weekdays": { "type": "array", "items": { "type": "string" }, "description": "Days for recurrence='weekly'. Accepts mon/tue/.../sun, full names, or 1-7." },
+                "conv_id": { "type": "string", "description": "Optional target conversation id. Omit to create a new conversation each time the hook fires." },
+                "role_id": { "type": "string", "description": "Optional saved role id to bind to the scheduled conversation and inject into its system prompt." }
+            },
+            "required": ["message"]
+        })
+    }
+    async fn call(&self, args: ScheduleChatHookArgs) -> Result<String, ToolCallError> {
+        let app = self
+            .app_handle
+            .get()
+            .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
+            .clone();
+        let (hook_id, schedule_desc) =
+            register_scheduled_chat_hook(app, args, None, None, None, true).await?;
+        Ok(format!("Scheduled chat hook {hook_id}: {schedule_desc}"))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WebSearchArgs {
+    pub query: String,
+    pub max_results: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct WebSearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+pub struct WebSearchTool {
+    pub config: Arc<Mutex<Config>>,
+}
+
+fn encode_query(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            ' ' => out.push('+'),
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => out.push(c),
+            c => {
+                for b in c.to_string().as_bytes() {
+                    out.push_str(&format!("%{:02X}", b));
+                }
+            }
+        }
+    }
+    out
+}
+
+const HTTP_REQUEST_TIMEOUT_SECS: u64 = 20;
+const FETCH_TIMEOUT_SECS: u64 = 20;
+
+fn http_client() -> Result<reqwest::Client, ToolCallError> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| ToolCallError(format!("Failed to build HTTP client: {}", e)))
+}
+
+async fn brave_search(
+    query: &str,
+    max: usize,
+    api_key: &str,
+) -> Result<Vec<WebSearchResult>, ToolCallError> {
+    if api_key.is_empty() {
+        return Err(ToolCallError("Brave API key is not configured.".into()));
+    }
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count={}",
+        encode_query(query),
+        max,
+    );
+    let resp = http_client()?
+        .get(&url)
+        .header("X-Subscription-Token", api_key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| ToolCallError(format!("Brave request failed: {}", e)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ToolCallError(format!(
+            "Brave returned {}: {}",
+            status, body
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ToolCallError(format!("Brave returned invalid JSON: {}", e)))?;
+    let results: Vec<WebSearchResult> = body
+        .get("web")
+        .and_then(|w| w.get("results"))
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(max)
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.to_string();
+                    let url = item.get("url")?.as_str()?.to_string();
+                    let snippet = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(WebSearchResult {
+                        title,
+                        url,
+                        snippet,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if results.is_empty() {
+        return Err(ToolCallError(format!(
+            "Brave returned no results for '{}'.",
+            query
+        )));
+    }
+    Ok(results)
+}
+
+async fn tavily_search(
+    query: &str,
+    max: usize,
+    api_key: &str,
+) -> Result<Vec<WebSearchResult>, ToolCallError> {
+    if api_key.is_empty() {
+        return Err(ToolCallError("Tavily API key is not configured.".into()));
+    }
+    let payload = serde_json::json!({
+        "api_key": api_key,
+        "query": query,
+        "max_results": max,
+    });
+    let resp = http_client()?
+        .post("https://api.tavily.com/search")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| ToolCallError(format!("Tavily request failed: {}", e)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ToolCallError(format!(
+            "Tavily returned {}: {}",
+            status, body
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ToolCallError(format!("Tavily returned invalid JSON: {}", e)))?;
+    let results: Vec<WebSearchResult> = body
+        .get("results")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(max)
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.to_string();
+                    let url = item.get("url")?.as_str()?.to_string();
+                    let snippet = item
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(WebSearchResult {
+                        title,
+                        url,
+                        snippet,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if results.is_empty() {
+        return Err(ToolCallError(format!(
+            "Tavily returned no results for '{}'.",
+            query
+        )));
+    }
+    Ok(results)
+}
+
+async fn searxng_search(
+    query: &str,
+    max: usize,
+    base_url: &str,
+) -> Result<Vec<WebSearchResult>, ToolCallError> {
+    if base_url.is_empty() {
+        return Err(ToolCallError("SearXNG base URL is not configured.".into()));
+    }
+    let base = base_url.trim_end_matches('/');
+    let url = format!(
+        "{}/search?q={}&format=json&safesearch=0",
+        base,
+        encode_query(query)
+    );
+    let resp = http_client()?
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "Mozilla/5.0 (compatible; openagent/0.1)")
+        .send()
+        .await
+        .map_err(|e| ToolCallError(format!("SearXNG request failed: {}", e)))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ToolCallError(format!(
+            "SearXNG returned {}: {} (instance must enable JSON output in `search.formats`)",
+            status, body
+        )));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| {
+        ToolCallError(format!(
+            "SearXNG returned invalid JSON ({}). Make sure the instance enables JSON format.",
+            e
+        ))
+    })?;
+    let results: Vec<WebSearchResult> = body
+        .get("results")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(max)
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.to_string();
+                    let url = item.get("url")?.as_str()?.to_string();
+                    let snippet = item
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(WebSearchResult {
+                        title,
+                        url,
+                        snippet,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if results.is_empty() {
+        return Err(ToolCallError(format!(
+            "SearXNG returned no results for '{}'.",
+            query
+        )));
+    }
+    Ok(results)
+}
+
+impl Tool for WebSearchTool {
+    const NAME: &'static str = "websearch";
+    type Error = ToolCallError;
+    type Args = WebSearchArgs;
+    type Output = Vec<WebSearchResult>;
+
+    fn description(&self) -> String {
+        "Search the web using the configured search provider. Returns results with title, URL, and snippet.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "description": "Search query" },
+                "max_results": { "type": "integer", "description": "Max results to return (default 10, max 20)" }
+            },
+            "required": ["query"]
+        })
+    }
+    async fn call(&self, args: WebSearchArgs) -> Result<Vec<WebSearchResult>, ToolCallError> {
+        let max = args.max_results.unwrap_or(10).min(20);
+
+        let (provider, brave_key, tavily_key, searxng_base) = {
+            let cfg = self.config.lock().await;
+            (
+                cfg.web_search.provider.clone(),
+                cfg.web_search.brave_api_key.clone(),
+                cfg.web_search.tavily_api_key.clone(),
+                cfg.web_search.searxng_base_url.clone(),
+            )
+        };
+
+        match provider {
+            WebSearchProvider::Brave => brave_search(&args.query, max, &brave_key).await,
+            WebSearchProvider::Tavily => tavily_search(&args.query, max, &tavily_key).await,
+            WebSearchProvider::Searxng => searxng_search(&args.query, max, &searxng_base).await,
+        }
+    }
+}
+
+// ─── fetch ────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct FetchArgs {
+    pub url: String,
+    #[serde(default)]
+    pub page: Option<usize>,
+}
+
+pub struct FetchTool {
+    pub config: Arc<Mutex<Config>>,
+}
+
+struct CachedFetchPage {
+    content: String,
+    cached_at: Instant,
+}
+
+const FETCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_FETCH_CACHE_ENTRIES: usize = 32;
+
+fn fetch_page_cache() -> &'static Mutex<HashMap<String, CachedFetchPage>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedFetchPage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn fetch_via_spider(url: &str) -> Result<String, ToolCallError> {
+    let cached_content = {
+        let mut cache = fetch_page_cache().lock().await;
+        match cache.get(url) {
+            Some(entry) if entry.cached_at.elapsed() <= FETCH_CACHE_TTL => {
+                Some(entry.content.clone())
+            }
+            _ => {
+                cache.remove(url);
+                None
+            }
+        }
+    };
+    if let Some(content) = cached_content {
+        return Ok(content);
+    }
+
+    // Fetch one URL directly rather than starting a crawler. Some sites (including
+    // search engines) intentionally do not produce crawl events for their root URL.
+    let website = Website::new(url);
+    let client = website
+        .configure_base_client()
+        .build()
+        .map_err(|e| ToolCallError(format!("Failed to build Spider client: {}", e)))?;
+    let page = Page::new_page(url, &client).await;
+
+    if !page.status_code.is_success() {
+        return Err(ToolCallError(format!(
+            "Fetch failed with HTTP status {}: {}",
+            page.status_code,
+            page.get_url_final()
+        )));
+    }
+
+    let content = html2text::from_read(page.get_content().as_bytes(), 100)
+        .map_err(|e| ToolCallError(format!("Failed to extract text from fetched page: {}", e)))?;
+    let mut cache = fetch_page_cache().lock().await;
+    if cache.len() >= MAX_FETCH_CACHE_ENTRIES && !cache.contains_key(url) {
+        if let Some(oldest_key) = cache.keys().next().cloned() {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        url.to_string(),
+        CachedFetchPage {
+            content: content.clone(),
+            cached_at: Instant::now(),
+        },
+    );
+    Ok(content)
+}
+
+fn paginate_fetch_content(
+    content: &str,
+    page: usize,
+    page_size: usize,
+) -> Result<String, ToolCallError> {
+    let character_count = content.chars().count();
+    let total_pages = character_count.div_ceil(page_size).max(1);
+    if page > total_pages {
+        return Err(ToolCallError(format!(
+            "Fetch page {} is out of range; this page has {} page(s).",
+            page, total_pages
+        )));
+    }
+
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(character_count);
+    let chunk: String = content.chars().skip(start).take(page_size).collect();
+    Ok(format!(
+        "[Fetch page {}/{}; characters {}-{} of {}]\n\n{}",
+        page,
+        total_pages,
+        if character_count == 0 { 0 } else { start + 1 },
+        end,
+        character_count,
+        chunk
+    ))
+}
+
+#[cfg(test)]
+mod fetch_pagination_tests {
+    use super::paginate_fetch_content;
+
+    #[test]
+    fn uses_character_boundaries_and_reports_page_metadata() {
+        let page = paginate_fetch_content("甲乙丙丁", 2, 2).unwrap();
+
+        assert!(page.contains("[Fetch page 2/2; characters 3-4 of 4]"));
+        assert!(page.ends_with("丙丁"));
+    }
+
+    #[test]
+    fn rejects_pages_past_the_end() {
+        let error = paginate_fetch_content("content", 2, 7).unwrap_err();
+
+        assert!(error.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn extracts_readable_text_from_html() {
+        let text =
+            html2text::from_read("<h1>Heading</h1><p>Readable text</p>".as_bytes(), 100).unwrap();
+
+        assert!(text.contains("Heading"));
+        assert!(text.contains("Readable text"));
+        assert!(!text.contains("<h1>"));
+    }
+}
+
+impl Tool for FetchTool {
+    const NAME: &'static str = "fetch";
+    type Error = ToolCallError;
+    type Args = FetchArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Fetch readable text from a web page locally using Spider. Results are paginated by the configured fetch page size; omit page for page 1, then request later 1-based pages for more content.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "url": { "type": "string", "description": "Full URL to fetch (must start with http:// or https://)" },
+                "page": { "type": "integer", "minimum": 1, "description": "1-based result page. Defaults to 1." }
+            },
+            "required": ["url"]
+        })
+    }
+    async fn call(&self, args: FetchArgs) -> Result<String, ToolCallError> {
+        let url = args.url.trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(ToolCallError(
+                "Fetch url must start with http:// or https://".to_string(),
+            ));
+        }
+
+        let page = args.page.unwrap_or(1);
+        if page == 0 {
+            return Err(ToolCallError("Fetch page must be at least 1".to_string()));
+        }
+
+        let content = tokio::time::timeout(
+            Duration::from_secs(FETCH_TIMEOUT_SECS),
+            fetch_via_spider(&url),
+        )
+        .await
+        .map_err(|_| {
+            ToolCallError(format!(
+                "Fetch timed out after {}s: {}",
+                FETCH_TIMEOUT_SECS, url
+            ))
+        })??;
+
+        let page_size = self.config.lock().await.fetch.page_size;
+        paginate_fetch_content(&content, page, page_size)
+    }
+}
+
+// ─── render_html ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct RenderHtmlArgs {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub height: Option<u16>,
+}
+
+pub struct RenderHtmlTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for RenderHtmlTool {
+    const NAME: &'static str = "render_html";
+    type Error = ToolCallError;
+    type Args = RenderHtmlArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Render custom detail content inside the chat UI for display only. This is not a webpage/app generation tool; use file-editing tools when the user asks you to build a real webpage program. The frontend renders the tool call as a sandboxed iframe and injects a workspace-scoped custom-protocol base so relative local resources resolve beside the HTML file, including for WSL workspaces. The protocol rejects traversal outside that directory. The preview otherwise leaves the document unchanged without injecting theme styles or rewriting links or forms, expands to content height by default, can be collapsed to the configured fixed-height window, and includes an image download action. Do not rely on top-level navigation, popups, or destructive browser actions."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short title for the displayed content."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Path to an existing .html or .htm file to render in the chat UI. Create or update this file first so the display can be reused and revised later. Relative paths are resolved from the current workspace."
+                },
+                "height": {
+                    "type": "integer",
+                    "description": "Collapsed preview height in pixels. Defaults to 480 and is clamped by the UI.",
+                    "minimum": 160,
+                    "maximum": 1200
+                }
+            },
+            "required": ["path"]
+        })
+    }
+    async fn call(&self, args: RenderHtmlArgs) -> Result<String, ToolCallError> {
+        if let Some(path) = args
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let resolved = resolve_workspace_path(path, &self.workspace, &self.config).await?;
+            let ext = resolved
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "html" | "htm") {
+                return Err(ToolCallError(format!(
+                    "render_html path must point to an .html or .htm file: {}",
+                    resolved.display()
+                )));
+            }
+            let metadata = fs::metadata(&resolved).await.map_err(|e| {
+                ToolCallError(format!(
+                    "render_html could not read '{}': {e}",
+                    resolved.display()
+                ))
+            })?;
+            if !metadata.is_file() {
+                return Err(ToolCallError(format!(
+                    "render_html path must point to a file: {}",
+                    resolved.display()
+                )));
+            }
+
+            return Ok(format!(
+                "Rendered HTML file in the chat UI: {}",
+                resolved.display()
+            ));
+        }
+
+        Err(ToolCallError(
+            "render_html requires a path to an existing .html/.htm file".into(),
+        ))
+    }
+}
+
+// ─── render_mermaid ──────────────────────────────────────────────────────────
+//
+// Direct-render tool: the model supplies Mermaid source, the active webview
+// validates it with the exact UI renderer, and this call waits for that
+// structured result so the model can repair invalid diagrams in the same turn.
+const MAX_MERMAID_SOURCE_BYTES: usize = 100_000;
+const MERMAID_RENDER_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RenderMermaidArgs {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub source: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct MermaidRenderRequestPayload {
+    pub request_id: String,
+    pub conv_id: Option<String>,
+    pub title: Option<String>,
+    pub source: String,
+}
+
+pub struct RenderMermaidTool {
+    pub app_handle: SharedAppHandle,
+    pub interrupt_channels: InterruptChannels,
+}
+
+impl RenderMermaidTool {
+    fn failure(code: &str, message: impl Into<String>) -> String {
+        serde_json::json!({
+            "ok": false,
+            "status": "error",
+            "error": {
+                "code": code,
+                "message": message.into()
+            }
+        })
+        .to_string()
+    }
+}
+
+impl Tool for RenderMermaidTool {
+    const NAME: &'static str = "render_mermaid";
+    type Error = ToolCallError;
+    type Args = RenderMermaidArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Render a Mermaid diagram directly in the chat without creating a file. Pass the complete Mermaid source in `source`. The exact frontend Mermaid engine validates and displays it; the tool result reports success or a structured parse/render error with location details when available. If it fails, fix the source and call this tool again. Use this tool for Mermaid diagrams instead of emitting a fenced `mermaid` code block in the final response."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Optional short title shown above the diagram."
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Complete Mermaid source, beginning with a supported declaration such as `flowchart TB` or `sequenceDiagram`."
+                }
+            },
+            "required": ["source"]
+        })
+    }
+
+    async fn call(&self, args: RenderMermaidArgs) -> Result<String, ToolCallError> {
+        let source = args.source.trim();
+        if source.is_empty() {
+            return Ok(Self::failure(
+                "empty_source",
+                "render_mermaid requires non-empty Mermaid source",
+            ));
+        }
+        if args.source.len() > MAX_MERMAID_SOURCE_BYTES {
+            return Ok(Self::failure(
+                "source_too_large",
+                format!(
+                    "Mermaid source is {} bytes; the maximum is {} bytes",
+                    args.source.len(),
+                    MAX_MERMAID_SOURCE_BYTES
+                ),
+            ));
+        }
+
+        let app = match self.app_handle.get() {
+            Some(app) => app.clone(),
+            None => {
+                return Ok(Self::failure(
+                    "renderer_unavailable",
+                    "The application renderer is not initialized",
+                ))
+            }
+        };
+
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.interrupt_channels
+            .lock()
+            .await
+            .insert(request_id.clone(), sender);
+
+        let payload = MermaidRenderRequestPayload {
+            request_id: request_id.clone(),
+            conv_id: ACTIVE_CONV_ID.try_with(|conv_id| conv_id.clone()).ok(),
+            title: args.title,
+            source: args.source,
+        };
+        if let Err(error) = app.emit("chat-mermaid-render-request", &payload) {
+            self.interrupt_channels.lock().await.remove(&request_id);
+            return Ok(Self::failure(
+                "renderer_unavailable",
+                format!("Failed to contact the Mermaid renderer: {error}"),
+            ));
+        }
+
+        match tokio::time::timeout(MERMAID_RENDER_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => {
+                self.interrupt_channels.lock().await.remove(&request_id);
+                Ok(Self::failure(
+                    "renderer_disconnected",
+                    "The Mermaid renderer disconnected before returning a result",
+                ))
+            }
+            Err(_) => {
+                self.interrupt_channels.lock().await.remove(&request_id);
+                Ok(Self::failure(
+                    "renderer_timeout",
+                    "The Mermaid renderer did not respond within 20 seconds",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_mermaid_tests {
+    use super::{RenderMermaidArgs, RenderMermaidTool, MAX_MERMAID_SOURCE_BYTES};
+
+    #[test]
+    fn args_require_source_and_reject_unknown_fields() {
+        assert!(serde_json::from_str::<RenderMermaidArgs>(r#"{"source":"flowchart TB"}"#).is_ok());
+        assert!(serde_json::from_str::<RenderMermaidArgs>(r#"{"title":"x"}"#).is_err());
+        assert!(serde_json::from_str::<RenderMermaidArgs>(
+            r#"{"source":"flowchart TB","path":"diagram.mmd"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn failures_are_structured_tool_results() {
+        let failure = RenderMermaidTool::failure(
+            "source_too_large",
+            format!("maximum is {MAX_MERMAID_SOURCE_BYTES} bytes"),
+        );
+        let value: serde_json::Value = serde_json::from_str(&failure).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["error"]["code"], "source_too_large");
+    }
+}
+
+// ─── ask_user ─────────────────────────────────────────────────────────────────
+//
+// Interactive tool: agent surfaces a form and returns an interrupt envelope.
+// The lifecycle persists the pending call and resumes it after the user answers.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AskUserField {
+    Text {
+        name: String,
+        label: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        required: Option<bool>,
+    },
+    Textarea {
+        name: String,
+        label: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        required: Option<bool>,
+    },
+    Select {
+        name: String,
+        label: String,
+        #[serde(deserialize_with = "deserialize_ask_user_options")]
+        options: Vec<String>,
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        required: Option<bool>,
+    },
+    Checkbox {
+        name: String,
+        label: String,
+        #[serde(default)]
+        default: Option<bool>,
+    },
+    CheckboxGroup {
+        name: String,
+        label: String,
+        #[serde(deserialize_with = "deserialize_ask_user_options")]
+        options: Vec<String>,
+        #[serde(default)]
+        default: Option<Vec<String>>,
+    },
+    Date {
+        name: String,
+        label: String,
+        #[serde(default)]
+        default: Option<String>,
+        #[serde(default)]
+        required: Option<bool>,
+    },
+    Confirm {
+        name: String,
+        label: String,
+        #[serde(default)]
+        default: Option<bool>,
+    },
+}
+
+/// Accept the string arrays documented in the tool schema, plus the common
+/// `{ label, value }` shape emitted by some OpenAI-compatible providers.
+///
+/// We keep the public representation as `Vec<String>` so the frontend and
+/// persisted interrupt payloads remain unchanged.
+fn deserialize_ask_user_options<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| match value {
+            serde_json::Value::String(value) => Ok(value),
+            serde_json::Value::Object(object) => object
+                .get("value")
+                .or_else(|| object.get("label"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    <D::Error as serde::de::Error>::custom(format!(
+                        "ask_user options[{index}] must be a string or an object with a string 'value' or 'label'"
+                    ))
+                }),
+            _ => Err(<D::Error as serde::de::Error>::custom(format!(
+                "ask_user options[{index}] must be a string or an object with a string 'value' or 'label'"
+            ))),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+pub struct AskUserArgs {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub fields: Vec<AskUserField>,
+    #[serde(default)]
+    pub submit_label: Option<String>,
+    #[serde(default)]
+    pub cancel_label: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct AskUserRequestPayload {
+    pub request_id: String,
+    pub conv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub fields: Vec<AskUserField>,
+    pub submit_label: Option<String>,
+    pub cancel_label: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct AskUserInterruptEnvelope {
+    #[serde(rename = "__openagent_interrupt")]
+    pub marker: bool,
+    pub kind: String,
+    pub request: AskUserRequestPayload,
+}
+
+pub struct AskUserTool {
+    pub app_handle: SharedAppHandle,
+    #[allow(dead_code)]
+    pub interrupt_channels: InterruptChannels,
+}
+
+impl Tool for AskUserTool {
+    const NAME: &'static str = "ask_user";
+    type Error = ToolCallError;
+    type Args = AskUserArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Ask the user for input via an interactive form. PROACTIVELY use this whenever the request is ambiguous, has multiple reasonable interpretations, needs a key technical decision, requires missing parameters, or is about to perform an irreversible/high-cost action. Asking up-front is almost always cheaper than guessing wrong and redoing work. Prefer structured field types (`select`, `confirm`, `checkbox_group`, `date`) over free-form `text` so the user can click instead of typing. Group related questions into one form — don't drip-feed one question at a time. Skip this tool only when the answer is obvious, derivable from code/context, or has exactly one reasonable path. Returns JSON: {\"cancelled\":true} if dismissed, otherwise {\"values\":{<field_name>:<value>}}. Blocks until the user responds — do not poll. Field `type`s: 'text' | 'textarea' | 'select' | 'checkbox' | 'checkbox_group' | 'date' | 'confirm'."
+                .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": { "type": "string", "description": "Short heading shown above the form." },
+                "description": { "type": "string", "description": "Optional helper text explaining what you need." },
+                "submit_label": { "type": "string", "description": "Label for the submit button (default: 'Submit')." },
+                "cancel_label": { "type": "string", "description": "Label for the cancel button (default: 'Cancel')." },
+                "fields": {
+                    "type": "array",
+                    "description": "Form fields. Each field uses a `type` from the enum. For select and checkbox_group, `options` MUST be an array of plain strings, e.g. [\"Option A\", \"Option B\"]. Do not use {label, value} objects.",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["type", "name", "label"],
+                        "properties": {
+                            "type": { "type": "string", "enum": ["text", "textarea", "select", "checkbox", "checkbox_group", "date", "confirm"] },
+                            "name": { "type": "string" },
+                            "label": { "type": "string" },
+                            "placeholder": { "type": "string" },
+                            "options": { "type": "array", "items": { "type": "string" }, "description": "Required for select and checkbox_group. Use plain strings only." },
+                            "default": { "description": "Optional default. Use a string for text, textarea, select, and date; a boolean for checkbox and confirm; a string array for checkbox_group." },
+                            "required": { "type": "boolean" }
+                        }
+                    }
+                }
+            },
+            "required": ["fields"]
+        })
+    }
+    async fn call(&self, args: AskUserArgs) -> Result<String, ToolCallError> {
+        let app = self
+            .app_handle
+            .get()
+            .ok_or_else(|| ToolCallError("AppHandle is not initialised yet".into()))?
+            .clone();
+
+        if args.fields.is_empty() {
+            return Err(ToolCallError(
+                "ask_user requires at least one field; nothing to render".into(),
+            ));
+        }
+
+        let payload = AskUserRequestPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            conv_id: ACTIVE_CONV_ID.try_with(|c| c.clone()).ok(),
+            kind: Some("ask_user".to_string()),
+            title: args.title,
+            description: args.description,
+            fields: args.fields,
+            submit_label: args.submit_label,
+            cancel_label: args.cancel_label,
+        };
+
+        if let Err(e) = app.emit("chat-user-input-request", &payload) {
+            return Err(ToolCallError(format!(
+                "Failed to emit user-input-request event: {}",
+                e
+            )));
+        }
+
+        serde_json::to_string(&AskUserInterruptEnvelope {
+            marker: true,
+            kind: "ask_user".to_string(),
+            request: payload,
+        })
+        .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod ask_user_tests {
+    use super::{AskUserArgs, AskUserField};
+
+    #[test]
+    fn ask_user_select_accepts_plain_string_options() {
+        let args: AskUserArgs = serde_json::from_str(
+            r#"{"fields":[{"type":"select","name":"source","label":"Source","options":["GitHub","GitLab"]}]}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            args.fields.as_slice(),
+            [AskUserField::Select { options, .. }] if options == &["GitHub", "GitLab"]
+        ));
+    }
+
+    #[test]
+    fn ask_user_select_accepts_label_value_options() {
+        let args: AskUserArgs = serde_json::from_str(
+            r#"{"fields":[{"type":"select","name":"source","label":"Source","options":[{"label":"GitHub","value":"github"},{"label":"GitLab"}]}]}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            args.fields.as_slice(),
+            [AskUserField::Select { options, .. }] if options == &["github", "GitLab"]
+        ));
+    }
+
+    #[test]
+    fn ask_user_options_report_the_invalid_index() {
+        let result = serde_json::from_str::<AskUserArgs>(
+            r#"{"fields":[{"type":"select","name":"source","label":"Source","options":[{"label":true}]}]}"#,
+        );
+        let error = match result {
+            Ok(_) => panic!("non-string option label should be rejected"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("options[0]"));
+    }
+}
+
+async fn grep_native(args: &GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
+    let search_path = PathBuf::from(&args.path);
+    // Normalize the user's glob to forward-slash form so patterns like
+    // `src/**/*.rs` match the same way on Windows and Unix.
+    let glob_pat = args
+        .glob
+        .as_deref()
+        .map(|g| g.replace('\\', "/"))
+        .and_then(|g| Pattern::new(&g).ok());
+
+    let mut results = Vec::new();
+
+    for entry in WalkDir::new(&search_path)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let file_path = entry.path();
+
+        if let Some(ref pat) = glob_pat {
+            // Match against the path relative to search_path (forward-slash form)
+            // as well as the bare file name, so callers can use either style.
+            let rel = file_path.strip_prefix(&search_path).unwrap_or(file_path);
+            let rel_fwd = to_forward_slash(rel);
+            let name = file_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !pat.matches(&rel_fwd) && !pat.matches(&name) {
+                continue;
+            }
+        }
+
+        if let Ok(content) = fs::read_to_string(file_path).await {
+            for (i, line) in content.lines().enumerate() {
+                if line.contains(args.pattern.as_str()) {
+                    results.push(GrepMatch {
+                        file: file_path.to_string_lossy().to_string(),
+                        line: i + 1,
+                        content: line.to_string(),
+                    });
+                    if results.len() >= 1000 {
+                        return Ok(results);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}

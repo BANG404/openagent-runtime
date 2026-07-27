@@ -1,0 +1,3297 @@
+use crate::checkpoint::{
+    BranchMeta, CheckpointData, CheckpointMeta, CheckpointPhase, ConvPatch, ConversationMeta,
+    FileChange, RenderableCheckpoint, TaskTrace,
+};
+use anyhow::{Context, Result};
+use hnsw_rs::prelude::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMemoryEntry {
+    pub id: String,
+    pub scope: String,
+    pub content: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_accessed_at: i64,
+    pub last_confirmed_at: i64,
+    pub status: String,
+    pub source_conv_id: Option<String>,
+    pub source_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentRole {
+    pub id: String,
+    pub scope: String,
+    pub name: String,
+    pub description: String,
+    pub usage_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentMemoryImportEntry {
+    pub entry: AgentMemoryEntry,
+    pub vector: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentMemoryExportEntry {
+    pub entry: AgentMemoryEntry,
+    pub vector: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentMemorySaveOutcome {
+    Saved {
+        id: String,
+    },
+    DuplicateExact {
+        id: String,
+        scope: String,
+    },
+    MergedSimilar {
+        id: String,
+        scope: String,
+        similarity: f32,
+    },
+}
+
+pub struct ConversationMemory {
+    pub db_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationPageCursor {
+    pub pinned: bool,
+    pub updated_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationPage {
+    pub items: Vec<ConversationMeta>,
+    pub next_cursor: Option<ConversationPageCursor>,
+}
+
+fn renderable_checkpoints_from_rows(
+    all: Vec<(CheckpointMeta, CheckpointData)>,
+) -> Vec<RenderableCheckpoint> {
+    let referenced_parent_ids = all
+        .iter()
+        .filter_map(|(meta, _)| meta.parent_checkpoint_id.clone())
+        .collect::<HashSet<_>>();
+    let internal_ids = all
+        .iter()
+        .filter_map(|(meta, data)| {
+            let phase = data.phase;
+            (phase == Some(CheckpointPhase::BeforeCompletion)
+                || (phase == Some(CheckpointPhase::Interrupted)
+                    && referenced_parent_ids.contains(&meta.checkpoint_id)))
+            .then(|| meta.checkpoint_id.clone())
+        })
+        .collect::<HashSet<_>>();
+    let parents = all
+        .iter()
+        .map(|(meta, _)| {
+            (
+                meta.checkpoint_id.clone(),
+                meta.parent_checkpoint_id.clone(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut out = all
+        .into_iter()
+        .filter(|(meta, _)| !internal_ids.contains(&meta.checkpoint_id))
+        .map(|(meta, data)| RenderableCheckpoint { meta, data })
+        .collect::<Vec<_>>();
+    for checkpoint in &mut out {
+        while checkpoint
+            .meta
+            .parent_checkpoint_id
+            .as_ref()
+            .is_some_and(|parent| internal_ids.contains(parent))
+        {
+            checkpoint.meta.parent_checkpoint_id = checkpoint
+                .meta
+                .parent_checkpoint_id
+                .as_ref()
+                .and_then(|parent| parents.get(parent))
+                .cloned()
+                .flatten();
+        }
+    }
+    // Per-completion snapshots are recovery state, not user-facing branch
+    // nodes. Collapse their parent links so visible finals keep their existing
+    // branch-tree topology.
+    out
+}
+
+fn checkpoint_rows_for_conversation(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Vec<(CheckpointMeta, CheckpointData)>> {
+    let mut stmt = conn.prepare(
+        "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at
+         FROM checkpoints WHERE thread_id = ?1
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![conv_id], |row| {
+        let checkpoint_json: String = row.get(4)?;
+        let data = serde_json::from_str::<CheckpointData>(&checkpoint_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                4,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok((
+            CheckpointMeta {
+                thread_id: row.get(0)?,
+                checkpoint_id: row.get(1)?,
+                parent_checkpoint_id: row.get(2)?,
+                metadata: row.get(3)?,
+                created_at: row.get(5)?,
+            },
+            data,
+        ))
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, Option<String>) {
+    let kind = data.flow.as_ref().map(|flow| match flow {
+        crate::goal::FlowState::Goal(goal) if goal.graph_node_id.is_some() => {
+            "graph-node".to_string()
+        }
+        crate::goal::FlowState::Goal(_) => "goal".to_string(),
+        crate::goal::FlowState::Graph(_) => "graph".to_string(),
+    });
+    let status = data
+        .flow
+        .as_ref()
+        .map(|flow| flow.status().as_str().to_string());
+    (kind, status)
+}
+
+pub(crate) fn normalize_agent_memory_content(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
+}
+
+fn dedup_agent_memories(entries: Vec<AgentMemoryEntry>) -> Vec<AgentMemoryEntry> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let key = normalize_agent_memory_content(&entry.content);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        deduped.push(entry);
+    }
+
+    deduped
+}
+
+fn row_to_agent_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMemoryEntry> {
+    Ok(AgentMemoryEntry {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        content: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        last_accessed_at: row.get(5)?,
+        last_confirmed_at: row.get(6)?,
+        status: row.get(7)?,
+        source_conv_id: row.get(8)?,
+        source_message_id: row.get(9)?,
+    })
+}
+
+fn row_to_agent_role(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRole> {
+    Ok(AgentRole {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        name: row.get(2)?,
+        description: row.get(3)?,
+        usage_count: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        last_used_at: row.get(7)?,
+    })
+}
+
+fn ann_candidates(db_path: &PathBuf, query: &[f32], limit: usize) -> Result<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, vector FROM agent_memories WHERE vector IS NOT NULL AND status = 'active'",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect::<Vec<_>>();
+    let vectors = rows
+        .into_iter()
+        .filter_map(|(id, blob)| {
+            let vector = blob
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<_>>();
+            (vector.len() == query.len()).then_some((id, vector))
+        })
+        .collect::<Vec<_>>();
+    let hnsw = Hnsw::<f32, DistCosine>::new(16, vectors.len().max(1), 16, 200, DistCosine {});
+    for (position, (_, vector)) in vectors.iter().enumerate() {
+        hnsw.insert((vector, position));
+    }
+    Ok(hnsw
+        .search(query, limit, (limit * 3).max(32))
+        .into_iter()
+        .filter_map(|neighbor| vectors.get(neighbor.d_id).map(|(id, _)| id.clone()))
+        .collect())
+}
+
+fn role_ann_candidates(db_path: &PathBuf, query: &[f32], limit: usize) -> Result<Vec<String>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare("SELECT id, vector FROM agent_roles WHERE vector IS NOT NULL")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .filter_map(|row| row.ok())
+        .collect::<Vec<_>>();
+    let vectors = rows
+        .into_iter()
+        .filter_map(|(id, blob)| {
+            let vector = blob
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect::<Vec<_>>();
+            (vector.len() == query.len()).then_some((id, vector))
+        })
+        .collect::<Vec<_>>();
+    if vectors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hnsw = Hnsw::<f32, DistCosine>::new(16, vectors.len().max(1), 16, 200, DistCosine {});
+    for (position, (_, vector)) in vectors.iter().enumerate() {
+        hnsw.insert((vector, position));
+    }
+    Ok(hnsw
+        .search(query, limit, (limit * 3).max(32))
+        .into_iter()
+        .filter_map(|neighbor| vectors.get(neighbor.d_id).map(|(id, _)| id.clone()))
+        .collect())
+}
+
+async fn fts_candidates(
+    db_path: &PathBuf,
+    query: &str,
+    scopes: &[String],
+    limit: usize,
+) -> Result<Vec<String>> {
+    let db_path = db_path.clone();
+    let query = fts_query(query);
+    let scopes = scopes.to_vec();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let conn = Connection::open(db_path)?;
+        let placeholders = (2..=scopes.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT am.id FROM agent_memories_fts f JOIN agent_memories am ON am.rowid = f.rowid WHERE f.content MATCH ?1 AND am.scope IN ({placeholders}) AND am.status = 'active' ORDER BY bm25(agent_memories_fts) LIMIT ?{}", scopes.len() + 2);
+        let mut values: Vec<rusqlite::types::Value> = vec![query.into()];
+        values.extend(scopes.into_iter().map(Into::into)); values.push((limit as i64).into());
+        let mut stmt = conn.prepare(&sql)?;
+        let ids = stmt.query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
+            .filter_map(|r| r.ok()).collect();
+        Ok::<_, anyhow::Error>(ids)
+    }).await?
+}
+
+async fn role_fts_candidates(db_path: &PathBuf, query: &str, limit: usize) -> Result<Vec<String>> {
+    let db_path = db_path.clone();
+    let query = fts_query(query);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let conn = Connection::open(db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT ar.id
+             FROM agent_roles_fts f
+             JOIN agent_roles ar ON ar.rowid = f.rowid
+             WHERE agent_roles_fts MATCH ?1
+             ORDER BY bm25(agent_roles_fts, 4.0, 1.0)
+             LIMIT ?2",
+        )?;
+        let ids = stmt
+            .query_map(params![query, limit as i64], |row| row.get(0))?
+            .filter_map(|row| row.ok())
+            .collect();
+        Ok::<_, anyhow::Error>(ids)
+    })
+    .await?
+}
+
+fn fts_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .filter_map(|term| {
+            let term = term.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            (!term.is_empty()).then(|| format!("\"{}\"", term.replace('"', "")))
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+impl ConversationMemory {
+    pub fn try_new(data_dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+        let db_path = data_dir.join("messages.db");
+
+        let conn = Connection::open(&db_path).context("Failed to open SQLite database")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+
+             CREATE TABLE IF NOT EXISTS agent_memories (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 vector BLOB,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 last_accessed_at INTEGER NOT NULL DEFAULT 0,
+                 last_confirmed_at INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'active'
+                 ,source_conv_id TEXT
+                 ,source_message_id TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_memories_scope ON agent_memories(scope, status, updated_at DESC);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
+                 content,
+                 content='agent_memories',
+                 content_rowid='rowid'
+             );
+
+             CREATE TRIGGER IF NOT EXISTS agent_memories_ai AFTER INSERT ON agent_memories BEGIN
+                 INSERT INTO agent_memories_fts(rowid, content) VALUES (new.rowid, new.content);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS agent_memories_ad AFTER DELETE ON agent_memories BEGIN
+                 INSERT INTO agent_memories_fts(agent_memories_fts, rowid, content)
+                 VALUES('delete', old.rowid, old.content);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS agent_memories_au AFTER UPDATE ON agent_memories BEGIN
+                 INSERT INTO agent_memories_fts(agent_memories_fts, rowid, content)
+                 VALUES('delete', old.rowid, old.content);
+                 INSERT INTO agent_memories_fts(rowid, content)
+                 VALUES(new.rowid, new.content);
+             END;
+
+             CREATE TABLE IF NOT EXISTS agent_roles (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 name TEXT NOT NULL COLLATE NOCASE,
+                 description TEXT NOT NULL,
+                 vector BLOB,
+                 usage_count INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 last_used_at INTEGER NOT NULL DEFAULT 0,
+                 UNIQUE(scope, name)
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_roles_usage
+                 ON agent_roles(usage_count DESC, last_used_at DESC, name COLLATE NOCASE);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS agent_roles_fts USING fts5(
+                 name,
+                 description,
+                 content='agent_roles',
+                 content_rowid='rowid'
+             );
+
+             CREATE TRIGGER IF NOT EXISTS agent_roles_ai AFTER INSERT ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(rowid, name, description)
+                 VALUES(new.rowid, new.name, new.description);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS agent_roles_ad AFTER DELETE ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(agent_roles_fts, rowid, name, description)
+                 VALUES('delete', old.rowid, old.name, old.description);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS agent_roles_au AFTER UPDATE OF name, description ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(agent_roles_fts, rowid, name, description)
+                 VALUES('delete', old.rowid, old.name, old.description);
+                 INSERT INTO agent_roles_fts(rowid, name, description)
+                 VALUES(new.rowid, new.name, new.description);
+             END;
+
+             -- Conversation metadata (replaces localStorage conversation list)
+             CREATE TABLE IF NOT EXISTS conversations (
+                 id             TEXT PRIMARY KEY,
+                 title          TEXT NOT NULL DEFAULT '',
+                 title_source   TEXT NOT NULL DEFAULT 'fallback',
+                 workspace      TEXT NOT NULL DEFAULT '',
+                 created_at     INTEGER NOT NULL,
+                 updated_at     INTEGER NOT NULL,
+                 pinned         INTEGER NOT NULL DEFAULT 0,
+                 is_last_active INTEGER NOT NULL DEFAULT 0,
+                 parent_conv_id TEXT,
+                 compacted_from_conv_id TEXT,
+                 active_tip_checkpoint_id TEXT,
+                 flow_kind TEXT,
+                 flow_status TEXT,
+                 role_id TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_conversations_workspace_page
+                 ON conversations(workspace, pinned DESC, updated_at DESC, id DESC);
+
+             -- User-visible paths are explicit. Checkpoints are recovery
+             -- snapshots and can be created many times while a branch stays
+             -- on the same visible message.
+             CREATE TABLE IF NOT EXISTS branches (
+                 id                        TEXT PRIMARY KEY,
+                 conv_id                   TEXT NOT NULL,
+                 parent_branch_id          TEXT,
+                 forked_from_checkpoint_id TEXT,
+                 forked_from_message_id    TEXT,
+                 head_checkpoint_id        TEXT,
+                 created_at                INTEGER NOT NULL,
+                 updated_at                INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_branches_conv ON branches(conv_id, created_at);
+
+             -- Agent State snapshots (LangGraph checkpoint style)
+             CREATE TABLE IF NOT EXISTS checkpoints (
+                 thread_id            TEXT NOT NULL,
+                 checkpoint_id        TEXT PRIMARY KEY,
+                 parent_checkpoint_id TEXT,
+                 metadata             TEXT NOT NULL,
+                 checkpoint           TEXT NOT NULL,
+                 created_at           INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_checkpoints_thread
+                 ON checkpoints(thread_id, created_at DESC);
+
+             -- Content-addressed attachment payloads. Checkpoint messages keep
+             -- only stable blob references and display metadata.
+             CREATE TABLE IF NOT EXISTS attachment_blobs (
+                 blob_id     TEXT PRIMARY KEY,
+                 mime_type   TEXT NOT NULL,
+                 data        BLOB NOT NULL,
+                 byte_length INTEGER NOT NULL,
+                 created_at  INTEGER NOT NULL
+             );
+
+             -- Compaction boundaries are represented by complete tagged System
+             -- messages in checkpoint payloads; the old marker table is no
+             -- longer needed.
+             DROP TABLE IF EXISTS compaction_markers;
+
+             -- Background model work shown in the development inspector.
+             CREATE TABLE IF NOT EXISTS task_traces (
+                 id            TEXT PRIMARY KEY,
+                 conv_id       TEXT,
+                 session_id    TEXT,
+                 checkpoint_id TEXT,
+                 task_kind     TEXT NOT NULL,
+                 model         TEXT NOT NULL,
+                 system_prompt TEXT NOT NULL,
+                 tools         TEXT NOT NULL DEFAULT '[]',
+                 prompt        TEXT NOT NULL,
+                 completion    TEXT,
+                 status        TEXT NOT NULL,
+                 error         TEXT,
+                 created_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_task_traces_created ON task_traces(created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_task_traces_conv ON task_traces(conv_id, created_at DESC);
+
+             -- File change records (for rollback / branch replay)
+             CREATE TABLE IF NOT EXISTS file_changes (
+                 id            TEXT PRIMARY KEY,
+                 conv_id       TEXT NOT NULL,
+                 checkpoint_id TEXT NOT NULL,
+                 path          TEXT NOT NULL,
+                 operation     TEXT NOT NULL,
+                 old_patch     TEXT,
+                 old_content_z BLOB,
+                 new_content_z BLOB,
+                 new_hash      TEXT,
+                 seq           INTEGER NOT NULL DEFAULT 0,
+                 created_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_file_changes_checkpoint
+                 ON file_changes(checkpoint_id, seq);
+             CREATE INDEX IF NOT EXISTS idx_file_changes_conv
+                 ON file_changes(conv_id);",
+        )
+        .context("Failed to initialize schema")?;
+
+        let role_columns = conn
+            .prepare("PRAGMA table_info(agent_roles)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !role_columns.iter().any(|column| column == "scope") {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS agent_roles_ai;
+                 DROP TRIGGER IF EXISTS agent_roles_ad;
+                 DROP TRIGGER IF EXISTS agent_roles_au;
+                 DROP TABLE IF EXISTS agent_roles_fts;
+                 ALTER TABLE agent_roles RENAME TO agent_roles_legacy;
+                 CREATE TABLE agent_roles (
+                     id TEXT PRIMARY KEY,
+                     scope TEXT NOT NULL,
+                     name TEXT NOT NULL COLLATE NOCASE,
+                     description TEXT NOT NULL,
+                     vector BLOB,
+                     usage_count INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     last_used_at INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE(scope, name)
+                 );
+                 INSERT INTO agent_roles
+                     (id, scope, name, description, vector, usage_count, created_at, updated_at, last_used_at)
+                 SELECT id, 'global', name, description, vector, usage_count, created_at, updated_at, last_used_at
+                 FROM agent_roles_legacy;
+                 DROP TABLE agent_roles_legacy;",
+            )
+            .context("Failed to migrate delegated role scopes")?;
+        }
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_agent_roles_usage;
+             CREATE INDEX IF NOT EXISTS idx_agent_roles_scope_usage
+                 ON agent_roles(scope, usage_count DESC, last_used_at DESC, name COLLATE NOCASE);
+             CREATE VIRTUAL TABLE IF NOT EXISTS agent_roles_fts USING fts5(
+                 name,
+                 description,
+                 content='agent_roles',
+                 content_rowid='rowid'
+             );
+             CREATE TRIGGER IF NOT EXISTS agent_roles_ai AFTER INSERT ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(rowid, name, description)
+                 VALUES(new.rowid, new.name, new.description);
+             END;
+             CREATE TRIGGER IF NOT EXISTS agent_roles_ad AFTER DELETE ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(agent_roles_fts, rowid, name, description)
+                 VALUES('delete', old.rowid, old.name, old.description);
+             END;
+             CREATE TRIGGER IF NOT EXISTS agent_roles_au AFTER UPDATE OF name, description ON agent_roles BEGIN
+                 INSERT INTO agent_roles_fts(agent_roles_fts, rowid, name, description)
+                 VALUES('delete', old.rowid, old.name, old.description);
+                 INSERT INTO agent_roles_fts(rowid, name, description)
+                 VALUES(new.rowid, new.name, new.description);
+             END;
+             INSERT INTO agent_roles_fts(agent_roles_fts) VALUES('rebuild');",
+        )
+        .context("Failed to initialize delegated role search")?;
+
+        let _ = conn.execute(
+            "ALTER TABLE task_traces ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE task_traces ADD COLUMN session_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE task_traces ADD COLUMN checkpoint_id TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE conversations ADD COLUMN active_tip_checkpoint_id TEXT",
+            [],
+        );
+        let flow_kind_added = conn
+            .execute("ALTER TABLE conversations ADD COLUMN flow_kind TEXT", [])
+            .is_ok();
+        let flow_status_added = conn
+            .execute("ALTER TABLE conversations ADD COLUMN flow_status TEXT", [])
+            .is_ok();
+        let _ = conn.execute("ALTER TABLE conversations ADD COLUMN role_id TEXT", []);
+        if flow_kind_added || flow_status_added {
+            let active_checkpoints = {
+                let mut stmt = conn.prepare(
+                    "SELECT c.id, cp.checkpoint
+                     FROM conversations c
+                     JOIN checkpoints cp ON cp.checkpoint_id = c.active_tip_checkpoint_id",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (conv_id, checkpoint_json) in active_checkpoints {
+                let Ok(checkpoint) = serde_json::from_str::<CheckpointData>(&checkpoint_json)
+                else {
+                    continue;
+                };
+                let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
+                conn.execute(
+                    "UPDATE conversations SET flow_kind = ?1, flow_status = ?2 WHERE id = ?3",
+                    params![flow_kind, flow_status, conv_id],
+                )?;
+            }
+        }
+        let _ = conn.execute(
+            "ALTER TABLE branches ADD COLUMN forked_from_message_id TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE attachment_blobs ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/octet-stream'",
+            [],
+        );
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_traces_session_checkpoint ON task_traces(session_id, checkpoint_id, created_at DESC)",
+            [],
+        )?;
+
+        Ok(Self { db_path })
+    }
+
+    pub fn from_path(db_path: PathBuf) -> Self {
+        Self { db_path }
+    }
+
+    // ─── Conversation CRUD ─────────────────────────────────────────────────────
+
+    pub async fn get_conversations(
+        &self,
+        workspace: Option<String>,
+    ) -> Result<Vec<ConversationMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let (sql, params_vec): (&str, Vec<String>) = if let Some(ref ws) = workspace {
+                (
+                    "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                     FROM conversations c
+                     WHERE c.workspace = ?1
+                     ORDER BY c.pinned DESC, c.updated_at DESC",
+                    vec![ws.clone()],
+                )
+            } else {
+                (
+                    "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                     FROM conversations c
+                     ORDER BY c.pinned DESC, c.updated_at DESC",
+                    vec![],
+                )
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = if params_vec.is_empty() {
+                stmt.query_map([], row_to_conv_meta)?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            } else {
+                stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), row_to_conv_meta)?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            };
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await?
+    }
+
+    pub async fn get_existing_conversation_workspaces(&self) -> Result<Vec<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT workspace, MAX(updated_at) AS last_updated
+                 FROM conversations
+                 WHERE workspace <> ''
+                 GROUP BY workspace
+                 ORDER BY last_updated DESC",
+            )?;
+            let workspaces = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .filter(|workspace| std::path::Path::new(workspace).is_dir())
+                .collect();
+            Ok::<_, anyhow::Error>(workspaces)
+        })
+        .await?
+    }
+
+    pub async fn get_conversation_page(
+        &self,
+        workspace: Option<String>,
+        cursor: Option<ConversationPageCursor>,
+        limit: usize,
+        search_query: Option<String>,
+        filter_by_role: bool,
+        role_id: Option<String>,
+    ) -> Result<ConversationPage> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let search_query = search_query.filter(|query| !query.trim().is_empty());
+            // A delegated role conversation keeps its parent link so the
+            // dispatching conversation can still render it as a child. When
+            // filtering by a concrete role, include those matching children
+            // as standalone entries in that role's conversation list.
+            let include_children = i64::from(
+                search_query.is_some() || (filter_by_role && role_id.is_some()),
+            );
+            let cursor_pinned = cursor.as_ref().map(|value| i64::from(value.pinned));
+            let cursor_updated_at = cursor.as_ref().map(|value| value.updated_at);
+            let cursor_id = cursor.as_ref().map(|value| value.id.as_str());
+            let fetch_limit = limit.saturating_add(1) as i64;
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                 FROM conversations c
+                 WHERE (?1 IS NULL OR c.workspace = ?1)
+                   AND (?2 IS NULL OR LOWER(c.title) LIKE '%' || LOWER(?2) || '%')
+                   AND (
+                     ?3 IS NULL
+                     OR (c.pinned, c.updated_at, c.id) < (?3, ?4, ?5)
+                   )
+                   AND (?7 = 1 OR c.parent_conv_id IS NULL)
+                   AND (
+                     ?8 = 0
+                     OR (
+                       ?9 IS NULL
+                       AND (
+                         c.role_id IS NULL
+                         OR (
+                           c.parent_conv_id IS NOT NULL
+                           AND (SELECT parent.role_id FROM conversations parent WHERE parent.id = c.parent_conv_id) IS NULL
+                         )
+                       )
+                     )
+                     OR c.role_id = ?9
+                     OR (SELECT parent.role_id FROM conversations parent WHERE parent.id = c.parent_conv_id) = ?9
+                   )
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC
+                 LIMIT ?6",
+            )?;
+            let mut items = stmt
+                .query_map(
+                    params![
+                        workspace,
+                        search_query,
+                        cursor_pinned,
+                        cursor_updated_at,
+                        cursor_id,
+                        fetch_limit,
+                        include_children,
+                        i64::from(filter_by_role),
+                        role_id,
+                    ],
+                    row_to_conv_meta,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let has_more = items.len() > limit;
+            if has_more {
+                items.truncate(limit);
+            }
+            let next_cursor = has_more && !items.is_empty();
+            let next_cursor = next_cursor.then(|| {
+                let last = items.last().expect("non-empty page");
+                ConversationPageCursor {
+                    pinned: last.pinned,
+                    updated_at: last.updated_at,
+                    id: last.id.clone(),
+                }
+            });
+            Ok::<_, anyhow::Error>(ConversationPage { items, next_cursor })
+        })
+        .await?
+    }
+
+    pub async fn get_child_conversations(
+        &self,
+        parent_conv_id: String,
+        workspace: Option<String>,
+    ) -> Result<Vec<ConversationMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                 FROM conversations c
+                 WHERE c.parent_conv_id = ?1
+                   AND (?2 IS NULL OR c.workspace = ?2)
+                 ORDER BY c.updated_at DESC, c.id DESC",
+            )?;
+            let items = stmt
+                .query_map(params![parent_conv_id, workspace], row_to_conv_meta)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(items)
+        })
+        .await?
+    }
+
+    pub async fn get_conversation(&self, conv_id: String) -> Result<Option<ConversationMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.query_row(
+                "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                 FROM conversations c
+                 WHERE c.id = ?1",
+                params![conv_id],
+                row_to_conv_meta,
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await?
+    }
+
+    pub async fn create_conversation(&self, meta: ConversationMeta) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, parent_conv_id, compacted_from_conv_id, role_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    meta.id, meta.title, meta.workspace,
+                    meta.created_at, meta.updated_at,
+                    meta.pinned as i64,
+                    meta.parent_conv_id,
+                    meta.compacted_from_conv_id,
+                    meta.role_id,
+                ],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn create_active_conversation(&self, meta: ConversationMeta) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(&db_path)?;
+            let transaction = conn.transaction()?;
+            transaction.execute(
+                "UPDATE conversations SET is_last_active = 0 WHERE workspace = ?1",
+                params![meta.workspace],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, is_last_active, parent_conv_id, compacted_from_conv_id, role_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
+                params![
+                    meta.id,
+                    meta.title,
+                    meta.workspace,
+                    meta.created_at,
+                    meta.updated_at,
+                    meta.pinned as i64,
+                    meta.parent_conv_id,
+                    meta.compacted_from_conv_id,
+                    meta.role_id,
+                ],
+            )?;
+            let updated = transaction.execute(
+                "UPDATE conversations SET is_last_active = 1 WHERE id = ?1 AND workspace = ?2",
+                params![meta.id, meta.workspace],
+            )?;
+            if updated != 1 {
+                anyhow::bail!("failed to activate newly created conversation");
+            }
+            transaction.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn update_conversation(&self, conv_id: String, patch: ConvPatch) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let now = now_secs();
+            let updated_at = patch.updated_at.unwrap_or(now);
+            if let Some(ref title) = patch.title {
+                // Only the initial frontend fallback may opt out of manual
+                // protection. Automatic titles use update_auto_title_if_allowed.
+                let title_source = if patch.title_source.as_deref() == Some("fallback") {
+                    "fallback"
+                } else {
+                    "manual"
+                };
+                if title_source == "fallback" {
+                    conn.execute(
+                        "UPDATE conversations
+                         SET title = ?1, title_source = 'fallback', updated_at = ?2
+                         WHERE id = ?3 AND title_source = 'fallback'",
+                        params![title, updated_at, conv_id],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE conversations SET title = ?1, title_source = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![title, title_source, updated_at, conv_id],
+                    )?;
+                }
+            }
+            if let Some(pinned) = patch.pinned {
+                conn.execute(
+                    "UPDATE conversations SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![pinned as i64, updated_at, conv_id],
+                )?;
+            }
+            if patch.title.is_none() && patch.pinned.is_none() {
+                conn.execute(
+                    "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+                    params![updated_at, conv_id],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn set_conversation_role(
+        &self,
+        conv_id: String,
+        role_id: Option<String>,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE conversations SET role_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![role_id, now_secs(), conv_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn update_auto_title_if_allowed(
+        &self,
+        conv_id: String,
+        title: String,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let changed = conn.execute(
+                "UPDATE conversations
+                 SET title = ?1, title_source = 'auto', updated_at = ?2
+                 WHERE id = ?3 AND title_source != 'manual'",
+                params![title, updated_at, conv_id],
+            )?;
+            Ok::<_, anyhow::Error>(changed > 0)
+        })
+        .await?
+    }
+
+    pub async fn delete_conversation(&self, conv_id: String) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
+            conn.execute(
+                "DELETE FROM checkpoints WHERE thread_id = ?1",
+                params![conv_id],
+            )?;
+            conn.execute(
+                "DELETE FROM file_changes WHERE conv_id = ?1",
+                params![conv_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn set_active_conversation(
+        &self,
+        workspace: String,
+        conv_id: Option<String>,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE conversations SET is_last_active = 0 WHERE workspace = ?1",
+                params![workspace],
+            )?;
+            if let Some(id) = conv_id {
+                conn.execute(
+                    "UPDATE conversations SET is_last_active = 1 WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_active_conv_id(&self, workspace: String) -> Result<Option<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let result = conn.query_row(
+                "SELECT id FROM conversations WHERE workspace = ?1 AND is_last_active = 1 LIMIT 1",
+                params![workspace],
+                |row| row.get::<_, String>(0),
+            );
+            match result {
+                Ok(id) => Ok(Some(id)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            }
+        })
+        .await?
+    }
+
+    pub async fn set_active_branch_tip(
+        &self,
+        conv_id: String,
+        checkpoint_id: String,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let checkpoint_json = conn.query_row(
+                "SELECT checkpoint FROM checkpoints WHERE checkpoint_id = ?1",
+                params![checkpoint_id],
+                |row| row.get::<_, String>(0),
+            )?;
+            let checkpoint: CheckpointData = serde_json::from_str(&checkpoint_json)?;
+            let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
+            conn.execute(
+                "UPDATE conversations
+                 SET active_tip_checkpoint_id = ?1, flow_kind = ?2, flow_status = ?3
+                 WHERE id = ?4",
+                params![checkpoint_id, flow_kind, flow_status, conv_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_active_branch_tip(&self, conv_id: String) -> Result<Option<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.query_row(
+                "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
+                params![conv_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|value| value.flatten())
+            .map_err(anyhow::Error::from)
+        })
+        .await?
+    }
+
+    pub async fn create_branch(&self, branch: BranchMeta) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO branches (id, conv_id, parent_branch_id, forked_from_checkpoint_id, forked_from_message_id, head_checkpoint_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![branch.id, branch.conv_id, branch.parent_branch_id,
+                    branch.forked_from_checkpoint_id, branch.forked_from_message_id,
+                    branch.head_checkpoint_id, branch.created_at, branch.updated_at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    pub async fn get_branches(&self, conv_id: String) -> Result<Vec<BranchMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, conv_id, parent_branch_id, forked_from_checkpoint_id, forked_from_message_id, head_checkpoint_id, created_at, updated_at
+                 FROM branches WHERE conv_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![conv_id], |row| Ok(BranchMeta {
+                id: row.get(0)?, conv_id: row.get(1)?, parent_branch_id: row.get(2)?,
+                forked_from_checkpoint_id: row.get(3)?, forked_from_message_id: row.get(4)?, head_checkpoint_id: row.get(5)?,
+                created_at: row.get(6)?, updated_at: row.get(7)?,
+            }))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(anyhow::Error::from)
+        }).await?
+    }
+
+    pub async fn set_branch_head(&self, branch_id: String, checkpoint_id: String) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE branches SET head_checkpoint_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![checkpoint_id, now_secs(), branch_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_task_traces(&self) -> Result<Vec<TaskTrace>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, conv_id, session_id, checkpoint_id, task_kind, model, system_prompt, tools, prompt, completion, status, error, created_at
+                 FROM task_traces ORDER BY created_at DESC",
+            )?;
+            let traces = stmt
+                .query_map([], |row| Ok(TaskTrace {
+                    id: row.get(0)?, conv_id: row.get(1)?, session_id: row.get(2)?, checkpoint_id: row.get(3)?, task_kind: row.get(4)?,
+                    model: row.get(5)?, system_prompt: row.get(6)?, tools: row.get(7)?, prompt: row.get(8)?,
+                    completion: row.get(9)?, status: row.get(10)?, error: row.get(11)?,
+                    created_at: row.get(12)?,
+                }))?
+                .filter_map(|row| row.ok())
+                .collect();
+            Ok::<_, anyhow::Error>(traces)
+        }).await?
+    }
+
+    pub async fn save_task_trace(&self, trace: TaskTrace) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            conn.execute(
+                "INSERT INTO task_traces (id, conv_id, session_id, checkpoint_id, task_kind, model, system_prompt, tools, prompt, completion, status, error, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![trace.id, trace.conv_id, trace.session_id, trace.checkpoint_id, trace.task_kind, trace.model, trace.system_prompt,
+                    trace.tools, trace.prompt, trace.completion, trace.status, trace.error, trace.created_at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    // ─── Checkpoints ──────────────────────────────────────────────────────────
+
+    pub async fn store_attachment_blob(&self, data: Vec<u8>, mime_type: &str) -> Result<String> {
+        use sha2::Digest;
+
+        let blob_id = format!("sha256:{:x}", sha2::Sha256::digest(&data));
+        let stored_blob_id = blob_id.clone();
+        let mime_type = mime_type.to_string();
+        let byte_length = data.len() as i64;
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO attachment_blobs
+                 (blob_id, mime_type, data, byte_length, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(blob_id) DO NOTHING",
+                params![stored_blob_id, mime_type, data, byte_length, now_secs()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(blob_id)
+    }
+
+    pub async fn get_attachment_blob(&self, blob_id: String) -> Result<Option<Vec<u8>>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let data = conn
+                .query_row(
+                    "SELECT data FROM attachment_blobs WHERE blob_id = ?1",
+                    params![blob_id],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?;
+            Ok::<_, anyhow::Error>(data)
+        })
+        .await?
+    }
+
+    pub async fn create_checkpoint(
+        &self,
+        thread_id: String,
+        checkpoint_id: String,
+        parent_checkpoint_id: Option<String>,
+        metadata_json: String,
+        data: &CheckpointData,
+    ) -> Result<()> {
+        let checkpoint_json = serde_json::to_string(data)?;
+        let db_path = self.db_path.clone();
+        let created_at = now_secs();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    thread_id, checkpoint_id, parent_checkpoint_id,
+                    metadata_json, checkpoint_json, created_at,
+                ],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_latest_checkpoint(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<(CheckpointMeta, CheckpointData)>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let row = conn.query_row(
+                "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at
+                 FROM checkpoints WHERE thread_id = ?1
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![conv_id],
+                |row| {
+                    Ok((
+                        CheckpointMeta {
+                            thread_id: row.get(0)?,
+                            checkpoint_id: row.get(1)?,
+                            parent_checkpoint_id: row.get(2)?,
+                            metadata: row.get(3)?,
+                            created_at: row.get(5)?,
+                        },
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            );
+            match row {
+                Ok((meta, data_json)) => {
+                    let mut data: CheckpointData = serde_json::from_str(&data_json)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    hydrate_attachment_blobs(&conn, &mut data)?;
+                    Ok(Some((meta, data)))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            }
+        })
+        .await?
+    }
+
+    /// Return the checkpoint selected for an interrupt resume. A branch id is
+    /// authoritative when supplied; otherwise use the conversation's durable
+    /// active tip. Creation time must not decide which branch gets approved.
+    pub async fn get_interrupt_resume_checkpoint(
+        &self,
+        conv_id: String,
+        branch_id: Option<String>,
+    ) -> Result<Option<(CheckpointMeta, CheckpointData)>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let row = if let Some(branch_id) = branch_id {
+                conn.query_row(
+                    "SELECT c.thread_id, c.checkpoint_id, c.parent_checkpoint_id, c.metadata, c.checkpoint, c.created_at
+                     FROM branches b
+                     JOIN checkpoints c ON c.checkpoint_id = b.head_checkpoint_id
+                     WHERE b.id = ?1 AND b.conv_id = ?2",
+                    params![branch_id, conv_id],
+                    checkpoint_row,
+                )
+            } else {
+                conn.query_row(
+                    "SELECT c.thread_id, c.checkpoint_id, c.parent_checkpoint_id, c.metadata, c.checkpoint, c.created_at
+                     FROM conversations v
+                     JOIN checkpoints c ON c.checkpoint_id = v.active_tip_checkpoint_id
+                     WHERE v.id = ?1",
+                    params![conv_id],
+                    checkpoint_row,
+                )
+            };
+            deserialize_checkpoint_row(&conn, row)
+        })
+        .await?
+    }
+
+    pub async fn get_checkpoint_metas(&self, conv_id: String) -> Result<Vec<CheckpointMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            Ok::<_, anyhow::Error>(
+                renderable_checkpoints_from_rows(checkpoint_rows_for_conversation(
+                    &conn, &conv_id,
+                )?)
+                .into_iter()
+                .map(|checkpoint| checkpoint.meta)
+                .collect(),
+            )
+        })
+        .await?
+    }
+
+    /// Load all user-facing checkpoints for a conversation in one SQLite
+    /// operation. Checkpoint JSON never contains attachment bytes, so this is
+    /// safe to serialize directly for transcript rendering.
+    pub async fn get_renderable_checkpoints(
+        &self,
+        conv_id: String,
+    ) -> Result<Vec<RenderableCheckpoint>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            Ok::<_, anyhow::Error>(renderable_checkpoints_from_rows(
+                checkpoint_rows_for_conversation(&conn, &conv_id)?,
+            ))
+        })
+        .await?
+    }
+
+    pub async fn get_checkpoint(
+        &self,
+        checkpoint_id: String,
+    ) -> Result<Option<(CheckpointMeta, CheckpointData)>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let row = conn.query_row(
+                "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at
+                 FROM checkpoints WHERE checkpoint_id = ?1",
+                params![checkpoint_id],
+                |row| {
+                    Ok((
+                        CheckpointMeta {
+                            thread_id: row.get(0)?,
+                            checkpoint_id: row.get(1)?,
+                            parent_checkpoint_id: row.get(2)?,
+                            metadata: row.get(3)?,
+                            created_at: row.get(5)?,
+                        },
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            );
+            match row {
+                Ok((meta, data_json)) => {
+                    let mut data: CheckpointData = serde_json::from_str(&data_json)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    hydrate_attachment_blobs(&conn, &mut data)?;
+                    Ok(Some((meta, data)))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            }
+        })
+        .await?
+    }
+
+    pub async fn update_checkpoint_data(
+        &self,
+        checkpoint_id: String,
+        data: &CheckpointData,
+    ) -> Result<bool> {
+        let checkpoint_json = serde_json::to_string(data)?;
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let changed = conn.execute(
+                "UPDATE checkpoints SET checkpoint = ?2 WHERE checkpoint_id = ?1",
+                params![checkpoint_id, checkpoint_json],
+            )?;
+            Ok::<_, anyhow::Error>(changed > 0)
+        })
+        .await?
+    }
+
+    // ─── File changes ──────────────────────────────────────────────────────────
+
+    pub async fn insert_file_change(&self, change: FileChange) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO file_changes
+                 (id, conv_id, checkpoint_id, path, operation, old_patch, old_content_z, new_content_z, new_hash, seq, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    change.id, change.conv_id, change.checkpoint_id,
+                    change.path, change.operation,
+                    change.old_patch, change.old_content_z, change.new_content_z, change.new_hash,
+                    change.seq, change.created_at,
+                ],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_file_changes(&self, conv_id: String) -> Result<Vec<FileChange>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, conv_id, checkpoint_id, path, operation, old_patch, old_content_z, new_content_z, new_hash, seq, created_at
+                 FROM file_changes WHERE conv_id = ?1
+                 ORDER BY created_at ASC, seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![conv_id], row_to_file_change)?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await?
+    }
+
+    // ─── Agent memories ────────────────────────────────────────────────────────
+
+    pub async fn get_agent_memories(
+        &self,
+        scope: &str,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentMemoryEntry>> {
+        let db_path = self.db_path.clone();
+        let scope = scope.to_string();
+        let all_scopes = scope.trim().is_empty();
+        let query = query
+            .filter(|q| !q.trim().is_empty())
+            .map(|q| q.to_string());
+
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+
+            if let Some(ref q) = query {
+                let sql = if all_scopes {
+                    "SELECT am.id, am.scope, am.content, am.created_at, am.updated_at, am.source_conv_id, am.source_message_id
+                     FROM agent_memories am
+                     WHERE am.rowid IN (
+                         SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH ?1
+                     )
+                     ORDER BY am.created_at DESC
+                     LIMIT ?2"
+                } else {
+                    "SELECT am.id, am.scope, am.content, am.created_at, am.updated_at, am.source_conv_id, am.source_message_id
+                     FROM agent_memories am
+                     WHERE am.rowid IN (
+                         SELECT rowid FROM agent_memories_fts WHERE agent_memories_fts MATCH ?1
+                     )
+                     AND am.scope = ?2
+                     ORDER BY am.created_at DESC
+                     LIMIT ?3"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                let entries: Vec<AgentMemoryEntry> = if all_scopes {
+                    stmt.query_map(params![q, limit as i64], |row| {
+                        Ok(AgentMemoryEntry {
+                            id: row.get(0)?,
+                            scope: row.get(1)?,
+                            content: row.get(2)?,
+                            created_at: row.get(3)?,
+                            updated_at: row.get(4)?,
+                            last_accessed_at: row.get(4)?,
+                            last_confirmed_at: row.get(4)?,
+                            status: "active".into(),
+                            source_conv_id: row.get(5)?,
+                            source_message_id: row.get(6)?,
+                        })
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect()
+                } else {
+                    stmt.query_map(params![q, scope, limit as i64], |row| {
+                        Ok(AgentMemoryEntry {
+                            id: row.get(0)?,
+                            scope: row.get(1)?,
+                            content: row.get(2)?,
+                            created_at: row.get(3)?,
+                            updated_at: row.get(4)?,
+                            last_accessed_at: row.get(4)?,
+                            last_confirmed_at: row.get(4)?,
+                            status: "active".into(),
+                            source_conv_id: row.get(5)?,
+                            source_message_id: row.get(6)?,
+                        })
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect()
+                };
+                return Ok(dedup_agent_memories(entries));
+            }
+
+            if all_scopes {
+                let mut stmt = conn.prepare(
+                    "SELECT id, scope, content, created_at, updated_at, source_conv_id, source_message_id
+                     FROM agent_memories
+                     ORDER BY created_at DESC
+                     LIMIT ?1",
+                )?;
+                let entries = stmt
+                    .query_map(params![limit as i64], |row| {
+                        Ok(AgentMemoryEntry {
+                            id: row.get(0)?,
+                            scope: row.get(1)?,
+                            content: row.get(2)?,
+                            created_at: row.get(3)?,
+                            updated_at: row.get(4)?,
+                            last_accessed_at: row.get(4)?,
+                            last_confirmed_at: row.get(4)?,
+                            status: "active".into(),
+                            source_conv_id: row.get(5)?,
+                            source_message_id: row.get(6)?,
+                        })
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                return Ok(dedup_agent_memories(entries));
+            }
+
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, content, created_at, updated_at, source_conv_id, source_message_id
+                 FROM agent_memories
+                 WHERE scope = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let entries = stmt
+                .query_map(params![scope, limit as i64], |row| {
+                    Ok(AgentMemoryEntry {
+                        id: row.get(0)?,
+                        scope: row.get(1)?,
+                        content: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        last_accessed_at: row.get(4)?,
+                        last_confirmed_at: row.get(4)?,
+                        status: "active".into(),
+                        source_conv_id: row.get(5)?,
+                        source_message_id: row.get(6)?,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(dedup_agent_memories(entries))
+        })
+        .await?
+    }
+
+    pub async fn get_agent_memories_with_vectors(
+        &self,
+        scope: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentMemoryExportEntry>> {
+        let db_path = self.db_path.clone();
+        let scope = scope.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, content, vector, created_at, updated_at, source_conv_id, source_message_id
+                 FROM agent_memories
+                 WHERE scope = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let entries = stmt
+                .query_map(params![scope, limit as i64], |row| {
+                    Ok(AgentMemoryExportEntry {
+                        entry: AgentMemoryEntry {
+                            id: row.get(0)?,
+                            scope: row.get(1)?,
+                            content: row.get(2)?,
+                            created_at: row.get(4)?,
+                            updated_at: row.get(5)?,
+                            last_accessed_at: row.get(5)?,
+                            last_confirmed_at: row.get(5)?,
+                            status: "active".into(),
+                            source_conv_id: row.get(6)?,
+                            source_message_id: row.get(7)?,
+                        },
+                        vector: row.get(3)?,
+                    })
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(entries)
+        })
+        .await?
+    }
+
+    /// Return every scope that currently has searchable memories.  Callers use
+    /// this to run the same hybrid retrieval path for an all-scope query.
+    pub async fn active_agent_memory_scopes(&self) -> Result<Vec<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT scope FROM agent_memories WHERE status = 'active' ORDER BY scope",
+            )?;
+            let scopes = stmt
+                .query_map([], |row| row.get(0))?
+                .filter_map(|row| row.ok())
+                .collect();
+            Ok::<_, anyhow::Error>(scopes)
+        })
+        .await?
+    }
+
+    pub async fn hybrid_search_agent_memories(
+        &self,
+        query: &str,
+        query_embedding: Option<Vec<f32>>,
+        scopes: Vec<String>,
+        limit: usize,
+    ) -> Result<Vec<AgentMemoryEntry>> {
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let db_path = self.db_path.clone();
+        let query = query.to_string();
+        let scopes_for_sql = scopes.clone();
+        let ann_ids = query_embedding
+            .as_deref()
+            .map(|embedding| ann_candidates(&db_path, embedding, 40))
+            .transpose()?
+            .unwrap_or_default();
+
+        let entries = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let placeholders = (1..=scopes_for_sql.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT id, scope, content, created_at, updated_at, last_accessed_at, last_confirmed_at, status, source_conv_id, source_message_id
+                 FROM agent_memories WHERE scope IN ({placeholders}) AND status = 'active'"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(scopes_for_sql.iter()), row_to_agent_memory)?
+                .filter_map(|r| r.ok()).collect::<Vec<_>>();
+            Ok::<_, anyhow::Error>(rows)
+        }).await??;
+
+        // Reciprocal-rank fusion keeps lexical exact matches and ANN semantic matches useful
+        // without requiring comparable score scales.
+        let mut ranks: HashMap<String, f64> = HashMap::new();
+        for (rank, id) in ann_ids.iter().enumerate() {
+            *ranks.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64 + 1.0);
+        }
+        let fts_ids = fts_candidates(&self.db_path, &query, &scopes, 40)
+            .await
+            .unwrap_or_default();
+        for (rank, id) in fts_ids.iter().enumerate() {
+            *ranks.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64 + 1.0);
+        }
+        let now = now_secs();
+        let mut scored: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                let recency_days =
+                    (now - entry.last_confirmed_at.max(entry.updated_at)).max(0) as f64 / 86_400.0;
+                let freshness = (-0.01_f64 * recency_days).exp() * 0.002;
+                let score = ranks.get(&entry.id).copied().unwrap_or_default() + freshness;
+                (entry, score)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let results = dedup_agent_memories(
+            scored
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .take(limit)
+                .collect(),
+        );
+        self.touch_agent_memories(results.iter().map(|entry| entry.id.clone()).collect())
+            .await?;
+        Ok(results)
+    }
+
+    pub async fn save_agent_memory_with_similarity_filter(
+        &self,
+        scope: String,
+        content: String,
+        vector_blob: Option<Vec<u8>>,
+        similarity_threshold: f32,
+        source: Option<(String, String)>,
+    ) -> Result<AgentMemorySaveOutcome> {
+        let normalized_content = normalize_agent_memory_content(&content);
+        if normalized_content.is_empty() {
+            anyhow::bail!("Memory content is empty");
+        }
+
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, content, vector FROM agent_memories WHERE scope = ?1 AND status = 'active' ORDER BY updated_at DESC",
+            )?;
+            let existing = stmt.query_map([&scope], |row| {
+                let blob: Option<Vec<u8>> = row.get(3)?;
+                let vector = blob.map(|b| {
+                    b.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<Vec<f32>>()
+                });
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    vector,
+                ))
+            })?;
+
+            let candidate_vector = vector_blob.as_ref().map(|blob| {
+                blob.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<f32>>()
+            });
+            let mut best_similar: Option<(String, String, f32)> = None;
+
+            for row in existing {
+                let (existing_id, existing_scope, existing_content, existing_vector) = row?;
+                if normalize_agent_memory_content(&existing_content) == normalized_content {
+                    let ts = now_secs();
+                    conn.execute("UPDATE agent_memories SET last_confirmed_at = ?1, updated_at = ?1 WHERE id = ?2", params![ts, existing_id])?;
+                    return Ok(AgentMemorySaveOutcome::DuplicateExact {
+                        id: existing_id,
+                        scope: existing_scope,
+                    });
+                }
+
+                let Some(candidate_vector) = candidate_vector.as_ref() else {
+                    continue;
+                };
+                let Some(existing_vector) = existing_vector.as_ref() else {
+                    continue;
+                };
+                let similarity = cosine_similarity(candidate_vector, existing_vector);
+                if similarity >= similarity_threshold
+                    && best_similar
+                        .as_ref()
+                        .map(|(_, _, best)| similarity > *best)
+                        .unwrap_or(true)
+                {
+                    best_similar = Some((existing_id, existing_scope, similarity));
+                }
+            }
+
+            if let Some((id, scope, similarity)) = best_similar {
+                let ts = now_secs();
+                conn.execute("UPDATE agent_memories SET last_confirmed_at = ?1, updated_at = ?1 WHERE id = ?2", params![ts, id])?;
+                return Ok(AgentMemorySaveOutcome::MergedSimilar {
+                    id,
+                    scope,
+                    similarity,
+                });
+            }
+
+            let id = uuid::Uuid::new_v4().to_string();
+            let ts = now_secs();
+            let (source_conv_id, source_message_id) = source
+                .map(|(conv_id, message_id)| (Some(conv_id), Some(message_id)))
+                .unwrap_or((None, None));
+            conn.execute(
+                "INSERT INTO agent_memories (id, scope, content, vector, created_at, updated_at, last_accessed_at, last_confirmed_at, status, source_conv_id, source_message_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?5, 'active', ?6, ?7)",
+                params![id, scope, content, vector_blob, ts, source_conv_id, source_message_id],
+            )?;
+            Ok(AgentMemorySaveOutcome::Saved { id })
+        })
+        .await?
+    }
+
+    async fn touch_agent_memories(&self, ids: Vec<String>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let now = now_secs();
+            for id in ids {
+                conn.execute(
+                    "UPDATE agent_memories SET last_accessed_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn delete_agent_memory(&self, id: &str) -> Result<()> {
+        let db_path = self.db_path.clone();
+        let id = id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute("DELETE FROM agent_memories WHERE id = ?1", params![id])?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+
+        Ok(())
+    }
+
+    pub async fn delete_agent_memories_by_scope(&self, scope: &str) -> Result<usize> {
+        let db_path = self.db_path.clone();
+        let scope = scope.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let affected = conn.execute(
+                "DELETE FROM agent_memories WHERE scope = ?1",
+                params![scope],
+            )?;
+            Ok::<usize, anyhow::Error>(affected)
+        })
+        .await?
+    }
+
+    pub async fn insert_agent_memories(
+        &self,
+        entries: Vec<AgentMemoryImportEntry>,
+    ) -> Result<usize> {
+        let db_path = self.db_path.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(&db_path)?;
+            let tx = conn.transaction()?;
+            let mut inserted = 0usize;
+            for item in entries {
+                let entry = item.entry;
+                let content = normalize_agent_memory_content(&entry.content);
+                if content.is_empty() {
+                    continue;
+                }
+                let id = if entry.id.trim().is_empty() {
+                    uuid::Uuid::new_v4().to_string()
+                } else {
+                    entry.id
+                };
+                let now = now_secs();
+                let created_at = if entry.created_at > 0 { entry.created_at } else { now };
+                let updated_at = if entry.updated_at > 0 { entry.updated_at } else { created_at };
+                tx.execute(
+                    "INSERT OR REPLACE INTO agent_memories (id, scope, content, vector, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, entry.scope, content, item.vector, created_at, updated_at],
+                )?;
+                inserted += 1;
+            }
+            tx.commit()?;
+            Ok::<usize, anyhow::Error>(inserted)
+        })
+        .await?
+    }
+
+    pub async fn use_agent_role(
+        &self,
+        name: String,
+        description: Option<String>,
+        create_scope: Option<String>,
+        visible_scopes: Vec<String>,
+        vector: Option<Vec<u8>>,
+    ) -> Result<AgentRole> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            anyhow::bail!("Role name is empty");
+        }
+        if name.chars().count() > 120 || name.contains('\r') || name.contains('\n') {
+            anyhow::bail!("Role name must be a single line of at most 120 characters");
+        }
+        let description = description
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let create_scope = create_scope
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let db_path = self.db_path.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let now = now_secs();
+            if let Some(description) = description {
+                let scope = create_scope
+                    .ok_or_else(|| anyhow::anyhow!("Role scope is required when creating a role"))?;
+                let id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO agent_roles
+                         (id, scope, name, description, vector, usage_count, created_at, updated_at, last_used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, ?6)
+                     ON CONFLICT(scope, name) DO UPDATE SET
+                         description = excluded.description,
+                         vector = excluded.vector,
+                         usage_count = agent_roles.usage_count + 1,
+                         updated_at = excluded.updated_at,
+                         last_used_at = excluded.last_used_at",
+                    params![id, scope, name, description, vector, now],
+                )?;
+                return conn
+                    .query_row(
+                        "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                         FROM agent_roles
+                         WHERE scope = ?1 AND name = ?2 COLLATE NOCASE",
+                        params![scope, name],
+                        row_to_agent_role,
+                    )
+                    .map_err(Into::into);
+            } else {
+                for scope in visible_scopes {
+                    let role_id = conn
+                        .query_row(
+                            "SELECT id FROM agent_roles
+                             WHERE scope = ?1 AND name = ?2 COLLATE NOCASE",
+                            params![scope, name],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    if let Some(role_id) = role_id {
+                        conn.execute(
+                            "UPDATE agent_roles
+                             SET usage_count = usage_count + 1, last_used_at = ?1
+                             WHERE id = ?2",
+                            params![now, role_id],
+                        )?;
+                        return conn
+                            .query_row(
+                                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                                 FROM agent_roles WHERE id = ?1",
+                                params![role_id],
+                                row_to_agent_role,
+                            )
+                            .map_err(Into::into);
+                    }
+                }
+                anyhow::bail!(
+                    "Unknown role '{name}'. Search roles first or provide role_description and scope to create it."
+                );
+            }
+        })
+        .await?
+    }
+
+    pub async fn list_agent_roles(&self, scopes: &[String]) -> Result<Vec<AgentRole>> {
+        let db_path = self.db_path.clone();
+        let scopes = scopes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            if scopes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders = (1..=scopes.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                 FROM agent_roles WHERE scope IN ({placeholders})
+                 ORDER BY usage_count DESC, last_used_at DESC, name COLLATE NOCASE"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let roles = stmt
+                .query_map(rusqlite::params_from_iter(scopes.iter()), row_to_agent_role)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(roles)
+        })
+        .await?
+    }
+
+    pub async fn get_agent_role(&self, id: &str) -> Result<Option<AgentRole>> {
+        let db_path = self.db_path.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.query_row(
+                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                 FROM agent_roles WHERE id = ?1",
+                params![id],
+                row_to_agent_role,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await?
+    }
+
+    pub async fn hybrid_search_agent_roles(
+        &self,
+        query: &str,
+        query_embedding: Option<Vec<f32>>,
+        limit: usize,
+        scopes: &[String],
+    ) -> Result<Vec<AgentRole>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidate_limit = limit.max(1).saturating_mul(8).max(40);
+        let ann_ids = query_embedding
+            .as_deref()
+            .map(|embedding| role_ann_candidates(&self.db_path, embedding, candidate_limit))
+            .transpose()?
+            .unwrap_or_default();
+        let fts_ids = role_fts_candidates(&self.db_path, query, candidate_limit)
+            .await
+            .unwrap_or_default();
+
+        let mut ranks: HashMap<String, f64> = HashMap::new();
+        for (rank, id) in ann_ids.iter().enumerate() {
+            *ranks.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64 + 1.0);
+        }
+        for (rank, id) in fts_ids.iter().enumerate() {
+            *ranks.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64 + 1.0);
+        }
+        if ranks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let roles = self.list_agent_roles(scopes).await?;
+        let mut scored = roles
+            .into_iter()
+            .filter_map(|role| {
+                let relevance = ranks.get(&role.id).copied()?;
+                let popularity = (role.usage_count.max(0) as f64 + 1.0).ln() * 0.0001;
+                Some((role, relevance + popularity))
+            })
+            .collect::<Vec<_>>();
+        scored.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(scored
+            .into_iter()
+            .map(|(role, _)| role)
+            .take(limit.max(1))
+            .collect())
+    }
+
+    pub async fn delete_agent_role(&self, id: &str) -> Result<()> {
+        let db_path = self.db_path.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(&db_path)?;
+            let transaction = conn.transaction()?;
+            transaction.execute(
+                "UPDATE conversations SET role_id = NULL WHERE role_id = ?1",
+                params![id],
+            )?;
+            transaction.execute("DELETE FROM agent_roles WHERE id = ?1", params![id])?;
+            transaction.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn save_agent_role(
+        &self,
+        id: Option<String>,
+        scope: String,
+        name: String,
+        description: String,
+        vector: Option<Vec<u8>>,
+    ) -> Result<AgentRole> {
+        let scope = scope.trim().to_string();
+        let name = name.trim().to_string();
+        let description = description.trim().to_string();
+        if scope.is_empty() {
+            anyhow::bail!("Role scope is empty");
+        }
+        if name.is_empty() {
+            anyhow::bail!("Role name is empty");
+        }
+        if name.chars().count() > 120 || name.contains('\r') || name.contains('\n') {
+            anyhow::bail!("Role name must be a single line of at most 120 characters");
+        }
+        if description.is_empty() {
+            anyhow::bail!("Role description is empty");
+        }
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let now = now_secs();
+            let role_id = if let Some(role_id) = id {
+                let updated = conn.execute(
+                    "UPDATE agent_roles
+                     SET name = ?1, description = ?2, vector = ?3, updated_at = ?4
+                     WHERE id = ?5 AND scope = ?6",
+                    params![name, description, vector, now, role_id, scope],
+                )?;
+                if updated == 0 {
+                    anyhow::bail!("Role does not exist in the selected scope");
+                }
+                role_id
+            } else {
+                let role_id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO agent_roles
+                         (id, scope, name, description, vector, usage_count, created_at, updated_at, last_used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, 0)",
+                    params![role_id, scope, name, description, vector, now],
+                )?;
+                role_id
+            };
+            conn.query_row(
+                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                 FROM agent_roles WHERE id = ?1",
+                params![role_id],
+                row_to_agent_role,
+            )
+            .map_err(Into::into)
+        })
+        .await?
+    }
+}
+
+// ─── Row helpers ──────────────────────────────────────────────────────────────
+
+fn row_to_conv_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationMeta> {
+    let parent_conv_id = row.get::<_, Option<String>>(7).unwrap_or(None);
+    Ok(ConversationMeta {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        workspace: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        pinned: row.get::<_, i64>(5)? != 0,
+        is_last_active: row.get::<_, i64>(6).unwrap_or(0) != 0,
+        parent_conv_id: parent_conv_id.clone(),
+        compacted_from_conv_id: row.get(8).unwrap_or(None),
+        flow_kind: row.get(9).unwrap_or(None),
+        flow_status: row.get(10).unwrap_or(None),
+        role_id: row.get(11).unwrap_or(None),
+    })
+}
+
+fn checkpoint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(CheckpointMeta, String)> {
+    Ok((
+        CheckpointMeta {
+            thread_id: row.get(0)?,
+            checkpoint_id: row.get(1)?,
+            parent_checkpoint_id: row.get(2)?,
+            metadata: row.get(3)?,
+            created_at: row.get(5)?,
+        },
+        row.get(4)?,
+    ))
+}
+
+fn deserialize_checkpoint_row(
+    conn: &Connection,
+    row: rusqlite::Result<(CheckpointMeta, String)>,
+) -> Result<Option<(CheckpointMeta, CheckpointData)>> {
+    match row {
+        Ok((meta, data_json)) => {
+            let mut data = serde_json::from_str(&data_json)?;
+            hydrate_attachment_blobs(conn, &mut data)?;
+            Ok(Some((meta, data)))
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(anyhow::Error::from(error)),
+    }
+}
+
+fn hydrate_attachment_blobs(conn: &Connection, data: &mut CheckpointData) -> Result<()> {
+    for content in data
+        .messages
+        .iter_mut()
+        .flat_map(|message| message.content.iter_mut())
+    {
+        let crate::checkpoint::SerializableContent::Attachment { blob_id, data, .. } = content
+        else {
+            continue;
+        };
+        let bytes = conn.query_row(
+            "SELECT data FROM attachment_blobs WHERE blob_id = ?1",
+            params![blob_id.as_str()],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        *data = bytes;
+    }
+    Ok(())
+}
+
+fn row_to_file_change(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileChange> {
+    Ok(FileChange {
+        id: row.get(0)?,
+        conv_id: row.get(1)?,
+        checkpoint_id: row.get(2)?,
+        path: row.get(3)?,
+        operation: row.get(4)?,
+        old_patch: row.get(5)?,
+        old_content_z: row.get(6)?,
+        new_content_z: row.get(7)?,
+        new_hash: row.get(8)?,
+        seq: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conversation(id: &str, title: &str, updated_at: i64, pinned: bool) -> ConversationMeta {
+        ConversationMeta {
+            id: id.into(),
+            title: title.into(),
+            workspace: "workspace".into(),
+            created_at: updated_at,
+            updated_at,
+            pinned,
+            is_last_active: false,
+            parent_conv_id: None,
+            compacted_from_conv_id: None,
+            flow_kind: None,
+            flow_status: None,
+            role_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn roles_are_created_reused_ranked_and_hybrid_searched() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-agent-roles-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let vector_blob = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let global_scope = "global".to_string();
+        let project_scope = "C:\\workspace".to_string();
+        let global_scopes = vec![global_scope.clone()];
+        let visible_scopes = vec![project_scope.clone(), global_scope.clone()];
+
+        let reviewer = memory
+            .use_agent_role(
+                "Release reviewer".into(),
+                Some("Review release readiness, changelogs, and rollback plans.".into()),
+                Some(global_scope.clone()),
+                Vec::new(),
+                Some(vector_blob(&[1.0, 0.0])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reviewer.usage_count, 1);
+
+        let reused = memory
+            .use_agent_role(
+                "release REVIEWER".into(),
+                None,
+                None,
+                visible_scopes.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused.id, reviewer.id);
+        assert_eq!(reused.usage_count, 2);
+        assert_eq!(
+            reused.description,
+            "Review release readiness, changelogs, and rollback plans."
+        );
+
+        memory
+            .use_agent_role(
+                "Accessibility auditor".into(),
+                Some("Audit keyboard navigation and screen reader semantics.".into()),
+                Some(global_scope.clone()),
+                Vec::new(),
+                Some(vector_blob(&[0.0, 1.0])),
+            )
+            .await
+            .unwrap();
+
+        let listed = memory.list_agent_roles(&global_scopes).await.unwrap();
+        assert_eq!(listed[0].name, "Release reviewer");
+        assert_eq!(listed[0].usage_count, 2);
+
+        let searched = memory
+            .hybrid_search_agent_roles("keyboard navigation", None, 5, &global_scopes)
+            .await
+            .unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].name, "Accessibility auditor");
+
+        let semantic = memory
+            .hybrid_search_agent_roles(
+                "semantic-only-query",
+                Some(vec![0.0, 1.0]),
+                2,
+                &global_scopes,
+            )
+            .await
+            .unwrap();
+        assert_eq!(semantic[0].name, "Accessibility auditor");
+
+        let missing = memory
+            .use_agent_role(
+                "Unknown role".into(),
+                None,
+                None,
+                visible_scopes.clone(),
+                None,
+            )
+            .await;
+        assert!(missing.is_err());
+        let missing_scope = memory
+            .use_agent_role(
+                "Unscoped role".into(),
+                Some("This role must not be created without a scope.".into()),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(missing_scope.is_err());
+
+        let project_reviewer = memory
+            .use_agent_role(
+                "Release reviewer".into(),
+                Some("Review only this project's release automation.".into()),
+                Some(project_scope.clone()),
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let wrong_scope_update = memory
+            .save_agent_role(
+                Some(project_reviewer.id.clone()),
+                global_scope.clone(),
+                "Release reviewer".into(),
+                "Must not move across scopes through an update.".into(),
+                None,
+            )
+            .await;
+        assert!(wrong_scope_update.is_err());
+        let preferred = memory
+            .use_agent_role("Release reviewer".into(), None, None, visible_scopes, None)
+            .await
+            .unwrap();
+        assert_eq!(preferred.id, project_reviewer.id);
+        assert_eq!(
+            memory
+                .list_agent_roles(&[project_scope])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        memory.delete_agent_role(&reviewer.id).await.unwrap();
+        assert_eq!(
+            memory.list_agent_roles(&global_scopes).await.unwrap().len(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_roles_are_migrated_to_global_scope() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-agent-role-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_roles (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                 description TEXT NOT NULL,
+                 vector BLOB,
+                 usage_count INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 last_used_at INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO agent_roles
+                 (id, name, description, usage_count, created_at, updated_at, last_used_at)
+             VALUES ('legacy-role', 'Legacy reviewer', 'Review legacy releases.', 3, 1, 2, 2);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(memory.db_path).unwrap();
+        let migrated_scope: String = conn
+            .query_row(
+                "SELECT scope FROM agent_roles WHERE id = 'legacy-role'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrated_scope, "global");
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachment_blobs_are_deduplicated_and_hydrated_outside_checkpoint_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-attachment-blob-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let bytes = b"same-image".to_vec();
+        let first = memory
+            .store_attachment_blob(bytes.clone(), "image/png")
+            .await
+            .unwrap();
+        let second = memory
+            .store_attachment_blob(bytes.clone(), "image/png")
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+
+        let checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let data = CheckpointData {
+            messages: vec![crate::checkpoint::CheckpointMessage {
+                id: "user".into(),
+                role: "user".into(),
+                content: vec![crate::checkpoint::SerializableContent::Attachment {
+                    blob_id: first.clone(),
+                    name: "diagram.png".into(),
+                    mime_type: "image/png".into(),
+                    kind: crate::checkpoint::AttachmentKind::Image,
+                    data: bytes.clone(),
+                }],
+                items: None,
+                status: crate::checkpoint::CheckpointMessageStatus::Completed,
+                timestamp: 1,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::FinalCompleted),
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conversation".into(),
+                checkpoint_id.clone(),
+                None,
+                "{}".into(),
+                &data,
+            )
+            .await
+            .unwrap();
+
+        let conn = Connection::open(&memory.db_path).unwrap();
+        let blob_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attachment_blobs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(blob_count, 1);
+        let checkpoint_json: String = conn
+            .query_row(
+                "SELECT checkpoint FROM checkpoints WHERE checkpoint_id = ?1",
+                params![checkpoint_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!checkpoint_json.contains("same-image"));
+        drop(conn);
+
+        let renderable = memory
+            .get_renderable_checkpoints("conversation".into())
+            .await
+            .unwrap();
+        let crate::checkpoint::SerializableContent::Attachment { data, .. } =
+            &renderable[0].data.messages[0].content[0]
+        else {
+            panic!("expected renderable attachment content");
+        };
+        assert!(data.is_empty());
+
+        let (_, restored) = memory
+            .get_checkpoint(checkpoint_id)
+            .await
+            .unwrap()
+            .expect("checkpoint");
+        let crate::checkpoint::SerializableContent::Attachment { data, name, .. } =
+            &restored.messages[0].content[0]
+        else {
+            panic!("expected attachment content");
+        };
+        assert_eq!(name, "diagram.png");
+        assert_eq!(data, &bytes);
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conversation_pages_follow_stable_order_and_filter_search() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-conversation-page-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let mut child = test_conversation("child", "Project child", 4, false);
+        child.parent_conv_id = Some("middle".into());
+        for conversation in [
+            test_conversation("old", "Old note", 1, false),
+            test_conversation("middle", "Project discussion", 2, false),
+            test_conversation("new", "Newest note", 3, false),
+            test_conversation("pinned", "Pinned project", 1, true),
+            child,
+        ] {
+            memory.create_conversation(conversation).await.unwrap();
+        }
+
+        let first = memory
+            .get_conversation_page(Some("workspace".into()), None, 2, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pinned", "new"]
+        );
+        let second = memory
+            .get_conversation_page(
+                Some("workspace".into()),
+                first.next_cursor,
+                2,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["middle", "old"]
+        );
+        assert!(second.next_cursor.is_none());
+
+        memory
+            .set_conversation_role("new".into(), Some("role-a".into()))
+            .await
+            .unwrap();
+        let role_page = memory
+            .get_conversation_page(
+                Some("workspace".into()),
+                None,
+                10,
+                None,
+                true,
+                Some("role-a".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            role_page
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new"]
+        );
+        assert_eq!(
+            memory
+                .get_conversation("new".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .role_id
+                .as_deref(),
+            Some("role-a")
+        );
+
+        memory
+            .set_conversation_role("child".into(), Some("role-b".into()))
+            .await
+            .unwrap();
+        let delegated_role_page = memory
+            .get_conversation_page(
+                Some("workspace".into()),
+                None,
+                10,
+                None,
+                true,
+                Some("role-b".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            delegated_role_page
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child"]
+        );
+        assert_eq!(
+            delegated_role_page.items[0].parent_conv_id.as_deref(),
+            Some("middle")
+        );
+        let dispatching_role_search = memory
+            .get_conversation_page(
+                Some("workspace".into()),
+                None,
+                10,
+                Some("Project child".into()),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dispatching_role_search
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child"]
+        );
+
+        let search = memory
+            .get_conversation_page(
+                Some("workspace".into()),
+                None,
+                10,
+                Some("project".into()),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            search
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pinned", "child", "middle"]
+        );
+
+        let mut grandchild = test_conversation("grandchild", "Nested task", 5, false);
+        grandchild.parent_conv_id = Some("child".into());
+        memory.create_conversation(grandchild).await.unwrap();
+        let mut foreign_child = test_conversation("foreign-child", "Foreign task", 6, false);
+        foreign_child.parent_conv_id = Some("middle".into());
+        foreign_child.workspace = "other-workspace".into();
+        memory.create_conversation(foreign_child).await.unwrap();
+
+        let children = memory
+            .get_child_conversations("middle".into(), Some("workspace".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            children
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child"]
+        );
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn attachment_blob_schema_adds_mime_type_without_silent_insert_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-attachment-schema-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attachment_blobs (
+                blob_id TEXT PRIMARY KEY,
+                data BLOB NOT NULL,
+                byte_length INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let blob_id = memory
+            .store_attachment_blob(b"preview".to_vec(), "image/png")
+            .await
+            .unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        let mime_type: String = conn
+            .query_row(
+                "SELECT mime_type FROM attachment_blobs WHERE blob_id = ?1",
+                params![blob_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mime_type, "image/png");
+
+        drop(conn);
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn creating_active_conversation_atomically_replaces_workspace_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-active-conversation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(test_conversation("existing", "Existing", 1, false))
+            .await
+            .unwrap();
+        memory
+            .set_active_conversation("workspace".into(), Some("existing".into()))
+            .await
+            .unwrap();
+
+        memory
+            .create_active_conversation(test_conversation("new", "New", 2, false))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory
+                .get_active_conv_id("workspace".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("new")
+        );
+        assert!(
+            !memory
+                .get_conversation("existing".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_last_active
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalize_collapses_whitespace() {
+        assert_eq!(
+            normalize_agent_memory_content("  用户 在 任务 前 先 对话  \n 确认  "),
+            "用户 在 任务 前 先 对话 确认"
+        );
+    }
+
+    #[test]
+    fn dedup_keeps_first_unique_content() {
+        let entries = vec![
+            AgentMemoryEntry {
+                id: "1".into(),
+                scope: "global".into(),
+                content: "用户偏好先对话确认".into(),
+                created_at: 3,
+                updated_at: 3,
+                last_accessed_at: 3,
+                last_confirmed_at: 3,
+                status: "active".into(),
+                source_conv_id: None,
+                source_message_id: None,
+            },
+            AgentMemoryEntry {
+                id: "2".into(),
+                scope: "project".into(),
+                content: "用户偏好先对话确认".into(),
+                created_at: 2,
+                updated_at: 2,
+                last_accessed_at: 2,
+                last_confirmed_at: 2,
+                status: "active".into(),
+                source_conv_id: None,
+                source_message_id: None,
+            },
+            AgentMemoryEntry {
+                id: "3".into(),
+                scope: "global".into(),
+                content: "用户信息查询类任务偏好主代理直接完成研究".into(),
+                created_at: 1,
+                updated_at: 1,
+                last_accessed_at: 1,
+                last_confirmed_at: 1,
+                status: "active".into(),
+                source_conv_id: None,
+                source_message_id: None,
+            },
+        ];
+
+        let deduped = dedup_agent_memories(entries);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].id, "1");
+        assert_eq!(deduped[1].id, "3");
+    }
+
+    #[tokio::test]
+    async fn automatic_title_never_overwrites_manual_title() {
+        let dir = std::env::temp_dir().join(format!("openagent-title-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "conv".into(),
+                title: "fallback".into(),
+                workspace: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        memory
+            .update_conversation(
+                "conv".into(),
+                ConvPatch {
+                    title: Some("manual title".into()),
+                    title_source: None,
+                    pinned: None,
+                    updated_at: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!memory
+            .update_auto_title_if_allowed("conv".into(), "auto title".into(), 3)
+            .await
+            .unwrap());
+        assert_eq!(
+            memory.get_conversations(None).await.unwrap()[0].title,
+            "manual title"
+        );
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn compacted_conversation_records_its_source() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-compaction-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "derived".into(),
+                title: "Source · Compacted".into(),
+                workspace: "workspace".into(),
+                created_at: 2,
+                updated_at: 2,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: Some("source".into()),
+                compacted_from_conv_id: Some("source".into()),
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+
+        let meta = memory
+            .get_conversation("derived".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.parent_conv_id.as_deref(), Some("source"));
+        assert_eq!(meta.compacted_from_conv_id.as_deref(), Some("source"));
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn interrupt_resume_uses_selected_branch_head_instead_of_newest_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-interrupt-branch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "conv".into(),
+                title: "branches".into(),
+                workspace: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        let selected = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: Some(crate::checkpoint::CheckpointPhase::Interrupted),
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "selected".into(),
+                None,
+                "{}".into(),
+                &selected,
+            )
+            .await
+            .unwrap();
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "newer-other-branch".into(),
+                None,
+                "{}".into(),
+                &CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
+                    flow: None,
+                },
+            )
+            .await
+            .unwrap();
+        memory
+            .create_branch(BranchMeta {
+                id: "selected-branch".into(),
+                conv_id: "conv".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: Some("selected".into()),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        memory
+            .set_active_branch_tip("conv".into(), "selected".into())
+            .await
+            .unwrap();
+
+        let newest = memory
+            .get_latest_checkpoint("conv".into())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let by_branch = memory
+            .get_interrupt_resume_checkpoint("conv".into(), Some("selected-branch".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let by_active_tip = memory
+            .get_interrupt_resume_checkpoint("conv".into(), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(newest.0.checkpoint_id, "newer-other-branch");
+        assert_eq!(by_branch.0.checkpoint_id, "selected");
+        assert_eq!(by_active_tip.0.checkpoint_id, "selected");
+        assert_eq!(
+            by_branch.1.phase,
+            Some(crate::checkpoint::CheckpointPhase::Interrupted)
+        );
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn conversation_flow_metadata_projects_from_the_selected_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-checkpoint-flow-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "goal-conv".into(),
+                title: "checkpoint goal".into(),
+                workspace: String::new(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        let checkpoint = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
+            flow: Some(crate::goal::FlowState::Goal(crate::goal::GoalState::new(
+                "project me",
+            ))),
+        };
+        memory
+            .create_checkpoint(
+                "goal-conv".into(),
+                "goal-tip".into(),
+                None,
+                "{}".into(),
+                &checkpoint,
+            )
+            .await
+            .unwrap();
+        memory
+            .set_active_branch_tip("goal-conv".into(), "goal-tip".into())
+            .await
+            .unwrap();
+
+        let conversation = memory
+            .get_conversation("goal-conv".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conversation.flow_kind.as_deref(), Some("goal"));
+        assert_eq!(conversation.flow_status.as_deref(), Some("running"));
+
+        let conn = Connection::open(&memory.db_path).unwrap();
+        let goal_table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goal_runs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(goal_table_count, 0);
+
+        drop(conn);
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_payload_updates_without_replacing_the_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-checkpoint-update-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let metadata = r#"{"step":1,"tools_used":[],"token_count":null}"#.to_string();
+        let first = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: vec!["first-change".into()],
+            phase: None,
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "first".into(),
+                None,
+                metadata.clone(),
+                &first,
+            )
+            .await
+            .unwrap();
+        let latest = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: vec!["latest-change".into()],
+            phase: None,
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "latest".into(),
+                Some("first".into()),
+                metadata,
+                &latest,
+            )
+            .await
+            .unwrap();
+
+        let compacted = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: latest.file_change_ids.clone(),
+            phase: latest.phase,
+            flow: latest.flow.clone(),
+        };
+        assert!(memory
+            .update_checkpoint_data("latest".into(), &compacted)
+            .await
+            .unwrap());
+
+        let (active_meta, active_data) = memory
+            .get_latest_checkpoint("conv".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_meta.checkpoint_id, "latest");
+        assert_eq!(active_data.file_change_ids, vec!["latest-change"]);
+        let (_, first_data) = memory
+            .get_checkpoint("first".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_data.file_change_ids, vec!["first-change"]);
+        assert_eq!(
+            memory
+                .get_checkpoint_metas("conv".into())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn save_agent_memory_filters_exact_duplicates() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-memory-save-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+
+        let first = memory
+            .save_agent_memory_with_similarity_filter(
+                "global".into(),
+                "User prefers concise answers.".into(),
+                None,
+                0.94,
+                Some(("conversation-1".into(), "user-message-1".into())),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(first, AgentMemorySaveOutcome::Saved { .. }));
+        let saved = memory.get_agent_memories("global", None, 10).await.unwrap();
+        assert_eq!(saved[0].source_conv_id.as_deref(), Some("conversation-1"));
+        assert_eq!(
+            saved[0].source_message_id.as_deref(),
+            Some("user-message-1")
+        );
+
+        let second = memory
+            .save_agent_memory_with_similarity_filter(
+                "global".into(),
+                "User prefers concise answers.".into(),
+                None,
+                0.94,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            second,
+            AgentMemorySaveOutcome::DuplicateExact { .. }
+        ));
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn active_scopes_support_hybrid_search_without_an_fts_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-memory-all-scopes-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .save_agent_memory_with_similarity_filter(
+                "global".into(),
+                "The user prefers concise answers.".into(),
+                None,
+                0.94,
+                None,
+            )
+            .await
+            .unwrap();
+        memory
+            .save_agent_memory_with_similarity_filter(
+                "project-a".into(),
+                "The project uses Rust and Svelte.".into(),
+                None,
+                0.94,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let scopes = memory.active_agent_memory_scopes().await.unwrap();
+        assert_eq!(scopes, vec!["global", "project-a"]);
+        let results = memory
+            .hybrid_search_agent_memories("completely unrelated query", None, scopes, 5)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+// ─── Cosine similarity ────────────────────────────────────────────────────────
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm_a < f32::EPSILON || norm_b < f32::EPSILON {
+        return 0.0;
+    }
+    (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
+}
