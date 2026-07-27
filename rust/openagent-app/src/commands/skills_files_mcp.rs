@@ -456,8 +456,7 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeRes
     mcp::probe_mcp_server(&server).await
 }
 
-#[tauri::command]
-pub async fn refresh_mcp_servers(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
     let config = state.config.lock().await.clone();
     reload_mcp_tool_servers(&state, &config).await;
     Ok(())

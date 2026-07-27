@@ -290,7 +290,7 @@ pub async fn get_startup_bootstrap(
     let workspace_value = (!workspace_path.is_empty()).then(|| workspace_path.clone());
     *state.current_workspace.lock().await = workspace_value.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
-        app.clone(),
+        runtime_from_app(&app).state().events.clone(),
         state.config.clone(),
         workspace_value.clone(),
     );
@@ -449,7 +449,7 @@ pub async fn set_workspace(
 ) -> Result<(), String> {
     *state.current_workspace.lock().await = path.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
-        app.clone(),
+        runtime_from_app(&app).state().events.clone(),
         state.config.clone(),
         path.clone(),
     );

@@ -1,23 +1,17 @@
 use super::*;
 
-#[tauri::command]
-pub async fn get_settings(state: State<'_, AppState>) -> Result<Config, String> {
+pub async fn get_settings(state: &AppState) -> Result<Config, String> {
     Ok(state.config.lock().await.clone())
 }
 
-#[tauri::command]
-pub async fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    config: Config,
-) -> Result<(), String> {
+pub async fn save_settings(state: &AppState, config: Config) -> Result<(), String> {
     let mut normalized = config;
     normalize_config(&mut normalized);
     config::save_config(&normalized).map_err(|e| e.to_string())?;
     *state.config.lock().await = normalized;
     let workspace = state.current_workspace.lock().await.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
-        app,
+        state.events.clone(),
         state.config.clone(),
         workspace,
     );
@@ -30,9 +24,8 @@ fn config_with_default_chat_model(mut config: Config, binding: DefaultModelBindi
     config
 }
 
-#[tauri::command]
 pub async fn set_default_chat_model(
-    state: State<'_, AppState>,
+    state: &AppState,
     binding: DefaultModelBinding,
 ) -> Result<DefaultModelBinding, String> {
     let mut config = state.config.lock().await;
@@ -43,9 +36,8 @@ pub async fn set_default_chat_model(
     Ok(saved_binding)
 }
 
-#[tauri::command]
 pub async fn save_workspace_prefs(
-    state: State<'_, AppState>,
+    state: &AppState,
     workspace: String,
     recent_workspaces: Vec<RecentWorkspace>,
 ) -> Result<(), String> {
@@ -55,9 +47,8 @@ pub async fn save_workspace_prefs(
     config::save_config(&config).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub async fn set_active_conversation(
-    state: State<'_, AppState>,
+    state: &AppState,
     conv_id: Option<String>,
     workspace: String,
 ) -> Result<(), String> {
@@ -71,9 +62,8 @@ pub async fn set_active_conversation(
     }
 }
 
-#[tauri::command]
 pub async fn get_active_conv_id(
-    state: State<'_, AppState>,
+    state: &AppState,
     workspace: String,
 ) -> Result<Option<String>, String> {
     let mem = state.conversation_memory.lock().await;
@@ -142,11 +132,11 @@ pub(super) fn build_openai_models_url(base_url: &str) -> String {
 }
 
 pub(super) async fn probe_provider(
-    app: &AppHandle,
+    runtime: &OpenAgentRuntime,
     provider: &ProviderConfig,
 ) -> Result<ProviderProbeResult, String> {
     if provider.api_key.trim().is_empty() {
-        return Err(t(app, "api_key_required"));
+        return Err(t(runtime, "api_key_required"));
     }
 
     let client = reqwest::Client::new();
@@ -174,7 +164,7 @@ pub(super) async fn probe_provider(
                 .collect::<Vec<_>>();
             Ok(ProviderProbeResult {
                 ok: true,
-                message: t(app, "connection_successful"),
+                message: t(runtime, "connection_successful"),
                 models,
             })
         }
@@ -201,7 +191,7 @@ pub(super) async fn probe_provider(
                 .collect::<Vec<_>>();
             Ok(ProviderProbeResult {
                 ok: true,
-                message: t(app, "connection_successful"),
+                message: t(runtime, "connection_successful"),
                 models,
             })
         }
@@ -209,19 +199,17 @@ pub(super) async fn probe_provider(
     }
 }
 
-#[tauri::command]
 pub async fn test_provider_connection(
-    app: AppHandle,
+    runtime: &OpenAgentRuntime,
     request: ProviderProbeRequest,
 ) -> Result<ProviderProbeResult, String> {
-    probe_provider(&app, &request.provider).await
+    probe_provider(runtime, &request.provider).await
 }
 
-#[tauri::command]
 pub async fn fetch_provider_models(
-    app: AppHandle,
+    runtime: &OpenAgentRuntime,
     request: ProviderProbeRequest,
 ) -> Result<Vec<String>, String> {
-    let result = probe_provider(&app, &request.provider).await?;
+    let result = probe_provider(runtime, &request.provider).await?;
     Ok(result.models)
 }

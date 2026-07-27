@@ -1,8 +1,7 @@
 use crate::conversation_memory::AgentRole;
 use crate::state::AppState;
-use tauri::State;
 
-async fn resolve_role_scope(state: &State<'_, AppState>, scope: &str) -> Result<String, String> {
+async fn resolve_role_scope(state: &AppState, scope: &str) -> Result<String, String> {
     match scope {
         "global" => Ok("global".to_string()),
         "local" | "project" => state
@@ -16,11 +15,7 @@ async fn resolve_role_scope(state: &State<'_, AppState>, scope: &str) -> Result<
     }
 }
 
-async fn role_vector(
-    state: &State<'_, AppState>,
-    name: &str,
-    description: &str,
-) -> Option<Vec<u8>> {
+async fn role_vector(state: &AppState, name: &str, description: &str) -> Option<Vec<u8>> {
     let model = state.embedding_model.lock().await.clone()?;
     let text = format!("{name}\n{description}");
     tokio::task::spawn_blocking(move || {
@@ -40,11 +35,7 @@ async fn role_vector(
     .flatten()
 }
 
-#[tauri::command]
-pub async fn list_agent_roles(
-    state: State<'_, AppState>,
-    scope: String,
-) -> Result<Vec<AgentRole>, String> {
+pub async fn list_agent_roles(state: &AppState, scope: String) -> Result<Vec<AgentRole>, String> {
     let scope = resolve_role_scope(&state, &scope).await?;
     let db_path = {
         let memory = state.conversation_memory.lock().await;
@@ -59,9 +50,8 @@ pub async fn list_agent_roles(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
 pub async fn save_agent_role(
-    state: State<'_, AppState>,
+    state: &AppState,
     id: Option<String>,
     scope: String,
     name: String,
@@ -80,8 +70,7 @@ pub async fn save_agent_role(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub async fn delete_agent_role(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn delete_agent_role(state: &AppState, id: String) -> Result<(), String> {
     let db_path = {
         let memory = state.conversation_memory.lock().await;
         memory.as_ref().map(|value| value.db_path.clone())

@@ -1530,11 +1530,11 @@ static SKILL_CATEGORY_TASK_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
 pub(crate) fn spawn_skill_category_persistence(
-    app: AppHandle,
+    events: openagent_runtime::RuntimeEventEmitter,
     config: Arc<tokio::sync::Mutex<Config>>,
     workspace: Option<String>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let task_lock = SKILL_CATEGORY_TASK_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
         let _guard = task_lock.lock().await;
         let config = config.lock().await.clone();
@@ -1563,8 +1563,7 @@ pub(crate) fn spawn_skill_category_persistence(
                     updated_count,
                     "background skill categories persisted"
                 );
-                app.state::<AppState>()
-                    .events
+                events
                     .emit(
                         "skills-updated",
                         serde_json::json!({
