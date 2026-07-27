@@ -17,6 +17,11 @@ pub type EmbeddingModel = Arc<Mutex<Option<Arc<fastembed::TextEmbedding>>>>;
 pub type InterruptChannels = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
 pub type HtmlPreviewRoots = Arc<StdRwLock<HashMap<String, PathBuf>>>;
 
+pub struct RuntimeAsset {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
 /// Host-only capabilities used by the transport-independent execution core.
 /// Desktop integrations implement this trait outside the runtime boundary.
 pub trait RuntimeHost: Send + Sync + 'static {
@@ -28,6 +33,10 @@ pub trait RuntimeHost: Send + Sync + 'static {
 
     fn activate_workspace_window(&self, _context: serde_json::Value) -> Result<(), String> {
         Err("The runtime host cannot activate a workspace window".to_string())
+    }
+
+    fn frontend_asset(&self, _path: &str) -> Option<RuntimeAsset> {
+        None
     }
 }
 
@@ -74,6 +83,10 @@ impl OpenAgentRuntime {
             .get()
             .ok_or_else(|| "No runtime host is attached".to_string())?
             .activate_workspace_window(context)
+    }
+
+    pub fn frontend_asset(&self, path: &str) -> Option<RuntimeAsset> {
+        self.host.get()?.frontend_asset(path)
     }
 }
 

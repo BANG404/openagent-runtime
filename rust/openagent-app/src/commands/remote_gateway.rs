@@ -542,9 +542,8 @@ async fn frontend_asset(
             return Ok(StatusCode::NOT_FOUND.into_response());
         }
         let asset = state
-            .app
-            .asset_resolver()
-            .get(asset_path.to_string())
+            .runtime
+            .frontend_asset(asset_path)
             .ok_or_else(|| GatewayError {
                 status: StatusCode::NOT_FOUND,
                 message: "Frontend asset not found".to_string(),
