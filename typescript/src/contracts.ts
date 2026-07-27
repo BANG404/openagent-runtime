@@ -79,6 +79,7 @@ export interface RemoteInterrupt {
 
 export interface RemoteConversationState {
   conv_id: string;
+  title: string | null;
   phase:
     | "before_completion"
     | "interrupted"

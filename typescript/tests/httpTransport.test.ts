@@ -219,6 +219,7 @@ describe("HttpTransport", () => {
     );
     const state = {
       conv_id: "conversation/1",
+      title: "Generated title",
       phase: null,
       checkpoint_id: null,
       messages: [],

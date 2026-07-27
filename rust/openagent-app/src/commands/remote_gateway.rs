@@ -240,6 +240,7 @@ struct RemoteInterrupt {
 #[derive(Clone, Serialize)]
 struct RemoteConversationState {
     conv_id: String,
+    title: Option<String>,
     phase: Option<CheckpointPhase>,
     checkpoint_id: Option<String>,
     messages: Vec<CheckpointMessage>,
@@ -2240,16 +2241,22 @@ pub(super) async fn stream_local_conversation_states(
 }
 
 async fn load_conversation_state(state: &AppState, conv_id: &str) -> RemoteConversationState {
-    let durable = {
+    let (title, durable) = {
         let memory = state.conversation_memory.lock().await;
         match memory.as_ref() {
             Some(memory) => {
+                let title = memory
+                    .get_conversation(conv_id.to_string())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|conversation| conversation.title);
                 let active_tip = memory
                     .get_active_branch_tip(conv_id.to_string())
                     .await
                     .ok()
                     .flatten();
-                match active_tip {
+                let durable = match active_tip {
                     Some(checkpoint_id) => {
                         memory.get_checkpoint(checkpoint_id).await.ok().flatten()
                     }
@@ -2258,9 +2265,10 @@ async fn load_conversation_state(state: &AppState, conv_id: &str) -> RemoteConve
                         .await
                         .ok()
                         .flatten(),
-                }
+                };
+                (title, durable)
             }
-            None => None,
+            None => (None, None),
         }
     };
     let live_snapshot = state
@@ -2288,6 +2296,7 @@ async fn load_conversation_state(state: &AppState, conv_id: &str) -> RemoteConve
     let interrupts = snapshot.as_ref().map(remote_interrupts).unwrap_or_default();
     RemoteConversationState {
         conv_id: conv_id.to_string(),
+        title,
         phase: snapshot.as_ref().and_then(|snapshot| snapshot.phase),
         checkpoint_id,
         messages,
