@@ -8,7 +8,8 @@ pub struct CompactionPlan {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CompactionSummaryResponse {
-    /// Factual continuation summary that replaces older checkpoint messages.
+    /// Factual continuation summary organized by user-message topic, including
+    /// decisions, stated rationale, key progress, outcomes, and next actions.
     pub summary: String,
 }
 
@@ -62,9 +63,9 @@ pub fn validate_compaction_summary_response(
 
 pub fn build_summary_preamble(language: &str) -> &'static str {
     if language == "en" {
-        "You compact coding-agent conversation history. Submit the result by calling the submit_compaction_summary tool with a factual continuation summary string. If the tool reports that the summary exceeds its size limit, shorten it and call the tool again. Do not answer in plain text."
+        "You compact coding-agent conversation history. Submit the result by calling the submit_compaction_summary tool with a factual continuation summary string organized by user-message topic. Capture decisions and their stated rationale, key information and execution progress, outcomes, and explicit next actions. Use only facts visible in the conversation; do not invent hidden reasoning. If the tool reports that the summary exceeds its size limit, shorten it and call the tool again. Do not answer in plain text."
     } else {
-        "你负责压缩编程 Agent 的对话历史。请调用 submit_compaction_summary 工具提交事实摘要；若工具返回超过大小限制的错误，请继续压缩后再次调用。不要直接输出文本。"
+        "你负责压缩编程 Agent 的对话历史。请调用 submit_compaction_summary 工具提交按用户消息主题组织的事实摘要，记录已做决定及对话中明确给出的依据、关键信息与执行进展、结果，并明确提醒下一步行动。只使用对话中可见的事实，不要编造隐藏推理。若工具返回超过大小限制的错误，请继续压缩后再次调用。不要直接输出文本。"
     }
 }
 
@@ -124,11 +125,11 @@ pub fn plan_forced_compaction(messages: &[SerializableMessage]) -> Option<Compac
 pub fn build_summary_task(transcript: &str, language: &str, extra_prompt: &str) -> String {
     let base = if language == "en" {
         format!(
-            "Summarize the earlier conversation below for another coding agent. Preserve user requirements, decisions, constraints, file paths, commands, errors, tool outcomes, unfinished work, and exact identifiers. Be concise but operationally complete. Do not invent facts. Return the result in the `summary` field.\n\n{transcript}"
+            "Summarize the earlier conversation below for another coding agent. Organize the summary around the relevant user messages as topics, retaining each request's intent and current status. For each topic, record decisions and their stated rationale, key information and execution progress, completed work and outcomes, blockers or unfinished work, and the explicit next actions required. Preserve constraints, file paths, commands, errors, tool outcomes, and exact identifiers. Be concise but operationally complete. Use only rationale visible in the conversation; do not invent facts or hidden reasoning. Return the result in the `summary` field.\n\n{transcript}"
         )
     } else {
         format!(
-            "请为另一个编程 Agent 总结以下较早的对话。保留用户需求、技术决策、约束、文件路径、命令、错误、工具结果、未完成事项和精确标识符。内容应简洁但足以继续执行，不要编造事实。请将结果放在 `summary` 字段中。\n\n{transcript}"
+            "请为另一个编程 Agent 总结以下较早的对话。以相关用户消息为主题组织摘要，保留每项请求的意图与当前状态。每个主题都应记录已做决定及对话中明确给出的依据、关键信息与执行进展、已完成工作与结果、阻塞或未完成事项，并明确提醒下一步需要做什么。保留约束、文件路径、命令、错误、工具结果和精确标识符。内容应简洁但足以继续执行；只记录对话中可见的依据，不要编造事实或隐藏推理。请将结果放在 `summary` 字段中。\n\n{transcript}"
         )
     };
     let extra_prompt = extra_prompt.trim();
@@ -318,6 +319,21 @@ mod tests {
 
         let plan = plan_forced_compaction(&messages).expect("forced plan");
         assert!(plan.transcript.contains("first"));
+    }
+
+    #[test]
+    fn summary_task_requires_user_topics_decisions_progress_and_next_actions() {
+        let english = build_summary_task("[user]\nFix the bug", "en", "");
+        assert!(english.contains("user messages as topics"));
+        assert!(english.contains("decisions and their stated rationale"));
+        assert!(english.contains("execution progress"));
+        assert!(english.contains("explicit next actions"));
+
+        let chinese = build_summary_task("[user]\n修复问题", "zh-CN", "");
+        assert!(chinese.contains("以相关用户消息为主题"));
+        assert!(chinese.contains("已做决定及对话中明确给出的依据"));
+        assert!(chinese.contains("执行进展"));
+        assert!(chinese.contains("下一步需要做什么"));
     }
 
     #[test]
