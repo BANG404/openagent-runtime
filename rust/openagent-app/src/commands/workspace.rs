@@ -746,40 +746,58 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-async fn registered_workspace(identity: &str) -> Result<WorkspaceWindowRegistration, String> {
-    let registration_path = workspace_registration_path(identity);
+async fn connect_registered_workspace_at(
+    identity: &str,
+    registration_path: &Path,
+) -> Result<(WorkspaceWindowRegistration, TcpStream), String> {
     let serialized = tokio::fs::read(&registration_path)
         .await
         .map_err(|_| "Workspace process is not registered".to_string())?;
-    let registration = serde_json::from_slice::<WorkspaceWindowRegistration>(&serialized)
-        .map_err(|_| "Workspace registration is stale".to_string())?;
+    let registration = match serde_json::from_slice::<WorkspaceWindowRegistration>(&serialized) {
+        Ok(registration) => registration,
+        Err(_) => {
+            remove_registration_if_unchanged(registration_path, &serialized).await;
+            return Err("Workspace registration is stale".to_string());
+        }
+    };
     if registration.workspace != identity {
+        remove_registration_if_unchanged(registration_path, &serialized).await;
         return Err("Workspace registration does not match the requested workspace".to_string());
     }
-    Ok(registration)
-}
-
-async fn registered_or_open_workspace(path: &str) -> Result<WorkspaceWindowRegistration, String> {
-    let identity = workspace_identity(Path::new(path))?;
-    let mut registration = registered_workspace(&identity).await.ok();
-    if registration.is_none() {
-        open_workspace_window(path.to_string(), None, None).await?;
-        for _ in 0..20 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            registration = registered_workspace(&identity).await.ok();
-            if registration.is_some() {
-                break;
-            }
+    match TcpStream::connect(("127.0.0.1", registration.port)).await {
+        Ok(stream) => Ok((registration, stream)),
+        Err(error) => {
+            remove_registration_if_unchanged(registration_path, &serialized).await;
+            Err(format!("Workspace process is unavailable: {error}"))
         }
     }
-    registration.ok_or_else(|| "Workspace process did not become ready".to_string())
+}
+
+async fn registered_or_open_workspace(
+    path: &str,
+) -> Result<(WorkspaceWindowRegistration, TcpStream), String> {
+    let identity = workspace_identity(Path::new(path))?;
+    let registration_path = workspace_registration_path(&identity);
+    if let Ok(connected) = connect_registered_workspace_at(&identity, &registration_path).await {
+        return Ok(connected);
+    }
+
+    open_workspace_window(path.to_string(), None, None).await?;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(connected) = connect_registered_workspace_at(&identity, &registration_path).await
+        {
+            return Ok(connected);
+        }
+    }
+    Err("Workspace process did not become ready".to_string())
 }
 
 pub(super) async fn send_remote_workspace_action(
     path: &str,
     action: RemoteWorkspaceAction,
 ) -> Result<Option<serde_json::Value>, String> {
-    let registration = registered_or_open_workspace(path).await?;
+    let (registration, mut stream) = registered_or_open_workspace(path).await?;
     let timeout = if matches!(
         &action,
         RemoteWorkspaceAction::Submit {
@@ -792,9 +810,6 @@ pub(super) async fn send_remote_workspace_action(
         std::time::Duration::from_secs(5)
     };
     tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(("127.0.0.1", registration.port))
-            .await
-            .map_err(|error| error.to_string())?;
         let payload = serde_json::to_vec(&WorkspaceWindowRequest::Remote {
             token: registration.token,
             action,
@@ -829,10 +844,7 @@ pub(super) async fn open_remote_workspace_state_stream(
     path: &str,
     conv_id: &str,
 ) -> Result<TcpStream, String> {
-    let registration = registered_or_open_workspace(path).await?;
-    let mut stream = TcpStream::connect(("127.0.0.1", registration.port))
-        .await
-        .map_err(|error| error.to_string())?;
+    let (registration, mut stream) = registered_or_open_workspace(path).await?;
     let payload = serde_json::to_vec(&WorkspaceWindowRequest::RemoteStateStream {
         token: registration.token,
         conv_id: conv_id.to_string(),
@@ -889,6 +901,36 @@ pub async fn get_conversation_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_workspace_registration_is_removed_after_connection_refusal() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let identity = format!("test-workspace-{}", uuid::Uuid::new_v4());
+        let registration_path = std::env::temp_dir().join(format!(
+            "openagent-stale-workspace-registration-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let registration = WorkspaceWindowRegistration {
+            workspace: identity.clone(),
+            port,
+            pid: u32::MAX,
+            token: "stale-token".to_string(),
+        };
+        tokio::fs::write(
+            &registration_path,
+            serde_json::to_vec(&registration).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let result = connect_registered_workspace_at(&identity, &registration_path).await;
+
+        assert!(result.is_err());
+        assert!(!registration_path.exists());
+    }
 
     #[test]
     fn startup_selection_preserves_explicit_new_conversation_state() {
