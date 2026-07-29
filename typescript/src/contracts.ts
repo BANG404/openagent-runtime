@@ -289,6 +289,7 @@ export interface OpenAgentOperationMap {
 
 export interface OpenAgentEventMap {
   "conversation.state": RemoteConversationState;
+  "chat.run_started": ChatRunStartedEvent;
   "chat.response_started": { conv_id: string };
   "chat.chunk": { conv_id: string; text: string };
   "chat.thinking_chunk": { conv_id: string; text: string };
@@ -327,7 +328,27 @@ export interface OpenAgentEventMap {
   "chat.cancelled": { conv_id: string };
 }
 
+export interface ChatRunStartedEvent {
+  conv_id: string;
+  message: string;
+  msg_id: string;
+  asst_msg_id: string;
+  workspace: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+  pinned: boolean;
+  parent_conv_id?: string | null;
+  compacted_from_conv_id?: string | null;
+  flow_kind?: string | null;
+  flow_status?: string | null;
+  role_id?: string | null;
+  source: string;
+  is_new: boolean;
+}
+
 export interface ChatEventHandlers {
+  onRunStarted: (event: ChatRunStartedEvent) => void;
   onResponseStarted: (convId: string) => void;
   onChunk: (convId: string, text: string) => void;
   onThinkingChunk: (convId: string, text: string) => void;

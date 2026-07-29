@@ -17,6 +17,7 @@ const commandNames = {
 } as const satisfies Partial<Record<OpenAgentOperation, string>>;
 
 const eventNames = {
+  "chat.run_started": "chat-run-started",
   "chat.response_started": "chat-response-started",
   "chat.chunk": "chat-chunk",
   "chat.thinking_chunk": "chat-thinking-chunk",

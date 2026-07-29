@@ -1,5 +1,75 @@
 use super::*;
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ChatRunStartedEvent {
+    pub conv_id: String,
+    pub message: String,
+    pub msg_id: String,
+    pub asst_msg_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub pinned: bool,
+    pub parent_conv_id: Option<String>,
+    pub compacted_from_conv_id: Option<String>,
+    pub flow_kind: Option<String>,
+    pub flow_status: Option<String>,
+    pub role_id: Option<String>,
+    pub source: &'static str,
+    pub is_new: bool,
+}
+
+/// Announce a turn that was started outside the desktop composer.
+///
+/// Runtime stream events intentionally stay transport-neutral. This leading
+/// event gives desktop projections enough durable identity and metadata to
+/// create the sidebar row before the first model chunk arrives.
+pub(crate) async fn emit_chat_run_started(
+    state: &AppState,
+    conv_id: &str,
+    message: &str,
+    msg_id: &str,
+    asst_msg_id: &str,
+    source: &'static str,
+    is_new: bool,
+) -> Result<(), String> {
+    let conversation = {
+        let memory = state.conversation_memory.lock().await;
+        memory
+            .as_ref()
+            .ok_or_else(|| "Conversation storage is unavailable".to_string())?
+            .get_conversation(conv_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Conversation not found".to_string())?
+    };
+    state
+        .events
+        .emit(
+            "chat-run-started",
+            ChatRunStartedEvent {
+                conv_id: conversation.id,
+                message: message.to_string(),
+                msg_id: msg_id.to_string(),
+                asst_msg_id: asst_msg_id.to_string(),
+                workspace: conversation.workspace,
+                title: conversation.title,
+                created_at: conversation.created_at,
+                updated_at: conversation.updated_at,
+                pinned: conversation.pinned,
+                parent_conv_id: conversation.parent_conv_id,
+                compacted_from_conv_id: conversation.compacted_from_conv_id,
+                flow_kind: conversation.flow_kind,
+                flow_status: conversation.flow_status,
+                role_id: conversation.role_id,
+                source,
+                is_new,
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
 /// A tool call for which the durable conversation stream does not yet contain
 /// a matching tool result.  Provider protocols require every tool call to be
 /// resolved before the next user prompt is sent.

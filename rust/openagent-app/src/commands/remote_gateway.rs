@@ -2500,6 +2500,19 @@ pub(super) async fn handle_workspace_action(
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
+            if !await_outcome {
+                emit_chat_run_started(
+                    state,
+                    &conv_id,
+                    &text,
+                    &user_message_id,
+                    &assistant_message_id,
+                    "remote",
+                    parent_checkpoint_id.is_none(),
+                )
+                .await
+                .ok();
+            }
             if await_outcome {
                 let outcome = OpenAgentFacade::new(runtime.clone())
                     .submit_agent_input(AgentInputRequest {
@@ -2662,6 +2675,17 @@ pub(super) async fn handle_workspace_action(
                     return Err(error);
                 }
             };
+            emit_chat_run_started(
+                state,
+                &conv_id,
+                &text,
+                &user_message_id,
+                &assistant_message_id,
+                "remote",
+                false,
+            )
+            .await
+            .ok();
             let run_runtime = runtime.clone();
             tokio::spawn(async move {
                 let sdk = OpenAgentFacade::new(run_runtime);

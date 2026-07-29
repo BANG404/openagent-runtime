@@ -1189,22 +1189,17 @@ pub async fn run_background_chat_hook(
         }
     }
 
-    state
-        .events
-        .emit(
-            "scheduled-chat-hook-started",
-            serde_json::json!({
-                "conv_id": target_conv_id,
-                "message": text,
-                "msg_id": user_msg_id,
-                "asst_msg_id": assistant_msg_id,
-                "workspace": workspace,
-                "title": title,
-                "is_new": is_new,
-                "role_id": role_id,
-            }),
-        )
-        .ok();
+    emit_chat_run_started(
+        state,
+        &target_conv_id,
+        &text,
+        &user_msg_id,
+        &assistant_msg_id,
+        "hook",
+        is_new,
+    )
+    .await
+    .ok();
 
     send_chat_message_inner(
         runtime.clone(),

@@ -39,6 +39,7 @@ class MockTransport {
 
 function chatHandlers(overrides = {}) {
   return {
+    onRunStarted() {},
     onResponseStarted() {},
     onChunk() {},
     onThinkingChunk() {},
@@ -154,12 +155,28 @@ describe("OpenAgentClient", () => {
     const client = new OpenAgentClient(transport);
     const chunks = [];
     const retries = [];
+    const starts = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
+      onRunStarted: (event) => starts.push(event),
       onChunk: (...args) => chunks.push(args),
       onRetry: (...args) => retries.push(args),
     }));
 
+    const started = {
+      conv_id: "conversation-1",
+      message: "hello",
+      msg_id: "user-1",
+      asst_msg_id: "assistant-1",
+      workspace: "/workspace",
+      title: "Remote conversation",
+      created_at: 1,
+      updated_at: 1,
+      pinned: false,
+      source: "remote",
+      is_new: true,
+    };
+    transport.emit("chat.run_started", started);
     transport.emit("chat.chunk", { conv_id: "conversation-1", text: "hello" });
     transport.emit("chat.retry", {
       conv_id: "conversation-1",
@@ -170,12 +187,13 @@ describe("OpenAgentClient", () => {
       restored_checkpoint: true,
     });
 
+    expect(starts).toEqual([started]);
     expect(chunks).toEqual([["conversation-1", "hello"]]);
     expect(retries).toEqual([
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
 
     unsubscribe();
-    expect(transport.unsubscribed).toHaveLength(12);
+    expect(transport.unsubscribed).toHaveLength(13);
   });
 });

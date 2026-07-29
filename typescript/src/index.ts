@@ -3,6 +3,7 @@ export type {
   AgentCommandSpec,
   AttachmentPreviewPayload,
   ChatEventHandlers,
+  ChatRunStartedEvent,
   ChatModelBinding,
   ForkRemoteRunRequest,
   HtmlPreviewFile,
