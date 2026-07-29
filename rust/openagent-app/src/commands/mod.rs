@@ -29,7 +29,7 @@ use crate::goal::{graph_levels, parse_graph_config, FlowState, GoalState, GraphS
 use crate::mcp;
 use crate::skills::{self, SkillMetadata};
 use crate::state::{
-    AppState, EmbeddingModel, OpenAgentRuntime, PendingFlashAgentRun, ScheduledChatHookRecord,
+    AppState, EmbeddingModel, OpenAgentRuntime, PendingFlashAgentRun, ScheduledChatHookDefinition,
 };
 use crate::tools::{
     AskUserArgs, AskUserInterruptEnvelope, AskUserRequestPayload, ScheduleChatHookArgs,

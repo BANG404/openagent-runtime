@@ -9,7 +9,7 @@ use crate::goal::{
 };
 use crate::state::{
     InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
-    ScheduledChatHookState, SharedRuntimeHandle,
+    ScheduledChatHookState, SharedRuntimeHandle, TriggeredChatConversation,
 };
 use glob::Pattern;
 use rig::tool::Tool;
@@ -2022,7 +2022,7 @@ fn spawn_scheduled_chat_hook(
         let mut next_delay = first_delay;
         loop {
             tokio::time::sleep(next_delay).await;
-            if let Err(err) = crate::commands::run_background_chat_hook(
+            match crate::commands::run_background_chat_hook(
                 app.clone(),
                 conv_id.clone(),
                 role_id.clone(),
@@ -2030,13 +2030,31 @@ fn spawn_scheduled_chat_hook(
             )
             .await
             {
-                let _ = app.state().events.emit(
-                    "scheduled-chat-hook-error",
-                    serde_json::json!({
-                        "hook_id": hook_id,
-                        "error": err,
-                    }),
-                );
+                Ok(result) => {
+                    let state = app.state();
+                    {
+                        let mut hooks = state.scheduled_chat_hooks.lock().await;
+                        if let Some(item) = hooks.get_mut(&hook_id) {
+                            item.record
+                                .triggered_conversations
+                                .push(TriggeredChatConversation {
+                                    conv_id: result.conv_id,
+                                    title: result.title,
+                                    triggered_at: result.triggered_at,
+                                });
+                        }
+                    }
+                    let _ = persist_scheduled_chat_hooks(state).await;
+                }
+                Err(err) => {
+                    let _ = app.state().events.emit(
+                        "scheduled-chat-hook-error",
+                        serde_json::json!({
+                            "hook_id": hook_id,
+                            "error": err,
+                        }),
+                    );
+                }
             }
             if !recurring {
                 break;
@@ -2072,6 +2090,7 @@ async fn register_scheduled_chat_hook(
     hook_id: Option<String>,
     created_at: Option<i64>,
     first_delay_override: Option<Duration>,
+    triggered_conversations: Vec<TriggeredChatConversation>,
     persist: bool,
 ) -> Result<(String, String), ToolCallError> {
     let message = args.message.trim().to_string();
@@ -2118,6 +2137,7 @@ async fn register_scheduled_chat_hook(
         recurring,
         created_at,
         next_run_at: unix_now_secs() + first_delay.as_secs() as i64,
+        triggered_conversations,
     };
 
     let handle = spawn_scheduled_chat_hook(
@@ -2131,7 +2151,7 @@ async fn register_scheduled_chat_hook(
         first_delay,
     );
     let state = app.state();
-    {
+    let replaced = {
         let mut hooks = state.scheduled_chat_hooks.lock().await;
         hooks.insert(
             hook_id.clone(),
@@ -2140,13 +2160,44 @@ async fn register_scheduled_chat_hook(
                 args,
                 handle,
             },
-        );
+        )
+    };
+    if let Some(previous) = replaced {
+        previous.handle.abort();
     }
     if persist {
         persist_scheduled_chat_hooks(&state).await?;
     }
 
     Ok((hook_id, schedule_desc))
+}
+
+pub async fn update_scheduled_chat_hook(
+    app: Arc<crate::state::OpenAgentRuntime>,
+    hook_id: String,
+    args: ScheduleChatHookArgs,
+) -> Result<String, ToolCallError> {
+    let (created_at, triggered_conversations) = {
+        let hooks = app.state().scheduled_chat_hooks.lock().await;
+        let existing = hooks
+            .get(&hook_id)
+            .ok_or_else(|| ToolCallError(format!("Unknown scheduled chat hook: {hook_id}")))?;
+        (
+            existing.record.created_at,
+            existing.record.triggered_conversations.clone(),
+        )
+    };
+    let (_, schedule_desc) = register_scheduled_chat_hook(
+        app,
+        args,
+        Some(hook_id),
+        Some(created_at),
+        None,
+        triggered_conversations,
+        true,
+    )
+    .await?;
+    Ok(schedule_desc)
 }
 
 pub async fn restore_scheduled_chat_hooks(
@@ -2170,6 +2221,7 @@ pub async fn restore_scheduled_chat_hooks(
             Some(definition.record.id),
             Some(definition.record.created_at),
             Some(first_delay),
+            definition.record.triggered_conversations,
             false,
         )
         .await
@@ -2219,7 +2271,7 @@ impl Tool for ScheduleChatHookTool {
             .ok_or_else(|| ToolCallError("Runtime handle is not initialised yet".into()))?
             .clone();
         let (hook_id, schedule_desc) =
-            register_scheduled_chat_hook(app, args, None, None, None, true).await?;
+            register_scheduled_chat_hook(app, args, None, None, None, Vec::new(), true).await?;
         Ok(format!("Scheduled chat hook {hook_id}: {schedule_desc}"))
     }
 }

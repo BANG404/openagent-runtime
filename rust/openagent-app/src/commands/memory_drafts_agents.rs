@@ -217,14 +217,17 @@ pub async fn get_flash_status(state: &AppState) -> Result<bool, String> {
 
 pub async fn list_scheduled_chat_hooks(
     state: &AppState,
-) -> Result<Vec<ScheduledChatHookRecord>, String> {
+) -> Result<Vec<ScheduledChatHookDefinition>, String> {
     let hooks = state.scheduled_chat_hooks.lock().await;
-    let mut records = hooks
+    let mut definitions = hooks
         .values()
-        .map(|item| item.record.clone())
+        .map(|item| ScheduledChatHookDefinition {
+            record: item.record.clone(),
+            args: item.args.clone(),
+        })
         .collect::<Vec<_>>();
-    records.sort_by_key(|record| record.next_run_at);
-    Ok(records)
+    definitions.sort_by_key(|definition| definition.record.next_run_at);
+    Ok(definitions)
 }
 
 pub async fn cancel_scheduled_chat_hook(state: &AppState, id: String) -> Result<(), String> {
@@ -251,6 +254,20 @@ pub async fn schedule_chat_hook(
     .call(args)
     .await
     .map_err(|e| e.to_string())
+}
+
+pub async fn update_scheduled_chat_hook(
+    state: &AppState,
+    id: String,
+    args: ScheduleChatHookArgs,
+) -> Result<String, String> {
+    let app = state
+        .runtime_handle
+        .get()
+        .ok_or_else(|| "Runtime handle is not initialised yet".to_string())?;
+    crate::tools::update_scheduled_chat_hook(app, id, args)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 // ─── Memory Files ─────────────────────────────────────────────────────────────

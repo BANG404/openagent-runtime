@@ -106,6 +106,13 @@ impl SharedRuntimeHandle {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriggeredChatConversation {
+    pub conv_id: String,
+    pub title: String,
+    pub triggered_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduledChatHookRecord {
     pub id: String,
     pub message: String,
@@ -116,6 +123,8 @@ pub struct ScheduledChatHookRecord {
     pub recurring: bool,
     pub created_at: i64,
     pub next_run_at: i64,
+    #[serde(default)]
+    pub triggered_conversations: Vec<TriggeredChatConversation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +137,28 @@ pub struct ScheduledChatHookState {
     pub record: ScheduledChatHookRecord,
     pub args: ScheduleChatHookArgs,
     pub handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(test)]
+mod scheduled_chat_hook_tests {
+    use super::ScheduledChatHookRecord;
+
+    #[test]
+    fn legacy_record_defaults_triggered_conversations() {
+        let record: ScheduledChatHookRecord = serde_json::from_value(serde_json::json!({
+            "id": "hook-1",
+            "message": "check status",
+            "conv_id": null,
+            "role_id": null,
+            "schedule": "daily at 09:00",
+            "recurring": true,
+            "created_at": 1,
+            "next_run_at": 2
+        }))
+        .expect("legacy scheduled hook should deserialize");
+
+        assert!(record.triggered_conversations.is_empty());
+    }
 }
 
 #[derive(Clone)]

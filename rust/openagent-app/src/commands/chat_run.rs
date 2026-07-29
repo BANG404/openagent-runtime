@@ -1092,12 +1092,18 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     })
 }
 
+pub struct BackgroundChatHookResult {
+    pub conv_id: String,
+    pub title: String,
+    pub triggered_at: i64,
+}
+
 pub async fn run_background_chat_hook(
     runtime: Arc<OpenAgentRuntime>,
     conv_id: Option<String>,
     role_id: Option<String>,
     text: String,
-) -> Result<(), String> {
+) -> Result<BackgroundChatHookResult, String> {
     let state = runtime.state();
     let workspace = state
         .current_workspace
@@ -1203,7 +1209,7 @@ pub async fn run_background_chat_hook(
     send_chat_message_inner(
         runtime.clone(),
         state,
-        target_conv_id,
+        target_conv_id.clone(),
         "hook",
         text,
         parent_checkpoint_id,
@@ -1219,8 +1225,25 @@ pub async fn run_background_chat_hook(
         None,
         None,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    let conversation_title = {
+        let mem = state.conversation_memory.lock().await;
+        if let Some(cm) = mem.as_ref() {
+            cm.get_conversation(target_conv_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .map(|conversation| conversation.title)
+                .unwrap_or(title)
+        } else {
+            title
+        }
+    };
+    Ok(BackgroundChatHookResult {
+        conv_id: target_conv_id,
+        title: conversation_title,
+        triggered_at: now_secs(),
+    })
 }
 
 #[cfg(test)]
