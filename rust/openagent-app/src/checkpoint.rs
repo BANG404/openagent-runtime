@@ -1026,6 +1026,25 @@ pub fn messages_for_provider_from_checkpoint(messages: &[CheckpointMessage]) -> 
     messages_for_provider_from_serializable(&checkpoint_agent_messages(messages))
 }
 
+/// Remove application-owned metadata that a provider would interpret as its
+/// own protocol identifier. Durable checkpoint IDs remain untouched.
+pub fn normalize_message_metadata_for_provider(provider: &str, messages: &mut [Message]) {
+    if provider != "chatgpt" {
+        return;
+    }
+
+    for message in messages {
+        if let Message::Assistant { id, .. } = message {
+            if id
+                .as_deref()
+                .is_some_and(|message_id| !message_id.starts_with("msg"))
+            {
+                *id = None;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRoleReference {
     pub name: String,
@@ -1496,6 +1515,36 @@ fn reasoning_to_text(reasoning: &Reasoning) -> String {
 #[cfg(test)]
 mod checkpoint_message_tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_request_drops_application_assistant_ids_only() {
+        let assistant = |id: &str| Message::Assistant {
+            id: Some(id.to_string()),
+            content: OneOrMany::one(AssistantContent::Text(Text::new("reply"))),
+        };
+        let mut chatgpt_messages = vec![
+            assistant("3e60d3f2-bd20-459a-a80a-760e4b182174"),
+            assistant("msg_provider_owned"),
+        ];
+        let mut openai_messages = vec![assistant("3e60d3f2-bd20-459a-a80a-760e4b182174")];
+
+        normalize_message_metadata_for_provider("chatgpt", &mut chatgpt_messages);
+        normalize_message_metadata_for_provider("openai", &mut openai_messages);
+
+        assert!(matches!(
+            &chatgpt_messages[0],
+            Message::Assistant { id: None, .. }
+        ));
+        assert!(matches!(
+            &chatgpt_messages[1],
+            Message::Assistant { id: Some(id), .. } if id == "msg_provider_owned"
+        ));
+        assert!(matches!(
+            &openai_messages[0],
+            Message::Assistant { id: Some(id), .. }
+                if id == "3e60d3f2-bd20-459a-a80a-760e4b182174"
+        ));
+    }
 
     #[test]
     fn checkpoint_serializes_one_flat_structured_message_stream() {

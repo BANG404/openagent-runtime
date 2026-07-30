@@ -1,4 +1,5 @@
 use super::*;
+use crate::checkpoint::normalize_message_metadata_for_provider;
 use openagent_runtime::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
 pub(super) async fn submit_interrupt_response_impl(
@@ -341,11 +342,12 @@ pub(super) async fn resume_interrupted_chat_impl(
         to_serializable(&prompt_message),
     );
     approval_checkpoint_payload.phase = Some(CheckpointPhase::BeforeCompletion);
-    let (provider_history, prompt_message) = request_for_provider_from_checkpoint_with_roles(
+    let (mut provider_history, prompt_message) = request_for_provider_from_checkpoint_with_roles(
         &approval_checkpoint_payload.messages,
         &provider_roles,
     )
     .ok_or_else(|| "Resolved checkpoint did not produce a provider request".to_string())?;
+    normalize_message_metadata_for_provider(chat_agent.provider.as_str(), &mut provider_history);
 
     let conversation_recall_enabled = {
         let mem = state.conversation_memory.lock().await;

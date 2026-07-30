@@ -1,4 +1,5 @@
 use super::*;
+use crate::checkpoint::normalize_message_metadata_for_provider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChatAttemptFailure {
@@ -778,18 +779,23 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             let (trace_history, trace_prompt) =
                 serializable_request_for_provider_with_roles(&request_messages, &provider_roles)
                     .ok_or_else(|| "Checkpoint did not produce a provider request".to_string())?;
-            let attempt_history = messages_from_serializable(&trace_history);
+            let mut attempt_history = messages_from_serializable(&trace_history);
             let prompt_message = messages_from_serializable(std::slice::from_ref(&trace_prompt))
                 .pop()
                 .ok_or_else(|| "Checkpoint provider prompt was empty".to_string())?;
+            normalize_message_metadata_for_provider(
+                attempt_agent.provider.as_str(),
+                &mut attempt_history,
+            );
             final_attempt_history = attempt_history.clone();
 
             // Capture this before streaming: it is the request context for this
             // provider attempt, rather than a checkpoint built after the turn.
             let request_trace = serde_json::to_string_pretty(&serde_json::json!({
                 "run_kind": run_kind,
-                "messages": trace_history.iter().cloned()
-                    .chain(std::iter::once(trace_prompt))
+                "messages": attempt_history.iter()
+                    .map(to_serializable)
+                    .chain(std::iter::once(to_serializable(&prompt_message)))
                     .collect::<Vec<_>>(),
             }))
             .unwrap_or_else(|_| text.clone());

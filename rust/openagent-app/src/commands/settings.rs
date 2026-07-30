@@ -269,6 +269,35 @@ pub(super) async fn probe_provider(
     }
 
     if provider.provider == "chatgpt" {
+        let builder = rig::providers::chatgpt::Client::builder();
+        let builder = if provider.base_url.trim().is_empty() {
+            builder
+        } else {
+            builder.base_url(provider.base_url.trim())
+        };
+        let client = if provider.api_key.trim().is_empty() {
+            let events = runtime.state().events.clone();
+            builder
+                .oauth()
+                .on_device_code(move |prompt| {
+                    if let Err(error) = super::providers::emit_provider_auth_device_code(
+                        &events,
+                        &prompt.verification_uri,
+                        &prompt.user_code,
+                    ) {
+                        tracing::warn!(%error, "failed to emit provider auth device code");
+                    }
+                })
+                .build()
+        } else {
+            builder.api_key(provider.api_key.as_str()).build()
+        }
+        .map_err(|error| error.to_string())?;
+        client
+            .authorize()
+            .await
+            .map_err(|error| error.to_string())?;
+
         let models = [
             rig::providers::chatgpt::GPT_5_4,
             rig::providers::chatgpt::GPT_5_4_PRO,
@@ -279,13 +308,7 @@ pub(super) async fn probe_provider(
         ]
         .into_iter()
         .map(str::to_string);
-        let mut result = provider_probe_result(runtime, provider, models);
-        if provider.api_key.trim().is_empty() {
-            result.message =
-                "ChatGPT OAuth is configured and will sign in on the first model request"
-                    .to_string();
-        }
-        return Ok(result);
+        return Ok(provider_probe_result(runtime, provider, models));
     }
 
     let client = reqwest::Client::new();
