@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, RwLock as StdRwLock, Weak};
-use tokio::sync::{oneshot, Mutex, OnceCell, RwLock};
+use tokio::sync::{oneshot, Mutex, OnceCell, OwnedMutexGuard, RwLock};
 
 pub type EmbeddingModel = Arc<Mutex<Option<Arc<fastembed::TextEmbedding>>>>;
 pub type InterruptChannels = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
@@ -171,6 +171,32 @@ pub struct PendingFlashAgentRun {
     pub trigger: &'static str,
 }
 
+#[derive(Clone, Default)]
+pub struct ConversationRunLocks {
+    inner: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+impl ConversationRunLocks {
+    async fn lock_for(&self, conv_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.inner.lock().await;
+        locks
+            .entry(conv_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn try_acquire(&self, conv_id: &str) -> Result<OwnedMutexGuard<()>, ()> {
+        self.lock_for(conv_id)
+            .await
+            .try_lock_owned()
+            .map_err(|_| ())
+    }
+
+    pub async fn acquire(&self, conv_id: &str) -> OwnedMutexGuard<()> {
+        self.lock_for(conv_id).await.lock_owned().await
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// Transport-neutral live event stream. Durable conversation snapshots
@@ -186,10 +212,10 @@ pub struct AppState {
     /// Authoritative in-memory checkpoint payloads. This mirrors the durable
     /// schema; provider and display histories are projections of this stream.
     pub conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
-    /// Serializes approval/ask-user recovery per conversation. Multiple tool
-    /// approval cards may be clicked before the first IPC call returns; each
-    /// resume must re-read and advance the durable tip in strict order.
-    pub interrupt_resume_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Serializes every canonical conversation transition. Ordinary runs must
+    /// not overlap because their checkpoint writers share one in-memory
+    /// snapshot, while multiple approval cards still need to resume in order.
+    pub conversation_run_locks: ConversationRunLocks,
     pub session_ids: Arc<Mutex<HashMap<String, String>>>,
     pub current_workspace: WorkspaceArc,
     /// Canonical workspace directories exposed through the HTML preview
@@ -246,7 +272,7 @@ impl AppState {
             config,
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),
-            interrupt_resume_locks: Arc::new(Mutex::new(HashMap::new())),
+            conversation_run_locks: ConversationRunLocks::default(),
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             current_workspace,
             html_preview_roots,
@@ -268,5 +294,26 @@ impl AppState {
             terminal_approval_grants,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+}
+
+#[cfg(test)]
+mod conversation_run_lock_tests {
+    use super::ConversationRunLocks;
+
+    #[tokio::test]
+    async fn rejects_overlapping_runs_for_one_conversation_only() {
+        let locks = ConversationRunLocks::default();
+        let first = locks.try_acquire("conversation").await.expect("first run");
+
+        assert!(locks.try_acquire("conversation").await.is_err());
+        let other = locks
+            .try_acquire("other-conversation")
+            .await
+            .expect("independent conversation");
+
+        drop(first);
+        drop(other);
+        assert!(locks.try_acquire("conversation").await.is_ok());
     }
 }

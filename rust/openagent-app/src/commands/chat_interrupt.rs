@@ -44,14 +44,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     // Batched tool calls can expose several approval cards at once. Serialize
     // their resume commands so every caller observes the checkpoint produced
     // by the preceding approval instead of forking siblings from one stale tip.
-    let resume_lock = {
-        let mut locks = state.interrupt_resume_locks.lock().await;
-        locks
-            .entry(conv_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    let _resume_guard = resume_lock.lock().await;
+    let _resume_guard = state.conversation_run_locks.acquire(&conv_id).await;
 
     let (config, workspace) = {
         let c = state.config.lock().await.clone();

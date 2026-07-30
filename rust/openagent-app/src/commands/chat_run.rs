@@ -141,6 +141,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let conv_id = conv_id;
     let parent_checkpoint_id = parent_checkpoint_id;
     let branch_id = branch_id;
+    let _run_guard = state
+        .conversation_run_locks
+        .try_acquire(&conv_id)
+        .await
+        .map_err(|_| "A chat run is already active for this conversation".to_string())?;
     let (config, workspace) = {
         let c = state.config.lock().await.clone();
         let w = state.current_workspace.lock().await.clone();
@@ -950,9 +955,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     .await;
             }
             // Keep the durable selected tip in lockstep with the branch head.
-            // The frontend also records this after receiving `chat-checkpoint`,
-            // but checkpoint restoration must not depend on that asynchronous
-            // UI round trip.
+            // Terminal selection is backend-owned so a delayed client event
+            // cannot move the conversation back to an older checkpoint.
             let _ = cm
                 .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
                 .await;
