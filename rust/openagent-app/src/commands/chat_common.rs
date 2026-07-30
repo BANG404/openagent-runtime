@@ -234,7 +234,7 @@ pub(super) async fn compact_history_middleware(
 
     let summary_agent =
         effective_flash_agent_config(config).unwrap_or_else(|_| fallback_agent.clone());
-    if summary_agent.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&summary_agent) {
         emit_compaction_progress(
             events,
             conv_id,
@@ -377,7 +377,7 @@ pub(super) async fn compact_conversation(
     let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
     let context_compaction_threshold =
         selected_chat_compaction_threshold(&config, model_binding.as_ref());
-    if chat_agent.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&chat_agent) {
         return Err(t(runtime, "api_key_not_configured"));
     }
 

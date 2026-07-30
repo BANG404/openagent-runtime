@@ -141,12 +141,27 @@ macro_rules! configured_api_key_client {
     }};
 }
 
+pub(crate) fn emit_provider_auth_device_code(
+    events: &openagent_runtime::RuntimeEventEmitter,
+    verification_uri: &str,
+    user_code: &str,
+) -> Result<(), openagent_runtime::EventSinkError> {
+    events.emit(
+        "provider-auth-device-code",
+        serde_json::json!({
+            "provider": "chatgpt",
+            "verification_uri": verification_uri,
+            "user_code": user_code,
+        }),
+    )
+}
+
 /// Build a Rig 0.41 provider-native completion model and execute the supplied
 /// block with it. Every branch is intentionally concrete so provider dialect
 /// behavior stays in Rig's built-in client and `OpenAICompatibleProvider`
 /// hooks instead of being flattened into OpenAgent's generic OpenAI client.
 macro_rules! with_provider_completion_model {
-    ($provider:expr, $api_key:expr, $base_url:expr, $model_name:expr, |$model:ident| $body:block) => {{
+    ($provider:expr, $api_key:expr, $base_url:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
         match $provider {
             "anthropic" => {
                 let client = make_anthropic_client($api_key, $base_url)?;
@@ -181,7 +196,21 @@ macro_rules! with_provider_completion_model {
                     builder.base_url($base_url.trim())
                 };
                 let client = if $api_key.trim().is_empty() {
-                    builder.oauth().build()
+                    let builder = builder.oauth();
+                    let builder = if let Some(events) = $auth_events {
+                        builder.on_device_code(move |prompt| {
+                            if let Err(error) = $crate::commands::providers::emit_provider_auth_device_code(
+                                &events,
+                                &prompt.verification_uri,
+                                &prompt.user_code,
+                            ) {
+                                tracing::warn!(%error, "failed to emit provider auth device code");
+                            }
+                        })
+                    } else {
+                        builder.allow_device_flow(false)
+                    };
+                    builder.build()
                 } else {
                     builder.api_key($api_key).build()
                 }
@@ -342,7 +371,7 @@ pub(crate) fn split_thinking_segments(input: &str, in_thinking: &mut bool) -> Ve
 
 #[cfg(test)]
 mod compatibility_http_client_tests {
-    use super::omit_openai_image_detail;
+    use super::{emit_provider_auth_device_code, omit_openai_image_detail};
     use rig::http_client::Request;
 
     #[test]
@@ -397,6 +426,30 @@ mod compatibility_http_client_tests {
         let request = omit_openai_image_detail(request);
 
         assert_eq!(request.body().as_ref(), body);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_device_code_uses_the_runtime_event_contract() {
+        let bus = openagent_runtime::RuntimeEventBus::new(1);
+        let mut receiver = bus.subscribe();
+
+        emit_provider_auth_device_code(
+            &bus.emitter(),
+            "https://auth.openai.com/codex/device",
+            "ABCD-EFGH",
+        )
+        .expect("device-code event should emit");
+
+        let event = receiver.recv().await.expect("device-code event");
+        assert_eq!(event.name, "provider-auth-device-code");
+        assert_eq!(
+            event.payload,
+            serde_json::json!({
+                "provider": "chatgpt",
+                "verification_uri": "https://auth.openai.com/codex/device",
+                "user_code": "ABCD-EFGH",
+            })
+        );
     }
 }
 

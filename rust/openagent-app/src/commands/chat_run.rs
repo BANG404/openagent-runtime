@@ -215,7 +215,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         chat_model_attempt_plan(&config, chat_agent.clone(), model_binding.as_ref());
     let retry_delay = std::time::Duration::from_millis(config.model_retry.retry_delay_ms);
 
-    if chat_agent.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&chat_agent) {
         return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
 
@@ -820,6 +820,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                 &attempt_agent.api_key,
                                 &attempt_agent.base_url,
                                 attempt_agent.model.as_str(),
+                                Some(runtime.state().events.clone()),
                                 |model| {
                                     let agent_builder = rig::agent::AgentBuilder::new(model)
                                         .preamble(system_prompt.as_str())

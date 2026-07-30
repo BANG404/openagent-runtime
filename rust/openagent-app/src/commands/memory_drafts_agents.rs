@@ -1242,6 +1242,7 @@ where
         &agent_config.api_key,
         &agent_config.base_url,
         agent_config.model.as_str(),
+        None::<openagent_runtime::RuntimeEventEmitter>,
         |model| {
             rig::agent::AgentBuilder::new(model)
                 .preamble(preamble)
@@ -1437,7 +1438,7 @@ pub(crate) async fn categorize_skills_with_flash(
     }
 
     let agent = effective_flash_agent_config(config)?;
-    if agent.api_key.trim().is_empty() {
+    if !crate::config::agent_credentials_configured(&agent) {
         return Err("flash model API key is not configured".to_string());
     }
     let task = append_user_flash_prompt(
@@ -2329,7 +2330,7 @@ pub(super) async fn run_title_flash_agent(
     let Ok(effective) = effective_flash_agent_config(config) else {
         return;
     };
-    if effective.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&effective) {
         return;
     }
 
@@ -2524,7 +2525,7 @@ pub(super) async fn run_memory_flash_agent(
         return;
     };
 
-    if effective.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&effective) {
         return;
     }
 
@@ -2710,7 +2711,7 @@ pub(super) async fn run_hook_flash_agent(
     let Ok(effective) = effective_flash_agent_config(config) else {
         return;
     };
-    if effective.api_key.is_empty() {
+    if !crate::config::agent_credentials_configured(&effective) {
         return;
     }
 

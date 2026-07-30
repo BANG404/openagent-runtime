@@ -116,6 +116,10 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     !matches!(provider, "ollama" | "llamafile" | "chatgpt")
 }
 
+pub fn agent_credentials_configured(agent: &AgentConfig) -> bool {
+    !provider_requires_api_key(&agent.provider) || !agent.api_key.trim().is_empty()
+}
+
 /// Normalizes an OpenAI-compatible API base to the versioned API root expected
 /// by the chat-completions client. The settings UI accepts a host, an API root,
 /// or a full chat-completions URL, but Rig always appends `/chat/completions`.
@@ -714,10 +718,11 @@ pub fn ensure_global_memory() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        configured_agent_max_turns, context_compaction_threshold_for_binding, normalize_config,
-        normalize_openai_base_url, provider_default_base_url, provider_display_name,
-        provider_requires_api_key, Config, DefaultModelBinding, McpServerConfig, McpTransport,
-        ProviderConfig, SUPPORTED_PROVIDER_TYPES,
+        agent_credentials_configured, configured_agent_max_turns,
+        context_compaction_threshold_for_binding, normalize_config, normalize_openai_base_url,
+        provider_default_base_url, provider_display_name, provider_requires_api_key, AgentConfig,
+        Config, DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig,
+        SUPPORTED_PROVIDER_TYPES,
     };
     use std::collections::HashMap;
 
@@ -740,6 +745,24 @@ mod tests {
         assert!(!provider_requires_api_key("llamafile"));
         assert!(!provider_requires_api_key("chatgpt"));
         assert!(provider_requires_api_key("openai"));
+    }
+
+    #[test]
+    fn credential_validation_allows_auth_backed_and_local_providers_without_keys() {
+        for provider in ["chatgpt", "ollama", "llamafile"] {
+            assert!(agent_credentials_configured(&AgentConfig {
+                provider: provider.into(),
+                model: "test-model".into(),
+                api_key: String::new(),
+                base_url: String::new(),
+            }));
+        }
+        assert!(!agent_credentials_configured(&AgentConfig {
+            provider: "openai".into(),
+            model: "test-model".into(),
+            api_key: "  ".into(),
+            base_url: String::new(),
+        }));
     }
 
     #[test]
