@@ -38,7 +38,11 @@ impl Tool for SubmitCompactionSummaryTool {
         )
     }
 
-    async fn call(&self, args: Self::Args) -> Result<String, Self::Error> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: Self::Args,
+    ) -> Result<String, Self::Error> {
         validate_compaction_summary_response(&args).map_err(crate::tools::ToolCallError)?;
         let estimated_tokens = estimate_text_tokens(&args.summary);
         if estimated_tokens > self.max_summary_tokens {
@@ -354,9 +358,12 @@ mod tests {
             max_summary_tokens: 2,
         };
         let error = tool
-            .call(CompactionSummaryResponse {
-                summary: "x".repeat(12),
-            })
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                CompactionSummaryResponse {
+                    summary: "x".repeat(12),
+                },
+            )
             .await
             .expect_err("summary should exceed the tool limit");
         assert!(error.to_string().contains("shorten it and call"));

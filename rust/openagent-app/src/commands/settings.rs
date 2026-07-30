@@ -122,81 +122,212 @@ mod tests {
             }
         );
     }
+
+    fn provider_config(provider: &str, base_url: &str) -> ProviderConfig {
+        ProviderConfig {
+            id: "provider-a".into(),
+            name: "Provider A".into(),
+            provider: provider.into(),
+            api_key: "test-key".into(),
+            base_url: base_url.into(),
+            enabled: true,
+            models: Vec::new(),
+            model_context_compaction_thresholds: Default::default(),
+        }
+    }
+
+    #[test]
+    fn provider_model_urls_follow_native_dialects() {
+        assert_eq!(
+            build_provider_models_url(&provider_config("gemini", "")),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            build_provider_models_url(&provider_config("ollama", "http://localhost:11434/")),
+            "http://localhost:11434/api/tags"
+        );
+        assert_eq!(
+            build_provider_models_url(&provider_config("openrouter", "")),
+            "https://openrouter.ai/api/v1/models"
+        );
+    }
+
+    #[test]
+    fn model_catalog_parser_accepts_openai_gemini_and_ollama_shapes() {
+        let payload = serde_json::json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro" },
+                { "name": "llama3.2:latest" },
+                { "id": "gpt-5" }
+            ]
+        });
+        assert_eq!(
+            collect_model_ids(&payload),
+            vec!["gemini-2.5-pro", "gpt-5", "llama3.2:latest"]
+        );
+    }
 }
 
-pub(super) fn build_openai_models_url(base_url: &str) -> String {
-    format!(
-        "{}/models",
-        crate::config::normalize_openai_base_url(base_url)
-    )
+fn provider_base_url(provider: &ProviderConfig) -> String {
+    let configured = provider.base_url.trim();
+    let base = if configured.is_empty() {
+        crate::config::provider_default_base_url(&provider.provider)
+    } else {
+        configured
+    };
+    base.trim_end_matches('/').to_string()
+}
+
+pub(super) fn build_provider_models_url(provider: &ProviderConfig) -> String {
+    let base = provider_base_url(provider);
+    match provider.provider.as_str() {
+        "anthropic" if base.ends_with("/v1") => format!("{base}/models"),
+        "anthropic" => format!("{base}/v1/models"),
+        "gemini" if base.ends_with("/v1beta") => format!("{base}/models"),
+        "gemini" => format!("{base}/v1beta/models"),
+        "ollama" => format!("{base}/api/tags"),
+        "mistral" | "cohere" | "xai" | "together" | "hyperbolic" | "mira"
+            if base.ends_with("/v1") =>
+        {
+            format!("{base}/models")
+        }
+        "mistral" | "cohere" | "xai" | "together" | "hyperbolic" | "mira" => {
+            format!("{base}/v1/models")
+        }
+        _ => format!("{base}/models"),
+    }
+}
+
+fn collect_model_ids(payload: &serde_json::Value) -> Vec<String> {
+    let entries = payload
+        .get("data")
+        .or_else(|| payload.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut models = entries
+        .iter()
+        .filter_map(|item| {
+            item.get("id")
+                .or_else(|| item.get("name"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(|model| model.strip_prefix("models/").unwrap_or(model).to_string())
+        .filter(|model| !model.trim().is_empty())
+        .collect::<Vec<_>>();
+    models.sort();
+    models.dedup();
+    models
+}
+
+fn provider_probe_result(
+    runtime: &OpenAgentRuntime,
+    provider: &ProviderConfig,
+    discovered: impl IntoIterator<Item = String>,
+) -> ProviderProbeResult {
+    let mut models = provider.models.clone();
+    models.extend(discovered);
+    models.retain(|model| !model.trim().is_empty());
+    models.sort();
+    models.dedup();
+    ProviderProbeResult {
+        ok: true,
+        message: t(runtime, "connection_successful"),
+        models,
+    }
 }
 
 pub(super) async fn probe_provider(
     runtime: &OpenAgentRuntime,
     provider: &ProviderConfig,
 ) -> Result<ProviderProbeResult, String> {
-    if provider.api_key.trim().is_empty() {
+    if !crate::config::SUPPORTED_PROVIDER_TYPES.contains(&provider.provider.as_str()) {
+        return Err(format!("Unsupported provider type: {}", provider.provider));
+    }
+    if crate::config::provider_requires_api_key(&provider.provider)
+        && provider.api_key.trim().is_empty()
+    {
         return Err(t(runtime, "api_key_required"));
     }
 
-    let client = reqwest::Client::new();
-    match provider.provider.as_str() {
-        "anthropic" => {
-            let response = client
-                .get("https://api.anthropic.com/v1/models")
-                .header("x-api-key", provider.api_key.trim())
-                .header("anthropic-version", "2023-06-01")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("Anthropic request failed ({status}): {body}"));
-            }
-
-            let payload: AnthropicModelList = response.json().await.map_err(|e| e.to_string())?;
-            let models = payload
-                .data
-                .into_iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>();
-            Ok(ProviderProbeResult {
-                ok: true,
-                message: t(runtime, "connection_successful"),
-                models,
-            })
+    if matches!(
+        provider.provider.as_str(),
+        "azure" | "perplexity" | "huggingface"
+    ) {
+        if provider.provider == "azure" && provider.base_url.trim().is_empty() {
+            return Err("Azure OpenAI requires its resource endpoint URL".to_string());
         }
-        "openai" => {
-            let url = build_openai_models_url(&provider.base_url);
-            let response = client
-                .get(url)
-                .bearer_auth(provider.api_key.trim())
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("Provider request failed ({status}): {body}"));
-            }
-
-            let payload: OpenAiModelList = response.json().await.map_err(|e| e.to_string())?;
-            let models = payload
-                .data
-                .into_iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>();
-            Ok(ProviderProbeResult {
-                ok: true,
-                message: t(runtime, "connection_successful"),
-                models,
-            })
+        if provider.models.is_empty() {
+            return Err(format!(
+                "{} does not expose a compatible model catalog; add a model name first",
+                crate::config::provider_display_name(&provider.provider)
+            ));
         }
-        other => Err(format!("Unsupported provider type: {other}")),
+        let mut result = provider_probe_result(runtime, provider, []);
+        result.message = "Provider configuration accepted; model names are managed manually".into();
+        return Ok(result);
     }
+
+    if provider.provider == "chatgpt" {
+        let models = [
+            rig::providers::chatgpt::GPT_5_4,
+            rig::providers::chatgpt::GPT_5_4_PRO,
+            rig::providers::chatgpt::GPT_5_3_CODEX,
+            rig::providers::chatgpt::GPT_5_3_CODEX_SPARK,
+            rig::providers::chatgpt::GPT_5_3_INSTANT,
+            rig::providers::chatgpt::GPT_5_3_CHAT_LATEST,
+        ]
+        .into_iter()
+        .map(str::to_string);
+        let mut result = provider_probe_result(runtime, provider, models);
+        if provider.api_key.trim().is_empty() {
+            result.message =
+                "ChatGPT OAuth is configured and will sign in on the first model request"
+                    .to_string();
+        }
+        return Ok(result);
+    }
+
+    let client = reqwest::Client::new();
+    let url = build_provider_models_url(provider);
+    let response = match provider.provider.as_str() {
+        "anthropic" => client
+            .get(url)
+            .header("x-api-key", provider.api_key.trim())
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?,
+        "gemini" => client
+            .get(url)
+            .query(&[("key", provider.api_key.trim())])
+            .send()
+            .await
+            .map_err(|e| e.to_string())?,
+        "llamafile" => client.get(url).send().await.map_err(|e| e.to_string())?,
+        _ => {
+            let request = client.get(url);
+            let request = if provider.api_key.trim().is_empty() {
+                request
+            } else {
+                request.bearer_auth(provider.api_key.trim())
+            };
+            request.send().await.map_err(|e| e.to_string())?
+        }
+    };
+
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("Provider request failed ({status}): {body}"));
+    }
+
+    let payload: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    let models = collect_model_ids(&payload);
+    if models.is_empty() && provider.models.is_empty() {
+        return Err("Provider returned no models; add a model name manually".to_string());
+    }
+    Ok(provider_probe_result(runtime, provider, models))
 }
 
 pub async fn test_provider_connection(

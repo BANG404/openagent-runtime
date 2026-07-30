@@ -39,7 +39,6 @@ use base64::Engine;
 use futures::StreamExt;
 pub use openagent_runtime::ChatModelBinding;
 use rig::agent::MultiTurnStreamItem;
-use rig::client::CompletionClient;
 use rig::completion::{Message, Prompt};
 use rig::message::ToolResultContent;
 use rig::message::{

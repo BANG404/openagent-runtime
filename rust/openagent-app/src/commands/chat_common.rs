@@ -136,10 +136,13 @@ pub(super) fn tool_result_message(call: &PendingToolCall, output: String) -> Mes
             UserContent::tool_result_with_call_id(
                 call.id.clone(),
                 call_id,
-                ToolResultContent::from_tool_output(output),
+                OneOrMany::one(ToolResultContent::text(output)),
             )
         } else {
-            UserContent::tool_result(call.id.clone(), ToolResultContent::from_tool_output(output))
+            UserContent::tool_result(
+                call.id.clone(),
+                OneOrMany::one(ToolResultContent::text(output)),
+            )
         }),
     }
 }
@@ -1001,10 +1004,7 @@ mod draft_mention_tests {
         await_compaction_request, chat_model_attempt_plan, chat_model_attempt_queue,
         pending_interrupt_call, unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
     };
-    use crate::checkpoint::{
-        messages_for_provider_from_serializable, messages_from_serializable, to_serializable,
-        AgentMessageTag, SerializableContent, SerializableMessage,
-    };
+    use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable};
     use rig::completion::Message;
     use rig::message::{AssistantContent, Text, UserContent};
     use rig::OneOrMany;

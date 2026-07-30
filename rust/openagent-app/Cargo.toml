@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 schemars = "1"
-rig = { version = "0.40", features = ["rmcp"] }
+rig = { version = "=0.41.0", features = ["rmcp"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = "0.29"
@@ -42,12 +42,14 @@ opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 opentelemetry-langfuse = "0.6"
 tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rmcp = { version = "1.6.0", features = [
+rmcp = { version = "2.2.0", features = [
     "client", "macros",
     "transport-streamable-http-client-reqwest",
     "transport-child-process",
     "which-command",
 ] }
+# rmcp 2.2.0 calls `from_bytes_stream`, which is only available from 0.2.5.
+sse-stream = "=0.2.5"
 regex = "1"
 http = "1"
 mime_guess = "2"

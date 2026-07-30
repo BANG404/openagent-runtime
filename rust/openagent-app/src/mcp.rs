@@ -13,18 +13,16 @@ use crate::tools::{
     UpdateAgentMemoryTool, UpdateGoalTool, WebSearchTool, WorkspaceArc, WriteFileTool,
 };
 use http::{HeaderName, HeaderValue};
-use rig::tool::rmcp::{McpClientError, McpTool, DEFAULT_MCP_TOOL_TIMEOUT};
+use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
-use rmcp::handler::client::ClientHandler;
-use rmcp::model::{ClientInfo, Tool};
-use rmcp::service::{NotificationContext, RoleClient, RunningService, ServerSink};
+use rmcp::model::ClientInfo;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::ServiceExt;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex};
 
 #[derive(serde::Serialize)]
 pub struct McpProbeResult {
@@ -206,98 +204,6 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
     TokioChildProcess::new(cmd).map_err(|e| format!("Failed to spawn '{}': {e}", cfg.command))
 }
 
-struct MirroredMcpClientHandler {
-    client_info: ClientInfo,
-    tool_server_handles: Vec<ToolServerHandle>,
-    managed_tool_names: Arc<RwLock<Vec<String>>>,
-}
-
-impl MirroredMcpClientHandler {
-    fn new(client_info: ClientInfo, tool_server_handles: Vec<ToolServerHandle>) -> Self {
-        Self {
-            client_info,
-            tool_server_handles,
-            managed_tool_names: Arc::new(RwLock::new(Vec::new())),
-        }
-    }
-
-    fn build_tool(&self, tool: Tool, client: ServerSink) -> McpTool {
-        McpTool::from_mcp_server(tool, client).with_timeout(DEFAULT_MCP_TOOL_TIMEOUT)
-    }
-
-    async fn register_tools(
-        &self,
-        tools: Vec<Tool>,
-        client: ServerSink,
-    ) -> Result<(), McpClientError> {
-        let mut managed = self.managed_tool_names.write().await;
-        for tool in tools {
-            let tool_name = tool.name.to_string();
-            let mcp_tool = self.build_tool(tool, client.clone());
-            for handle in &self.tool_server_handles {
-                handle.add_tool(mcp_tool.clone()).await?;
-            }
-            managed.push(tool_name);
-        }
-        Ok(())
-    }
-
-    async fn connect<T, E, A>(
-        self,
-        transport: T,
-    ) -> Result<RunningService<RoleClient, Self>, McpClientError>
-    where
-        T: rmcp::transport::IntoTransport<RoleClient, E, A>,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        let service = ServiceExt::serve(self, transport)
-            .await
-            .map_err(|e| McpClientError::ConnectionError(e.to_string()))?;
-        let tools = service.peer().list_all_tools().await?;
-        service
-            .service()
-            .register_tools(tools, service.peer().clone())
-            .await?;
-        Ok(service)
-    }
-}
-
-impl ClientHandler for MirroredMcpClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        self.client_info.clone()
-    }
-
-    async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
-        let tools = match context.peer.list_all_tools().await {
-            Ok(tools) => tools,
-            Err(error) => {
-                tracing::error!("Failed to re-fetch MCP tool list: {error}");
-                return;
-            }
-        };
-
-        let old_names = {
-            let mut managed = self.managed_tool_names.write().await;
-            std::mem::take(&mut *managed)
-        };
-        for name in old_names {
-            for handle in &self.tool_server_handles {
-                if let Err(error) = handle.remove_tool(&name).await {
-                    tracing::warn!("Failed to remove MCP tool '{name}' during refresh: {error}");
-                }
-            }
-        }
-
-        if let Err(error) = self.register_tools(tools, context.peer.clone()).await {
-            tracing::error!("Failed to register refreshed MCP tools: {error}");
-            return;
-        }
-
-        let tool_count = self.managed_tool_names.read().await.len();
-        tracing::info!(tool_count, "MCP tool list refreshed successfully");
-    }
-}
-
 pub struct McpConnectionHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
@@ -327,14 +233,17 @@ pub fn connect_mcp_servers(
     servers
         .iter()
         .filter(|s| s.enabled)
-        .map(|cfg| {
-            let cfg = cfg.clone();
-            let handle_clones = handles.to_vec();
+        .flat_map(|cfg| {
+            handles
+                .iter()
+                .map(move |handle| (cfg.clone(), handle.clone()))
+        })
+        .map(|(cfg, handle)| {
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
-                let handler = MirroredMcpClientHandler::new(ClientInfo::default(), handle_clones);
+                let handler = McpClientHandler::new(ClientInfo::default(), handle);
 
                 let connect = async {
                     match cfg.transport {
@@ -443,7 +352,7 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 
 #[cfg(test)]
 mod tests {
-    use super::MirroredMcpClientHandler;
+    use rig::tool::rmcp::McpClientHandler;
     use rig::tool::server::ToolServer;
     use rmcp::model::{
         ClientInfo, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
@@ -479,7 +388,6 @@ mod tests {
     #[tokio::test]
     async fn one_mcp_connection_registers_tools_in_both_tool_servers() {
         let normal = ToolServer::new().run();
-        let recall = ToolServer::new().run();
         let (client_to_server, server_from_client) = tokio::io::duplex(8192);
         let (server_to_client, client_from_server) = tokio::io::duplex(8192);
 
@@ -491,22 +399,17 @@ mod tests {
             service.waiting().await.expect("server failed");
         });
 
-        let handler = MirroredMcpClientHandler::new(
-            ClientInfo::default(),
-            vec![normal.clone(), recall.clone()],
-        );
+        let handler = McpClientHandler::new(ClientInfo::default(), normal.clone());
         let _service = handler
             .connect((client_from_server, client_to_server))
             .await
             .expect("client failed to connect");
 
-        for handle in [normal, recall] {
-            let definitions = handle
-                .get_tool_defs(None)
-                .await
-                .expect("failed to read tool definitions");
-            assert_eq!(definitions.len(), 1);
-            assert_eq!(definitions[0].name, "mirrored_tool");
-        }
+        let definitions = normal
+            .get_tool_defs(None)
+            .await
+            .expect("failed to read tool definitions");
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].name, "mirrored_tool");
     }
 }

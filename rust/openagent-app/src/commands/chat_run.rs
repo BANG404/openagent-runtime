@@ -815,49 +815,12 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
                         prompt_checkpoint_writer.clone(),
                         async {
-                            match attempt_agent.provider.as_str() {
-                                "openai" => {
-                                    let client = make_openai_client(
-                                        &attempt_agent.api_key,
-                                        &attempt_agent.base_url,
-                                    )?;
-                                    let agent_builder = client
-                                        .agent(attempt_agent.model.as_str())
-                                        .preamble(system_prompt.as_str())
-                                        .add_hook(chat_lifecycle_hook.clone())
-                                        .tool_server_handle(tool_server_handle.clone());
-                                    let agent_builder =
-                                        if let Some(tool_choice) = tool_choice.clone() {
-                                            agent_builder.tool_choice(tool_choice)
-                                        } else {
-                                            agent_builder
-                                        };
-                                    let agent = agent_builder.build();
-                                    stream_chat_agent_tracked!(
-                                        runtime.as_ref(),
-                                        &conv_id,
-                                        agent,
-                                        prompt_message.clone(),
-                                        text.as_str(),
-                                        attempt_history.iter().cloned(),
-                                        cancel_flag.clone(),
-                                        snapshot_q,
-                                        pending_fc,
-                                        tools_used,
-                                        &checkpoint_id,
-                                        max_turns,
-                                        &config,
-                                        attempt_agent,
-                                        &system_prompt,
-                                        attempt.context_compaction_threshold,
-                                        prompt_checkpoint_writer
-                                    )
-                                }
-                                _ => {
-                                    let client = make_anthropic_client(&attempt_agent.api_key)?;
-                                    let model = client
-                                        .completion_model(attempt_agent.model.as_str())
-                                        .with_automatic_caching();
+                            with_provider_completion_model!(
+                                attempt_agent.provider.as_str(),
+                                &attempt_agent.api_key,
+                                &attempt_agent.base_url,
+                                attempt_agent.model.as_str(),
+                                |model| {
                                     let agent_builder = rig::agent::AgentBuilder::new(model)
                                         .preamble(system_prompt.as_str())
                                         .add_hook(chat_lifecycle_hook.clone())
@@ -889,7 +852,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                         prompt_checkpoint_writer
                                     )
                                 }
-                            }
+                            )
                         },
                     ),
                 )

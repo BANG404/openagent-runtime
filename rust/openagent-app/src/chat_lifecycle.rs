@@ -9,7 +9,10 @@ use crate::conversation_memory::ConversationMemory;
 use crate::state::{ChatCancellation, SharedRuntimeHandle};
 use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
 use openagent_runtime::RuntimeEventEmitter;
-use rig::agent::{AgentHook, Flow, StepEvent, StepEventKind};
+use rig::agent::{
+    AgentHook, CompletionCallAction, CompletionCallEvent, ObservationAction, StepEventKind,
+    TextDelta, ToolCall, ToolCallAction,
+};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -879,63 +882,72 @@ impl ChatLifecycleHook {
     }
 }
 
-impl<M> AgentHook<M> for ChatLifecycleHook
-where
-    M: rig::completion::CompletionModel,
-{
-    async fn on_event(&self, _ctx: &rig::agent::HookContext, event: StepEvent<'_, M>) -> Flow {
-        if matches!(event, StepEvent::TextDelta { .. }) && self.should_handoff_text_delta() {
-            return Flow::terminate(QUEUED_MESSAGE_HANDOFF_REASON);
+impl AgentHook for ChatLifecycleHook {
+    async fn on_text_delta(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        _event: TextDelta<'_>,
+    ) -> ObservationAction {
+        if self.should_handoff_text_delta() {
+            ObservationAction::stop(QUEUED_MESSAGE_HANDOFF_REASON)
+        } else {
+            ObservationAction::continue_run()
         }
-        if matches!(event, StepEvent::StreamResponseFinish { .. }) {
-            return Flow::cont();
+    }
+
+    async fn on_tool_call(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: ToolCall<'_>,
+    ) -> ToolCallAction {
+        let config = self.config.lock().await.clone();
+        match crate::tool_approval::classify(
+            &config,
+            &self.workspace,
+            &self.config,
+            event.tool_name,
+            event.args,
+        )
+        .await
+        {
+            crate::tool_approval::ApprovalDecision::Allow => ToolCallAction::run(),
+            crate::tool_approval::ApprovalDecision::Deny(reason) => ToolCallAction::skip(format!(
+                "Tool call denied because the tool approval task is disabled: {reason}"
+            )),
+            crate::tool_approval::ApprovalDecision::Require(reason) => {
+                crate::tool_approval::approval_interrupt(
+                    &self.runtime_handle,
+                    event.tool_name,
+                    event.tool_call_id,
+                    event.args,
+                    &reason,
+                )
+                .map(ToolCallAction::skip)
+                .unwrap_or_else(|| {
+                    ToolCallAction::skip(format!(
+                        "Tool call requires approval but no interactive chat is available: {reason}"
+                    ))
+                })
+            }
         }
-        let (prompt, history) = match event {
-            StepEvent::ToolCall {
-                tool_name,
-                tool_call_id,
-                args,
-                ..
-            } => {
-                let config = self.config.lock().await.clone();
-                return match crate::tool_approval::classify(
-                    &config,
-                    &self.workspace,
-                    &self.config,
-                    tool_name,
-                    args,
-                ).await {
-                    crate::tool_approval::ApprovalDecision::Allow => Flow::cont(),
-                    crate::tool_approval::ApprovalDecision::Deny(reason) => Flow::skip(format!(
-                        "Tool call denied because the tool approval task is disabled: {reason}"
-                    )),
-                    crate::tool_approval::ApprovalDecision::Require(reason) => crate::tool_approval::approval_interrupt(
-                    &self.runtime_handle, tool_name, tool_call_id, args, &reason)
-                        .map(Flow::skip)
-                        .unwrap_or_else(|| {
-                            Flow::skip(format!(
-                                "Tool call requires approval but no interactive chat is available: {reason}"
-                            ))
-                        }),
-                };
-            }
-            StepEvent::CompletionCall {
-                prompt, history, ..
-            } => {
-                // Rig emits this event for every model request, including the
-                // follow-up request after a tool result. Notify the webview
-                // here rather than at stream creation so its thinking status
-                // accurately spans every request round.
-                self.events
-                    .emit(
-                        "chat-response-started",
-                        serde_json::json!({ "conv_id": self.conv_id }),
-                    )
-                    .ok();
-                (prompt, history)
-            }
-            _ => return Flow::cont(),
-        };
+    }
+
+    async fn on_completion_call(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        // Rig emits this event for every model request, including the
+        // follow-up request after a tool result. Notify the webview here so
+        // its thinking status accurately spans every request round.
+        self.events
+            .emit(
+                "chat-response-started",
+                serde_json::json!({ "conv_id": self.conv_id }),
+            )
+            .ok();
+        let prompt = event.prompt;
+        let history = event.history;
         let config = self.config.lock().await.clone();
         let mut messages = history.to_vec();
         if !messages.last().is_some_and(|message| {
@@ -996,26 +1008,29 @@ where
         if should_compact {
             if let Some(writer) = &self.checkpoint_writer {
                 if let Err(error) = writer.persist(prompt, history).await {
-                    return Flow::terminate(format!(
+                    return CompletionCallAction::stop(format!(
                         "openagent:checkpoint-persistence-failed: {error}"
                     ));
                 }
                 writer.stage_compaction(prompt, history).await;
             }
-            return Flow::terminate(CONTEXT_COMPACTION_INTERRUPT_REASON);
+            return CompletionCallAction::stop(CONTEXT_COMPACTION_INTERRUPT_REASON);
         }
         if let Some(writer) = &self.checkpoint_writer {
             if let Err(error) = writer.persist(prompt, history).await {
-                return Flow::terminate(format!(
+                return CompletionCallAction::stop(format!(
                     "openagent:checkpoint-persistence-failed: {error}"
                 ));
             }
         }
-        Flow::cont()
+        CompletionCallAction::continue_run()
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {
-        matches!(kind, StepEventKind::TextDelta)
+        matches!(
+            kind,
+            StepEventKind::CompletionCall | StepEventKind::ToolCall | StepEventKind::TextDelta
+        )
     }
 }
 

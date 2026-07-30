@@ -19,30 +19,19 @@ pub struct ProviderProbeResult {
     pub models: Vec<String>,
 }
 
-#[derive(Deserialize)]
-pub(super) struct OpenAiModelList {
-    pub(super) data: Vec<OpenAiModelItem>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct OpenAiModelItem {
-    pub(super) id: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct AnthropicModelList {
-    pub(super) data: Vec<AnthropicModelItem>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct AnthropicModelItem {
-    pub(super) id: String,
-}
-
 // ─── Provider Helpers ─────────────────────────────────────────────────────────
 
-pub(super) fn make_anthropic_client(api_key: &str) -> Result<anthropic::Client, String> {
-    anthropic::Client::new(api_key).map_err(|e| e.to_string())
+pub(super) fn make_anthropic_client(
+    api_key: &str,
+    base_url: &str,
+) -> Result<anthropic::Client, String> {
+    let builder = anthropic::Client::builder().api_key(api_key);
+    let builder = if base_url.trim().is_empty() {
+        builder
+    } else {
+        builder.base_url(base_url.trim())
+    };
+    builder.build().map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -138,6 +127,180 @@ pub(super) fn make_openai_client(
     let normalized_base_url = crate::config::normalize_openai_base_url(base_url);
     let builder = builder.base_url(normalized_base_url);
     builder.build().map_err(|e| e.to_string())
+}
+
+macro_rules! configured_api_key_client {
+    ($module:ident, $api_key:expr, $base_url:expr) => {{
+        let builder = rig::providers::$module::Client::builder().api_key($api_key);
+        let builder = if $base_url.trim().is_empty() {
+            builder
+        } else {
+            builder.base_url($base_url.trim())
+        };
+        builder.build().map_err(|error| error.to_string())?
+    }};
+}
+
+/// Build a Rig 0.41 provider-native completion model and execute the supplied
+/// block with it. Every branch is intentionally concrete so provider dialect
+/// behavior stays in Rig's built-in client and `OpenAICompatibleProvider`
+/// hooks instead of being flattened into OpenAgent's generic OpenAI client.
+macro_rules! with_provider_completion_model {
+    ($provider:expr, $api_key:expr, $base_url:expr, $model_name:expr, |$model:ident| $body:block) => {{
+        match $provider {
+            "anthropic" => {
+                let client = make_anthropic_client($api_key, $base_url)?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name)
+                    .with_automatic_caching();
+                $body
+            }
+            "openai" => {
+                let client = make_openai_client($api_key, $base_url)?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "azure" => {
+                if $base_url.trim().is_empty() {
+                    return Err("Azure OpenAI requires its resource endpoint URL".to_string());
+                }
+                let client = rig::providers::azure::Client::builder()
+                    .api_key(rig::providers::azure::AzureOpenAIAuth::ApiKey(
+                        $api_key.to_string(),
+                    ))
+                    .azure_endpoint($base_url.trim().to_string())
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "chatgpt" => {
+                let builder = rig::providers::chatgpt::Client::builder();
+                let builder = if $base_url.trim().is_empty() {
+                    builder
+                } else {
+                    builder.base_url($base_url.trim())
+                };
+                let client = if $api_key.trim().is_empty() {
+                    builder.oauth().build()
+                } else {
+                    builder.api_key($api_key).build()
+                }
+                .map_err(|error| error.to_string())?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "ollama" => {
+                let builder =
+                    rig::providers::ollama::Client::builder().api_key($api_key.to_string());
+                let builder = if $base_url.trim().is_empty() {
+                    builder
+                } else {
+                    builder.base_url($base_url.trim())
+                };
+                let client = builder.build().map_err(|error| error.to_string())?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "llamafile" => {
+                let builder =
+                    rig::providers::llamafile::Client::builder().api_key(rig::client::Nothing);
+                let builder = if $base_url.trim().is_empty() {
+                    builder
+                } else {
+                    builder.base_url($base_url.trim())
+                };
+                let client = builder.build().map_err(|error| error.to_string())?;
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "gemini" => {
+                let client = configured_api_key_client!(gemini, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "mistral" => {
+                let client = configured_api_key_client!(mistral, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "cohere" => {
+                let client = configured_api_key_client!(cohere, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "xai" => {
+                let client = configured_api_key_client!(xai, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "perplexity" => {
+                let client = configured_api_key_client!(perplexity, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "deepseek" => {
+                let client = configured_api_key_client!(deepseek, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "groq" => {
+                let client = configured_api_key_client!(groq, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "together" => {
+                let client = configured_api_key_client!(together, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "openrouter" => {
+                let client = configured_api_key_client!(openrouter, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "hyperbolic" => {
+                let client = configured_api_key_client!(hyperbolic, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "moonshot" => {
+                let client = configured_api_key_client!(moonshot, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "minimax" => {
+                let client = configured_api_key_client!(minimax, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "zai" => {
+                let client = configured_api_key_client!(zai, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "xiaomimimo" => {
+                let client = configured_api_key_client!(xiaomimimo, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "mira" => {
+                let client = configured_api_key_client!(mira, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "doubleword" => {
+                let client = configured_api_key_client!(doubleword, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            "huggingface" => {
+                let client = configured_api_key_client!(huggingface, $api_key, $base_url);
+                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                $body
+            }
+            other => return Err(format!("Unsupported provider type: {other}")),
+        }
+    }};
 }
 
 pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> String {

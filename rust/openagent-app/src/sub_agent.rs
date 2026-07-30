@@ -111,7 +111,11 @@ impl Tool for SearchRolesTool {
         })
     }
 
-    async fn call(&self, args: SearchRolesArgs) -> Result<Vec<AgentRole>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: SearchRolesArgs,
+    ) -> Result<Vec<AgentRole>, ToolCallError> {
         let query = args.query.trim().to_string();
         if query.is_empty() {
             return Err(ToolCallError("query is empty".into()));
@@ -238,7 +242,11 @@ impl Tool for DispatchRoleTool {
         })
     }
 
-    async fn call(&self, args: DispatchRoleArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: DispatchRoleArgs,
+    ) -> Result<String, ToolCallError> {
         let app = self
             .runtime_handle
             .get()

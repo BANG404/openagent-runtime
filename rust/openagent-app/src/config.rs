@@ -29,6 +29,93 @@ pub struct ProviderConfig {
     pub model_context_compaction_thresholds: std::collections::HashMap<String, usize>,
 }
 
+pub const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
+    "anthropic",
+    "openai",
+    "azure",
+    "gemini",
+    "mistral",
+    "cohere",
+    "xai",
+    "perplexity",
+    "deepseek",
+    "groq",
+    "together",
+    "openrouter",
+    "hyperbolic",
+    "moonshot",
+    "minimax",
+    "zai",
+    "xiaomimimo",
+    "mira",
+    "doubleword",
+    "ollama",
+    "llamafile",
+    "huggingface",
+    "chatgpt",
+];
+
+pub fn provider_display_name(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "azure" => "Azure OpenAI",
+        "gemini" => "Google Gemini",
+        "mistral" => "Mistral AI",
+        "cohere" => "Cohere",
+        "xai" => "xAI",
+        "perplexity" => "Perplexity",
+        "deepseek" => "DeepSeek",
+        "groq" => "Groq",
+        "together" => "Together AI",
+        "openrouter" => "OpenRouter",
+        "hyperbolic" => "Hyperbolic",
+        "moonshot" => "Moonshot",
+        "minimax" => "MiniMax",
+        "zai" => "Z.ai",
+        "xiaomimimo" => "Xiaomi MiMo",
+        "mira" => "Mira",
+        "doubleword" => "Doubleword",
+        "ollama" => "Ollama",
+        "llamafile" => "Llamafile",
+        "huggingface" => "Hugging Face",
+        "chatgpt" => "ChatGPT OAuth",
+        _ => "Model Provider",
+    }
+}
+
+pub fn provider_default_base_url(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "https://api.anthropic.com",
+        "openai" => "https://api.openai.com/v1",
+        "gemini" => "https://generativelanguage.googleapis.com",
+        "mistral" => "https://api.mistral.ai",
+        "cohere" => "https://api.cohere.ai",
+        "xai" => "https://api.x.ai",
+        "perplexity" => "https://api.perplexity.ai",
+        "deepseek" => "https://api.deepseek.com",
+        "groq" => "https://api.groq.com/openai/v1",
+        "together" => "https://api.together.xyz",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "hyperbolic" => "https://api.hyperbolic.xyz",
+        "moonshot" => "https://api.moonshot.ai/v1",
+        "minimax" => "https://api.minimax.io/v1",
+        "zai" => "https://api.z.ai/api/paas/v4",
+        "xiaomimimo" => "https://api.xiaomimimo.com/v1",
+        "mira" => "https://api.mira.network",
+        "doubleword" => "https://api.doubleword.ai/v1",
+        "ollama" => "http://localhost:11434",
+        "llamafile" => "http://localhost:8080",
+        "huggingface" => "https://router.huggingface.co",
+        "chatgpt" => "https://chatgpt.com/backend-api/codex",
+        _ => "",
+    }
+}
+
+pub fn provider_requires_api_key(provider: &str) -> bool {
+    !matches!(provider, "ollama" | "llamafile" | "chatgpt")
+}
+
 /// Normalizes an OpenAI-compatible API base to the versioned API root expected
 /// by the chat-completions client. The settings UI accepts a host, an API root,
 /// or a full chat-completions URL, but Rig always appends `/chat/completions`.
@@ -450,12 +537,11 @@ pub fn normalize_config(config: &mut Config) {
     config.remote_gateway.allowed_workspaces.sort();
     config.remote_gateway.allowed_workspaces.dedup();
     for provider in &mut config.providers {
+        if !SUPPORTED_PROVIDER_TYPES.contains(&provider.provider.as_str()) {
+            provider.enabled = false;
+        }
         if provider.name.trim().is_empty() {
-            provider.name = if provider.provider == "anthropic" {
-                "Anthropic".to_string()
-            } else {
-                "OpenAI Compatible".to_string()
-            };
+            provider.name = provider_display_name(&provider.provider).to_string();
         }
         provider.models.retain(|model| !model.trim().is_empty());
         provider.models.sort();
@@ -629,14 +715,31 @@ pub fn ensure_global_memory() -> Result<()> {
 mod tests {
     use super::{
         configured_agent_max_turns, context_compaction_threshold_for_binding, normalize_config,
-        normalize_openai_base_url, Config, DefaultModelBinding, McpServerConfig, McpTransport,
-        ProviderConfig,
+        normalize_openai_base_url, provider_default_base_url, provider_display_name,
+        provider_requires_api_key, Config, DefaultModelBinding, McpServerConfig, McpTransport,
+        ProviderConfig, SUPPORTED_PROVIDER_TYPES,
     };
     use std::collections::HashMap;
 
     #[test]
     fn agent_turn_limit_is_disabled_by_default() {
         assert!(!Config::default().agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn rig_provider_catalog_is_complete_and_unique() {
+        let mut providers = SUPPORTED_PROVIDER_TYPES.to_vec();
+        providers.sort_unstable();
+        providers.dedup();
+        assert_eq!(providers.len(), 23);
+        assert!(providers.iter().all(|provider| {
+            provider_display_name(provider) != "Model Provider"
+                && (*provider == "azure" || !provider_default_base_url(provider).is_empty())
+        }));
+        assert!(!provider_requires_api_key("ollama"));
+        assert!(!provider_requires_api_key("llamafile"));
+        assert!(!provider_requires_api_key("chatgpt"));
+        assert!(provider_requires_api_key("openai"));
     }
 
     #[test]

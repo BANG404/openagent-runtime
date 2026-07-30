@@ -605,7 +605,11 @@ impl Tool for TerminalExecTool {
             "required": ["command"]
         })
     }
-    async fn call(&self, args: TerminalExecArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: TerminalExecArgs,
+    ) -> Result<String, ToolCallError> {
         let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
         let cwd_outside = sandbox_mode
             && resolve_workspace_path(
@@ -772,7 +776,11 @@ impl Tool for TerminalStartTool {
             "required": ["command"]
         })
     }
-    async fn call(&self, args: TerminalStartArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: TerminalStartArgs,
+    ) -> Result<String, ToolCallError> {
         let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
         let cwd_outside = sandbox_mode
             && resolve_workspace_path(
@@ -977,7 +985,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 runtime_handle,
                 approval_grants,
             }
-            .call(args)
+            .call(&mut rig::tool::ToolContext::new(), args)
             .await
         }
         "terminal_start" => {
@@ -990,7 +998,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 runtime_handle,
                 approval_grants,
             }
-            .call(args)
+            .call(&mut rig::tool::ToolContext::new(), args)
             .await
         }
         _ => Err(ToolCallError(format!("Unsupported terminal tool: {tool}"))),
@@ -1051,7 +1059,11 @@ impl Tool for TerminalReadTool {
             "required": ["session_id"]
         })
     }
-    async fn call(&self, args: TerminalReadArgs) -> Result<TerminalReadOutput, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: TerminalReadArgs,
+    ) -> Result<TerminalReadOutput, ToolCallError> {
         let session = {
             let map = self.sessions.lock().await;
             map.get(&args.session_id)
@@ -1111,7 +1123,11 @@ impl Tool for TerminalWriteTool {
             "required": ["session_id", "data"]
         })
     }
-    async fn call(&self, args: TerminalWriteArgs) -> Result<TerminalWriteOutput, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: TerminalWriteArgs,
+    ) -> Result<TerminalWriteOutput, ToolCallError> {
         let session = {
             let map = self.sessions.lock().await;
             map.get(&args.session_id)
@@ -1177,7 +1193,11 @@ impl Tool for TerminalKillTool {
             "required": ["session_id"]
         })
     }
-    async fn call(&self, args: TerminalKillArgs) -> Result<TerminalKillOutput, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: TerminalKillArgs,
+    ) -> Result<TerminalKillOutput, ToolCallError> {
         let session = {
             let map = self.sessions.lock().await;
             map.get(&args.session_id)
@@ -1240,7 +1260,11 @@ impl Tool for TerminalListTool {
             "properties": {}
         })
     }
-    async fn call(&self, _args: TerminalListArgs) -> Result<Vec<TerminalListEntry>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        _args: TerminalListArgs,
+    ) -> Result<Vec<TerminalListEntry>, ToolCallError> {
         let map = self.sessions.lock().await;
         let mut entries = Vec::with_capacity(map.len());
         for s in map.values() {
@@ -1341,9 +1365,12 @@ mod tests {
         let result = TerminalKillTool {
             sessions: sessions.clone(),
         }
-        .call(TerminalKillArgs {
-            session_id: session_id.clone(),
-        })
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            TerminalKillArgs {
+                session_id: session_id.clone(),
+            },
+        )
         .await
         .unwrap();
 

@@ -261,7 +261,7 @@ pub async fn schedule_chat_hook(
     ScheduleChatHookTool {
         runtime_handle: state.runtime_handle.clone(),
     }
-    .call(args)
+    .call(&mut rig::tool::ToolContext::new(), args)
     .await
     .map_err(|e| e.to_string())
 }
@@ -1237,23 +1237,13 @@ where
     let captured = Arc::new(std::sync::Mutex::new(None));
     let hook = CaptureStructuredToolHook::<T>::new(tool_name, captured.clone(), validate);
 
-    let prompt_result = match agent_config.provider.as_str() {
-        "openai" => {
-            let client = make_openai_client(&agent_config.api_key, &agent_config.base_url)?;
-            client
-                .agent(agent_config.model.as_str())
-                .preamble(preamble)
-                .tool(tool.clone())
-                .build()
-                .prompt(prompt)
-                .max_turns(STRUCTURED_TOOL_MAX_TURNS)
-                .add_hook(hook.clone())
-                .await
-        }
-        _ => {
-            let client = make_anthropic_client(&agent_config.api_key)?;
-            client
-                .agent(agent_config.model.as_str())
+    let prompt_result = with_provider_completion_model!(
+        agent_config.provider.as_str(),
+        &agent_config.api_key,
+        &agent_config.base_url,
+        agent_config.model.as_str(),
+        |model| {
+            rig::agent::AgentBuilder::new(model)
                 .preamble(preamble)
                 .tool(tool)
                 .build()
@@ -1262,7 +1252,7 @@ where
                 .add_hook(hook)
                 .await
         }
-    };
+    );
 
     let captured = captured.lock().ok().and_then(|captured| captured.clone());
     if let Some(raw) = captured {
@@ -1589,7 +1579,7 @@ where
     ToolT: Tool + Clone + 'static,
 {
     let tools = rig::completion::ToolDefinition {
-        name: tool.name(),
+        name: ToolT::NAME.to_string(),
         description: tool.description(),
         parameters: tool.parameters(),
     };
@@ -2760,7 +2750,10 @@ pub(super) async fn run_hook_flash_agent(
                 tracing::debug!("hook flash agent skipped highly similar scheduled hook");
                 continue;
             }
-            if let Err(error) = hook_tool.call(args).await {
+            if let Err(error) = hook_tool
+                .call(&mut rig::tool::ToolContext::new(), args)
+                .await
+            {
                 tracing::warn!(error = %error, "hook flash agent failed to schedule hook");
             }
         }

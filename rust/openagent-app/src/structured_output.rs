@@ -1,5 +1,4 @@
-use rig::agent::{AgentHook, Flow, StepEvent};
-use rig::completion::CompletionModel;
+use rig::agent::{AgentHook, StepEventKind, ToolResultAction, ToolResultEvent};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -39,38 +38,40 @@ impl<T> Clone for CaptureStructuredToolHook<T> {
     }
 }
 
-impl<M, T> AgentHook<M> for CaptureStructuredToolHook<T>
+impl<T> AgentHook for CaptureStructuredToolHook<T>
 where
-    M: CompletionModel,
     T: serde::de::DeserializeOwned + Send + Sync + 'static,
 {
-    async fn on_event(&self, _ctx: &rig::agent::HookContext, event: StepEvent<'_, M>) -> Flow {
-        let StepEvent::ToolResult {
-            tool_name, result, ..
-        } = event
-        else {
-            return Flow::cont();
-        };
-        if tool_name != self.tool_name {
-            return Flow::cont();
+    async fn on_tool_result(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: ToolResultEvent<'_>,
+    ) -> ToolResultAction {
+        if event.tool_name != self.tool_name {
+            return ToolResultAction::keep();
         }
-        let parsed = serde_json::from_str::<T>(result).map_err(|error| error.to_string());
+        let result = event.presentation.render();
+        let parsed = serde_json::from_str::<T>(&result).map_err(|error| error.to_string());
         match parsed.and_then(|value| (self.validate)(&value).map(|_| value)) {
             Ok(_) => {
                 if let Ok(mut captured) = self.captured.lock() {
-                    *captured = Some(result.to_string());
+                    *captured = Some(result);
                 }
-                Flow::terminate("structured tool output captured")
+                ToolResultAction::stop("structured tool output captured")
             }
             Err(error) => {
                 tracing::debug!(
-                    tool_name,
+                    tool_name = event.tool_name,
                     error = %error,
                     "structured capture tool result did not validate"
                 );
-                Flow::cont()
+                ToolResultAction::keep()
             }
         }
+    }
+
+    fn observes(&self, kind: StepEventKind) -> bool {
+        matches!(kind, StepEventKind::ToolResult)
     }
 }
 
@@ -96,7 +97,11 @@ macro_rules! structured_capture_tool {
                 )
             }
 
-            async fn call(&self, args: Self::Args) -> Result<String, Self::Error> {
+            async fn call(
+                &self,
+                _context: &mut rig::tool::ToolContext,
+                args: Self::Args,
+            ) -> Result<String, Self::Error> {
                 $validate(&args).map_err(crate::tools::ToolCallError)?;
                 serde_json::to_string(&args)
                     .map_err(|error| crate::tools::ToolCallError(error.to_string()))

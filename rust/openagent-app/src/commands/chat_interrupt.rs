@@ -168,8 +168,15 @@ pub(super) async fn resume_interrupted_chat_impl(
             match crate::tools::ACTIVE_CONV_ID
                 .scope(
                     conv_id.clone(),
-                    crate::tools::APPROVED_TOOL_CALL
-                        .scope(true, tool_server.call_tool(&tool_call.name, &args)),
+                    crate::tools::APPROVED_TOOL_CALL.scope(true, async {
+                        let result = tool_server
+                            .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
+                            .await;
+                        match result.error() {
+                            Some(error) => Err(error.clone()),
+                            None => Ok(result.output().render()),
+                        }
+                    }),
                 )
                 .await
             {
@@ -535,40 +542,12 @@ pub(super) async fn resume_interrupted_chat_impl(
         .scope(
             conv_id.clone(),
             crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(prompt_checkpoint_writer.clone(), async {
-                match chat_agent.provider.as_str() {
-                    "openai" => {
-                        let client = make_openai_client(&chat_agent.api_key, &chat_agent.base_url)?;
-                        let agent = client
-                            .agent(chat_agent.model.as_str())
-                            .preamble(system_prompt.as_str())
-                            .add_hook(chat_lifecycle_hook.clone())
-                            .tool_server_handle(tool_server_handle)
-                            .build();
-                        stream_chat_agent_tracked!(
-                            runtime.as_ref(),
-                            &conv_id,
-                            agent,
-                            prompt_message.clone(),
-                            response.as_str(),
-                            provider_history.iter().cloned(),
-                            cancel_flag,
-                            snapshot_q,
-                            pending_fc,
-                            tools_used,
-                            &checkpoint_id,
-                            config::configured_agent_max_turns(&config),
-                            &config,
-                            &chat_agent,
-                            &system_prompt,
-                            context_compaction_threshold,
-                            prompt_checkpoint_writer
-                        )
-                    }
-                    _ => {
-                        let client = make_anthropic_client(&chat_agent.api_key)?;
-                        let model = client
-                            .completion_model(chat_agent.model.as_str())
-                            .with_automatic_caching();
+                with_provider_completion_model!(
+                    chat_agent.provider.as_str(),
+                    &chat_agent.api_key,
+                    &chat_agent.base_url,
+                    chat_agent.model.as_str(),
+                    |model| {
                         let agent = rig::agent::AgentBuilder::new(model)
                             .preamble(system_prompt.as_str())
                             .add_hook(chat_lifecycle_hook.clone())
@@ -594,7 +573,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                             prompt_checkpoint_writer
                         )
                     }
-                }
+                )
             }),
         )
         .await?;

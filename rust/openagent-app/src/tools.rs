@@ -230,7 +230,11 @@ impl Tool for CreateGoalTool {
             }
         })
     }
-    async fn call(&self, args: CreateGoalArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: CreateGoalArgs,
+    ) -> Result<String, ToolCallError> {
         let objective = args.objective.trim().to_string();
         if objective.is_empty() {
             return Err(ToolCallError("objective must not be empty".to_string()));
@@ -364,7 +368,11 @@ impl Tool for UpdateGoalTool {
             }
         })
     }
-    async fn call(&self, args: UpdateGoalArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: UpdateGoalArgs,
+    ) -> Result<String, ToolCallError> {
         if args.todos.is_empty() && args.status.is_none() && args.summary.is_none() {
             return Err(ToolCallError(
                 "Provide at least one To-Do update, status, or summary".to_string(),
@@ -563,7 +571,11 @@ impl Tool for CreateGoalGraphTool {
             }
         })
     }
-    async fn call(&self, args: CreateGoalGraphArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: CreateGoalGraphArgs,
+    ) -> Result<String, ToolCallError> {
         let conv_id = ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
@@ -671,7 +683,11 @@ impl Tool for SearchConversationMessagesTool {
             }
         })
     }
-    async fn call(&self, args: SearchConversationMessagesArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: SearchConversationMessagesArgs,
+    ) -> Result<String, ToolCallError> {
         let conv_id = ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
@@ -861,7 +877,11 @@ impl Tool for GetSkillDescriptionsTool {
         })
     }
 
-    async fn call(&self, args: GetSkillDescriptionsArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GetSkillDescriptionsArgs,
+    ) -> Result<String, ToolCallError> {
         if args.requests.is_empty() {
             return Err(ToolCallError(
                 "At least one skill description request is required".to_string(),
@@ -958,7 +978,11 @@ impl Tool for ReadFileTool {
             "required": ["file_path"]
         })
     }
-    async fn call(&self, args: ReadFileArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ReadFileArgs,
+    ) -> Result<String, ToolCallError> {
         let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
         let content = fs::read_to_string(&path)
             .await
@@ -1026,7 +1050,11 @@ impl Tool for WriteFileTool {
             "required": ["file_path", "content"]
         })
     }
-    async fn call(&self, args: WriteFileArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: WriteFileArgs,
+    ) -> Result<String, ToolCallError> {
         let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
         if path.exists() {
             return Err(ToolCallError(format!(
@@ -1082,7 +1110,11 @@ impl Tool for EditFileTool {
             "required": ["file_path", "old_string", "new_string"]
         })
     }
-    async fn call(&self, args: EditFileArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: EditFileArgs,
+    ) -> Result<String, ToolCallError> {
         let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
         let content = fs::read_to_string(&path)
             .await
@@ -1159,7 +1191,11 @@ impl Tool for LsTool {
             }
         })
     }
-    async fn call(&self, args: LsArgs) -> Result<Vec<LsEntry>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: LsArgs,
+    ) -> Result<Vec<LsEntry>, ToolCallError> {
         let raw = args.path.as_deref().unwrap_or(".");
         let path = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
         let mut entries = Vec::new();
@@ -1223,7 +1259,11 @@ impl Tool for GlobTool {
             "required": ["pattern"]
         })
     }
-    async fn call(&self, args: GlobArgs) -> Result<Vec<String>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GlobArgs,
+    ) -> Result<Vec<String>, ToolCallError> {
         let raw = args.path.as_deref().unwrap_or(".");
         let root = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
         let root_fwd = to_forward_slash(&root);
@@ -1295,7 +1335,11 @@ impl Tool for GrepTool {
             "required": ["pattern", "path"]
         })
     }
-    async fn call(&self, args: GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GrepArgs,
+    ) -> Result<Vec<GrepMatch>, ToolCallError> {
         let resolved = resolve_workspace_path(&args.path, &self.workspace, &self.config).await?;
         let resolved_args = GrepArgs {
             pattern: args.pattern,
@@ -1420,7 +1464,11 @@ impl Tool for SaveAgentMemoryTool {
             "required": ["scope", "content"]
         })
     }
-    async fn call(&self, args: SaveAgentMemoryArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: SaveAgentMemoryArgs,
+    ) -> Result<String, ToolCallError> {
         let content = args.content;
         let normalized_content = normalize_agent_memory_content(&content);
         if normalized_content.is_empty() {
@@ -1517,6 +1565,7 @@ impl Tool for SearchAgentMemoryTool {
     }
     async fn call(
         &self,
+        _context: &mut rig::tool::ToolContext,
         args: SearchAgentMemoryArgs,
     ) -> Result<Vec<AgentMemoryEntry>, ToolCallError> {
         let query = args.query.trim().to_string();
@@ -1627,7 +1676,11 @@ impl Tool for UpdateAgentMemoryTool {
             "required": ["action"]
         })
     }
-    async fn call(&self, args: UpdateAgentMemoryArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: UpdateAgentMemoryArgs,
+    ) -> Result<String, ToolCallError> {
         match args.action {
             UpdateAgentMemoryAction::Save => {
                 let scope = args.scope.unwrap_or_else(|| "global".to_string());
@@ -1646,7 +1699,10 @@ impl Tool for UpdateAgentMemoryTool {
                     workspace_path,
                     embedding_model: self.embedding_model.clone(),
                 }
-                .call(SaveAgentMemoryArgs { scope, content })
+                .call(
+                    &mut rig::tool::ToolContext::new(),
+                    SaveAgentMemoryArgs { scope, content },
+                )
                 .await
             }
             UpdateAgentMemoryAction::Delete => {
@@ -2264,7 +2320,11 @@ impl Tool for ScheduleChatHookTool {
             "required": ["message"]
         })
     }
-    async fn call(&self, args: ScheduleChatHookArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ScheduleChatHookArgs,
+    ) -> Result<String, ToolCallError> {
         let app = self
             .runtime_handle
             .get()
@@ -2535,7 +2595,11 @@ impl Tool for WebSearchTool {
             "required": ["query"]
         })
     }
-    async fn call(&self, args: WebSearchArgs) -> Result<Vec<WebSearchResult>, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: WebSearchArgs,
+    ) -> Result<Vec<WebSearchResult>, ToolCallError> {
         let max = args.max_results.unwrap_or(10).min(20);
 
         let (provider, brave_key, tavily_key, searxng_base) = {
@@ -2713,7 +2777,11 @@ impl Tool for FetchTool {
             "required": ["url"]
         })
     }
-    async fn call(&self, args: FetchArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: FetchArgs,
+    ) -> Result<String, ToolCallError> {
         let url = args.url.trim().to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(ToolCallError(
@@ -2794,7 +2862,11 @@ impl Tool for RenderHtmlTool {
             "required": ["path"]
         })
     }
-    async fn call(&self, args: RenderHtmlArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: RenderHtmlArgs,
+    ) -> Result<String, ToolCallError> {
         if let Some(path) = args
             .path
             .as_deref()
@@ -2910,7 +2982,11 @@ impl Tool for RenderMermaidTool {
         })
     }
 
-    async fn call(&self, args: RenderMermaidArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: RenderMermaidArgs,
+    ) -> Result<String, ToolCallError> {
         let source = args.source.trim();
         if source.is_empty() {
             return Ok(Self::failure(
@@ -3193,7 +3269,11 @@ impl Tool for AskUserTool {
             "required": ["fields"]
         })
     }
-    async fn call(&self, args: AskUserArgs) -> Result<String, ToolCallError> {
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: AskUserArgs,
+    ) -> Result<String, ToolCallError> {
         let runtime = self
             .runtime_handle
             .get()

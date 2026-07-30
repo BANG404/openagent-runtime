@@ -619,7 +619,8 @@ pub fn tool_result_text(content: &[ToolResultContent]) -> String {
     content
         .iter()
         .filter_map(|item| match item {
-            ToolResultContent::Text(text) => Some(text.text.as_str()),
+            ToolResultContent::Text(text) => Some(text.text.clone()),
+            ToolResultContent::Json { value } => Some(value.to_string()),
             ToolResultContent::Image(_) => None,
         })
         .collect::<Vec<_>>()
