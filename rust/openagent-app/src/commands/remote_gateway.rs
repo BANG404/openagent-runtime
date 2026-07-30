@@ -619,6 +619,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/conversations/{conv_id}/fork-runs", post(fork_run))
         .route("/api/conversations/{conv_id}/cancel", post(cancel_run))
         .route(
+            "/api/conversations/{conv_id}/memory-retrieval/skip",
+            post(skip_run_memory_retrieval),
+        )
+        .route(
             "/api/conversations/{conv_id}/workspace/open",
             post(open_remote_workspace_path),
         )
@@ -1811,6 +1815,22 @@ async fn cancel_run(
     Ok(StatusCode::ACCEPTED)
 }
 
+async fn skip_run_memory_retrieval(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::SkipMemoryRetrieval { conv_id },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn run(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -2593,6 +2613,10 @@ pub(super) async fn handle_workspace_action(
         RemoteWorkspaceAction::Cancel { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             cancel_chat_message(state, conv_id).await.map(|_| None)
+        }
+        RemoteWorkspaceAction::SkipMemoryRetrieval { conv_id } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            skip_memory_retrieval(state, conv_id).await.map(|_| None)
         }
         RemoteWorkspaceAction::Delete { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;

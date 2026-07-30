@@ -39,7 +39,7 @@ describe("HttpTransport", () => {
           ? { type: "immediate_command", command: "compact", changed: false }
           : { type: "run_accepted" });
       }
-      if (url.endsWith("/fork-runs") || url.includes("/interrupts/") || url.endsWith("/cancel") || url.endsWith("/active-tip") || url.endsWith("/workspace/open") || url.includes("/file-changes/")) {
+      if (url.endsWith("/fork-runs") || url.includes("/interrupts/") || url.endsWith("/cancel") || url.endsWith("/memory-retrieval/skip") || url.endsWith("/active-tip") || url.endsWith("/workspace/open") || url.includes("/file-changes/")) {
         return new Response(null, { status: 202 });
       }
       if (init.method === "PATCH" || init.method === "DELETE") return new Response(null, { status: 204 });
@@ -136,6 +136,7 @@ describe("HttpTransport", () => {
       assistantMessageId: "assistant-2",
     })).resolves.toEqual({ type: "run_accepted" });
     await client.updateRemoteConversation("conversation-1", { pinned: true });
+    await client.skipMemoryRetrieval("conversation-1");
     await client.cancelRemoteConversation("conversation-1");
     await client.deleteRemoteConversation("conversation-1");
 

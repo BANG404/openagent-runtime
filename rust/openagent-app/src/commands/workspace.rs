@@ -67,6 +67,9 @@ pub(super) enum RemoteWorkspaceAction {
     Cancel {
         conv_id: String,
     },
+    SkipMemoryRetrieval {
+        conv_id: String,
+    },
     Delete {
         conv_id: String,
     },

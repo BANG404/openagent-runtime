@@ -13,12 +13,14 @@ const commandNames = {
   "agent.submit_input": "submit_agent_input",
   "agent.resume_interrupt": "resume_interrupted_chat",
   "agent.submit_interrupt_response": "submit_interrupt_response",
+  "conversation.skip_memory_retrieval": "skip_memory_retrieval",
   "gateway.list_commands": "get_agent_commands",
 } as const satisfies Partial<Record<OpenAgentOperation, string>>;
 
 const eventNames = {
   "chat.run_started": "chat-run-started",
   "chat.response_started": "chat-response-started",
+  "chat.memory_retrieval": "chat-memory-retrieval",
   "chat.chunk": "chat-chunk",
   "chat.thinking_chunk": "chat-thinking-chunk",
   "chat.tool_call": "chat-tool-call",

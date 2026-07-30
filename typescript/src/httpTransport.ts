@@ -133,6 +133,11 @@ export class HttpTransport implements OpenAgentTransport {
         await this.write(`/api/conversations/${encodeURIComponent(convId)}/cancel`, {});
         return undefined as OpenAgentOperationMap[Operation]["response"];
       }
+      case "conversation.skip_memory_retrieval": {
+        const { convId } = request as OpenAgentOperationMap["conversation.skip_memory_retrieval"]["request"];
+        await this.write(`/api/conversations/${encodeURIComponent(convId)}/memory-retrieval/skip`, {});
+        return undefined as OpenAgentOperationMap[Operation]["response"];
+      }
       case "attachment.upload_remote": {
         const input = request as OpenAgentOperationMap["attachment.upload_remote"]["request"];
         const attachment = await this.write<{

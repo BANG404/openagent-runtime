@@ -12,6 +12,8 @@ use tokio::sync::watch;
 pub struct ChatCancellation {
     cancelled: AtomicBool,
     sender: watch::Sender<bool>,
+    memory_retrieval_skipped: AtomicBool,
+    memory_retrieval_sender: watch::Sender<bool>,
     queued_message_pending: AtomicBool,
     disconnect_generation: AtomicU64,
     disconnect_sender: watch::Sender<u64>,
@@ -39,10 +41,13 @@ impl Default for ChatCancellation {
 impl ChatCancellation {
     pub fn new() -> Self {
         let (sender, _) = watch::channel(false);
+        let (memory_retrieval_sender, _) = watch::channel(false);
         let (disconnect_sender, _) = watch::channel(0);
         Self {
             cancelled: AtomicBool::new(false),
             sender,
+            memory_retrieval_skipped: AtomicBool::new(false),
+            memory_retrieval_sender,
             queued_message_pending: AtomicBool::new(false),
             disconnect_generation: AtomicU64::new(0),
             disconnect_sender,
@@ -53,6 +58,8 @@ impl ChatCancellation {
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::SeqCst);
         self.sender.send_replace(false);
+        self.memory_retrieval_skipped.store(false, Ordering::SeqCst);
+        self.memory_retrieval_sender.send_replace(false);
     }
 
     pub fn cancel(&self) {
@@ -66,6 +73,19 @@ impl ChatCancellation {
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.sender.subscribe()
+    }
+
+    pub fn skip_memory_retrieval(&self) {
+        self.memory_retrieval_skipped.store(true, Ordering::SeqCst);
+        self.memory_retrieval_sender.send_replace(true);
+    }
+
+    pub fn is_memory_retrieval_skipped(&self) -> bool {
+        self.memory_retrieval_skipped.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe_memory_retrieval_skip(&self) -> watch::Receiver<bool> {
+        self.memory_retrieval_sender.subscribe()
     }
 
     pub fn set_queued_message_pending(&self, pending: bool) {
@@ -133,5 +153,20 @@ mod tests {
 
         assert!(!cancellation.is_cancelled());
         assert!(cancellation.has_queued_message_pending());
+    }
+
+    #[tokio::test]
+    async fn memory_retrieval_can_be_skipped_without_cancelling_the_turn() {
+        let cancellation = ChatCancellation::new();
+        let mut skip_rx = cancellation.subscribe_memory_retrieval_skip();
+
+        cancellation.skip_memory_retrieval();
+        skip_rx.wait_for(|skipped| *skipped).await.unwrap();
+
+        assert!(cancellation.is_memory_retrieval_skipped());
+        assert!(!cancellation.is_cancelled());
+
+        cancellation.reset();
+        assert!(!cancellation.is_memory_retrieval_skipped());
     }
 }

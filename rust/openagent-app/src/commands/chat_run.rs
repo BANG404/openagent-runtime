@@ -390,33 +390,95 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     }
 
     let agent_memories = if config.memory_retrieval_enabled {
-        let memory_search_query = rewrite_memory_search_query(&config, &text).await;
-        let query_embedding: Option<Vec<f32>> = {
-            let model_opt = state.embedding_model.lock().await.clone();
-            if let Some(model) = model_opt {
-                let query_clone = memory_search_query.clone();
-                tokio::task::spawn_blocking(move || {
-                    model
-                        .embed(vec![query_clone.as_str()], None)
-                        .ok()
-                        .and_then(|v| v.into_iter().next())
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            }
-        };
+        let mut skip_rx = cancel_flag.subscribe_memory_retrieval_skip();
+        let (memories, terminal_stage) = 'retrieval: {
+            state
+                .events
+                .emit(
+                    "chat-memory-retrieval",
+                    serde_json::json!({ "conv_id": conv_id, "stage": "query_rewrite" }),
+                )
+                .ok();
+            let memory_search_query = tokio::select! {
+                biased;
+                _ = skip_rx.wait_for(|skipped| *skipped) => {
+                    break 'retrieval (Vec::<AgentMemoryEntry>::new(), "skipped");
+                }
+                query = rewrite_memory_search_query(&config, &text) => query,
+            };
 
-        let mem = state.conversation_memory.lock().await;
-        if let Some(ref cm) = *mem {
-            cm.hybrid_search_agent_memories(&memory_search_query, query_embedding, search_scopes, 3)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::<AgentMemoryEntry>::new()
-        }
+            state
+                .events
+                .emit(
+                    "chat-memory-retrieval",
+                    serde_json::json!({ "conv_id": conv_id, "stage": "embedding" }),
+                )
+                .ok();
+            let query_embedding: Option<Vec<f32>> = tokio::select! {
+                biased;
+                _ = skip_rx.wait_for(|skipped| *skipped) => {
+                    break 'retrieval (Vec::<AgentMemoryEntry>::new(), "skipped");
+                }
+                embedding = async {
+                    let model_opt = state.embedding_model.lock().await.clone();
+                    if let Some(model) = model_opt {
+                        let query_clone = memory_search_query.clone();
+                        tokio::task::spawn_blocking(move || {
+                            model
+                                .embed(vec![query_clone.as_str()], None)
+                                .ok()
+                                .and_then(|v| v.into_iter().next())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    }
+                } => embedding,
+            };
+
+            state
+                .events
+                .emit(
+                    "chat-memory-retrieval",
+                    serde_json::json!({ "conv_id": conv_id, "stage": "searching" }),
+                )
+                .ok();
+            let memories = tokio::select! {
+                biased;
+                _ = skip_rx.wait_for(|skipped| *skipped) => {
+                    break 'retrieval (Vec::<AgentMemoryEntry>::new(), "skipped");
+                }
+                result = async {
+                    let mem = state.conversation_memory.lock().await;
+                    if let Some(ref cm) = *mem {
+                        cm.hybrid_search_agent_memories(
+                            &memory_search_query,
+                            query_embedding,
+                            search_scopes,
+                            3,
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::<AgentMemoryEntry>::new()
+                    }
+                } => result,
+            };
+            if cancel_flag.is_memory_retrieval_skipped() {
+                break 'retrieval (Vec::<AgentMemoryEntry>::new(), "skipped");
+            }
+            (memories, "completed")
+        };
+        state
+            .events
+            .emit(
+                "chat-memory-retrieval",
+                serde_json::json!({ "conv_id": conv_id, "stage": terminal_stage }),
+            )
+            .ok();
+        memories
     } else {
         Vec::<AgentMemoryEntry>::new()
     };

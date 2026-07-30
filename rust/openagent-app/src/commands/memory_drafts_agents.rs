@@ -79,6 +79,16 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
     Ok(())
 }
 
+/// Skip only the optional memory-retrieval preflight for the active turn.
+/// The turn remains live and proceeds to the normal model request without
+/// injecting any retrieved memory into its system prompt.
+pub async fn skip_memory_retrieval(state: &AppState, conv_id: String) -> Result<(), String> {
+    if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
+        flag.skip_memory_retrieval();
+    }
+    Ok(())
+}
+
 pub async fn set_chat_queue_pending(
     state: &AppState,
     conv_id: String,

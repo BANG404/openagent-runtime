@@ -41,6 +41,7 @@ function chatHandlers(overrides = {}) {
   return {
     onRunStarted() {},
     onResponseStarted() {},
+    onMemoryRetrieval() {},
     onChunk() {},
     onThinkingChunk() {},
     onToolCall() {},
@@ -155,11 +156,13 @@ describe("OpenAgentClient", () => {
     const client = new OpenAgentClient(transport);
     const chunks = [];
     const retries = [];
+    const memoryStages = [];
     const starts = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
       onRunStarted: (event) => starts.push(event),
       onChunk: (...args) => chunks.push(args),
+      onMemoryRetrieval: (...args) => memoryStages.push(args),
       onRetry: (...args) => retries.push(args),
     }));
 
@@ -178,6 +181,10 @@ describe("OpenAgentClient", () => {
     };
     transport.emit("chat.run_started", started);
     transport.emit("chat.chunk", { conv_id: "conversation-1", text: "hello" });
+    transport.emit("chat.memory_retrieval", {
+      conv_id: "conversation-1",
+      stage: "searching",
+    });
     transport.emit("chat.retry", {
       conv_id: "conversation-1",
       attempt: 2,
@@ -189,11 +196,12 @@ describe("OpenAgentClient", () => {
 
     expect(starts).toEqual([started]);
     expect(chunks).toEqual([["conversation-1", "hello"]]);
+    expect(memoryStages).toEqual([["conversation-1", "searching"]]);
     expect(retries).toEqual([
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
 
     unsubscribe();
-    expect(transport.unsubscribed).toHaveLength(13);
+    expect(transport.unsubscribed).toHaveLength(14);
   });
 });

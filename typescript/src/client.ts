@@ -131,6 +131,10 @@ export class OpenAgentClient {
     return this.transport.request("conversation.cancel_remote", { convId });
   }
 
+  skipMemoryRetrieval(convId: string): Promise<void> {
+    return this.transport.request("conversation.skip_memory_retrieval", { convId });
+  }
+
   uploadRemoteAttachment(name: string, contentBase64: string): Promise<ChatAttachment> {
     return this.transport.request("attachment.upload_remote", { name, contentBase64 });
   }
@@ -193,6 +197,9 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.run_started", (event) => handlers.onRunStarted(event)),
       this.transport.subscribe("chat.response_started", ({ conv_id }) =>
         handlers.onResponseStarted(conv_id),
+      ),
+      this.transport.subscribe("chat.memory_retrieval", ({ conv_id, stage }) =>
+        handlers.onMemoryRetrieval(conv_id, stage),
       ),
       this.transport.subscribe("chat.chunk", ({ conv_id, text }) =>
         handlers.onChunk(conv_id, text),

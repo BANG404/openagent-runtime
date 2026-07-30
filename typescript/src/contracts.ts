@@ -60,6 +60,13 @@ export interface SubmitInterruptResponseRequest {
   convId?: string;
 }
 
+export type ChatMemoryRetrievalStage =
+  | "query_rewrite"
+  | "embedding"
+  | "searching"
+  | "completed"
+  | "skipped";
+
 export interface RemoteWorkspace {
   id: string;
   name: string;
@@ -245,6 +252,10 @@ export interface OpenAgentOperationMap {
     request: { convId: string };
     response: void;
   };
+  "conversation.skip_memory_retrieval": {
+    request: { convId: string };
+    response: void;
+  };
   "conversation.cancel_remote": {
     request: { convId: string };
     response: void;
@@ -292,6 +303,7 @@ export interface OpenAgentEventMap {
   "conversation.state": RemoteConversationState;
   "chat.run_started": ChatRunStartedEvent;
   "chat.response_started": { conv_id: string };
+  "chat.memory_retrieval": { conv_id: string; stage: ChatMemoryRetrievalStage };
   "chat.chunk": { conv_id: string; text: string };
   "chat.thinking_chunk": { conv_id: string; text: string };
   "chat.tool_call": {
@@ -351,6 +363,7 @@ export interface ChatRunStartedEvent {
 export interface ChatEventHandlers {
   onRunStarted: (event: ChatRunStartedEvent) => void;
   onResponseStarted: (convId: string) => void;
+  onMemoryRetrieval: (convId: string, stage: ChatMemoryRetrievalStage) => void;
   onChunk: (convId: string, text: string) => void;
   onThinkingChunk: (convId: string, text: string) => void;
   onToolCall: (convId: string, name: string, args: unknown, toolUseId?: string) => void;
