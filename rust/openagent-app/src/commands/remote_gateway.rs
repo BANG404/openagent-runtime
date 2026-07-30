@@ -3633,6 +3633,7 @@ mod tests {
                         SerializableContent::Reasoning {
                             id: None,
                             text: "private reasoning".into(),
+                            provider_content: Vec::new(),
                         },
                         SerializableContent::ToolUse {
                             id: "tool-1".into(),

@@ -214,6 +214,7 @@ impl<'de> Deserialize<'de> for CheckpointData {
         // Keep restoration and rendering on the same one-replay-per-boundary
         // invariant as newly persisted snapshots.
         normalize_context_compaction_boundaries(&mut messages);
+        normalize_loaded_checkpoint_provider_metadata(&mut messages);
         ensure_unique_checkpoint_message_ids(&mut messages);
         Ok(Self {
             messages,
@@ -338,12 +339,20 @@ pub(crate) fn append_serializable_message(
                     SerializableContent::Text { text: fragment },
                 ) => text.push_str(&fragment),
                 (
-                    Some(SerializableContent::Reasoning { id, text }),
+                    Some(SerializableContent::Reasoning {
+                        id,
+                        text,
+                        provider_content,
+                    }),
                     SerializableContent::Reasoning {
                         id: incoming_id,
                         text: fragment,
+                        provider_content: incoming_provider_content,
                     },
-                ) if *id == incoming_id => text.push_str(&fragment),
+                ) if *id == incoming_id => {
+                    text.push_str(&fragment);
+                    provider_content.extend(incoming_provider_content);
+                }
                 (_, part) => previous.content.push(part),
             }
         }
@@ -531,6 +540,10 @@ pub enum SerializableContent {
         #[serde(default)]
         id: Option<String>,
         text: String,
+        /// Exact provider reasoning blocks used only when projecting the next
+        /// request. Opaque encrypted/redacted blocks are never display text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        provider_content: Vec<ReasoningContent>,
     },
     #[serde(rename = "attachment")]
     Attachment {
@@ -984,6 +997,7 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
                     AssistantContent::Reasoning(reasoning) => SerializableContent::Reasoning {
                         id: reasoning.id.clone(),
                         text: reasoning_to_text(reasoning),
+                        provider_content: reasoning.content.clone(),
                     },
                     AssistantContent::ToolCall(tc) => SerializableContent::ToolUse {
                         id: tc.id.clone(),
@@ -1457,10 +1471,27 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                         SerializableContent::Text { text } if !text.is_empty() => {
                             Some(AssistantContent::Text(Text::new(text.clone())))
                         }
-                        SerializableContent::Reasoning { id, text } if !text.is_empty() => {
-                            Some(AssistantContent::Reasoning(
-                                Reasoning::new(text).optional_id(id.clone()),
-                            ))
+                        SerializableContent::Reasoning {
+                            id,
+                            text,
+                            provider_content,
+                        } => {
+                            let content = if !provider_content.is_empty() {
+                                provider_content.clone()
+                            } else if looks_like_legacy_encrypted_reasoning(text) {
+                                vec![ReasoningContent::Encrypted(text.clone())]
+                            } else if !text.is_empty() {
+                                vec![ReasoningContent::Text {
+                                    text: text.clone(),
+                                    signature: None,
+                                }]
+                            } else {
+                                return None;
+                            };
+                            let mut reasoning = Reasoning::new("");
+                            reasoning.id = id.clone();
+                            reasoning.content = content;
+                            Some(AssistantContent::Reasoning(reasoning))
                         }
                         SerializableContent::ToolUse {
                             id,
@@ -1503,8 +1534,7 @@ fn reasoning_to_text(reasoning: &Reasoning) -> String {
         .map(|content| match content {
             ReasoningContent::Text { text, .. } => text.clone(),
             ReasoningContent::Summary(text) => text.clone(),
-            ReasoningContent::Encrypted(text) => text.clone(),
-            ReasoningContent::Redacted { data } => data.clone(),
+            ReasoningContent::Encrypted(_) | ReasoningContent::Redacted { .. } => String::new(),
             _ => String::new(),
         })
         .filter(|text| !text.is_empty())
@@ -1512,9 +1542,102 @@ fn reasoning_to_text(reasoning: &Reasoning) -> String {
         .join("")
 }
 
+fn looks_like_legacy_encrypted_reasoning(text: &str) -> bool {
+    let text = text.trim();
+    text.len() >= 80
+        && text.starts_with("gAAAAA")
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+}
+
+/// Repair checkpoints written before provider reasoning metadata was kept
+/// separate from user-visible thinking text. This only changes the loaded
+/// snapshot; the database remains untouched until a normal checkpoint write.
+fn normalize_loaded_checkpoint_provider_metadata(messages: &mut [CheckpointMessage]) {
+    for content in messages
+        .iter_mut()
+        .flat_map(|message| message.content.iter_mut())
+    {
+        let SerializableContent::Reasoning {
+            text,
+            provider_content,
+            ..
+        } = content
+        else {
+            continue;
+        };
+        if provider_content.is_empty() && looks_like_legacy_encrypted_reasoning(text) {
+            provider_content.push(ReasoningContent::Encrypted(std::mem::take(text)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_message_tests {
     use super::*;
+
+    #[test]
+    fn reasoning_round_trip_preserves_opaque_provider_metadata_without_displaying_it() {
+        let opaque = format!("gAAAAA{}", "A".repeat(96));
+        let mut reasoning = Reasoning::summaries(vec!["visible summary".into()]);
+        reasoning.id = Some("rs_1".into());
+        reasoning
+            .content
+            .push(ReasoningContent::Encrypted(opaque.clone()));
+        let message = Message::Assistant {
+            id: Some("msg_1".into()),
+            content: OneOrMany::one(AssistantContent::Reasoning(reasoning.clone())),
+        };
+
+        let serialized = to_serializable(&message);
+        let SerializableMessage::Assistant { content, .. } = &serialized else {
+            panic!("expected assistant message");
+        };
+        let SerializableContent::Reasoning {
+            text,
+            provider_content,
+            ..
+        } = &content[0]
+        else {
+            panic!("expected reasoning content");
+        };
+        assert_eq!(text, "visible summary");
+        assert_eq!(provider_content, &reasoning.content);
+
+        assert_eq!(messages_from_serializable(&[serialized]), vec![message]);
+    }
+
+    #[test]
+    fn legacy_encrypted_reasoning_is_hidden_when_checkpoint_is_loaded() {
+        let opaque = format!("gAAAAA{}", "A".repeat(96));
+        let data: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": [{ "type": "reasoning", "id": "rs_1", "text": opaque }],
+                "status": "completed",
+                "timestamp": 1,
+                "tags": []
+            }],
+            "file_change_ids": []
+        }))
+        .expect("legacy checkpoint should deserialize");
+
+        let SerializableContent::Reasoning {
+            text,
+            provider_content,
+            ..
+        } = &data.messages[0].content[0]
+        else {
+            panic!("expected reasoning content");
+        };
+        assert!(text.is_empty());
+        assert!(matches!(
+            provider_content.as_slice(),
+            [ReasoningContent::Encrypted(value)] if value.starts_with("gAAAAA")
+        ));
+    }
 
     #[test]
     fn chatgpt_request_drops_application_assistant_ids_only() {

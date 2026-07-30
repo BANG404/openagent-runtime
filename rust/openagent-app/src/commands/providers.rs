@@ -339,8 +339,8 @@ pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> S
         .map(|content| match content {
             rig::message::ReasoningContent::Text { text, .. } => text.clone(),
             rig::message::ReasoningContent::Summary(text) => text.clone(),
-            rig::message::ReasoningContent::Encrypted(text) => text.clone(),
-            rig::message::ReasoningContent::Redacted { data } => data.clone(),
+            rig::message::ReasoningContent::Encrypted(_)
+            | rig::message::ReasoningContent::Redacted { .. } => String::new(),
             _ => String::new(),
         })
         .filter(|text| !text.is_empty())
@@ -657,10 +657,11 @@ macro_rules! stream_chat_agent_tracked {
                                 $checkpoint_writer.append_stream_message(
                                     crate::checkpoint::SerializableMessage::Assistant {
                                         id: None,
-                                        content: vec![crate::checkpoint::SerializableContent::Reasoning {
-                                            id: None,
-                                            text: part.clone(),
-                                        }],
+                                    content: vec![crate::checkpoint::SerializableContent::Reasoning {
+                                        id: None,
+                                        text: part.clone(),
+                                        provider_content: Vec::new(),
+                                    }],
                                         tag: None,
                                     },
                                 ).await;
@@ -733,17 +734,20 @@ macro_rules! stream_chat_agent_tracked {
                     ) => {
                         let chunk = reasoning_to_stream_text(&reasoning);
                         let reasoning_id = reasoning.id.clone();
-                        if !chunk.is_empty() {
+                        if !chunk.is_empty() || !reasoning.content.is_empty() {
                             $checkpoint_writer.append_stream_message(
                                 crate::checkpoint::SerializableMessage::Assistant {
                                     id: None,
                                     content: vec![crate::checkpoint::SerializableContent::Reasoning {
                                         id: reasoning_id,
                                         text: chunk.clone(),
+                                        provider_content: reasoning.content.clone(),
                                     }],
                                     tag: None,
                                 },
                             ).await;
+                        }
+                        if !chunk.is_empty() {
                             if let Some(last) = stream_items.last_mut() {
                                 if last.get("type").and_then(|v| v.as_str()) == Some("thinking") {
                                     if let Some(serde_json::Value::String(content)) =
@@ -781,6 +785,7 @@ macro_rules! stream_chat_agent_tracked {
                                     content: vec![crate::checkpoint::SerializableContent::Reasoning {
                                         id: id.clone(),
                                         text: reasoning.clone(),
+                                        provider_content: Vec::new(),
                                     }],
                                     tag: None,
                                 },
@@ -1019,7 +1024,8 @@ macro_rules! stream_chat_agent_tracked {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_tracked_file_path;
+    use super::{reasoning_to_stream_text, resolve_tracked_file_path};
+    use rig::message::{Reasoning, ReasoningContent};
     use std::path::PathBuf;
 
     #[test]
@@ -1029,5 +1035,19 @@ mod tests {
             resolve_tracked_file_path("nested/file.txt", workspace.to_str()),
             workspace.join("nested/file.txt")
         );
+    }
+
+    #[test]
+    fn visible_reasoning_excludes_opaque_provider_payloads() {
+        let mut reasoning = Reasoning::summaries(vec!["summary".into()]);
+        reasoning.id = Some("rs_1".into());
+        reasoning
+            .content
+            .push(ReasoningContent::Encrypted("gAAAAAopaque".into()));
+        reasoning.content.push(ReasoningContent::Redacted {
+            data: "redacted".into(),
+        });
+
+        assert_eq!(reasoning_to_stream_text(&reasoning), "summary");
     }
 }
