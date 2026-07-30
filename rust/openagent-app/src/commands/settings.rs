@@ -24,6 +24,52 @@ fn config_with_default_chat_model(mut config: Config, binding: DefaultModelBindi
     config
 }
 
+fn chatgpt_auth_file_in(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("chatgpt").join("auth.json")
+}
+
+fn chatgpt_auth_file() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let config_dir = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+
+    config_dir
+        .map(|path| chatgpt_auth_file_in(&path))
+        .ok_or_else(|| "Unable to resolve the ChatGPT OAuth credential path".to_string())
+}
+
+pub async fn get_chatgpt_auth_status() -> Result<bool, String> {
+    let path = chatgpt_auth_file()?;
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok(["access_token", "refresh_token"].into_iter().any(|key| {
+        record
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    }))
+}
+
+/// Remove only Rig's local ChatGPT OAuth cache. This does not touch manually
+/// configured access tokens or any Codex CLI credentials.
+pub async fn logout_chatgpt() -> Result<bool, String> {
+    let path = chatgpt_auth_file()?;
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub async fn set_default_chat_model(
     state: &AppState,
     binding: DefaultModelBinding,
@@ -79,6 +125,16 @@ pub async fn get_active_conv_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_auth_file_matches_rig_cache_layout() {
+        assert_eq!(
+            chatgpt_auth_file_in(std::path::Path::new("config-root")),
+            std::path::Path::new("config-root")
+                .join("chatgpt")
+                .join("auth.json")
+        );
+    }
 
     #[test]
     fn default_chat_model_update_keeps_other_defaults() {
