@@ -1298,6 +1298,7 @@ async fn persist_structured_task_trace(
         completion,
         status: status.to_string(),
         error,
+        usage: None,
         created_at: now_secs(),
     };
     if let Err(error) = ConversationMemory::from_path(config::config_dir().join("messages.db"))

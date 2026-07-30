@@ -57,14 +57,15 @@ pub(super) async fn resume_interrupted_chat_impl(
     if chat_agent.api_key.is_empty() {
         return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
-    {
+    let sid = {
         let mut sids = state.session_ids.lock().await;
         let sid = sids
             .entry(conv_id.clone())
             .or_insert_with(|| uuid::Uuid::new_v4().to_string())
             .clone();
         tracing::Span::current().record("session.id", sid.as_str());
-    }
+        sid
+    };
 
     let (parent_checkpoint_id, checkpoint_data) = {
         let mem = state.conversation_memory.lock().await;
@@ -482,12 +483,13 @@ pub(super) async fn resume_interrupted_chat_impl(
         context_compaction_threshold,
         cancel_flag.clone(),
     );
+    let tool_defs = tool_server_handle
+        .get_tool_defs(None)
+        .await
+        .unwrap_or_default();
+    let available_tools = serde_json::to_string_pretty(&tool_defs).unwrap_or_else(|_| "[]".into());
     {
         let span = tracing::Span::current();
-        let tool_defs = tool_server_handle
-            .get_tool_defs(None)
-            .await
-            .unwrap_or_default();
         let names = tool_defs
             .iter()
             .map(|t| t.name.as_str())
@@ -499,6 +501,26 @@ pub(super) async fn resume_interrupted_chat_impl(
     let mut snapshot_q: VecDeque<Option<(String, Option<String>, String)>> = VecDeque::new();
     let mut pending_fc: Vec<FileChange> = Vec::new();
     let mut tools_used: Vec<String> = Vec::new();
+    let request_trace = serde_json::to_string_pretty(&serde_json::json!({
+        "run_kind": "interrupt",
+        "messages": provider_history
+            .iter()
+            .map(to_serializable)
+            .chain(std::iter::once(to_serializable(&prompt_message)))
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap_or_else(|_| response.clone());
+    let request_trace_id = persist_chat_request_trace(
+        &conv_id,
+        &sid,
+        &checkpoint_id,
+        &chat_agent.model,
+        &system_prompt,
+        &available_tools,
+        request_trace,
+        now_secs(),
+    )
+    .await;
 
     let (
         full_response,
@@ -508,6 +530,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         stream_error,
         interrupt,
         _stream_items,
+        _usage,
     ) = crate::tools::ACTIVE_CONV_ID
         .scope(
             conv_id.clone(),
@@ -543,8 +566,10 @@ pub(super) async fn resume_interrupted_chat_impl(
                     }
                     _ => {
                         let client = make_anthropic_client(&chat_agent.api_key)?;
-                        let agent = client
-                            .agent(chat_agent.model.as_str())
+                        let model = client
+                            .completion_model(chat_agent.model.as_str())
+                            .with_automatic_caching();
+                        let agent = rig::agent::AgentBuilder::new(model)
                             .preamble(system_prompt.as_str())
                             .add_hook(chat_lifecycle_hook.clone())
                             .tool_server_handle(tool_server_handle)
@@ -577,6 +602,15 @@ pub(super) async fn resume_interrupted_chat_impl(
     if runtime_was_compacted {
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
+    persist_chat_request_result(
+        request_trace_id,
+        &full_response,
+        was_cancelled,
+        &interrupt,
+        &stream_error,
+        _usage,
+    )
+    .await;
 
     let persisted_response = if let Some(ref err) = stream_error {
         if full_response.is_empty() {

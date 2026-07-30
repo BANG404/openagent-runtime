@@ -45,7 +45,7 @@ async fn wait_for_chat_retry(
 /// Persist the model-facing request separately from the checkpoint. Checkpoints
 /// are resumable state snapshots and may be compacted; this record is the exact
 /// application-owned context handed to a particular provider attempt.
-async fn persist_chat_request_trace(
+pub(super) async fn persist_chat_request_trace(
     conv_id: &str,
     session_id: &str,
     checkpoint_id: &str,
@@ -54,9 +54,10 @@ async fn persist_chat_request_trace(
     tools: &str,
     request: String,
     created_at: i64,
-) {
+) -> String {
+    let trace_id = uuid::Uuid::new_v4().to_string();
     let trace = TaskTrace {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: trace_id.clone(),
         conv_id: Some(conv_id.to_string()),
         session_id: Some(session_id.to_string()),
         checkpoint_id: Some(checkpoint_id.to_string()),
@@ -68,6 +69,7 @@ async fn persist_chat_request_trace(
         completion: None,
         status: "requested".to_string(),
         error: None,
+        usage: None,
         created_at,
     };
     if let Err(error) = ConversationMemory::from_path(config::config_dir().join("messages.db"))
@@ -75,6 +77,42 @@ async fn persist_chat_request_trace(
         .await
     {
         tracing::warn!(error = %error, "failed to persist chat request trace");
+    }
+    trace_id
+}
+
+pub(super) async fn persist_chat_request_result(
+    trace_id: String,
+    completion: &str,
+    was_cancelled: bool,
+    interrupt: &Option<ChatInterrupt>,
+    error: &Option<String>,
+    usage: rig::completion::Usage,
+) {
+    let status = if was_cancelled {
+        "cancelled"
+    } else if error.is_some() {
+        "failed"
+    } else if interrupt.is_some() {
+        "interrupted"
+    } else {
+        "completed"
+    };
+    let usage = usage
+        .has_values()
+        .then(|| crate::checkpoint::TaskTokenUsage::from(usage));
+    if let Err(update_error) =
+        ConversationMemory::from_path(config::config_dir().join("messages.db"))
+            .update_task_trace_result(
+                trace_id,
+                (!completion.is_empty()).then(|| completion.to_string()),
+                status.to_string(),
+                error.clone(),
+                usage,
+            )
+            .await
+    {
+        tracing::warn!(error = %update_error, "failed to update chat request trace");
     }
 }
 
@@ -697,7 +735,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
             // Persist before the provider call so Inspector shows the exact
             // live request even while the agent is still streaming.
-            persist_chat_request_trace(
+            let request_trace_id = persist_chat_request_trace(
                 &conv_id,
                 &sid,
                 &checkpoint_id,
@@ -755,8 +793,10 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                 }
                                 _ => {
                                     let client = make_anthropic_client(&attempt_agent.api_key)?;
-                                    let agent_builder = client
-                                        .agent(attempt_agent.model.as_str())
+                                    let model = client
+                                        .completion_model(attempt_agent.model.as_str())
+                                        .with_automatic_caching();
+                                    let agent_builder = rig::agent::AgentBuilder::new(model)
                                         .preamble(system_prompt.as_str())
                                         .add_hook(chat_lifecycle_hook.clone())
                                         .tool_server_handle(tool_server_handle.clone());
@@ -800,6 +840,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             stream_error = attempt_result.4;
             interrupt = attempt_result.5;
             _stream_items = attempt_result.6;
+            persist_chat_request_result(
+                request_trace_id,
+                &full_response,
+                was_cancelled,
+                &interrupt,
+                &stream_error,
+                attempt_result.7,
+            )
+            .await;
             final_prompt_message = Some(prompt_message);
 
             if let Some(error) = stream_error.as_ref() {

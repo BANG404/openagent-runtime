@@ -88,6 +88,31 @@ pub struct ChatMessageRecord {
 /// A locally persisted, read-only record of a background model task. These are
 /// intentionally separate from user-visible chat messages so developer tooling
 /// can inspect maintenance work without changing the conversation transcript.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskTokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub tool_use_prompt_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+impl From<rig::completion::Usage> for TaskTokenUsage {
+    fn from(usage: rig::completion::Usage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskTrace {
     pub id: String,
@@ -108,6 +133,8 @@ pub struct TaskTrace {
     pub completion: Option<String>,
     pub status: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub usage: Option<TaskTokenUsage>,
     pub created_at: i64,
 }
 
@@ -1031,7 +1058,8 @@ pub fn messages_from_serializable(messages: &[SerializableMessage]) -> Vec<Messa
 
 /// Restore only the provider-safe suffix from transient serializable messages.
 pub fn messages_for_provider_from_serializable(messages: &[SerializableMessage]) -> Vec<Message> {
-    let projected = project_flow_command_prompts(messages);
+    let mut projected = project_flow_command_prompts(messages);
+    project_compaction_system_prompts(&mut projected);
     let messages = projected.as_slice();
     let messages = messages
         .iter()
@@ -1083,7 +1111,8 @@ pub fn request_for_provider_from_serializable_with_roles(
 pub fn serializable_request_for_provider(
     messages: &[SerializableMessage],
 ) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
-    let projected = project_flow_command_prompts(messages);
+    let mut projected = project_flow_command_prompts(messages);
+    project_compaction_system_prompts(&mut projected);
     serializable_request_from_projected(&projected)
 }
 
@@ -1091,8 +1120,33 @@ pub fn serializable_request_for_provider_with_roles(
     messages: &[SerializableMessage],
     roles: &[ProviderRoleReference],
 ) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
-    let projected = project_role_mentions(&project_flow_command_prompts(messages), roles);
+    let mut projected = project_role_mentions(&project_flow_command_prompts(messages), roles);
+    project_compaction_system_prompts(&mut projected);
     serializable_request_from_projected(&projected)
+}
+
+/// Durable compaction boundaries remain self-contained by storing the system
+/// prompt together with the summary. Provider requests already receive the
+/// current system prompt as their preamble, so project only the summary portion
+/// to avoid duplicate instructions and stale prompt versions on resumed turns.
+fn project_compaction_system_prompts(messages: &mut [SerializableMessage]) {
+    for message in messages {
+        let SerializableMessage::System { content, tag } = message else {
+            continue;
+        };
+        if *tag != Some(AgentMessageTag::ContextCompaction)
+            && !is_context_compaction_system_message(content)
+        {
+            continue;
+        }
+        let Some(marker_index) = content.rfind(CONTEXT_COMPACTION_MARKER) else {
+            // Legacy boundaries already begin with their summary envelope.
+            continue;
+        };
+        if marker_index > 0 {
+            *content = content[marker_index..].to_string();
+        }
+    }
 }
 
 fn serializable_request_from_projected(
@@ -2028,6 +2082,30 @@ mod checkpoint_message_tests {
         assert_eq!(restored.len(), 2);
         assert!(restored[0].has_same_payload(&system_message("latest summary", None)));
         assert!(restored[1].has_same_payload(&user_message("continue", None)));
+    }
+
+    #[test]
+    fn provider_projection_removes_duplicate_compaction_preamble() {
+        let durable_boundary = system_message(
+            "Current system prompt\n\n---\n\n## Compacted Conversation Context\n\nHistorical summary.",
+            Some(AgentMessageTag::ContextCompaction),
+        );
+        let source = vec![
+            durable_boundary.clone(),
+            user_message("continue", Some(AgentMessageTag::ContextCompaction)),
+        ];
+
+        let (history, prompt) =
+            serializable_request_for_provider(&source).expect("compacted provider request");
+        let SerializableMessage::System { content, .. } = &history[0] else {
+            panic!("expected compacted system history");
+        };
+
+        assert!(content.starts_with(CONTEXT_COMPACTION_MARKER));
+        assert!(content.contains("Historical summary."));
+        assert!(!content.contains("Current system prompt"));
+        assert!(matches!(prompt, SerializableMessage::User { .. }));
+        assert!(source[0].has_same_payload(&durable_boundary));
     }
 
     #[test]
