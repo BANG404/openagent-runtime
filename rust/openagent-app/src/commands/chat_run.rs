@@ -406,6 +406,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .collect(),
     )
     .with_branch_id(branch_id.clone())
+    .with_assistant_message_id(backend_persistence.assistant_msg_id.clone())
     .with_provider_roles(provider_roles.clone());
     let preflight_compaction_needed = if config.context_compaction_enabled {
         let runtime_messages = stored_history

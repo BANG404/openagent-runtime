@@ -39,6 +39,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         interrupt_id,
         response,
         branch_id,
+        assistant_message_id,
     } = request;
     // Batched tool calls can expose several approval cards at once. Serialize
     // their resume commands so every caller observes the checkpoint produced
@@ -474,6 +475,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         Vec::new(),
     )
     .with_branch_id(branch_id.clone())
+    .with_assistant_message_id(Some(assistant_message_id.clone()))
     .with_provider_roles(provider_roles.clone());
     prompt_checkpoint_writer.adopt_existing_snapshot().await;
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
@@ -686,7 +688,11 @@ pub(super) async fn resume_interrupted_chat_impl(
             .events
             .emit(
                 "chat-done",
-                serde_json::json!({ "conv_id": conv_id, "error": stream_error }),
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "asst_msg_id": assistant_message_id,
+                    "error": stream_error
+                }),
             )
             .ok();
     }

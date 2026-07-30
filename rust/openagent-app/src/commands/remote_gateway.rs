@@ -351,6 +351,8 @@ impl From<ConversationMeta> for RemoteConversationMeta {
 #[derive(Deserialize)]
 struct InterruptResponseRequest {
     response: serde_json::Value,
+    #[serde(default)]
+    assistant_message_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1113,6 +1115,7 @@ async fn respond_harness_interrupt(
             interrupt_id,
             response,
             branch_id: None,
+            assistant_message_id: uuid::Uuid::new_v4().to_string(),
         },
     )
     .await
@@ -2433,6 +2436,9 @@ async fn resume_interrupt(
     validate_interrupt_value(interrupt, &request.response)?;
     let response = serde_json::to_string(&request.response)
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let assistant_message_id = request
+        .assistant_message_id
+        .ok_or_else(|| GatewayError::bad_request("assistant_message_id is required"))?;
     send_remote_workspace_action(
         &workspace,
         RemoteWorkspaceAction::Resume {
@@ -2440,6 +2446,7 @@ async fn resume_interrupt(
             interrupt_id,
             response,
             branch_id: None,
+            assistant_message_id,
         },
     )
     .await
@@ -2560,6 +2567,7 @@ pub(super) async fn handle_workspace_action(
             interrupt_id,
             response,
             branch_id,
+            assistant_message_id,
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
@@ -2572,6 +2580,7 @@ pub(super) async fn handle_workspace_action(
                         interrupt_id,
                         response,
                         branch_id,
+                        assistant_message_id,
                     })
                     .await
                 {

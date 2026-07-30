@@ -237,7 +237,7 @@ export class HttpTransport implements OpenAgentTransport {
         const response = JSON.parse(input.response) as unknown;
         await this.write(
           `/api/conversations/${encodeURIComponent(input.convId)}/interrupts/${encodeURIComponent(input.interruptId)}`,
-          { response },
+          { response, assistant_message_id: input.assistantMessageId },
         );
         return undefined as OpenAgentOperationMap[Operation]["response"];
       }

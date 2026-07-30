@@ -54,6 +54,7 @@ pub(crate) struct PromptCheckpointWriter {
     conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
     conv_id: String,
     branch_id: Option<String>,
+    assistant_message_id: Option<String>,
     provider_roles: Arc<Vec<ProviderRoleReference>>,
     state: Arc<Mutex<PromptCheckpointState>>,
     /// Stream items and compaction run on separate async paths. Serialize
@@ -93,6 +94,7 @@ impl PromptCheckpointWriter {
             conversation_snapshots,
             conv_id,
             branch_id: None,
+            assistant_message_id: None,
             provider_roles: Arc::new(Vec::new()),
             state: Arc::new(Mutex::new(PromptCheckpointState {
                 parent_checkpoint_id,
@@ -105,6 +107,14 @@ impl PromptCheckpointWriter {
 
     pub(crate) fn with_branch_id(mut self, branch_id: Option<String>) -> Self {
         self.branch_id = branch_id;
+        self
+    }
+
+    pub(crate) fn with_assistant_message_id(
+        mut self,
+        assistant_message_id: Option<String>,
+    ) -> Self {
+        self.assistant_message_id = assistant_message_id;
         self
     }
 
@@ -585,7 +595,25 @@ impl PromptCheckpointWriter {
                         phase: None,
                         flow: None,
                     });
+            let is_assistant = matches!(&message, SerializableMessage::Assistant { .. });
+            let previous_len = snapshot.messages.len();
             append_serializable_message(&mut snapshot.messages, message);
+            if is_assistant && snapshot.messages.len() > previous_len {
+                if let Some(assistant_message_id) = self.assistant_message_id.as_ref() {
+                    if !snapshot
+                        .messages
+                        .iter()
+                        .take(previous_len)
+                        .any(|message| message.id == *assistant_message_id)
+                    {
+                        snapshot
+                            .messages
+                            .last_mut()
+                            .expect("a newly appended assistant message")
+                            .id = assistant_message_id.clone();
+                    }
+                }
+            }
             snapshot.clone()
         };
         self.conversation_histories.lock().await.insert(
@@ -1170,6 +1198,61 @@ mod tests {
             .expect("user message");
         assert_eq!(user.id, "stable-user-id");
         assert_eq!(user.timestamp, 10);
+    }
+
+    #[tokio::test]
+    async fn stream_snapshot_uses_the_preallocated_assistant_message_id() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            Vec::new(),
+        )
+        .with_assistant_message_id(Some("stable-assistant-id".into()));
+
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "hello".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "first".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: " second".into(),
+                }],
+                tag: None,
+            })
+            .await;
+
+        let snapshots = snapshots.lock().await;
+        let assistant = snapshots["conversation"]
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        assert_eq!(assistant.id, "stable-assistant-id");
+        assert_eq!(
+            assistant.content,
+            vec![SerializableContent::Text {
+                text: "first second".into(),
+            }]
+        );
     }
 
     #[tokio::test]

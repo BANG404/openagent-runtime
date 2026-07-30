@@ -62,6 +62,7 @@ pub(super) enum RemoteWorkspaceAction {
         interrupt_id: String,
         response: String,
         branch_id: Option<String>,
+        assistant_message_id: String,
     },
     Cancel {
         conv_id: String,

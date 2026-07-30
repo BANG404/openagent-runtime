@@ -122,6 +122,7 @@ pub struct ResumeInterruptRequest {
     pub response: String,
     #[serde(default)]
     pub branch_id: Option<String>,
+    pub assistant_message_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

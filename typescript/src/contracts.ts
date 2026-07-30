@@ -50,6 +50,7 @@ export interface ResumeInterruptedChatRequest {
   interruptId: string;
   response: string;
   branchId?: string | null;
+  assistantMessageId: string;
 }
 
 export interface SubmitInterruptResponseRequest {
