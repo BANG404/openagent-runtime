@@ -50,6 +50,23 @@ pub async fn list_agent_roles(state: &AppState, scope: String) -> Result<Vec<Age
         .map_err(|error| error.to_string())
 }
 
+pub async fn list_agent_roles_for_workspace(
+    state: &AppState,
+    workspace: String,
+) -> Result<Vec<AgentRole>, String> {
+    let db_path = {
+        let memory = state.conversation_memory.lock().await;
+        memory.as_ref().map(|value| value.db_path.clone())
+    };
+    let Some(db_path) = db_path else {
+        return Ok(Vec::new());
+    };
+    crate::conversation_memory::ConversationMemory::from_path(db_path)
+        .list_agent_roles(&["global".to_string(), workspace])
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub async fn save_agent_role(
     state: &AppState,
     id: Option<String>,

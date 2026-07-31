@@ -13,6 +13,15 @@ pub struct WorkspaceLaunchContext {
     pub message_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct QuickChatSubmission {
+    pub workspace: String,
+    pub text: String,
+    pub attachments: Vec<String>,
+    pub model_binding: Option<openagent_runtime::ChatModelBinding>,
+    pub role_id: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct WorkspaceWindowRegistration {
     workspace: String,
@@ -514,6 +523,97 @@ pub async fn open_workspace_window(
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+pub async fn submit_quick_chat(
+    runtime: Arc<OpenAgentRuntime>,
+    request: QuickChatSubmission,
+) -> Result<String, String> {
+    let workspace = request.workspace.trim().to_string();
+    if workspace.is_empty() || !Path::new(&workspace).is_dir() {
+        return Err("Quick chat requires an existing workspace directory".to_string());
+    }
+    let text = request.text.trim().to_string();
+    if text.is_empty() && request.attachments.is_empty() {
+        return Err("Quick chat requires a message or attachment".to_string());
+    }
+
+    let state = runtime.state();
+    let conv_id = uuid::Uuid::new_v4().to_string();
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let user_message_id = uuid::Uuid::new_v4().to_string();
+    let assistant_message_id = uuid::Uuid::new_v4().to_string();
+    let title = text.chars().take(48).collect::<String>();
+    let now = now_secs();
+    {
+        let memory = state.conversation_memory.lock().await;
+        let memory = memory
+            .as_ref()
+            .ok_or_else(|| "Conversation storage is unavailable".to_string())?;
+        if let Some(role_id) = request.role_id.as_deref() {
+            let role = memory
+                .get_agent_role(role_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "The selected role no longer exists".to_string())?;
+            if role.scope != "global" && role.scope != workspace {
+                return Err("The selected role is not available in this workspace".to_string());
+            }
+        }
+        memory
+            .create_active_conversation(ConversationMeta {
+                id: conv_id.clone(),
+                title: if title.is_empty() {
+                    "Quick chat".to_string()
+                } else {
+                    title
+                },
+                workspace: workspace.clone(),
+                created_at: now,
+                updated_at: now,
+                pinned: false,
+                is_last_active: true,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: request.role_id,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        memory
+            .create_branch(BranchMeta {
+                id: branch_id.clone(),
+                conv_id: conv_id.clone(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    let await_outcome = OpenAgentFacade::submission_requires_synchronous_outcome(&text)?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::Submit {
+            conv_id: conv_id.clone(),
+            text,
+            parent_checkpoint_id: None,
+            branch_id,
+            user_message_id,
+            assistant_message_id,
+            attachments: request.attachments,
+            model_binding: request.model_binding,
+            await_outcome,
+        },
+    )
+    .await?;
+    open_workspace_window(workspace, Some(conv_id.clone()), None).await?;
+    Ok(conv_id)
 }
 
 pub(super) fn workspace_identity(path: &Path) -> Result<String, String> {

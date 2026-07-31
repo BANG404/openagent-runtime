@@ -46,6 +46,10 @@ touches the host application's transcript UI, read the host repository's
 - One application process owns one workspace window and `current_workspace`.
   Reuse/focus an existing workspace process; only the primary process owns
   scheduled hooks and the development inspector/API.
+- Quick chat is owned by the primary process only as a launcher. It creates the
+  durable conversation and routes the first turn through the selected
+  workspace's registered process; that workspace process owns execution,
+  stream events, and the visible transcript.
 - Resolve workspace file paths through the existing safe resolver.
 - Keep stable provider-prompt content first and byte-stable. Append volatile
   time, memory, workspace, and compaction context later.
