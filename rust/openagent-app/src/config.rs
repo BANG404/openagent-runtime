@@ -415,6 +415,10 @@ pub struct Config {
     pub fetch: FetchConfig,
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Global accelerator used to toggle the primary window's quick-chat
+    /// presentation mode.
+    #[serde(default = "default_quick_chat_shortcut")]
+    pub quick_chat_shortcut: String,
     #[serde(default = "default_enabled")]
     pub mention_palette_show_global_drafts: bool,
     /// Transcript layout. `responsive_double` paginates rendered assistant
@@ -442,6 +446,82 @@ fn default_theme() -> String {
 
 fn default_language() -> String {
     "zh".to_string()
+}
+
+fn default_quick_chat_shortcut() -> String {
+    "CommandOrControl+Shift+Space".to_string()
+}
+
+fn supported_quick_chat_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    (bytes.len() == 4 && key.starts_with("Key") && bytes[3].is_ascii_uppercase())
+        || (bytes.len() == 6 && key.starts_with("Digit") && bytes[5].is_ascii_digit())
+        || key
+            .strip_prefix('F')
+            .and_then(|value| value.parse::<u8>().ok())
+            .is_some_and(|value| (1..=24).contains(&value))
+        || matches!(
+            key,
+            "Backquote"
+                | "Backslash"
+                | "BracketLeft"
+                | "BracketRight"
+                | "Pause"
+                | "Comma"
+                | "Equal"
+                | "Minus"
+                | "Period"
+                | "Quote"
+                | "Semicolon"
+                | "Slash"
+                | "Backspace"
+                | "CapsLock"
+                | "Enter"
+                | "Space"
+                | "Tab"
+                | "Delete"
+                | "End"
+                | "Home"
+                | "Insert"
+                | "PageDown"
+                | "PageUp"
+                | "PrintScreen"
+                | "ScrollLock"
+                | "ArrowDown"
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "ArrowUp"
+                | "NumLock"
+                | "Numpad0"
+                | "Numpad1"
+                | "Numpad2"
+                | "Numpad3"
+                | "Numpad4"
+                | "Numpad5"
+                | "Numpad6"
+                | "Numpad7"
+                | "Numpad8"
+                | "Numpad9"
+                | "NumpadAdd"
+                | "NumpadDecimal"
+                | "NumpadDivide"
+                | "NumpadEnter"
+                | "NumpadEqual"
+                | "NumpadMultiply"
+                | "NumpadSubtract"
+        )
+}
+
+fn valid_quick_chat_shortcut(shortcut: &str) -> bool {
+    let tokens = shortcut.split('+').collect::<Vec<_>>();
+    if tokens.len() < 2 {
+        return false;
+    }
+    let modifiers = &tokens[..tokens.len() - 1];
+    let mut seen = std::collections::HashSet::new();
+    modifiers.iter().all(|modifier| {
+        matches!(*modifier, "CommandOrControl" | "Alt" | "Shift") && seen.insert(*modifier)
+    }) && supported_quick_chat_key(tokens[tokens.len() - 1])
 }
 
 fn default_workspace_open_mode() -> String {
@@ -497,6 +577,9 @@ fn default_fetch_page_size() -> usize {
 }
 
 pub fn normalize_config(config: &mut Config) {
+    if !valid_quick_chat_shortcut(&config.quick_chat_shortcut) {
+        config.quick_chat_shortcut = default_quick_chat_shortcut();
+    }
     if !matches!(
         config.message_layout.as_str(),
         "single" | "responsive_double"
@@ -663,6 +746,7 @@ impl Default for Config {
             html_preview: HtmlPreviewConfig::default(),
             fetch: FetchConfig::default(),
             launch_on_startup: false,
+            quick_chat_shortcut: default_quick_chat_shortcut(),
             mention_palette_show_global_drafts: true,
             message_layout: default_message_layout(),
             message_double_column_min_width: default_message_double_column_min_width(),
@@ -784,6 +868,22 @@ mod tests {
         normalize_config(&mut invalid);
         assert_eq!(invalid.message_layout, "single");
         assert_eq!(invalid.message_double_column_min_width, 960);
+    }
+
+    #[test]
+    fn quick_chat_shortcut_defaults_and_normalizes() {
+        let missing: Config = toml::from_str("").expect("empty config should use field defaults");
+        assert_eq!(missing.quick_chat_shortcut, "CommandOrControl+Shift+Space");
+
+        let mut valid = Config::default();
+        valid.quick_chat_shortcut = "CommandOrControl+Alt+KeyK".into();
+        normalize_config(&mut valid);
+        assert_eq!(valid.quick_chat_shortcut, "CommandOrControl+Alt+KeyK");
+
+        let mut invalid = Config::default();
+        invalid.quick_chat_shortcut = "KeyK".into();
+        normalize_config(&mut invalid);
+        assert_eq!(invalid.quick_chat_shortcut, "CommandOrControl+Shift+Space");
     }
 
     #[test]
