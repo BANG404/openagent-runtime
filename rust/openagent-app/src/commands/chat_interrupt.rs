@@ -362,11 +362,6 @@ pub(super) async fn resume_interrupted_chat_impl(
             false
         }
     };
-    // An interrupted first turn has a root checkpoint.  Generate its title only
-    // once the user has answered and that turn has completed successfully.
-    // Compaction-derived conversations inherit their source title instead.
-    let should_generate_initial_title =
-        parent_checkpoint_id.parent_checkpoint_id.is_none() && !conversation_recall_enabled;
 
     // The final approval in a batch must be durable before the provider is
     // resumed or the frontend is told that the tool completed. This recovery
@@ -717,29 +712,15 @@ pub(super) async fn resume_interrupted_chat_impl(
 
     // `ask_user` pauses a turn by checkpointing it, then this command resumes
     // the model with the user's answer as that tool call's result.  Do not run
-    // flash agents for an unfinished (or failed) resumed turn, but do schedule
-    // them once it reaches the same successful terminal state as a normal turn.
+    // completion-dependent flash agents for an unfinished (or failed) resumed
+    // turn, but do schedule them once it reaches the same successful terminal
+    // state as a normal turn. Title generation already started when the user
+    // submitted the root message.
     if !was_cancelled && interrupt.is_none() && stream_error.is_none() {
         let cfg = config.clone();
         let ws = workspace.clone();
-        let cm_arc = state.conversation_memory.clone();
-        let runtime_handle = state.runtime_handle.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_payload.messages);
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
-
-        if should_generate_initial_title && cfg.flash_agents.title.enabled {
-            schedule_title_flash_agent(
-                cfg.clone(),
-                history_snap.clone(),
-                conv_id.clone(),
-                cm_arc,
-                runtime_handle,
-                state.title_versions.clone(),
-                state.title_tasks.clone(),
-                "interrupt_resumed",
-            )
-            .await;
-        }
 
         schedule_flash_agents(
             &state,

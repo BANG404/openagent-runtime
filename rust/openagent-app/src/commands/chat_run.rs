@@ -357,6 +357,22 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
     // A summary stays in the same thread, so it does not affect root-title logic.
     let should_generate_initial_title = parent_checkpoint_id.is_none();
+    if run_profile.schedule_flash_agents
+        && should_generate_initial_title
+        && config.flash_agents.title.enabled
+    {
+        schedule_title_flash_agent(
+            config.clone(),
+            vec![Message::user(text.clone())],
+            conv_id.clone(),
+            state.conversation_memory.clone(),
+            state.runtime_handle.clone(),
+            state.title_versions.clone(),
+            state.title_tasks.clone(),
+            run_kind,
+        )
+        .await;
+    }
 
     // Ensure session_id exists for the effective thread.
     {
@@ -1137,25 +1153,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
         let cfg = config.clone();
         let ws = workspace.clone();
-        let cm_arc = state.conversation_memory.clone();
-        let runtime_handle = state.runtime_handle.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_data.messages);
         let flash_conv_id = conv_id.clone();
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
-
-        if should_generate_initial_title && cfg.flash_agents.title.enabled {
-            schedule_title_flash_agent(
-                cfg.clone(),
-                history_snap.clone(),
-                flash_conv_id.clone(),
-                cm_arc.clone(),
-                runtime_handle.clone(),
-                state.title_versions.clone(),
-                state.title_tasks.clone(),
-                run_kind,
-            )
-            .await;
-        }
 
         schedule_flash_agents(
             state,

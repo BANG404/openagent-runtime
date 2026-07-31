@@ -579,27 +579,6 @@ pub fn build_title_agent_task(conversation: &[Message], language: &str) -> Strin
                     }
                 }
             }
-            Message::Assistant { content, .. } => {
-                for item in content.iter() {
-                    match item {
-                        AssistantContent::Text(t) if !t.text.trim().is_empty() => {
-                            entries.push(format!(
-                                "[{}]: {}\n\n",
-                                if is_en { "Assistant" } else { "助手" },
-                                truncate_chars(&t.text, MAX_MESSAGE_CHARS)
-                            ));
-                        }
-                        AssistantContent::ToolCall(call) => {
-                            entries.push(format!(
-                                "[{}]: {}\n\n",
-                                if is_en { "Tool used" } else { "使用工具" },
-                                call.function.name
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -607,11 +586,11 @@ pub fn build_title_agent_task(conversation: &[Message], language: &str) -> Strin
 
     if is_en {
         format!(
-            "Create a concise title for the conversation below and submit it in the `title` field by calling the submit_title_response tool. The title must have no quotes, prefix, explanation, markdown, or ending punctuation. Use the conversation's primary language. Keep it under 48 characters.\n\nConversation:\n\n{transcript}"
+            "Create a concise title from the user messages below and submit it in the `title` field by calling the submit_title_response tool. The title must have no quotes, prefix, explanation, markdown, or ending punctuation. Use the user's primary language. Keep it under 48 characters.\n\nUser messages:\n\n{transcript}"
         )
     } else {
         format!(
-            "请为以下对话生成一个简洁、准确的标题，并调用 submit_title_response 工具提交到 `title` 字段。标题不要包含引号、前缀、解释、Markdown 或结尾标点。使用对话的主要语言，标题不超过 24 个汉字或 48 个字符。\n\n对话内容：\n\n{transcript}"
+            "请仅根据以下用户消息生成一个简洁、准确的标题，并调用 submit_title_response 工具提交到 `title` 字段。标题不要包含引号、前缀、解释、Markdown 或结尾标点。使用用户的主要语言，标题不超过 24 个汉字或 48 个字符。\n\n用户消息：\n\n{transcript}"
         )
     }
 }
@@ -735,7 +714,7 @@ mod title_tests {
     }
 
     #[test]
-    fn title_task_is_bounded_and_keeps_first_message() {
+    fn title_task_is_bounded_and_uses_only_user_messages() {
         let long = "a".repeat(10_000);
         let messages = vec![
             Message::User {
@@ -746,16 +725,17 @@ mod title_tests {
             },
             Message::Assistant {
                 id: None,
-                content: OneOrMany::one(AssistantContent::Text(Text::new(long))),
+                content: OneOrMany::one(AssistantContent::Text(Text::new(long.clone()))),
             },
         ];
         let task = build_title_agent_task(&messages, "en");
         assert!(task.contains("initial intent"));
+        assert!(!task.contains(&long));
         assert!(task.chars().count() < 6_500);
     }
 
     #[test]
-    fn title_task_keeps_text_when_assistant_used_tools() {
+    fn title_task_ignores_assistant_text_and_tools() {
         let content = OneOrMany::many(vec![
             AssistantContent::Text(Text {
                 text: "Implemented the scheduler".into(),
@@ -774,8 +754,8 @@ mod title_tests {
         ])
         .unwrap();
         let task = build_title_agent_task(&[Message::Assistant { id: None, content }], "en");
-        assert!(task.contains("Implemented the scheduler"));
-        assert!(task.contains("edit_file"));
+        assert!(!task.contains("Implemented the scheduler"));
+        assert!(!task.contains("edit_file"));
     }
 }
 
