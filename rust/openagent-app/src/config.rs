@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
@@ -760,13 +762,69 @@ impl Default for Config {
     }
 }
 
+fn default_config_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".openagent");
+    }
+
+    dirs::config_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("openagent")
+}
+
+fn legacy_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        return dirs::config_dir().map(|path| path.join("openagent"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 pub fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("OPENAGENT_HOME") {
+        return PathBuf::from(path);
+    }
+    // Keep the former override as an alias so existing deployments do not
+    // unexpectedly split their data across two roots.
     if let Some(path) = std::env::var_os("OPENAGENT_CONFIG_DIR") {
         return PathBuf::from(path);
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string())))
-        .join("openagent")
+    default_config_dir()
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+/// Prepare the single application-data root before any subsystem opens files.
+/// Linux installations from before the `~/.openagent` layout are moved once
+/// when the new root does not exist yet.
+pub fn ensure_config_dir() -> Result<()> {
+    let dir = config_dir();
+    if !dir.exists() {
+        if std::env::var_os("OPENAGENT_HOME").is_none()
+            && std::env::var_os("OPENAGENT_CONFIG_DIR").is_none()
+        {
+            if let Some(legacy) = legacy_config_dir().filter(|path| path.exists() && path != &dir) {
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::rename(&legacy, &dir).with_context(|| {
+                    format!(
+                        "failed to migrate OpenAgent data from {} to {}",
+                        legacy.display(),
+                        dir.display()
+                    )
+                })?;
+            }
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(())
 }
 
 pub fn global_memory_path() -> PathBuf {
@@ -774,11 +832,33 @@ pub fn global_memory_path() -> PathBuf {
 }
 
 pub fn load_config() -> Result<Config> {
-    let path = config_dir().join("config.toml");
+    let path = config_path();
     if !path.exists() {
-        return Ok(Config::default());
+        let backup = path.with_extension("toml.bak");
+        if !backup.exists() {
+            return Ok(Config::default());
+        }
+        return load_config_from_path(&backup);
     }
-    let content = std::fs::read_to_string(&path)?;
+    match load_config_from_path(&path) {
+        Ok(config) => Ok(config),
+        Err(primary_error) => {
+            let backup = path.with_extension("toml.bak");
+            if !backup.exists() {
+                return Err(primary_error);
+            }
+            load_config_from_path(&backup).with_context(|| {
+                format!(
+                    "{} is invalid and its last-known-good backup could not be loaded",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+fn load_config_from_path(path: &Path) -> Result<Config> {
+    let content = std::fs::read_to_string(path)?;
     let mut config: Config = toml::from_str(&content)?;
     normalize_config(&mut config);
     Ok(config)
@@ -786,29 +866,104 @@ pub fn load_config() -> Result<Config> {
 
 pub fn save_config(config: &Config) -> Result<()> {
     let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
+    ensure_config_dir()?;
     let mut normalized = config.clone();
     normalize_config(&mut normalized);
     let content = toml::to_string_pretty(&normalized)?;
-    std::fs::write(dir.join("config.toml"), content)?;
+    let path = dir.join("config.toml");
+    if let Ok(previous) = std::fs::read(&path) {
+        if std::str::from_utf8(&previous)
+            .ok()
+            .and_then(|content| toml::from_str::<Config>(content).ok())
+            .is_some()
+        {
+            atomic_write(&path.with_extension("toml.bak"), &previous)?;
+        }
+    }
+    atomic_write(&path, content.as_bytes())?;
+    Ok(())
+}
+
+pub fn update_config<R>(
+    fallback: Config,
+    update: impl FnOnce(&mut Config) -> Result<R, String>,
+) -> Result<(Config, R), String> {
+    ensure_config_dir().map_err(|error| error.to_string())?;
+    let lock_path = config_dir().join("config.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    lock.lock_exclusive().map_err(|error| error.to_string())?;
+
+    // A missing or malformed file must not reset an already-running process to
+    // defaults when the user next saves. The runtime snapshot is the last
+    // validated value and repairs the canonical file on this write.
+    let mut config = load_config().unwrap_or(fallback);
+    let result = update(&mut config)?;
+    normalize_config(&mut config);
+    save_config(&config).map_err(|error| error.to_string())?;
+    lock.unlock().map_err(|error| error.to_string())?;
+    Ok((config, result))
+}
+
+fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("configuration path has no parent: {}", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(content)?;
+    temporary.as_file_mut().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to replace {} atomically", path.display()))?;
+
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
 pub fn ensure_global_memory() -> Result<()> {
-    std::fs::create_dir_all(config_dir())?;
+    ensure_config_dir()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_credentials_configured, configured_agent_max_turns,
+        agent_credentials_configured, atomic_write, configured_agent_max_turns,
         context_compaction_threshold_for_binding, normalize_config, normalize_openai_base_url,
         provider_default_base_url, provider_display_name, provider_requires_api_key, AgentConfig,
         Config, DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig,
         SUPPORTED_PROVIDER_TYPES,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn atomic_config_write_replaces_the_complete_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, b"stale trailing content").expect("seed config");
+
+        atomic_write(&path, b"theme = \"dark\"\n").expect("replace config");
+
+        assert_eq!(
+            std::fs::read_to_string(path).expect("read config"),
+            "theme = \"dark\"\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .expect("list directory")
+                .count(),
+            1,
+            "the temporary file must not remain beside config.toml"
+        );
+    }
 
     #[test]
     fn agent_turn_limit_is_disabled_by_default() {

@@ -49,10 +49,21 @@ pub struct RuntimeBootstrap {
 }
 
 pub fn bootstrap_runtime(agent_server: bool) -> RuntimeBootstrap {
-    let config = load_config().unwrap_or_else(|error| {
+    if let Err(error) = config::ensure_config_dir() {
+        eprintln!("[openagent] Failed to prepare application data directory: {error}");
+    }
+    let mut config = load_config().unwrap_or_else(|error| {
         eprintln!("[openagent] Failed to load config, using defaults: {error}");
         Default::default()
     });
+    if !config::config_path().exists() {
+        match config::update_config(config.clone(), |_| Ok(())) {
+            Ok((saved, ())) => config = saved,
+            Err(error) => {
+                eprintln!("[openagent] Failed to create default config: {error}");
+            }
+        }
+    }
     let _ = ensure_global_memory();
     if let Err(error) = skills::ensure_default_skills() {
         eprintln!("[openagent] Failed to install default skills: {error}");

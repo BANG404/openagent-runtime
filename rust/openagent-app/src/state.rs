@@ -205,6 +205,9 @@ pub struct AppState {
     pub event_bus: RuntimeEventBus,
     pub events: RuntimeEventEmitter,
     pub config: Arc<Mutex<Config>>,
+    /// Serializes every read-modify-write transition of the canonical config
+    /// file so independent commands cannot persist stale snapshots out of order.
+    pub config_persistence_lock: Arc<Mutex<()>>,
     /// Derived provider-compatible projection cache. The authoritative runtime
     /// state is `conversation_snapshots`; refresh this cache only from a
     /// snapshot, never from independent stream state.
@@ -270,6 +273,7 @@ impl AppState {
             events: event_bus.emitter(),
             event_bus,
             config,
+            config_persistence_lock: Arc::new(Mutex::new(())),
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),
             conversation_run_locks: ConversationRunLocks::default(),

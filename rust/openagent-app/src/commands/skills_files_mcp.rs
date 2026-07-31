@@ -415,10 +415,11 @@ pub async fn save_mcp_servers(
     state: &AppState,
     servers: Vec<McpServerConfig>,
 ) -> Result<(), String> {
-    let mut config = state.config.lock().await.clone();
-    config.mcp.servers = servers;
-    config::save_config(&config).map_err(|e| e.to_string())?;
-    *state.config.lock().await = config.clone();
+    let (config, ()) = super::settings::update_config(state, move |config| {
+        config.mcp.servers = servers;
+        Ok(())
+    })
+    .await?;
     reload_mcp_tool_servers(&state, &config).await;
     Ok(())
 }

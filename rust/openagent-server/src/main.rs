@@ -42,6 +42,7 @@ async fn main() -> Result<(), String> {
     if !runtime.set_host(Arc::new(StandaloneHost)) {
         return Err("Runtime host was already initialized".to_string());
     }
+    tokio::spawn(openagent_app::commands::watch_config(runtime.clone()));
 
     let workspace = argument_value("--workspace")
         .ok_or_else(|| "--workspace is required for the headless server".to_string())?;

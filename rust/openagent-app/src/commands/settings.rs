@@ -4,18 +4,189 @@ pub async fn get_settings(state: &AppState) -> Result<Config, String> {
     Ok(state.config.lock().await.clone())
 }
 
-pub async fn save_settings(state: &AppState, config: Config) -> Result<(), String> {
-    let mut normalized = config;
-    normalize_config(&mut normalized);
-    config::save_config(&normalized).map_err(|e| e.to_string())?;
-    *state.config.lock().await = normalized;
+pub(super) async fn update_config<R: Send + 'static>(
+    state: &AppState,
+    update: impl FnOnce(&mut Config) -> Result<R, String> + Send + 'static,
+) -> Result<(Config, R), String> {
+    let _persistence = state.config_persistence_lock.lock().await;
+    let fallback = state.config.lock().await.clone();
+    let (next, result) =
+        tokio::task::spawn_blocking(move || config::update_config(fallback, update))
+            .await
+            .map_err(|error| format!("configuration writer task failed: {error}"))??;
+    *state.config.lock().await = next.clone();
+    Ok((next, result))
+}
+
+fn merge_config_value(
+    base: Option<&serde_json::Value>,
+    current: Option<&serde_json::Value>,
+    incoming: Option<&serde_json::Value>,
+    path: &str,
+    conflicts: &mut Vec<String>,
+) -> Option<serde_json::Value> {
+    if incoming == base {
+        return current.cloned();
+    }
+    if current == base || incoming == current {
+        return incoming.cloned();
+    }
+
+    if let (
+        Some(serde_json::Value::Object(base)),
+        Some(serde_json::Value::Object(current)),
+        Some(serde_json::Value::Object(incoming)),
+    ) = (base, current, incoming)
+    {
+        let keys = base
+            .keys()
+            .chain(current.keys())
+            .chain(incoming.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut merged = serde_json::Map::new();
+        for key in keys {
+            let child_path = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            if let Some(value) = merge_config_value(
+                base.get(&key),
+                current.get(&key),
+                incoming.get(&key),
+                &child_path,
+                conflicts,
+            ) {
+                merged.insert(key, value);
+            }
+        }
+        return Some(serde_json::Value::Object(merged));
+    }
+
+    conflicts.push(path.to_string());
+    current.cloned()
+}
+
+fn merge_config(base: &Config, current: &Config, incoming: &Config) -> Result<Config, String> {
+    let base = serde_json::to_value(base).map_err(|error| error.to_string())?;
+    let current = serde_json::to_value(current).map_err(|error| error.to_string())?;
+    let incoming = serde_json::to_value(incoming).map_err(|error| error.to_string())?;
+    let mut conflicts = Vec::new();
+    let merged = merge_config_value(
+        Some(&base),
+        Some(&current),
+        Some(&incoming),
+        "",
+        &mut conflicts,
+    )
+    .expect("the root configuration is always present");
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "SETTINGS_CONFLICT: configuration changed externally at {}",
+            conflicts.join(", ")
+        ));
+    }
+    serde_json::from_value(merged).map_err(|error| error.to_string())
+}
+
+pub async fn save_settings(
+    state: &AppState,
+    config: Config,
+    base_config: Option<Config>,
+) -> Result<Config, String> {
+    let (saved, ()) = update_config(state, move |current| {
+        let mut incoming = config;
+        normalize_config(&mut incoming);
+        *current = match base_config {
+            Some(mut base) => {
+                normalize_config(&mut base);
+                merge_config(&base, current, &incoming)?
+            }
+            None => incoming,
+        };
+        Ok(())
+    })
+    .await?;
     let workspace = state.current_workspace.lock().await.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
         state.events.clone(),
         state.config.clone(),
         workspace,
     );
-    super::skills_files_mcp::refresh_mcp_servers(state).await
+    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    Ok(saved)
+}
+
+pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
+    let path = config::config_path();
+    let mut last_observed = tokio::fs::read(&path).await.ok();
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(750));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        interval.tick().await;
+        let observed = match tokio::fs::read(&path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if last_observed.take().is_some() {
+                    let _ = runtime.state().events.emit(
+                        "settings-reload-failed",
+                        serde_json::json!({ "reason": "missing" }),
+                    );
+                }
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "failed to inspect configuration");
+                continue;
+            }
+        };
+        if last_observed.as_ref() == Some(&observed) {
+            continue;
+        }
+        last_observed = Some(observed.clone());
+
+        let _persistence = runtime.state().config_persistence_lock.lock().await;
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(content) => content,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "failed to read changed configuration");
+                continue;
+            }
+        };
+        let mut reloaded: Config = match toml::from_str(&content) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "rejected invalid changed configuration");
+                let _ = runtime.state().events.emit(
+                    "settings-reload-failed",
+                    serde_json::json!({ "reason": "invalid" }),
+                );
+                continue;
+            }
+        };
+        normalize_config(&mut reloaded);
+        let current = runtime.state().config.lock().await.clone();
+        if serde_json::to_value(&current).ok() == serde_json::to_value(&reloaded).ok() {
+            continue;
+        }
+        *runtime.state().config.lock().await = reloaded.clone();
+        drop(_persistence);
+
+        let workspace = runtime.state().current_workspace.lock().await.clone();
+        super::memory_drafts_agents::spawn_skill_category_persistence(
+            runtime.state().events.clone(),
+            runtime.state().config.clone(),
+            workspace,
+        );
+        if let Err(error) = super::skills_files_mcp::refresh_mcp_servers(runtime.state()).await {
+            tracing::warn!(%error, "failed to refresh MCP servers after configuration reload");
+        }
+        // Do not project configuration values through the shared runtime event
+        // bus: it can feed non-Tauri transports and the config contains secrets.
+        let _ = runtime.state().events.emit("settings-changed", ());
+    }
 }
 
 fn config_with_default_chat_model(mut config: Config, binding: DefaultModelBinding) -> Config {
@@ -74,11 +245,11 @@ pub async fn set_default_chat_model(
     state: &AppState,
     binding: DefaultModelBinding,
 ) -> Result<DefaultModelBinding, String> {
-    let mut config = state.config.lock().await;
-    let next = config_with_default_chat_model(config.clone(), binding);
-    config::save_config(&next).map_err(|e| e.to_string())?;
-    let saved_binding = next.defaults.chat_model.clone();
-    *config = next;
+    let (_, saved_binding) = update_config(state, move |config| {
+        *config = config_with_default_chat_model(config.clone(), binding);
+        Ok(config.defaults.chat_model.clone())
+    })
+    .await?;
     Ok(saved_binding)
 }
 
@@ -87,10 +258,13 @@ pub async fn save_workspace_prefs(
     workspace: String,
     recent_workspaces: Vec<RecentWorkspace>,
 ) -> Result<(), String> {
-    let mut config = state.config.lock().await;
-    config.workspace = workspace;
-    config.recent_workspaces = recent_workspaces;
-    config::save_config(&config).map_err(|e| e.to_string())
+    update_config(state, move |config| {
+        config.workspace = workspace;
+        config.recent_workspaces = recent_workspaces;
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 pub async fn set_active_conversation(
@@ -125,6 +299,34 @@ pub async fn get_active_conv_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_way_merge_preserves_independent_external_changes() {
+        let base = Config::default();
+        let mut current = base.clone();
+        current.language = "en".into();
+        let mut incoming = base.clone();
+        incoming.theme = "dark".into();
+
+        let merged = merge_config(&base, &current, &incoming).expect("merge config");
+
+        assert_eq!(merged.language, "en");
+        assert_eq!(merged.theme, "dark");
+    }
+
+    #[test]
+    fn three_way_merge_rejects_overlapping_changes() {
+        let base = Config::default();
+        let mut current = base.clone();
+        current.theme = "light".into();
+        let mut incoming = base.clone();
+        incoming.theme = "dark".into();
+
+        let error = merge_config(&base, &current, &incoming).expect_err("theme must conflict");
+
+        assert!(error.starts_with("SETTINGS_CONFLICT:"));
+        assert!(error.contains("theme"));
+    }
 
     #[test]
     fn chatgpt_auth_file_matches_rig_cache_layout() {
