@@ -11,7 +11,9 @@ public application repository.
 
 - `rust/openagent-runtime`: Tauri-independent input and runtime contracts.
 - `rust/openagent-app`: standalone Rust application-runtime crate, including
-  chat/flash agents, Rig integrations, checkpoints, interrupts, and Goal/Graph.
+  chat/flash agents, Rig integrations, checkpoints, interrupts, Goal/Graph, and
+  loading host-packaged embedding-model resources. Hosts resolve the packaged
+  resource directory but do not implement model initialization.
 - `rust/openagent-server`: standalone authenticated HTTP/JSON runtime binary for
   Python, JavaScript, Java, Go, and other non-Rust clients.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
