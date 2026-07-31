@@ -79,6 +79,9 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Interrupts, approvals, and branches
 
+- Keep automatic and sandbox approval-model waits under the active turn's
+  cancellation signal. Stop must release a pending approval classifier without
+  waiting for its provider request or retry delay to finish.
 - Match every pending `ToolCall` to its `ToolResult`; do not assume only the
   final call is unresolved. Keep the phase interrupted until none remain.
 - Remove synthetic interrupt results. Append the real answer/approval/denial

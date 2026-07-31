@@ -876,6 +876,22 @@ impl ChatLifecycleHook {
         self.turn_control.has_queued_message_pending()
     }
 
+    async fn wait_for_tool_approval<T>(
+        &self,
+        approval: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        if self.turn_control.is_cancelled() {
+            return None;
+        }
+
+        let mut cancellation_rx = self.turn_control.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancellation_rx.wait_for(|cancelled| *cancelled) => None,
+            decision = approval => Some(decision),
+        }
+    }
+
     pub(crate) fn set_context_compaction_threshold(&self, threshold: usize) {
         self.context_compaction_threshold
             .store(threshold, Ordering::SeqCst);
@@ -901,20 +917,24 @@ impl AgentHook for ChatLifecycleHook {
         event: ToolCall<'_>,
     ) -> ToolCallAction {
         let config = self.config.lock().await.clone();
-        match crate::tool_approval::classify(
-            &config,
-            &self.workspace,
-            &self.config,
-            event.tool_name,
-            event.args,
-        )
-        .await
-        {
-            crate::tool_approval::ApprovalDecision::Allow => ToolCallAction::run(),
-            crate::tool_approval::ApprovalDecision::Deny(reason) => ToolCallAction::skip(format!(
-                "Tool call denied because the tool approval task is disabled: {reason}"
-            )),
-            crate::tool_approval::ApprovalDecision::Require(reason) => {
+        let decision = self
+            .wait_for_tool_approval(crate::tool_approval::classify(
+                &config,
+                &self.workspace,
+                &self.config,
+                event.tool_name,
+                event.args,
+            ))
+            .await;
+        match decision {
+            None => ToolCallAction::skip(
+                "Tool call did not run because the chat was cancelled during approval",
+            ),
+            Some(crate::tool_approval::ApprovalDecision::Allow) => ToolCallAction::run(),
+            Some(crate::tool_approval::ApprovalDecision::Deny(reason)) => ToolCallAction::skip(
+                format!("Tool call denied because the tool approval task is disabled: {reason}"),
+            ),
+            Some(crate::tool_approval::ApprovalDecision::Require(reason)) => {
                 crate::tool_approval::approval_interrupt(
                     &self.runtime_handle,
                     event.tool_name,
@@ -1071,6 +1091,39 @@ mod tests {
         assert!(hook.should_handoff_text_delta());
         turn_control.set_queued_message_pending(false);
         assert!(!hook.should_handoff_text_delta());
+    }
+
+    #[tokio::test]
+    async fn tool_approval_wait_stops_when_the_turn_is_cancelled() {
+        let turn_control = Arc::new(ChatCancellation::new());
+        let hook = ChatLifecycleHook::new(
+            Arc::new(Mutex::new(crate::config::Config::default())),
+            Arc::new(Mutex::new(None)),
+            crate::state::SharedRuntimeHandle::default(),
+            openagent_runtime::RuntimeEventBus::default().emitter(),
+            "conversation".into(),
+            None,
+            false,
+            24_000,
+            turn_control.clone(),
+        );
+
+        let (approval_started_tx, approval_started_rx) = tokio::sync::oneshot::channel();
+        let cancellation = turn_control.clone();
+        tokio::spawn(async move {
+            approval_started_rx.await.expect("approval started");
+            cancellation.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            hook.wait_for_tool_approval(async move {
+                approval_started_tx.send(()).expect("signal approval start");
+                std::future::pending::<()>().await;
+            }),
+        )
+        .await;
+
+        assert_eq!(result, Ok(None));
     }
 
     #[tokio::test]
