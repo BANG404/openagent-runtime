@@ -20,24 +20,34 @@ touches the host application's transcript UI, read the host repository's
 
 ## Packages and ownership
 
-- `rust/openagent-runtime/` is the Tauri-independent contract boundary for raw
-  input, slash commands, model binding, interrupts, and submission routing.
-  Keep it free of Tauri, providers, SQLite, and workspace dependencies.
-- `rust/openagent-app/` owns the private Rust application backend: chat and
-  flash agents, Rig integrations, configuration, prompt context, persistence,
-  checkpoints, interrupts, tools, terminal sessions, MCP, skills, roles,
-  Goal/Graph, compaction, tracing, the development API, and remote gateway.
+- `rust/openagent-protocol/` is the behavior-free contract boundary for raw
+  input, slash commands, model binding, interrupts, submission routing, and
+  protocol versioning. Keep it free of execution, providers, persistence,
+  workspace state, and host capabilities.
+- `rust/openagent-runtime/` owns the reusable Rust execution engine: chat and
+  flash agents, Rig integrations, configuration types, prompt context,
+  persistence, checkpoints, interrupts, tools, terminal sessions, MCP, skills,
+  roles, Goal/Graph, compaction, tracing, the development API, and remote
+  gateway. It must remain Tauri-independent. `RuntimeBuilder` must not inspect
+  process environment, choose application directories, install defaults, start
+  transports, or otherwise apply OpenAgent product policy.
+- `rust/openagent-app/` is the thin OpenAgent product composition. It owns
+  conventional application-directory discovery, product config/default skill
+  setup, SQLite opening, launch-workspace selection, and calls
+  `RuntimeBuilder`; do not move agent execution back into this crate.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
-  non-Rust clients. Keep it a thin lifecycle host over `openagent-app`.
+  non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
+  and runtime.
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
-- The public host depends on the standalone `openagent-app` crate and owns only
-  the Tauri Builder, command/event adapters, desktop capabilities, and process
-  lifecycle. Do not copy runtime implementation into the host repository.
+- The public host depends on `openagent-app` only for product bootstrap and on
+  `openagent-runtime` for execution types and methods. It owns only the Tauri
+  Builder, command/event adapters, desktop capabilities, and process lifecycle.
+  Do not copy runtime implementation into the host repository.
 
 ## Runtime and transport rules
 

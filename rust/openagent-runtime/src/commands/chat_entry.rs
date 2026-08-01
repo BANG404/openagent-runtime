@@ -1,5 +1,5 @@
 use super::*;
-use openagent_runtime::{
+use openagent_protocol::{
     command_specs, resolve_input, AgentCommand, AgentInputRequest, CommandSpec, InputError,
     ResolvedInput, SubmissionOutcome,
 };

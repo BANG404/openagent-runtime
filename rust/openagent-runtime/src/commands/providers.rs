@@ -142,10 +142,10 @@ macro_rules! configured_api_key_client {
 }
 
 pub(crate) fn emit_provider_auth_device_code(
-    events: &openagent_runtime::RuntimeEventEmitter,
+    events: &crate::RuntimeEventEmitter,
     verification_uri: &str,
     user_code: &str,
-) -> Result<(), openagent_runtime::EventSinkError> {
+) -> Result<(), crate::EventSinkError> {
     events.emit(
         "provider-auth-device-code",
         serde_json::json!({
@@ -430,7 +430,7 @@ mod compatibility_http_client_tests {
 
     #[tokio::test]
     async fn chatgpt_device_code_uses_the_runtime_event_contract() {
-        let bus = openagent_runtime::RuntimeEventBus::new(1);
+        let bus = crate::RuntimeEventBus::new(1);
         let mut receiver = bus.subscribe();
 
         emit_provider_auth_device_code(

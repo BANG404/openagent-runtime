@@ -1,6 +1,6 @@
 use super::*;
 use crate::checkpoint::normalize_message_metadata_for_provider;
-use openagent_runtime::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
+use openagent_protocol::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
 pub(super) async fn submit_interrupt_response_impl(
     state: &AppState,

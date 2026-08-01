@@ -1,54 +1,17 @@
-pub mod chat_lifecycle;
-pub mod checkpoint;
-pub mod commands;
-pub mod config;
-pub mod context;
-pub mod context_compaction;
-pub mod conversation_memory;
-pub mod embedding;
-pub mod goal;
-pub mod html_preview_protocol;
-pub mod mcp;
-pub mod skills;
-pub mod state;
-pub mod structured_output;
-pub mod sub_agent;
-pub mod terminal;
-pub mod tool_approval;
-pub mod tools;
-pub mod tracing_setup;
-pub mod wsl;
+//! OpenAgent product composition over the reusable execution runtime.
+//!
+//! This crate owns process-environment discovery and OpenAgent defaults. Rust
+//! embedders that provide their own configuration, storage, and workspace can
+//! depend on `openagent-runtime` directly.
 
 use anyhow::Context;
-use commands::get_workspace_launch_context;
-use config::{ensure_global_memory, load_config};
-use conversation_memory::ConversationMemory;
-use openagent_runtime::RuntimeEventBus;
-use state::{
-    AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, OpenAgentRuntime,
-    SharedRuntimeHandle,
-};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use openagent_runtime::commands::get_workspace_launch_context;
+use openagent_runtime::config::{self, ensure_global_memory, load_config};
+use openagent_runtime::conversation_memory::ConversationMemory;
+use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
-pub use openagent_runtime::{
-    AgentInputRequest, ChatModelBinding, CommandSpec, InputError, ResolvedInput,
-    ResumeInterruptRequest, SubmissionOutcome, SubmitInterruptResponseRequest,
-};
-
-/// Fully constructed, transport-independent application runtime.
-///
-/// Hosts own their process lifecycle and transport adapters. They manage the
-/// returned state in Tauri, expose it through HTTP, or embed the runtime
-/// directly without the SDK selecting a transport.
-pub struct RuntimeBootstrap {
-    pub initial_locale: String,
-    pub runtime: Arc<OpenAgentRuntime>,
-    pub state: AppState,
-    pub html_preview_roots: HtmlPreviewRoots,
-}
-
+/// Construct the OpenAgent product runtime from its conventional application
+/// directory, persistent SQLite store, bundled skills, and launch context.
 pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
     config::ensure_config_dir().context("Failed to prepare application data directory")?;
     let mut config = load_config().unwrap_or_else(|error| {
@@ -64,83 +27,19 @@ pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap>
         }
     }
     let _ = ensure_global_memory();
-    if let Err(error) = skills::ensure_default_skills() {
+    if let Err(error) = openagent_runtime::skills::ensure_default_skills() {
         eprintln!("[openagent] Failed to install default skills: {error}");
     }
 
-    let conversation_memory = Some(
-        ConversationMemory::try_new(config::config_dir())
-            .context("Failed to initialize conversation storage")?,
-    );
-    let initial_locale = config.language.clone();
-    let web_search_enabled = config.web_search.is_configured();
-    let config = Arc::new(Mutex::new(config));
+    let conversation_memory = ConversationMemory::try_new(config::config_dir())
+        .context("Failed to initialize conversation storage")?;
     let initial_workspace = agent_server
         .then(get_workspace_launch_context)
         .and_then(|context| context.workspace)
         .filter(|workspace| !workspace.is_empty());
-    let workspace: tools::WorkspaceArc = Arc::new(Mutex::new(initial_workspace));
-    let interrupt_channels: InterruptChannels = Arc::new(Mutex::new(HashMap::new()));
-    let runtime_handle = SharedRuntimeHandle::default();
-    let terminal_sessions: terminal::TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
-    let terminal_approval_grants: terminal::TerminalApprovalGrants =
-        Arc::new(Mutex::new(std::collections::HashSet::new()));
-    let html_preview_roots: HtmlPreviewRoots = Arc::new(std::sync::RwLock::new(HashMap::new()));
-    let conversation_memory = Arc::new(Mutex::new(conversation_memory));
-    let embedding_model: state::EmbeddingModel = Arc::new(Mutex::new(None));
-    let cancel_flags = Arc::new(Mutex::new(HashMap::<String, Arc<ChatCancellation>>::new()));
-
-    let tool_server = mcp::build_base_tool_server(
-        config.clone(),
-        workspace.clone(),
-        interrupt_channels.clone(),
-        runtime_handle.clone(),
-        terminal_sessions.clone(),
-        terminal_approval_grants.clone(),
-        conversation_memory.clone(),
-        embedding_model.clone(),
-        false,
-        web_search_enabled,
-        cancel_flags.clone(),
-    );
-    let recall_tool_server = mcp::build_base_tool_server(
-        config.clone(),
-        workspace.clone(),
-        interrupt_channels.clone(),
-        runtime_handle.clone(),
-        terminal_sessions.clone(),
-        terminal_approval_grants.clone(),
-        conversation_memory.clone(),
-        embedding_model.clone(),
-        true,
-        web_search_enabled,
-        cancel_flags.clone(),
-    );
-    let state = AppState::new(
-        RuntimeEventBus::default(),
-        config,
-        conversation_memory,
-        embedding_model,
-        tool_server,
-        recall_tool_server,
-        workspace,
-        html_preview_roots.clone(),
-        interrupt_channels,
-        cancel_flags,
-        runtime_handle.clone(),
-        terminal_sessions,
-        terminal_approval_grants,
-    );
-    let runtime = Arc::new(OpenAgentRuntime::new(state.clone()));
-    assert!(
-        runtime_handle.set(&runtime),
-        "runtime handle must only be initialized once"
-    );
-
-    Ok(RuntimeBootstrap {
-        initial_locale,
-        runtime,
-        state,
-        html_preview_roots,
-    })
+    let mut builder = RuntimeBuilder::new(config).conversation_memory(conversation_memory);
+    if let Some(workspace) = initial_workspace {
+        builder = builder.workspace(workspace);
+    }
+    builder.build().map_err(Into::into)
 }

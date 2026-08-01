@@ -5101,6 +5101,25 @@ name = "openagent-app"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "openagent-runtime",
+ "tokio",
+]
+
+[[package]]
+name = "openagent-protocol"
+version = "0.1.1"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "openagent-runtime"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -5117,7 +5136,7 @@ dependencies = [
  "http",
  "ignore",
  "mime_guess",
- "openagent-runtime",
+ "openagent-protocol",
  "opentelemetry",
  "opentelemetry-langfuse",
  "opentelemetry_sdk",
@@ -5151,20 +5170,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "openagent-runtime"
-version = "0.1.1"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "openagent-server"
 version = "0.1.1"
 dependencies = [
  "openagent-app",
+ "openagent-protocol",
  "openagent-runtime",
  "serde_json",
  "tokio",

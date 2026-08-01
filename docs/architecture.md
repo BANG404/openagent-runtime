@@ -8,8 +8,9 @@ not select Tauri commands, HTTP routes, or event sources.
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| Runtime contracts | `rust/openagent-runtime` | Versioned input, model-binding, interrupt, command-routing, and submission contracts without Tauri, provider, SQLite, or workspace dependencies |
-| Application backend | `rust/openagent-app` | Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, development APIs, and remote gateway |
+| Protocol contracts | `rust/openagent-protocol` | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies |
+| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, runtime events, development APIs, and remote gateway |
+| Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
 | Standalone host | `rust/openagent-server` | Runs the application backend as an authenticated HTTP/JSON process for non-Rust clients |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
@@ -21,14 +22,22 @@ when a wire contract changes incompatibly. Additive optional fields do not
 require a version increase.
 
 The public host owns the Tauri Builder, plugins, command/event projection, and
-thin binary entry points. It consumes `rust/openagent-app` as a normal Cargo
-dependency, while backend implementation and history remain in this private
-repository.
+thin binary entry points. It consumes `rust/openagent-app` only for product
+bootstrap and `rust/openagent-runtime` for execution APIs, while backend
+implementation and history remain in this private repository.
 
 Non-Rust clients run `openagent-server` and use the same authenticated Remote
 Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
-equivalent HTTP client. Rust applications embed `openagent-app` directly and
-provide the optional `RuntimeHost` capabilities they support.
+equivalent HTTP client. Rust applications embed `openagent-runtime` directly,
+construct it with `RuntimeBuilder`, and attach only the optional `RuntimeHost`
+capabilities they support. `RuntimeBuilder` has no environment, application-
+directory, default-installation, or transport startup side effects.
+
+Rust embedders use `OpenAgentRuntime::facade()` for conversation creation,
+submission, cancellation, durable renderable history, deletion, and interrupt
+recovery, and `OpenAgentRuntime::subscribe()` for live projections. The raw
+`AppState` and module-level commands remain implementation/integration surfaces;
+new embedders must not build their own execution route from them.
 
 External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
@@ -98,10 +107,15 @@ desktop access.
 - Desktop-only capabilities must stay behind the local-capability bridge. A
   product operation needed by another frontend should be promoted to a typed
   `OpenAgentOperationMap` entry instead of teaching HTTP about Tauri commands.
+- `openagent-protocol` owns serializable contracts only. Cancellation state,
+  event fan-out, providers, tools, persistence, and workspace behavior are
+  execution concerns owned by `openagent-runtime`.
+- OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
+  code must not depend on `openagent-app` or rediscover product defaults.
 
 ## Persistence compatibility
 
-`rust/openagent-app` owns the SQLite schema and checkpoint payload formats.
+`rust/openagent-runtime` owns the SQLite schema and checkpoint payload formats.
 SQLite `user_version` records the schema version. Existing databases without a
 version are treated as the legacy baseline, backed up with SQLite's own snapshot
 machinery, and upgraded to the current schema in one transaction. A migration

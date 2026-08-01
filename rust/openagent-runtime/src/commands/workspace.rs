@@ -18,7 +18,7 @@ pub struct QuickChatSubmission {
     pub workspace: String,
     pub text: String,
     pub attachments: Vec<String>,
-    pub model_binding: Option<openagent_runtime::ChatModelBinding>,
+    pub model_binding: Option<openagent_protocol::ChatModelBinding>,
     pub role_id: Option<String>,
 }
 
@@ -63,7 +63,7 @@ pub(super) enum RemoteWorkspaceAction {
         user_message_id: String,
         assistant_message_id: String,
         attachments: Vec<String>,
-        model_binding: Option<openagent_runtime::ChatModelBinding>,
+        model_binding: Option<openagent_protocol::ChatModelBinding>,
         await_outcome: bool,
     },
     Resume {
@@ -98,7 +98,7 @@ pub(super) enum RemoteWorkspaceAction {
         branch_id: String,
         forked_from_message_id: String,
         attachments: Vec<RemoteAttachmentInput>,
-        model_binding: Option<openagent_runtime::ChatModelBinding>,
+        model_binding: Option<openagent_protocol::ChatModelBinding>,
         user_message_id: String,
         assistant_message_id: String,
     },
@@ -1093,7 +1093,7 @@ mod tests {
             user_message_id: "user-1".into(),
             assistant_message_id: "assistant-1".into(),
             attachments: vec!["C:/data/file.png".into()],
-            model_binding: Some(openagent_runtime::ChatModelBinding {
+            model_binding: Some(openagent_protocol::ChatModelBinding {
                 provider_id: "provider-1".into(),
                 model: "model-1".into(),
             }),

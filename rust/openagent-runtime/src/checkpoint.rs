@@ -1336,7 +1336,7 @@ fn project_role_mentions(
                 .iter()
                 .filter_map(|item| match item {
                     SerializableContent::Text { text } => Some(
-                        openagent_runtime::extract_mentions(text)
+                        openagent_protocol::extract_mentions(text)
                             .into_iter()
                             .collect::<Vec<_>>(),
                     ),

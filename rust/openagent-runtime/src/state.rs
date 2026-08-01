@@ -3,8 +3,8 @@ use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
 use crate::tools::{ScheduleChatHookArgs, WorkspaceArc};
-pub use openagent_runtime::ChatCancellation;
-use openagent_runtime::{RuntimeEventBus, RuntimeEventEmitter};
+pub use crate::ChatCancellation;
+use crate::{RuntimeEventBus, RuntimeEventEmitter, RuntimeEventReceiver};
 use rig::completion::Message;
 use rig::tool::server::ToolServerHandle;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,9 @@ pub struct RuntimeAsset {
 /// Host-only capabilities used by the transport-independent execution core.
 /// Desktop integrations implement this trait outside the runtime boundary.
 pub trait RuntimeHost: Send + Sync + 'static {
-    fn translate(&self, key: &str, fallback: &str) -> String;
+    fn translate(&self, _key: &str, fallback: &str) -> String {
+        fallback.to_string()
+    }
 
     fn open_path(&self, _path: &std::path::Path) -> Result<(), String> {
         Err("The runtime host cannot open desktop paths".to_string())
@@ -49,6 +51,10 @@ pub struct OpenAgentRuntime {
 }
 
 impl OpenAgentRuntime {
+    pub fn builder(config: Config) -> crate::RuntimeBuilder {
+        crate::RuntimeBuilder::new(config)
+    }
+
     pub fn new(state: AppState) -> Self {
         Self {
             state,
@@ -58,6 +64,18 @@ impl OpenAgentRuntime {
 
     pub fn state(&self) -> &AppState {
         &self.state
+    }
+
+    /// Subscribe to transport-neutral runtime events. Consumers must restore
+    /// durable conversation state before attaching because live events are a
+    /// lossy projection rather than persistence.
+    pub fn subscribe(&self) -> RuntimeEventReceiver {
+        self.state.event_bus.subscribe()
+    }
+
+    /// Obtain the stable execution facade used by Rust hosts and transports.
+    pub fn facade(self: &Arc<Self>) -> crate::commands::OpenAgentFacade {
+        crate::commands::OpenAgentFacade::new(self.clone())
     }
 
     pub fn set_host(&self, host: Arc<dyn RuntimeHost>) -> bool {

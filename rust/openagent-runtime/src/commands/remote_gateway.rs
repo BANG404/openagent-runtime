@@ -28,7 +28,7 @@ use axum::{
 };
 #[cfg(debug_assertions)]
 use futures::{SinkExt, StreamExt};
-use openagent_runtime::{AgentInputRequest, ChatModelBinding, ResumeInterruptRequest};
+use openagent_protocol::{AgentInputRequest, ChatModelBinding, ResumeInterruptRequest};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -695,7 +695,7 @@ async fn harness_capabilities(
 ) -> Result<Json<HarnessCapabilities>, GatewayError> {
     authorize_harness(&state, &headers)?;
     Ok(Json(HarnessCapabilities {
-        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
         server_version: env!("CARGO_PKG_VERSION"),
         capabilities: vec![
             "sessions",
@@ -1049,7 +1049,7 @@ async fn harness_run_events(
                     };
                     let next_sequence = sequence + 1;
                     let envelope = HarnessEventEnvelope {
-                        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+                        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
                         run_id: run_id.clone(),
                         sequence: next_sequence,
                         event_type: "run.state",
@@ -1461,7 +1461,7 @@ async fn pair(
     }
     let mut response = Json(SessionResponse {
         csrf,
-        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
     })
     .into_response();
     response.headers_mut().insert(
@@ -1480,16 +1480,16 @@ async fn session(
     let session = authenticate(&state, &headers).await?;
     Ok(Json(SessionResponse {
         csrf: session.csrf,
-        protocol_version: openagent_runtime::SDK_PROTOCOL_VERSION,
+        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
     }))
 }
 
 async fn agent_commands(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<openagent_runtime::CommandSpec>>, GatewayError> {
+) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    Ok(Json(openagent_runtime::command_specs()))
+    Ok(Json(openagent_protocol::command_specs()))
 }
 
 async fn remote_preferences(
@@ -2748,7 +2748,7 @@ pub(super) async fn handle_workspace_action(
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             OpenAgentFacade::new(runtime.clone())
-                .submit_interrupt_response(openagent_runtime::SubmitInterruptResponseRequest {
+                .submit_interrupt_response(openagent_protocol::SubmitInterruptResponseRequest {
                     interrupt_id,
                     response,
                 })

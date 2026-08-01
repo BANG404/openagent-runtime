@@ -8,6 +8,18 @@ description: Preserve OpenAgent conversation-runtime invariants. Use for changes
 Apply these rules before editing runtime conversation code. Prefer one canonical
 state transition over reconciliation or reconstruction heuristics.
 
+## Crate boundary
+
+- Durable conversation behavior and live event production belong in
+  `rust/openagent-runtime`; never implement a second execution path in
+  `openagent-app`, Tauri, HTTP, or TypeScript adapters.
+- Serializable request and command-routing types belong in
+  `rust/openagent-protocol`. Keep cancellation state, event buses, storage,
+  providers, tools, and workspace behavior out of the protocol crate.
+- `RuntimeBuilder` construction is explicit and environment-independent.
+  OpenAgent directory discovery, default skills, SQLite opening, and launch
+  workspace selection belong in the `openagent-app` product composition.
+
 ## Sources of truth
 
 - `CheckpointData.messages` is the durable application-owned message stream.

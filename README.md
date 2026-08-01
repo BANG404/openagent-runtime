@@ -9,11 +9,14 @@ public application repository.
 
 ## Packages
 
-- `rust/openagent-runtime`: Tauri-independent input and runtime contracts.
-- `rust/openagent-app`: standalone Rust application-runtime crate, including
-  chat/flash agents, Rig integrations, checkpoints, interrupts, Goal/Graph, and
-  loading host-packaged embedding-model resources. Hosts resolve the packaged
-  resource directory but do not implement model initialization.
+- `rust/openagent-protocol`: behavior-free request, command-routing, interrupt,
+  model-binding, and protocol-version contracts.
+- `rust/openagent-runtime`: embeddable Tauri-independent execution engine,
+  including chat/flash agents, Rig integrations, tools, checkpoints,
+  interrupts, Goal/Graph, persistence, events, and host capability ports.
+- `rust/openagent-app`: thin OpenAgent product composition that resolves the
+  application directory, installs bundled skills, opens SQLite, and builds the
+  runtime with product defaults.
 - `rust/openagent-server`: standalone authenticated HTTP/JSON runtime binary for
   Python, JavaScript, Java, Go, and other non-Rust clients.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
@@ -36,8 +39,9 @@ bun test
 bun run check
 ```
 
-The desktop host consumes `openagent-app` as a path dependency. The SDK
-workspace can compile and test the runtime without using the host manifest.
+The desktop host consumes `openagent-app` for product bootstrap and
+`openagent-runtime` for its Rust execution API. Other Rust applications can
+depend on the runtime directly and construct it with `RuntimeBuilder`.
 
 ## Private core and public harness boundary
 
@@ -48,8 +52,9 @@ contract. Provider requests, prompts, reasoning, tool payload history,
 checkpoints, persistence schemas, and Inspector records are never part of that
 contract.
 
-The desktop application continues to embed `openagent-app` and use the typed
-Tauri transport. Its paired Remote Gateway keeps the existing cookie/CSRF
+The desktop application embeds `openagent-runtime`, obtains the standard
+product configuration from `openagent-app`, and uses the typed Tauri transport.
+Its paired Remote Gateway keeps the existing cookie/CSRF
 authentication flow; the headless Bearer token exists only in a separately
 started server process.
 

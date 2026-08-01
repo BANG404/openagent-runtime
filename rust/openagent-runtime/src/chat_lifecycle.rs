@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::state::{ChatCancellation, SharedRuntimeHandle};
 use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
-use openagent_runtime::RuntimeEventEmitter;
+use crate::RuntimeEventEmitter;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, ObservationAction, StepEventKind,
     TextDelta, ToolCall, ToolCallAction,
@@ -1078,7 +1078,7 @@ mod tests {
             Arc::new(Mutex::new(crate::config::Config::default())),
             Arc::new(Mutex::new(None)),
             crate::state::SharedRuntimeHandle::default(),
-            openagent_runtime::RuntimeEventBus::default().emitter(),
+            crate::RuntimeEventBus::default().emitter(),
             "conversation".into(),
             None,
             false,
@@ -1100,7 +1100,7 @@ mod tests {
             Arc::new(Mutex::new(crate::config::Config::default())),
             Arc::new(Mutex::new(None)),
             crate::state::SharedRuntimeHandle::default(),
-            openagent_runtime::RuntimeEventBus::default().emitter(),
+            crate::RuntimeEventBus::default().emitter(),
             "conversation".into(),
             None,
             false,

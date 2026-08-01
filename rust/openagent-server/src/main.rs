@@ -1,6 +1,7 @@
-use openagent_app::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
-use openagent_app::state::RuntimeHost;
-use openagent_app::{bootstrap_runtime, tracing_setup};
+use openagent_app::bootstrap_runtime;
+use openagent_runtime::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
+use openagent_runtime::state::RuntimeHost;
+use openagent_runtime::tracing_setup;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -42,7 +43,7 @@ async fn main() -> Result<(), String> {
     if !runtime.set_host(Arc::new(StandaloneHost)) {
         return Err("Runtime host was already initialized".to_string());
     }
-    tokio::spawn(openagent_app::commands::watch_config(runtime.clone()));
+    tokio::spawn(openagent_runtime::commands::watch_config(runtime.clone()));
 
     let workspace = argument_value("--workspace")
         .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
@@ -69,8 +70,8 @@ async fn main() -> Result<(), String> {
         "type": "ready",
         "endpoint": endpoint,
         "protocol": {
-            "min": openagent_runtime::SDK_PROTOCOL_VERSION,
-            "max": openagent_runtime::SDK_PROTOCOL_VERSION,
+            "min": openagent_protocol::SDK_PROTOCOL_VERSION,
+            "max": openagent_protocol::SDK_PROTOCOL_VERSION,
         },
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
@@ -81,7 +82,7 @@ async fn main() -> Result<(), String> {
         println!("OpenAgent harness server: {endpoint}");
         println!(
             "Protocol version: {}",
-            openagent_runtime::SDK_PROTOCOL_VERSION
+            openagent_protocol::SDK_PROTOCOL_VERSION
         );
         println!("Press Ctrl+C to stop.");
     }

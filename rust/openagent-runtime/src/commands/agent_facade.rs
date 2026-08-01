@@ -1,7 +1,7 @@
 use super::*;
-use openagent_runtime::{
-    submission_requires_synchronous_outcome, AgentInputRequest, ResumeInterruptRequest,
-    SubmissionOutcome, SubmitInterruptResponseRequest,
+use openagent_protocol::{
+    submission_requires_synchronous_outcome, AgentInputRequest, CreateConversationRequest,
+    ResumeInterruptRequest, SubmissionOutcome, SubmitInterruptResponseRequest,
 };
 
 /// Transport-neutral application facade for agent execution.
@@ -44,5 +44,35 @@ impl OpenAgentFacade {
         request: SubmitInterruptResponseRequest,
     ) -> Result<(), String> {
         submit_interrupt_response_impl(self.runtime.state(), request).await
+    }
+
+    pub async fn create_conversation(
+        &self,
+        request: CreateConversationRequest,
+    ) -> Result<(), String> {
+        super::create_conversation(
+            self.runtime.state(),
+            request.id,
+            request.title,
+            request.workspace,
+            request.parent_conv_id,
+            request.role_id,
+        )
+        .await
+    }
+
+    pub async fn delete_conversation(&self, conv_id: String) -> Result<(), String> {
+        super::delete_conversation(self.runtime.state(), conv_id).await
+    }
+
+    pub async fn cancel_conversation(&self, conv_id: String) -> Result<(), String> {
+        super::cancel_chat_message(self.runtime.state(), conv_id).await
+    }
+
+    pub async fn renderable_checkpoints(
+        &self,
+        conv_id: String,
+    ) -> Result<Vec<crate::checkpoint::RenderableCheckpoint>, String> {
+        super::get_renderable_checkpoints(self.runtime.state(), conv_id).await
     }
 }

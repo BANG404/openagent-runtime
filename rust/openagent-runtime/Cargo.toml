@@ -3,24 +3,65 @@ name = "openagent-runtime"
 version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Tauri-independent OpenAgent runtime contracts and input routing"
+description = "Embeddable OpenAgent execution engine and runtime services"
 publish = false
 
-[features]
-default = []
-test-api = ["dep:axum", "tokio/macros", "tokio/net", "tokio/rt-multi-thread", "tokio/signal"]
+[lib]
+name = "openagent_runtime"
+path = "src/lib.rs"
 
 [dependencies]
+openagent-protocol = { path = "../openagent-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-axum = { version = "0.8", optional = true }
-tokio = { version = "1", features = ["sync"] }
-
-[dev-dependencies]
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt"] }
-
-[[bin]]
-name = "openagent-runtime-test-api"
-path = "src/bin/test_api.rs"
-required-features = ["test-api"]
+serde_yaml = "0.9"
+schemars = "1"
+rig = { version = "=0.41.0", features = ["rmcp"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-tungstenite = "0.29"
+axum = { version = "0.8", features = ["ws"] }
+anyhow = "1"
+dirs = "5"
+toml = "0.8"
+walkdir = "2"
+ignore = "0.4"
+futures = "0.3"
+which = "6"
+glob = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+fastembed = { version = "4", features = ["ort-download-binaries"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+spider = { version = "2.52.9", default-features = false, features = ["sync", "reqwest_rustls_tls"] }
+sys-locale = "0.3"
+dotenvy = "0.15"
+tracing = "0.1"
+opentelemetry = "0.31"
+opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry-langfuse = "0.6"
+tracing-opentelemetry = "0.32"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rmcp = { version = "2.2.0", features = [
+    "client", "macros",
+    "transport-streamable-http-client-reqwest",
+    "transport-child-process",
+    "which-command",
+] }
+# rmcp 2.2.0 calls `from_bytes_stream`, which is only available from 0.2.5.
+sse-stream = "=0.2.5"
+regex = "1"
+http = "1"
+mime_guess = "2"
+percent-encoding = "2"
+chrono = { version = "0.4", features = ["clock"] }
+os_info = { version = "3.15.0", default-features = false }
+diffy = "0.3"
+zstd = "0.13"
+sha2 = "0.10"
+base64 = "0.22"
+bytes = "1"
+hnsw_rs = "0.3.4"
+html2text = "0.17.1"
+tempfile = "3"
+fs2 = "0.4"

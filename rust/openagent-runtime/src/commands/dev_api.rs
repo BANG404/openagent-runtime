@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use openagent_runtime::{AgentInputRequest, ResumeInterruptRequest};
+use openagent_protocol::{AgentInputRequest, ResumeInterruptRequest};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
@@ -314,18 +314,18 @@ async fn health(
 async fn agent_commands(
     AxumState(state): AxumState<DevApiState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<openagent_runtime::CommandSpec>>, ApiError> {
+) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, ApiError> {
     authorize(&headers, &state)?;
-    Ok(Json(openagent_runtime::command_specs()))
+    Ok(Json(openagent_protocol::command_specs()))
 }
 
 async fn resolve_input_contract(
     AxumState(state): AxumState<DevApiState>,
     headers: HeaderMap,
     Json(request): Json<ChatRequest>,
-) -> Result<Json<openagent_runtime::ResolvedInput>, ApiError> {
+) -> Result<Json<openagent_protocol::ResolvedInput>, ApiError> {
     authorize(&headers, &state)?;
-    openagent_runtime::resolve_input(&request.text)
+    openagent_protocol::resolve_input(&request.text)
         .map(Json)
         .map_err(|error| ApiError::bad_request(error.to_string()))
 }

@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use openagent_runtime::{command_specs, resolve_input, InputError};
+use openagent_protocol::{command_specs, resolve_input, InputError};
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -43,7 +43,7 @@ async fn main() {
         .with_state(ApiState { address });
 
     println!(
-        "{{\"service\":\"openagent-runtime-test-api\",\"base_url\":\"http://{}\"}}",
+        "{{\"service\":\"openagent-protocol-test-api\",\"base_url\":\"http://{}\"}}",
         address
     );
     if let Err(error) = axum::serve(listener, app)
@@ -58,12 +58,12 @@ async fn main() {
 async fn health(State(state): State<ApiState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
-        "service": "openagent-runtime-test-api",
+        "service": "openagent-protocol-test-api",
         "address": state.address,
     }))
 }
 
-async fn commands() -> Json<Vec<openagent_runtime::CommandSpec>> {
+async fn commands() -> Json<Vec<openagent_protocol::CommandSpec>> {
     Json(command_specs())
 }
 
@@ -96,7 +96,7 @@ fn parse_port() -> Result<u16, String> {
                     .map_err(|_| format!("invalid port: {value}"))?;
             }
             "--help" | "-h" => {
-                println!("Usage: openagent-runtime-test-api [--port <0-65535>]");
+                println!("Usage: openagent-protocol-test-api [--port <0-65535>]");
                 std::process::exit(0);
             }
             _ => return Err(format!("unknown argument: {argument}")),

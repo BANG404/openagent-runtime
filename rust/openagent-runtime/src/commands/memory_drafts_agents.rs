@@ -1242,7 +1242,7 @@ where
         &agent_config.api_key,
         &agent_config.base_url,
         agent_config.model.as_str(),
-        None::<openagent_runtime::RuntimeEventEmitter>,
+        None::<crate::RuntimeEventEmitter>,
         |model| {
             rig::agent::AgentBuilder::new(model)
                 .preamble(preamble)
@@ -1512,7 +1512,7 @@ static SKILL_CATEGORY_TASK_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
 pub(crate) fn spawn_skill_category_persistence(
-    events: openagent_runtime::RuntimeEventEmitter,
+    events: crate::RuntimeEventEmitter,
     config: Arc<tokio::sync::Mutex<Config>>,
     workspace: Option<String>,
 ) {

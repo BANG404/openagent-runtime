@@ -186,7 +186,7 @@ where
 }
 
 pub(super) async fn compact_history_middleware(
-    events: Option<&openagent_runtime::RuntimeEventEmitter>,
+    events: Option<&crate::RuntimeEventEmitter>,
     conv_id: Option<&str>,
     config: &Config,
     fallback_agent: &AgentConfig,
@@ -310,7 +310,7 @@ pub(super) async fn compact_history_middleware(
 }
 
 pub(super) fn emit_compaction_progress(
-    events: Option<&openagent_runtime::RuntimeEventEmitter>,
+    events: Option<&crate::RuntimeEventEmitter>,
     conv_id: Option<&str>,
     stage: &str,
     error: Option<&str>,
@@ -929,7 +929,7 @@ pub(super) async fn load_mentioned_drafts_context(
     text: &str,
     workspace: Option<&str>,
 ) -> Option<String> {
-    let mentions = openagent_runtime::extract_mentions(text);
+    let mentions = openagent_protocol::extract_mentions(text);
     let mut selected = Vec::new();
     for mention in mentions {
         let (scope, rel) = if let Some(path) = mention.strip_prefix("草稿/项目/") {
@@ -1144,7 +1144,7 @@ mod draft_mention_tests {
     #[test]
     fn extracts_scoped_draft_mentions() {
         assert_eq!(
-            openagent_runtime::extract_mentions(
+            openagent_protocol::extract_mentions(
                 "参考 @草稿/项目/规划/重构.md 和 @\"草稿/全局/产品想法/长期计划.md\""
             ),
             vec![
