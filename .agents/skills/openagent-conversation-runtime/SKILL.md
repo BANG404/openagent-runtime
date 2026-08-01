@@ -82,6 +82,10 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Compaction
 
+- Compaction summaries are concise continuation briefs with four ordered
+  sections: current progress, key decisions, constraints and user preferences,
+  and next steps. Preserve operationally relevant exact details, merge
+  duplicates, and omit obsolete or merely chronological transcript detail.
 - A compaction boundary is a complete tagged `system prompt + summary` message,
   immediately followed by a separately tagged textual replay of the user
   prompt.

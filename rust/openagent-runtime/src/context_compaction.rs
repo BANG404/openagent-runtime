@@ -8,8 +8,8 @@ pub struct CompactionPlan {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CompactionSummaryResponse {
-    /// Factual continuation summary organized by user-message topic, including
-    /// decisions, stated rationale, key progress, outcomes, and next actions.
+    /// Concise factual continuation summary with sections for current progress,
+    /// key decisions, constraints and user preferences, and next steps.
     pub summary: String,
 }
 
@@ -26,7 +26,7 @@ impl Tool for SubmitCompactionSummaryTool {
 
     fn description(&self) -> String {
         format!(
-            "Submit the final structured conversation compaction summary. The summary must not exceed {} estimated tokens. If this tool reports a size error, shorten the summary and call it again.",
+            "Submit the final concise, structured conversation compaction summary. Include current progress, key decisions, constraints and user preferences, and next steps. The summary must not exceed {} estimated tokens. If this tool reports a size error, shorten the summary and call it again.",
             self.max_summary_tokens,
         )
     }
@@ -67,9 +67,9 @@ pub fn validate_compaction_summary_response(
 
 pub fn build_summary_preamble(language: &str) -> &'static str {
     if language == "en" {
-        "You compact coding-agent conversation history. Submit the result by calling the submit_compaction_summary tool with a factual continuation summary string organized by user-message topic. Capture decisions and their stated rationale, key information and execution progress, outcomes, and explicit next actions. Use only facts visible in the conversation; do not invent hidden reasoning. If the tool reports that the summary exceeds its size limit, shorten it and call the tool again. Do not answer in plain text."
+        "You compact coding-agent conversation history. Submit the result by calling the submit_compaction_summary tool with a concise factual continuation summary containing exactly four ordered sections: Current progress, Key decisions, Constraints and user preferences, and Next steps. Keep only information needed to continue the work. Use only facts visible in the conversation; do not invent hidden reasoning. If the tool reports that the summary exceeds its size limit, shorten it and call the tool again. Do not answer in plain text."
     } else {
-        "你负责压缩编程 Agent 的对话历史。请调用 submit_compaction_summary 工具提交按用户消息主题组织的事实摘要，记录已做决定及对话中明确给出的依据、关键信息与执行进展、结果，并明确提醒下一步行动。只使用对话中可见的事实，不要编造隐藏推理。若工具返回超过大小限制的错误，请继续压缩后再次调用。不要直接输出文本。"
+        "你负责压缩编程 Agent 的对话历史。请调用 submit_compaction_summary 工具提交简洁的事实摘要，并严格按以下顺序包含四个部分：当前进展、关键决策、约束和用户偏好、下一步。只保留继续工作所需的信息，只使用对话中可见的事实，不要编造隐藏推理。若工具返回超过大小限制的错误，请继续压缩后再次调用。不要直接输出文本。"
     }
 }
 
@@ -129,11 +129,11 @@ pub fn plan_forced_compaction(messages: &[SerializableMessage]) -> Option<Compac
 pub fn build_summary_task(transcript: &str, language: &str, extra_prompt: &str) -> String {
     let base = if language == "en" {
         format!(
-            "Summarize the earlier conversation below for another coding agent. Organize the summary around the relevant user messages as topics, retaining each request's intent and current status. For each topic, record decisions and their stated rationale, key information and execution progress, completed work and outcomes, blockers or unfinished work, and the explicit next actions required. Preserve constraints, file paths, commands, errors, tool outcomes, and exact identifiers. Be concise but operationally complete. Use only rationale visible in the conversation; do not invent facts or hidden reasoning. Return the result in the `summary` field.\n\n{transcript}"
+            "Summarize the earlier conversation below for another coding agent. Return compact Markdown in the `summary` field with exactly these sections in this order:\n\n## Current progress\nState the active goal and scope, completed and in-progress work, verified outcomes, and blockers.\n\n## Key decisions\nRecord decisions and only the rationale explicitly stated in the conversation.\n\n## Constraints and user preferences\nPreserve explicit requirements, restrictions, user preferences, environment details, file paths, commands, errors, tool outcomes, and exact identifiers that still matter.\n\n## Next steps\nList concrete remaining actions in priority order; write `None` if no action remains.\n\nUse short bullets, merge duplicates, and omit obsolete, incidental, or purely chronological detail. Keep the summary concise but sufficient to resume the task without rereading the transcript. Use only facts visible in the conversation; do not invent facts or hidden reasoning.\n\n{transcript}"
         )
     } else {
         format!(
-            "请为另一个编程 Agent 总结以下较早的对话。以相关用户消息为主题组织摘要，保留每项请求的意图与当前状态。每个主题都应记录已做决定及对话中明确给出的依据、关键信息与执行进展、已完成工作与结果、阻塞或未完成事项，并明确提醒下一步需要做什么。保留约束、文件路径、命令、错误、工具结果和精确标识符。内容应简洁但足以继续执行；只记录对话中可见的依据，不要编造事实或隐藏推理。请将结果放在 `summary` 字段中。\n\n{transcript}"
+            "请为另一个编程 Agent 总结以下较早的对话。将精简的 Markdown 放入 `summary` 字段，并严格按以下顺序组织：\n\n## 当前进展\n说明当前目标和范围、已完成和进行中的工作、已验证结果及阻塞项。\n\n## 关键决策\n记录已做决定，以及对话中明确给出的依据。\n\n## 约束和用户偏好\n保留仍然有效的明确要求、限制、用户偏好、环境信息、文件路径、命令、错误、工具结果和精确标识符。\n\n## 下一步\n按优先级列出具体的剩余行动；若没有后续行动则写“无”。\n\n使用简短要点，合并重复内容，省略已失效、偶发或仅按时间罗列的细节。摘要应简洁，但要足以在不重读原对话的情况下继续任务。只使用对话中可见的事实，不要编造事实或隐藏推理。\n\n{transcript}"
         )
     };
     let extra_prompt = extra_prompt.trim();
@@ -326,18 +326,40 @@ mod tests {
     }
 
     #[test]
-    fn summary_task_requires_user_topics_decisions_progress_and_next_actions() {
+    fn summary_task_requires_concise_ordered_continuation_sections() {
         let english = build_summary_task("[user]\nFix the bug", "en", "");
-        assert!(english.contains("user messages as topics"));
-        assert!(english.contains("decisions and their stated rationale"));
-        assert!(english.contains("execution progress"));
-        assert!(english.contains("explicit next actions"));
+        let english_sections = [
+            "## Current progress",
+            "## Key decisions",
+            "## Constraints and user preferences",
+            "## Next steps",
+        ];
+        let english_positions: Vec<_> = english_sections
+            .iter()
+            .map(|section| english.find(section).expect("missing English section"))
+            .collect();
+        assert!(english_positions
+            .windows(2)
+            .all(|positions| positions[0] < positions[1]));
+        assert!(english.contains("Use short bullets, merge duplicates"));
+        assert!(english.contains("omit obsolete, incidental, or purely chronological detail"));
 
         let chinese = build_summary_task("[user]\n修复问题", "zh-CN", "");
-        assert!(chinese.contains("以相关用户消息为主题"));
-        assert!(chinese.contains("已做决定及对话中明确给出的依据"));
-        assert!(chinese.contains("执行进展"));
-        assert!(chinese.contains("下一步需要做什么"));
+        let chinese_sections = [
+            "## 当前进展",
+            "## 关键决策",
+            "## 约束和用户偏好",
+            "## 下一步",
+        ];
+        let chinese_positions: Vec<_> = chinese_sections
+            .iter()
+            .map(|section| chinese.find(section).expect("missing Chinese section"))
+            .collect();
+        assert!(chinese_positions
+            .windows(2)
+            .all(|positions| positions[0] < positions[1]));
+        assert!(chinese.contains("使用简短要点，合并重复内容"));
+        assert!(chinese.contains("省略已失效、偶发或仅按时间罗列的细节"));
     }
 
     #[test]
