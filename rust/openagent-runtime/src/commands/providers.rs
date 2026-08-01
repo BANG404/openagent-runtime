@@ -332,6 +332,54 @@ macro_rules! with_provider_completion_model {
     }};
 }
 
+/// Execute a block with either a host-registered completion backend or the
+/// built-in Rig provider selected by configuration. Both paths yield a normal
+/// Rig `CompletionModel`, so the surrounding Agent loop and all runtime
+/// persistence invariants remain identical.
+macro_rules! with_runtime_completion_model {
+    ($state:expr, $agent:expr, $auth_events:expr, |$model:ident| $body:block) => {{
+        if let Some(backend) = $state
+            .model_backends
+            .get($agent.provider_id.as_str())
+            .cloned()
+        {
+            let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
+            $body
+        } else {
+            with_provider_completion_model!(
+                $agent.provider.as_str(),
+                &$agent.api_key,
+                &$agent.base_url,
+                $agent.model.as_str(),
+                $auth_events,
+                |$model| $body
+            )
+        }
+    }};
+}
+
+/// Resolve a host backend from the active facade submission scope. Structured
+/// flash requests, compaction, approval classification, and the main chat turn
+/// therefore use the same backend without threading host state through every
+/// internal helper.
+macro_rules! with_active_completion_model {
+    ($agent:expr, $auth_events:expr, |$model:ident| $body:block) => {{
+        if let Some(backend) = crate::model::active_model_backend($agent.provider_id.as_str()) {
+            let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
+            $body
+        } else {
+            with_provider_completion_model!(
+                $agent.provider.as_str(),
+                &$agent.api_key,
+                &$agent.base_url,
+                $agent.model.as_str(),
+                $auth_events,
+                |$model| $body
+            )
+        }
+    }};
+}
+
 pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> String {
     reasoning
         .content

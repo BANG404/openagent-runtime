@@ -55,7 +55,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     let provider_roles = load_provider_role_references(&state, workspace.as_deref()).await;
     let chat_agent = selected_chat_agent(&config, None)?;
     let context_compaction_threshold = selected_chat_compaction_threshold(&config, None);
-    if !crate::config::agent_credentials_configured(&chat_agent) {
+    if !crate::model::model_credentials_available(&chat_agent) {
         return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
     let sid = {
@@ -539,11 +539,9 @@ pub(super) async fn resume_interrupted_chat_impl(
         .scope(
             conv_id.clone(),
             crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(prompt_checkpoint_writer.clone(), async {
-                with_provider_completion_model!(
-                    chat_agent.provider.as_str(),
-                    &chat_agent.api_key,
-                    &chat_agent.base_url,
-                    chat_agent.model.as_str(),
+                with_runtime_completion_model!(
+                    state,
+                    &chat_agent,
                     Some(runtime.state().events.clone()),
                     |model| {
                         let agent = rig::agent::AgentBuilder::new(model)

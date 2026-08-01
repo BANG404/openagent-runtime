@@ -301,6 +301,7 @@ pub async fn get_startup_bootstrap(
         state.events.clone(),
         state.config.clone(),
         workspace_value.clone(),
+        state.model_backends.clone(),
     );
     if let Err(error) = register_workspace_window(runtime.clone(), workspace_value.as_deref()).await
     {
@@ -460,6 +461,7 @@ pub async fn set_workspace(
         state.events.clone(),
         state.config.clone(),
         path.clone(),
+        state.model_backends.clone(),
     );
     if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
         tracing::warn!(%error, "failed to register workspace window");

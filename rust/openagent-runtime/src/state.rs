@@ -1,6 +1,7 @@
 use crate::checkpoint::{CheckpointData, SerializableMessage};
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
+use crate::model::SharedModelBackend;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
 use crate::tools::{ScheduleChatHookArgs, WorkspaceArc};
 pub use crate::ChatCancellation;
@@ -223,6 +224,10 @@ pub struct AppState {
     pub event_bus: RuntimeEventBus,
     pub events: RuntimeEventEmitter,
     pub config: Arc<Mutex<Config>>,
+    /// Completion backends supplied by an embedding host, keyed by configured
+    /// provider ID. Registered backends take precedence over built-in provider
+    /// construction while preserving the standard Rig agent loop.
+    pub model_backends: Arc<HashMap<String, SharedModelBackend>>,
     /// Serializes every read-modify-write transition of the canonical config
     /// file so independent commands cannot persist stale snapshots out of order.
     pub config_persistence_lock: Arc<Mutex<()>>,
@@ -275,6 +280,7 @@ impl AppState {
     pub fn new(
         event_bus: RuntimeEventBus,
         config: Arc<Mutex<Config>>,
+        model_backends: Arc<HashMap<String, SharedModelBackend>>,
         conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
         embedding_model: EmbeddingModel,
         tool_server: ToolServerHandle,
@@ -291,6 +297,7 @@ impl AppState {
             events: event_bus.emitter(),
             event_bus,
             config,
+            model_backends,
             config_persistence_lock: Arc::new(Mutex::new(())),
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),

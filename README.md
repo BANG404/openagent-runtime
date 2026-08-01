@@ -24,6 +24,7 @@ public application repository.
   client. It contains protocol DTOs, SSE parsing, and Node/Bun process lifecycle
   helpers, but no agent execution logic.
 - `docs/architecture.md`: protocol boundary and transport invariants.
+- `docs/rust-embedding.md`: supported Rust host extension and lifecycle API.
 
 Contributor instructions and private runtime skills live in `AGENTS.md` and
 `.agents/skills/`. Keep SDK implementation documentation here rather than

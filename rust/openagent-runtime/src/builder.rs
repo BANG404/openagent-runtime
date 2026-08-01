@@ -1,13 +1,16 @@
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
+use crate::model::{ModelBackend, SharedModelBackend};
 use crate::state::{
     AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, OpenAgentRuntime,
     SharedRuntimeHandle,
 };
 use crate::RuntimeEventBus;
 use crate::{mcp, terminal, tools};
+use rig::tool::server::ToolServerHandle;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
@@ -19,8 +22,10 @@ use tokio::sync::Mutex;
 pub struct RuntimeBuilder {
     config: Config,
     conversation_memory: Option<ConversationMemory>,
-    workspace: Option<String>,
+    workspace: tools::WorkspaceArc,
     event_bus: RuntimeEventBus,
+    model_backends: HashMap<String, SharedModelBackend>,
+    tool_servers: Option<(ToolServerHandle, ToolServerHandle)>,
 }
 
 impl RuntimeBuilder {
@@ -28,8 +33,10 @@ impl RuntimeBuilder {
         Self {
             config,
             conversation_memory: None,
-            workspace: None,
+            workspace: Arc::new(Mutex::new(None)),
             event_bus: RuntimeEventBus::default(),
+            model_backends: HashMap::new(),
+            tool_servers: None,
         }
     }
 
@@ -38,10 +45,30 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Open OpenAgent's SQLite store under an explicit application-data root.
+    /// Unlike `openagent-app` bootstrap this never discovers a global directory.
+    pub fn sqlite_store(
+        mut self,
+        application_data_root: impl Into<PathBuf>,
+    ) -> Result<Self, RuntimeBuilderError> {
+        self.conversation_memory = Some(
+            ConversationMemory::try_new(application_data_root.into())
+                .map_err(|error| RuntimeBuilderError::Storage(error.to_string()))?,
+        );
+        Ok(self)
+    }
+
     /// Configure the workspace owned by this runtime instance.
     pub fn workspace(mut self, workspace: impl Into<String>) -> Self {
         let workspace = workspace.into();
-        self.workspace = (!workspace.is_empty()).then_some(workspace);
+        self.workspace = Arc::new(Mutex::new((!workspace.is_empty()).then_some(workspace)));
+        self
+    }
+
+    /// Use a host-owned workspace cell. Updates made by either side are visible
+    /// to subsequent runtime turns and built-in tools.
+    pub fn workspace_handle(mut self, workspace: tools::WorkspaceArc) -> Self {
+        self.workspace = workspace;
         self
     }
 
@@ -50,11 +77,53 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Register a completion backend for one configured provider ID.
+    ///
+    /// The corresponding `Config.providers` entry still owns the available
+    /// model names and default/retry bindings. The provider's API key and type
+    /// are ignored whenever this backend is selected.
+    pub fn model_backend<B>(mut self, provider_id: impl Into<String>, backend: B) -> Self
+    where
+        B: ModelBackend,
+    {
+        self.model_backends
+            .insert(provider_id.into(), Arc::new(backend));
+        self
+    }
+
+    pub fn shared_model_backend(
+        mut self,
+        provider_id: impl Into<String>,
+        backend: SharedModelBackend,
+    ) -> Self {
+        self.model_backends.insert(provider_id.into(), backend);
+        self
+    }
+
+    /// Replace the default OpenAgent tool registries. Both ordinary and recall
+    /// handles participate in the same canonical Agent loop.
+    pub fn tool_servers(mut self, primary: ToolServerHandle, recall: ToolServerHandle) -> Self {
+        self.tool_servers = Some((primary, recall));
+        self
+    }
+
     pub fn build(self) -> Result<RuntimeBootstrap, RuntimeBuilderError> {
+        for provider_id in self.model_backends.keys() {
+            if !self
+                .config
+                .providers
+                .iter()
+                .any(|provider| provider.enabled && provider.id == *provider_id)
+            {
+                return Err(RuntimeBuilderError::UnconfiguredModelBackend(
+                    provider_id.clone(),
+                ));
+            }
+        }
         let initial_locale = self.config.language.clone();
         let web_search_enabled = self.config.web_search.is_configured();
         let config = Arc::new(Mutex::new(self.config));
-        let workspace: tools::WorkspaceArc = Arc::new(Mutex::new(self.workspace));
+        let workspace = self.workspace;
         let interrupt_channels: InterruptChannels = Arc::new(Mutex::new(HashMap::new()));
         let runtime_handle = SharedRuntimeHandle::default();
         let terminal_sessions: terminal::TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
@@ -65,35 +134,40 @@ impl RuntimeBuilder {
         let embedding_model: crate::state::EmbeddingModel = Arc::new(Mutex::new(None));
         let cancel_flags = Arc::new(Mutex::new(HashMap::<String, Arc<ChatCancellation>>::new()));
 
-        let tool_server = mcp::build_base_tool_server(
-            config.clone(),
-            workspace.clone(),
-            interrupt_channels.clone(),
-            runtime_handle.clone(),
-            terminal_sessions.clone(),
-            terminal_approval_grants.clone(),
-            conversation_memory.clone(),
-            embedding_model.clone(),
-            false,
-            web_search_enabled,
-            cancel_flags.clone(),
-        );
-        let recall_tool_server = mcp::build_base_tool_server(
-            config.clone(),
-            workspace.clone(),
-            interrupt_channels.clone(),
-            runtime_handle.clone(),
-            terminal_sessions.clone(),
-            terminal_approval_grants.clone(),
-            conversation_memory.clone(),
-            embedding_model.clone(),
-            true,
-            web_search_enabled,
-            cancel_flags.clone(),
-        );
+        let (tool_server, recall_tool_server) = self.tool_servers.unwrap_or_else(|| {
+            (
+                mcp::build_base_tool_server(
+                    config.clone(),
+                    workspace.clone(),
+                    interrupt_channels.clone(),
+                    runtime_handle.clone(),
+                    terminal_sessions.clone(),
+                    terminal_approval_grants.clone(),
+                    conversation_memory.clone(),
+                    embedding_model.clone(),
+                    false,
+                    web_search_enabled,
+                    cancel_flags.clone(),
+                ),
+                mcp::build_base_tool_server(
+                    config.clone(),
+                    workspace.clone(),
+                    interrupt_channels.clone(),
+                    runtime_handle.clone(),
+                    terminal_sessions.clone(),
+                    terminal_approval_grants.clone(),
+                    conversation_memory.clone(),
+                    embedding_model.clone(),
+                    true,
+                    web_search_enabled,
+                    cancel_flags.clone(),
+                ),
+            )
+        });
         let state = AppState::new(
             self.event_bus,
             config,
+            Arc::new(self.model_backends),
             conversation_memory,
             embedding_model,
             tool_server,
@@ -126,9 +200,11 @@ pub struct RuntimeBootstrap {
     pub html_preview_roots: HtmlPreviewRoots,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeBuilderError {
     RuntimeHandleAlreadyInitialized,
+    Storage(String),
+    UnconfiguredModelBackend(String),
 }
 
 impl fmt::Display for RuntimeBuilderError {
@@ -137,6 +213,13 @@ impl fmt::Display for RuntimeBuilderError {
             Self::RuntimeHandleAlreadyInitialized => {
                 formatter.write_str("runtime handle was already initialized")
             }
+            Self::Storage(error) => {
+                write!(formatter, "failed to initialize runtime storage: {error}")
+            }
+            Self::UnconfiguredModelBackend(provider_id) => write!(
+                formatter,
+                "model backend provider ID is not enabled in runtime config: {provider_id}"
+            ),
         }
     }
 }
@@ -148,6 +231,9 @@ mod tests {
     use super::RuntimeBuilder;
     use crate::config::Config;
     use crate::CreateConversationRequest;
+    use rig::tool::server::ToolServer;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn builds_without_process_environment_or_persistent_storage() {
@@ -182,6 +268,40 @@ mod tests {
             .renderable_checkpoints("embedded-conversation".to_string())
             .await
             .expect("ephemeral checkpoint projection")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn uses_host_owned_workspace_and_tool_registries() {
+        let workspace = Arc::new(Mutex::new(Some("C:/initial".to_string())));
+        let primary = ToolServer::new().run();
+        let recall = ToolServer::new().run();
+        let runtime = RuntimeBuilder::new(Config::default())
+            .workspace_handle(workspace.clone())
+            .tool_servers(primary, recall)
+            .build()
+            .expect("embedded runtime");
+
+        *workspace.lock().await = Some("C:/updated".to_string());
+        assert_eq!(
+            runtime
+                .runtime
+                .state()
+                .current_workspace
+                .lock()
+                .await
+                .as_deref(),
+            Some("C:/updated")
+        );
+        assert!(runtime
+            .runtime
+            .state()
+            .tool_server
+            .lock()
+            .await
+            .get_tool_defs(None)
+            .await
+            .expect("tool definitions")
             .is_empty());
     }
 }

@@ -39,6 +39,14 @@ recovery, and `OpenAgentRuntime::subscribe()` for live projections. The raw
 `AppState` and module-level commands remain implementation/integration surfaces;
 new embedders must not build their own execution route from them.
 
+Embedding hosts may register a `ModelBackend` by provider ID and replace both
+Rig tool-server handles. Registered models receive the same canonical provider
+projection and execute inside the same Rig agent loop as built-in providers;
+they do not bypass checkpoints, tool-call/result matching, cancellation,
+interrupts, retries, or terminal snapshot persistence. See
+[`rust-embedding.md`](rust-embedding.md) for the supported source-integration
+contract and current distribution limits.
+
 External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
 sessions, runs, text-only run projections, interrupts, cancellation, and SSE.

@@ -60,6 +60,11 @@ state transition over reconciliation or reconstruction heuristics.
 
 - Convert `SerializableMessage` / `SerializableContent` to Rig messages only at
   the request boundary.
+- A host-registered `ModelBackend` must receive that same projected Rig request
+  and run inside the standard agent driver. Custom models must not bypass tool
+  execution, checkpoint writes, interrupts, cancellation, or retry recovery.
+- Model-backend task-local state does not cross `tokio::spawn`; explicitly
+  re-scope every spawned model task with the owning runtime registry.
 - Before every distinct provider completion, persist the complete recovery
   snapshot and evaluate compaction.
 - Start projection at the newest compaction boundary. Combine consecutive

@@ -67,6 +67,17 @@ touches the host application's transcript UI, read the host repository's
   and host frontend call sites together when an IPC contract changes.
 - Keep desktop-only operations behind the explicit local-capability bridge.
   Promote cross-frontend product operations to the typed operation map.
+- Host-registered `ModelBackend` implementations must enter through the Rig
+  completion-model adapter. They receive the canonical provider projection and
+  tool definitions; never give a custom backend a parallel turn loop or let it
+  persist conversation state directly.
+- Match registered model backends by configured provider ID. Provider dialect
+  names are not unique host registration keys. Keep built-in provider fallback
+  behavior when no backend is registered.
+- Tokio task-local model registries do not propagate through `tokio::spawn`.
+  Any background title, memory, hook, skill, approval, or compaction task that
+  can invoke a model must explicitly re-enter `scope_model_backends` with the
+  owning runtime's registry.
 
 ## Commands
 

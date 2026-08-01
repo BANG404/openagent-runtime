@@ -9,6 +9,7 @@ pub mod embedding;
 pub mod goal;
 pub mod html_preview_protocol;
 pub mod mcp;
+pub mod model;
 pub mod skills;
 pub mod state;
 pub mod structured_output;
@@ -25,6 +26,10 @@ mod events;
 
 pub use builder::{RuntimeBootstrap, RuntimeBuilder, RuntimeBuilderError};
 pub use cancellation::{ActiveModelRequestGuard, ChatCancellation};
+pub use checkpoint::{BranchMeta, ConvPatch, ConversationMeta, RenderableCheckpoint};
+pub use conversation_memory::{
+    ConversationMemory as SqliteConversationStore, ConversationPage, ConversationPageCursor,
+};
 pub use events::{
     EventSink, EventSinkError, RuntimeEvent, RuntimeEventBus, RuntimeEventEmitter,
     RuntimeEventReceiver,
@@ -33,4 +38,12 @@ pub use openagent_protocol::{
     AgentInputRequest, ChatModelBinding, CommandSpec, CreateConversationRequest, InputError,
     ResolvedInput, ResumeInterruptRequest, SubmissionOutcome, SubmitInterruptResponseRequest,
 };
+pub use rig::tool::server::{
+    ToolServer as RuntimeToolRegistry, ToolServerHandle as RuntimeToolServer,
+};
+pub use rig::tool::{
+    DynamicTool as RuntimeDynamicTool, Tool as RuntimeTool, ToolContext as RuntimeToolContext,
+    ToolExecutionError as RuntimeToolExecutionError,
+};
 pub use state::{OpenAgentRuntime, RuntimeAsset, RuntimeHost};
+pub use tools::WorkspaceArc as RuntimeWorkspace;

@@ -32,11 +32,19 @@ impl OpenAgentFacade {
         &self,
         request: AgentInputRequest,
     ) -> Result<SubmissionOutcome, String> {
-        submit_agent_input_impl(self.runtime.clone(), self.runtime.state(), request).await
+        crate::model::scope_model_backends(
+            self.runtime.state().model_backends.clone(),
+            submit_agent_input_impl(self.runtime.clone(), self.runtime.state(), request),
+        )
+        .await
     }
 
     pub async fn resume_interrupt(&self, request: ResumeInterruptRequest) -> Result<(), String> {
-        resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request).await
+        crate::model::scope_model_backends(
+            self.runtime.state().model_backends.clone(),
+            resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request),
+        )
+        .await
     }
 
     pub async fn submit_interrupt_response(
@@ -61,6 +69,100 @@ impl OpenAgentFacade {
         .await
     }
 
+    pub async fn conversations(
+        &self,
+        workspace: Option<String>,
+    ) -> Result<Vec<crate::ConversationMeta>, String> {
+        super::get_conversations(self.runtime.state(), workspace).await
+    }
+
+    pub async fn conversation_page(
+        &self,
+        workspace: Option<String>,
+        cursor: Option<crate::ConversationPageCursor>,
+        limit: usize,
+        search_query: Option<String>,
+        filter_by_role: bool,
+        role_id: Option<String>,
+    ) -> Result<crate::ConversationPage, String> {
+        super::get_conversation_page(
+            self.runtime.state(),
+            workspace,
+            cursor,
+            limit,
+            search_query,
+            Some(filter_by_role),
+            role_id,
+        )
+        .await
+    }
+
+    pub async fn conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<crate::ConversationMeta>, String> {
+        super::get_conversation_meta(self.runtime.state(), conv_id).await
+    }
+
+    pub async fn child_conversations(
+        &self,
+        parent_conv_id: String,
+        workspace: Option<String>,
+    ) -> Result<Vec<crate::ConversationMeta>, String> {
+        super::get_child_conversations(self.runtime.state(), parent_conv_id, workspace).await
+    }
+
+    pub async fn update_conversation(
+        &self,
+        conv_id: String,
+        patch: crate::ConvPatch,
+    ) -> Result<(), String> {
+        super::update_conversation(self.runtime.state(), conv_id, patch).await
+    }
+
+    pub async fn create_branch(
+        &self,
+        id: String,
+        conv_id: String,
+        parent_branch_id: Option<String>,
+        forked_from_checkpoint_id: Option<String>,
+        forked_from_message_id: Option<String>,
+    ) -> Result<(), String> {
+        super::create_branch(
+            self.runtime.state(),
+            id,
+            conv_id,
+            parent_branch_id,
+            forked_from_checkpoint_id,
+            forked_from_message_id,
+        )
+        .await
+    }
+
+    pub async fn branches(&self, conv_id: String) -> Result<Vec<crate::BranchMeta>, String> {
+        super::get_branches(self.runtime.state(), conv_id).await
+    }
+
+    pub async fn set_branch_head(
+        &self,
+        branch_id: String,
+        checkpoint_id: String,
+    ) -> Result<(), String> {
+        super::set_branch_head(self.runtime.state(), branch_id, checkpoint_id).await
+    }
+
+    pub async fn set_active_branch_tip(
+        &self,
+        conv_id: String,
+        checkpoint_id: String,
+    ) -> Result<(), String> {
+        super::set_active_branch_tip(self.runtime.state(), conv_id, checkpoint_id).await
+    }
+
+    pub async fn active_branch_tip(&self, conv_id: String) -> Result<Option<String>, String> {
+        super::get_active_branch_tip(self.runtime.state(), conv_id).await
+    }
+
     pub async fn delete_conversation(&self, conv_id: String) -> Result<(), String> {
         super::delete_conversation(self.runtime.state(), conv_id).await
     }
@@ -72,7 +174,7 @@ impl OpenAgentFacade {
     pub async fn renderable_checkpoints(
         &self,
         conv_id: String,
-    ) -> Result<Vec<crate::checkpoint::RenderableCheckpoint>, String> {
+    ) -> Result<Vec<crate::RenderableCheckpoint>, String> {
         super::get_renderable_checkpoints(self.runtime.state(), conv_id).await
     }
 }

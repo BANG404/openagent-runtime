@@ -1,0 +1,174 @@
+# Embedding OpenAgent in a Rust application
+
+`openagent-runtime` supports source-based integration by Rust applications that
+have access to this repository. The crate is Tauri-independent and does not
+start a transport, inspect the process environment, choose a global data root,
+or install OpenAgent product defaults when constructed with `RuntimeBuilder`.
+
+The crate is currently private and `publish = false`. Integrators must use a
+pinned Git revision, a vendored checkout, or a path dependency under the
+project's GPL/commercial licensing terms. There is no crates.io stability or
+availability promise while the API remains at `0.1.x`.
+
+Pin an exact source revision in the embedding application's `Cargo.toml`:
+
+```toml
+[dependencies]
+openagent-runtime = { git = "https://github.com/BANG404/openagent-sdk.git", rev = "<sdk-commit>" }
+```
+
+During local development, a path dependency works as well:
+
+```toml
+openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
+```
+
+## Supported extension surface
+
+| Concern | Integration boundary |
+| --- | --- |
+| Completion model | Implement `model::ModelBackend` and register it by configured provider ID with `RuntimeBuilder::model_backend` |
+| Tools | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers` |
+| Workspace | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle` |
+| Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
+| Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
+| Commands | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API |
+| Desktop capabilities | Optionally implement `RuntimeHost`; all methods have headless-safe defaults |
+
+Static host tools implement the re-exported `RuntimeTool` trait and can be
+registered with `RuntimeToolRegistry::new().tool(tool).run()`. Dynamic tools
+can use `RuntimeDynamicTool`; both routes produce a `RuntimeToolServer` handle
+accepted by `RuntimeBuilder::tool_servers`.
+
+The first-party `openagent-app` crate is not required. It is only the OpenAgent
+product composition for the conventional data directory, configuration file,
+bundled skills, SQLite database, and launch-workspace policy.
+
+## Configure an injected model
+
+A registered backend is selected by `ProviderConfig.id`, not by the provider
+dialect string. The provider entry still owns model discovery, default model,
+retry order, and compaction thresholds. API key and base URL are ignored for a
+registered backend.
+
+The backend is used anywhere that provider ID is selected, including flash
+agents for query rewriting, titles, memory, hook classification, and tool
+approval. A host backend should implement both streaming and non-streaming
+completion plus structured tool calls. Alternatively, configure flash work on
+a different provider binding or disable the optional flash features the host
+does not need.
+
+```rust
+use openagent_runtime::config::{Config, DefaultModelBinding, ProviderConfig};
+
+let mut config = Config::default();
+config.providers = vec![ProviderConfig {
+    id: "host-provider".into(),
+    name: "Host model".into(),
+    provider: "host".into(),
+    api_key: String::new(),
+    base_url: String::new(),
+    enabled: true,
+    models: vec!["host-model".into()],
+    model_context_compaction_thresholds: Default::default(),
+}];
+config.defaults.chat_model = DefaultModelBinding {
+    provider_id: "host-provider".into(),
+    model: "host-model".into(),
+};
+```
+
+`ModelBackend` receives `ModelRequest`, which contains the exact projected
+history, system instructions, tool definitions, tool choice, output schema, and
+generation settings used by the built-in providers. Its stream returns
+`ModelStreamChoice` values. Tool calls returned by the backend are executed by
+the normal runtime tool server and are persisted through the same canonical
+checkpoint path as built-in providers.
+
+Use the re-exported model aliases instead of importing Rig internals directly:
+
+```rust
+use openagent_runtime::model::{
+    model_backend, ModelBackend, ModelCompletionResponse, ModelError,
+    ModelRequest, ModelResponse, ModelStreamResponse,
+};
+
+struct HostBackend;
+
+#[model_backend]
+impl ModelBackend for HostBackend {
+    async fn completion(
+        &self,
+        model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        // Call the host model and convert its response.
+        todo!()
+    }
+
+    async fn stream(
+        &self,
+        model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        // Convert provider chunks to ModelStreamChoice values.
+        todo!()
+    }
+}
+```
+
+Run the minimal example with:
+
+```bash
+cargo run -p openagent-runtime --example host_backend
+```
+
+The stronger end-to-end reference is
+`rust/openagent-runtime/tests/embedded_backend.rs`. It uses a host model, a
+host-owned tool, and the built-in SQLite store to run a complete two-step tool
+loop without Tauri, HTTP, provider credentials, or global configuration. The
+test verifies model/tool invocation, live text events, conversation listing,
+and durable checkpoint restoration through `OpenAgentFacade`.
+
+## Construction and lifecycle
+
+```rust
+let bootstrap = openagent_runtime::OpenAgentRuntime::builder(config)
+    .model_backend("host-provider", HostBackend)
+    .workspace_handle(workspace)
+    .tool_servers(primary_tools, recall_tools)
+    .sqlite_store(application_data_root)?
+    .build()?;
+
+let runtime = bootstrap.runtime;
+let mut events = runtime.subscribe();
+let facade = runtime.facade();
+```
+
+For durable hosts, call `facade.create_conversation(...)` before the first
+submission. The facade also owns conversation listing/paging, metadata updates,
+branch creation and selection, deletion, cancellation, interrupts, and
+renderable checkpoint restoration. Embedders should not reach through
+`OpenAgentRuntime::state()` to call module-level commands.
+
+Subscribe before submitting so the receiver observes the complete live turn.
+The event stream is intentionally lossy under receiver lag; reconnecting
+consumers must recover from `renderable_checkpoints` before resuming live
+events. One runtime instance owns one current workspace and serializes runs per
+conversation while allowing independent conversations to execute concurrently.
+
+## Compatibility boundary
+
+- `openagent-protocol` wire types and `OpenAgentFacade` methods are the intended
+  integration surface.
+- `AppState`, module-level commands, checkpoint SQL, prompt internals, and Rig
+  provider implementations are first-party implementation details.
+- Pin the SDK Git revision. Breaking Rust API changes may occur before `1.0`.
+- Never persist live events as the conversation authority. Durable checkpoint
+  snapshots remain authoritative.
+- Provider secrets, prompts, reasoning, and Inspector data are outside the
+  public harness protocol and must remain protected by the embedding host.
+
+Custom persistence engines are not yet a public port. Embedders that need
+durable runtime-owned branch, attachment, and checkpoint semantics must use the
+built-in SQLite store; ephemeral hosts can own higher-level records externally.

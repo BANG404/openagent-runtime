@@ -25,10 +25,18 @@ let facade = runtime.facade();
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The facade is the stable Rust entry point for creating conversations,
-submitting input, cancelling runs, loading renderable checkpoints, deleting
-conversations, and resuming interrupts. Module-level commands and `AppState`
-exist for the first-party adapters and are not the embedding boundary.
+The facade is the stable Rust entry point for creating, listing, paging,
+updating, branching, and deleting conversations; submitting and cancelling
+runs; restoring renderable checkpoints; and resuming interrupts. Module-level
+commands and `AppState` exist for the first-party adapters and are not the
+embedding boundary.
+
+Embedding hosts can supply a completion implementation with
+`RuntimeBuilder::model_backend`, replace the ordinary and recall tool
+registries with `tool_servers`, share mutable workspace ownership with
+`workspace_handle`, and explicitly choose ephemeral or built-in SQLite
+persistence. See [`../../docs/rust-embedding.md`](../../docs/rust-embedding.md)
+and the compiling `tests/embedded_backend.rs` reference.
 
 `openagent-app` is the OpenAgent product composition layer. It applies the
 standard application-data directory, configuration, bundled skills, SQLite

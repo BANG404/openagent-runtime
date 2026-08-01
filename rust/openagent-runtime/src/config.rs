@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
+    #[serde(default)]
+    pub provider_id: String,
     pub provider: String,
     pub model: String,
     pub api_key: String,
@@ -698,6 +700,7 @@ pub fn agent_for_binding(
         return Err("Selected model is unavailable".to_string());
     }
     Ok(AgentConfig {
+        provider_id: provider.id.clone(),
         provider: provider.provider.clone(),
         model: binding.model.clone(),
         api_key: provider.api_key.clone(),
@@ -990,6 +993,7 @@ mod tests {
     fn credential_validation_allows_auth_backed_and_local_providers_without_keys() {
         for provider in ["chatgpt", "ollama", "llamafile"] {
             assert!(agent_credentials_configured(&AgentConfig {
+                provider_id: "provider".into(),
                 provider: provider.into(),
                 model: "test-model".into(),
                 api_key: String::new(),
@@ -997,6 +1001,7 @@ mod tests {
             }));
         }
         assert!(!agent_credentials_configured(&AgentConfig {
+            provider_id: "provider".into(),
             provider: "openai".into(),
             model: "test-model".into(),
             api_key: "  ".into(),

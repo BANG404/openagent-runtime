@@ -163,6 +163,7 @@ pub async fn trigger_memory_agent(
     let cm_arc = state.conversation_memory.clone();
     let em_arc = state.embedding_model.clone();
     let runtime_handle = state.runtime_handle.clone();
+    let model_backends = state.model_backends.clone();
 
     tracing::info!(
         target: "openagent::app",
@@ -173,25 +174,28 @@ pub async fn trigger_memory_agent(
         "agent triggered"
     );
 
-    tokio::spawn(async move {
-        if syncing
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            let _guard = lock.write().await;
-            run_memory_flash_agent(
-                &config,
-                &history,
-                workspace.as_deref(),
-                cm_arc,
-                em_arc,
-                runtime_handle,
-                conv_id.as_deref(),
-            )
-            .await;
-            syncing.store(false, Ordering::SeqCst);
-        }
-    });
+    tokio::spawn(crate::model::scope_model_backends(
+        model_backends,
+        async move {
+            if syncing
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let _guard = lock.write().await;
+                run_memory_flash_agent(
+                    &config,
+                    &history,
+                    workspace.as_deref(),
+                    cm_arc,
+                    em_arc,
+                    runtime_handle,
+                    conv_id.as_deref(),
+                )
+                .await;
+                syncing.store(false, Ordering::SeqCst);
+            }
+        },
+    ));
 
     Ok(())
 }
@@ -1237,13 +1241,8 @@ where
     let captured = Arc::new(std::sync::Mutex::new(None));
     let hook = CaptureStructuredToolHook::<T>::new(tool_name, captured.clone(), validate);
 
-    let prompt_result = with_provider_completion_model!(
-        agent_config.provider.as_str(),
-        &agent_config.api_key,
-        &agent_config.base_url,
-        agent_config.model.as_str(),
-        None::<crate::RuntimeEventEmitter>,
-        |model| {
+    let prompt_result =
+        with_active_completion_model!(agent_config, None::<crate::RuntimeEventEmitter>, |model| {
             rig::agent::AgentBuilder::new(model)
                 .preamble(preamble)
                 .tool(tool)
@@ -1252,8 +1251,7 @@ where
                 .max_turns(STRUCTURED_TOOL_MAX_TURNS)
                 .add_hook(hook)
                 .await
-        }
-    );
+        });
 
     let captured = captured.lock().ok().and_then(|captured| captured.clone());
     if let Some(raw) = captured {
@@ -1438,7 +1436,7 @@ pub(crate) async fn categorize_skills_with_flash(
     }
 
     let agent = effective_flash_agent_config(config)?;
-    if !crate::config::agent_credentials_configured(&agent) {
+    if !crate::model::model_credentials_available(&agent) {
         return Err("flash model API key is not configured".to_string());
     }
     let task = append_user_flash_prompt(
@@ -1515,55 +1513,65 @@ pub(crate) fn spawn_skill_category_persistence(
     events: crate::RuntimeEventEmitter,
     config: Arc<tokio::sync::Mutex<Config>>,
     workspace: Option<String>,
+    model_backends: crate::model::ModelBackendRegistry,
 ) {
-    tokio::spawn(async move {
-        let task_lock = SKILL_CATEGORY_TASK_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-        let _guard = task_lock.lock().await;
-        let config = config.lock().await.clone();
-        if !config.flash_agents.skill_category.enabled {
-            return;
-        }
+    tokio::spawn(crate::model::scope_model_backends(
+        model_backends,
+        persist_skill_categories(events, config, workspace),
+    ));
+}
 
-        let mut categorized = skills::load_all_skills(workspace.as_deref()).await;
-        if categorized.iter().all(|skill| skill.category.is_some()) {
-            return;
+async fn persist_skill_categories(
+    events: crate::RuntimeEventEmitter,
+    config: Arc<tokio::sync::Mutex<Config>>,
+    workspace: Option<String>,
+) {
+    let task_lock = SKILL_CATEGORY_TASK_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = task_lock.lock().await;
+    let config = config.lock().await.clone();
+    if !config.flash_agents.skill_category.enabled {
+        return;
+    }
+
+    let mut categorized = skills::load_all_skills(workspace.as_deref()).await;
+    if categorized.iter().all(|skill| skill.category.is_some()) {
+        return;
+    }
+    if let Err(error) = categorize_skills_with_flash(&config, &mut categorized, None).await {
+        tracing::warn!(
+            workspace = workspace.as_deref().unwrap_or(""),
+            %error,
+            "background skill category task failed"
+        );
+        return;
+    }
+
+    match skills::persist_skill_categories(&categorized).await {
+        Ok(0) => {}
+        Ok(updated_count) => {
+            tracing::info!(
+                workspace = workspace.as_deref().unwrap_or(""),
+                updated_count,
+                "background skill categories persisted"
+            );
+            events
+                .emit(
+                    "skills-updated",
+                    serde_json::json!({
+                        "workspace": workspace,
+                        "updated_count": updated_count,
+                    }),
+                )
+                .ok();
         }
-        if let Err(error) = categorize_skills_with_flash(&config, &mut categorized, None).await {
+        Err(error) => {
             tracing::warn!(
                 workspace = workspace.as_deref().unwrap_or(""),
                 %error,
-                "background skill category task failed"
+                "failed to persist background skill categories"
             );
-            return;
         }
-
-        match skills::persist_skill_categories(&categorized).await {
-            Ok(0) => {}
-            Ok(updated_count) => {
-                tracing::info!(
-                    workspace = workspace.as_deref().unwrap_or(""),
-                    updated_count,
-                    "background skill categories persisted"
-                );
-                events
-                    .emit(
-                        "skills-updated",
-                        serde_json::json!({
-                            "workspace": workspace,
-                            "updated_count": updated_count,
-                        }),
-                    )
-                    .ok();
-            }
-            Err(error) => {
-                tracing::warn!(
-                    workspace = workspace.as_deref().unwrap_or(""),
-                    %error,
-                    "failed to persist background skill categories"
-                );
-            }
-        }
-    });
+    }
 }
 
 pub(crate) async fn request_flash_structured_tool_output<T, ToolT>(
@@ -1726,18 +1734,28 @@ pub(super) async fn schedule_flash_agents(
         loop {
             while let Some(request) = { pending.lock().await.take() } {
                 let _guard = lock.write().await;
-                run_flash_agents(
-                    &request.config,
-                    &request.history,
-                    request.workspace.as_deref(),
-                    cm_arc.clone(),
-                    em_arc.clone(),
-                    runtime_handle.clone(),
-                    request.skip_hook_agent,
-                    request.conv_id.as_deref(),
-                    request.trigger,
-                )
-                .await;
+                let run = || {
+                    run_flash_agents(
+                        &request.config,
+                        &request.history,
+                        request.workspace.as_deref(),
+                        cm_arc.clone(),
+                        em_arc.clone(),
+                        runtime_handle.clone(),
+                        request.skip_hook_agent,
+                        request.conv_id.as_deref(),
+                        request.trigger,
+                    )
+                };
+                if let Some(runtime) = runtime_handle.get() {
+                    crate::model::scope_model_backends(
+                        runtime.state().model_backends.clone(),
+                        run(),
+                    )
+                    .await;
+                } else {
+                    run().await;
+                }
             }
 
             syncing.store(false, Ordering::SeqCst);
@@ -2289,7 +2307,10 @@ pub(super) async fn schedule_title_flash_agent(
     };
 
     let task_conv_id = conv_id.clone();
-    let handle = tokio::spawn(async move {
+    let model_backends = runtime_handle
+        .get()
+        .map(|runtime| runtime.state().model_backends.clone());
+    let task = async move {
         run_title_flash_agent(
             &config,
             &history,
@@ -2300,7 +2321,13 @@ pub(super) async fn schedule_title_flash_agent(
             runtime_handle,
         )
         .await;
-    });
+    };
+    let handle = match model_backends {
+        Some(model_backends) => {
+            tokio::spawn(crate::model::scope_model_backends(model_backends, task))
+        }
+        None => tokio::spawn(task),
+    };
     let mut active = tasks.lock().await;
     if let Some(previous) = active.insert(task_conv_id, handle) {
         previous.abort();
@@ -2330,7 +2357,7 @@ pub(super) async fn run_title_flash_agent(
     let Ok(effective) = effective_flash_agent_config(config) else {
         return;
     };
-    if !crate::config::agent_credentials_configured(&effective) {
+    if !crate::model::model_credentials_available(&effective) {
         return;
     }
 
@@ -2525,7 +2552,7 @@ pub(super) async fn run_memory_flash_agent(
         return;
     };
 
-    if !crate::config::agent_credentials_configured(&effective) {
+    if !crate::model::model_credentials_available(&effective) {
         return;
     }
 
@@ -2711,7 +2738,7 @@ pub(super) async fn run_hook_flash_agent(
     let Ok(effective) = effective_flash_agent_config(config) else {
         return;
     };
-    if !crate::config::agent_credentials_configured(&effective) {
+    if !crate::model::model_credentials_available(&effective) {
         return;
     }
 
@@ -2858,6 +2885,7 @@ mod structured_output_env_tests {
         ToolT: Tool + Clone + 'static,
     {
         let agent_config = AgentConfig {
+            provider_id: config.provider.clone(),
             provider: config.provider.clone(),
             model: config.model.clone(),
             api_key: config.api_key.clone(),

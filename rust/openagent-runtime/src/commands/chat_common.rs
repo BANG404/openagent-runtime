@@ -234,7 +234,7 @@ pub(super) async fn compact_history_middleware(
 
     let summary_agent =
         effective_flash_agent_config(config).unwrap_or_else(|_| fallback_agent.clone());
-    if !crate::config::agent_credentials_configured(&summary_agent) {
+    if !crate::model::model_credentials_available(&summary_agent) {
         emit_compaction_progress(
             events,
             conv_id,
@@ -377,7 +377,7 @@ pub(super) async fn compact_conversation(
     let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
     let context_compaction_threshold =
         selected_chat_compaction_threshold(&config, model_binding.as_ref());
-    if !crate::config::agent_credentials_configured(&chat_agent) {
+    if !crate::model::model_credentials_available(&chat_agent) {
         return Err(t(runtime, "api_key_not_configured"));
     }
 
@@ -1016,6 +1016,7 @@ mod draft_mention_tests {
         config.agent_turn_limit_enabled = true;
         config.model_retry.retry_count = 3;
         let selected = crate::config::AgentConfig {
+            provider_id: "provider".into(),
             provider: "openai".into(),
             model: "selected".into(),
             api_key: "test".into(),
@@ -1033,6 +1034,7 @@ mod draft_mention_tests {
         let mut config = crate::config::Config::default();
         config.model_retry.retry_count = 3;
         let selected = crate::config::AgentConfig {
+            provider_id: "provider".into(),
             provider: "openai".into(),
             model: "selected".into(),
             api_key: "test".into(),

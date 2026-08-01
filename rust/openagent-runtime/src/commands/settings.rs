@@ -113,6 +113,7 @@ pub async fn save_settings(
         state.events.clone(),
         state.config.clone(),
         workspace,
+        state.model_backends.clone(),
     );
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     Ok(saved)
@@ -179,6 +180,7 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             runtime.state().events.clone(),
             runtime.state().config.clone(),
             workspace,
+            runtime.state().model_backends.clone(),
         );
         if let Err(error) = super::skills_files_mcp::refresh_mcp_servers(runtime.state()).await {
             tracing::warn!(%error, "failed to refresh MCP servers after configuration reload");
