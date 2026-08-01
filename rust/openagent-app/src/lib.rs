@@ -19,6 +19,7 @@ pub mod tools;
 pub mod tracing_setup;
 pub mod wsl;
 
+use anyhow::Context;
 use commands::get_workspace_launch_context;
 use config::{ensure_global_memory, load_config};
 use conversation_memory::ConversationMemory;
@@ -48,10 +49,8 @@ pub struct RuntimeBootstrap {
     pub html_preview_roots: HtmlPreviewRoots,
 }
 
-pub fn bootstrap_runtime(agent_server: bool) -> RuntimeBootstrap {
-    if let Err(error) = config::ensure_config_dir() {
-        eprintln!("[openagent] Failed to prepare application data directory: {error}");
-    }
+pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
+    config::ensure_config_dir().context("Failed to prepare application data directory")?;
     let mut config = load_config().unwrap_or_else(|error| {
         eprintln!("[openagent] Failed to load config, using defaults: {error}");
         Default::default()
@@ -69,9 +68,10 @@ pub fn bootstrap_runtime(agent_server: bool) -> RuntimeBootstrap {
         eprintln!("[openagent] Failed to install default skills: {error}");
     }
 
-    let conversation_memory = ConversationMemory::try_new(config::config_dir())
-        .map_err(|error| eprintln!("[openagent] ConversationMemory init failed: {error}"))
-        .ok();
+    let conversation_memory = Some(
+        ConversationMemory::try_new(config::config_dir())
+            .context("Failed to initialize conversation storage")?,
+    );
     let initial_locale = config.language.clone();
     let web_search_enabled = config.web_search.is_configured();
     let config = Arc::new(Mutex::new(config));
@@ -137,10 +137,10 @@ pub fn bootstrap_runtime(agent_server: bool) -> RuntimeBootstrap {
         "runtime handle must only be initialized once"
     );
 
-    RuntimeBootstrap {
+    Ok(RuntimeBootstrap {
         initial_locale,
         runtime,
         state,
         html_preview_roots,
-    }
+    })
 }

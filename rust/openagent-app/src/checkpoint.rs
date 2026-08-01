@@ -6,7 +6,7 @@ use rig::message::{
     UserContent,
 };
 use rig::OneOrMany;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // ─── Conversation metadata ────────────────────────────────────────────────────
 
@@ -174,20 +174,46 @@ pub enum CheckpointPhase {
 }
 
 /// The payload stored in checkpoints.checkpoint (JSON-serialized).
-#[derive(Debug, Clone, Serialize)]
+const CURRENT_CHECKPOINT_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
 pub struct CheckpointData {
     /// The single durable message stream used for both provider restoration and
     /// product rendering.
     pub messages: Vec<CheckpointMessage>,
     pub file_change_ids: Vec<String>,
     /// Terminal or recovery status for this complete message snapshot.
-    #[serde(default)]
     pub phase: Option<CheckpointPhase>,
     /// Branch-local autonomous flow state. This snapshot field is the sole
     /// authority for Goal and Graph progress; provider prompts and UI badges
     /// are projections of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<crate::goal::FlowState>,
+}
+
+impl Serialize for CheckpointData {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct VersionedCheckpointData<'a> {
+            format_version: u32,
+            messages: &'a [CheckpointMessage],
+            file_change_ids: &'a [String],
+            phase: &'a Option<CheckpointPhase>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            flow: &'a Option<crate::goal::FlowState>,
+        }
+
+        VersionedCheckpointData {
+            format_version: CURRENT_CHECKPOINT_FORMAT_VERSION,
+            messages: &self.messages,
+            file_change_ids: &self.file_change_ids,
+            phase: &self.phase,
+            flow: &self.flow,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for CheckpointData {
@@ -197,6 +223,8 @@ impl<'de> Deserialize<'de> for CheckpointData {
     {
         #[derive(Deserialize)]
         struct RawCheckpointData {
+            #[serde(default)]
+            format_version: u32,
             messages: Vec<serde_json::Value>,
             file_change_ids: Vec<String>,
             #[serde(default)]
@@ -206,6 +234,12 @@ impl<'de> Deserialize<'de> for CheckpointData {
         }
 
         let raw = RawCheckpointData::deserialize(deserializer)?;
+        if raw.format_version > CURRENT_CHECKPOINT_FORMAT_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "checkpoint format version {} is newer than this OpenAgent build supports ({CURRENT_CHECKPOINT_FORMAT_VERSION})",
+                raw.format_version
+            )));
+        }
         let mut messages = raw
             .messages
             .into_iter()
@@ -2114,6 +2148,12 @@ mod checkpoint_message_tests {
             flow: None,
         })
         .expect("serialize checkpoint");
+        let encoded_value: serde_json::Value =
+            serde_json::from_str(&encoded).expect("inspect serialized checkpoint");
+        assert_eq!(
+            encoded_value["format_version"],
+            CURRENT_CHECKPOINT_FORMAT_VERSION
+        );
         let restored: CheckpointData =
             serde_json::from_str(&encoded).expect("deserialize checkpoint");
         assert_eq!(restored.messages.len(), 3);
@@ -2123,6 +2163,34 @@ mod checkpoint_message_tests {
             restored.messages[2].tags,
             vec![AgentMessageTag::ContextCompaction]
         );
+    }
+
+    #[test]
+    fn legacy_unversioned_checkpoint_payload_is_still_readable() {
+        let restored: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [],
+            "file_change_ids": [],
+            "phase": null
+        }))
+        .expect("read legacy checkpoint");
+
+        assert!(restored.messages.is_empty());
+        assert!(restored.file_change_ids.is_empty());
+    }
+
+    #[test]
+    fn future_checkpoint_payload_is_rejected() {
+        let error = serde_json::from_value::<CheckpointData>(serde_json::json!({
+            "format_version": CURRENT_CHECKPOINT_FORMAT_VERSION + 1,
+            "messages": [],
+            "file_change_ids": [],
+            "phase": null
+        }))
+        .expect_err("future checkpoint format must be rejected");
+
+        assert!(error
+            .to_string()
+            .contains("newer than this OpenAgent build supports"));
     }
 
     #[test]

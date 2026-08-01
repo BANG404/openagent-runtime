@@ -99,6 +99,28 @@ desktop access.
   product operation needed by another frontend should be promoted to a typed
   `OpenAgentOperationMap` entry instead of teaching HTTP about Tauri commands.
 
+## Persistence compatibility
+
+`rust/openagent-app` owns the SQLite schema and checkpoint payload formats.
+SQLite `user_version` records the schema version. Existing databases without a
+version are treated as the legacy baseline, backed up with SQLite's own snapshot
+machinery, and upgraded to the current schema in one transaction. A migration
+commits its schema changes, data backfills, and new version together; failure
+rolls the whole step back and prevents runtime startup.
+
+Because workspace processes can open the same application database, migration
+acquires the SQLite write lock with a bounded wait and rereads `user_version`
+under that lock. A process that waited for another migrator validates the
+committed current schema instead of replaying the migration.
+
+Opening storage validates the required tables, columns, indexes, FTS tables,
+and triggers even when the database already reports the current version. A
+database or checkpoint payload written by a newer format is rejected so an old
+runtime cannot mutate state it does not understand. Checkpoint JSON carries its
+own format version because compatible SQL does not imply compatible durable
+message data. The known unversioned checkpoint representation remains readable
+as the legacy payload.
+
 ## Adding a transport
 
 1. Implement `OpenAgentTransport.request` and `subscribe`.

@@ -107,9 +107,33 @@ state transition over reconciliation or reconstruction heuristics.
 - Keep the legacy path-based rendering fallback only for existing checkpoints
   lacking complete display metadata; do not add new compatibility machinery.
 
+## Persistence evolution
+
+- Treat SQLite `user_version` as the schema authority. Upgrade only through an
+  explicit version step, and reject databases newer than the running build.
+- Make every schema step atomic: schema changes, data backfills, and the version
+  update commit in one transaction. Never treat an arbitrary `ALTER TABLE`
+  failure as evidence that a column already exists.
+- Multiple workspace processes share the database. Wait for the SQLite write
+  lock and reread `user_version` after acquiring it so a second opener observes
+  a migration completed by the first instead of replaying the same step.
+- Before upgrading a populated unversioned or older database, create a
+  SQLite-consistent backup that includes committed WAL data. Preserve that
+  backup if the migration fails.
+- Validate all required tables, columns, indexes, FTS tables, and triggers after
+  migration and whenever opening a database already stamped with the current
+  version. Storage initialization failure must stop runtime bootstrap rather
+  than silently disabling persistence.
+- Version serialized checkpoint payloads independently from the SQL schema.
+  Continue reading the known unversioned payload, and reject a future payload
+  version instead of guessing how to restore it.
+
 ## Verification
 
 Run the smallest relevant Rust/tests first. Then use the
 `inspect-conversation-checkpoints` skill on an affected conversation. If the
 debug API is running, also run `renderability <conv-id>` and report its
 warnings/errors.
+For persistence changes, include fixtures for every supported legacy schema,
+fresh creation, migration rollback, backup creation, and rejection of future
+SQL and checkpoint payload versions.

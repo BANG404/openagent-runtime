@@ -2,13 +2,13 @@ use crate::checkpoint::{
     BranchMeta, CheckpointData, CheckpointMeta, CheckpointPhase, ConvPatch, ConversationMeta,
     FileChange, RenderableCheckpoint, TaskTrace,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use hnsw_rs::prelude::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMemoryEntry {
@@ -66,6 +66,280 @@ pub enum AgentMemorySaveOutcome {
 
 pub struct ConversationMemory {
     pub db_path: PathBuf,
+}
+
+const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+fn schema_version(conn: &Connection) -> Result<i64> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .context("Failed to read SQLite schema version")
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .with_context(|| format!("Failed to inspect {table} schema"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .with_context(|| format!("Failed to read {table} schema"))?;
+    Ok(columns)
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<bool> {
+    if table_columns(conn, table)?.contains(column) {
+        return Ok(false);
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {declaration};"
+    ))
+    .with_context(|| format!("Failed to add {table}.{column}"))?;
+    Ok(true)
+}
+
+fn require_columns(conn: &Connection, table: &str, expected: &[&str]) -> Result<()> {
+    let actual = table_columns(conn, table)?;
+    let missing = expected
+        .iter()
+        .filter(|column| !actual.contains(**column))
+        .copied()
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        bail!(
+            "Unsupported {table} schema: missing required columns {}",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn schema_object_exists(conn: &Connection, object_type: &str, name: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM sqlite_schema WHERE type = ?1 AND name = ?2
+         )",
+        params![object_type, name],
+        |row| row.get(0),
+    )
+    .with_context(|| format!("Failed to inspect SQLite {object_type} {name}"))
+}
+
+fn require_schema_object(conn: &Connection, object_type: &str, name: &str) -> Result<()> {
+    if !schema_object_exists(conn, object_type, name)? {
+        bail!("Invalid OpenAgent schema: missing {object_type} {name}");
+    }
+    Ok(())
+}
+
+fn validate_current_schema(conn: &Connection) -> Result<()> {
+    require_columns(
+        conn,
+        "agent_memories",
+        &[
+            "id",
+            "scope",
+            "content",
+            "vector",
+            "created_at",
+            "updated_at",
+            "last_accessed_at",
+            "last_confirmed_at",
+            "status",
+            "source_conv_id",
+            "source_message_id",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "agent_roles",
+        &[
+            "id",
+            "scope",
+            "name",
+            "description",
+            "vector",
+            "usage_count",
+            "created_at",
+            "updated_at",
+            "last_used_at",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "conversations",
+        &[
+            "id",
+            "title",
+            "title_source",
+            "workspace",
+            "created_at",
+            "updated_at",
+            "pinned",
+            "is_last_active",
+            "parent_conv_id",
+            "compacted_from_conv_id",
+            "active_tip_checkpoint_id",
+            "flow_kind",
+            "flow_status",
+            "role_id",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "branches",
+        &[
+            "id",
+            "conv_id",
+            "parent_branch_id",
+            "forked_from_checkpoint_id",
+            "forked_from_message_id",
+            "head_checkpoint_id",
+            "created_at",
+            "updated_at",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "checkpoints",
+        &[
+            "thread_id",
+            "checkpoint_id",
+            "parent_checkpoint_id",
+            "metadata",
+            "checkpoint",
+            "created_at",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "attachment_blobs",
+        &["blob_id", "mime_type", "data", "byte_length", "created_at"],
+    )?;
+    require_columns(
+        conn,
+        "task_traces",
+        &[
+            "id",
+            "conv_id",
+            "session_id",
+            "checkpoint_id",
+            "task_kind",
+            "model",
+            "system_prompt",
+            "tools",
+            "prompt",
+            "completion",
+            "status",
+            "error",
+            "usage",
+            "created_at",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "file_changes",
+        &[
+            "id",
+            "conv_id",
+            "checkpoint_id",
+            "path",
+            "operation",
+            "old_patch",
+            "old_content_z",
+            "new_content_z",
+            "new_hash",
+            "seq",
+            "created_at",
+        ],
+    )?;
+
+    for table in ["agent_memories_fts", "agent_roles_fts"] {
+        require_schema_object(conn, "table", table)?;
+    }
+    for index in [
+        "idx_agent_memories_scope",
+        "idx_agent_roles_scope_usage",
+        "idx_conversations_workspace_page",
+        "idx_branches_conv",
+        "idx_checkpoints_thread",
+        "idx_task_traces_created",
+        "idx_task_traces_conv",
+        "idx_task_traces_session_checkpoint",
+        "idx_file_changes_checkpoint",
+        "idx_file_changes_conv",
+    ] {
+        require_schema_object(conn, "index", index)?;
+    }
+    for trigger in [
+        "agent_memories_ai",
+        "agent_memories_ad",
+        "agent_memories_au",
+        "agent_roles_ai",
+        "agent_roles_ad",
+        "agent_roles_au",
+    ] {
+        require_schema_object(conn, "trigger", trigger)?;
+    }
+    Ok(())
+}
+
+fn contains_application_tables(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM sqlite_schema
+             WHERE type = 'table'
+               AND name IN (
+                   'agent_memories', 'agent_roles', 'conversations', 'branches',
+                   'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes'
+               )
+         )",
+        [],
+        |row| row.get(0),
+    )
+    .context("Failed to inspect existing OpenAgent tables")
+}
+
+fn migration_backup_path(db_path: &Path, target_version: i64) -> PathBuf {
+    db_path.with_file_name(format!(
+        "{}.pre-schema-v{target_version}.bak",
+        db_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("messages.db")
+    ))
+}
+
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    target_version: i64,
+) -> Result<Option<PathBuf>> {
+    if !contains_application_tables(conn)? {
+        return Ok(None);
+    }
+    let backup_path = migration_backup_path(db_path, target_version);
+    if backup_path.exists() {
+        return Ok(Some(backup_path));
+    }
+    let backup_path_text = backup_path.to_string_lossy().into_owned();
+    if let Err(error) = conn.execute("VACUUM main INTO ?1", params![backup_path_text]) {
+        if backup_path.exists() {
+            return Ok(Some(backup_path));
+        }
+        return Err(error).with_context(|| {
+            format!(
+                "Failed to create pre-migration database backup at {}",
+                backup_path.display()
+            )
+        });
+    }
+    Ok(Some(backup_path))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -365,11 +639,46 @@ impl ConversationMemory {
         std::fs::create_dir_all(&data_dir)?;
         let db_path = data_dir.join("messages.db");
 
-        let conn = Connection::open(&db_path).context("Failed to open SQLite database")?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+        let mut conn = Connection::open(&db_path).context("Failed to open SQLite database")?;
+        conn.busy_timeout(Duration::from_secs(30))
+            .context("Failed to configure SQLite migration lock timeout")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .context("Failed to configure SQLite journal mode")?;
+        let version = schema_version(&conn)?;
+        if version > CURRENT_SCHEMA_VERSION {
+            bail!(
+                "Database schema version {version} is newer than this OpenAgent build supports ({CURRENT_SCHEMA_VERSION})"
+            );
+        }
+        if version == CURRENT_SCHEMA_VERSION {
+            validate_current_schema(&conn)?;
+            return Ok(Self { db_path });
+        }
 
-             CREATE TABLE IF NOT EXISTS agent_memories (
+        backup_before_migration(&conn, &db_path, CURRENT_SCHEMA_VERSION)?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("Failed to begin SQLite schema migration")?;
+        let version = schema_version(&transaction)?;
+        if version > CURRENT_SCHEMA_VERSION {
+            bail!(
+                "Database schema version {version} is newer than this OpenAgent build supports ({CURRENT_SCHEMA_VERSION})"
+            );
+        }
+        if version == CURRENT_SCHEMA_VERSION {
+            transaction
+                .commit()
+                .context("Failed to release SQLite schema migration lock")?;
+            validate_current_schema(&conn)?;
+            return Ok(Self { db_path });
+        }
+        if version != 0 {
+            bail!(
+                "No SQLite schema migration is registered from version {version} to {CURRENT_SCHEMA_VERSION}"
+            );
+        }
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_memories (
                  id TEXT PRIMARY KEY,
                  scope TEXT NOT NULL,
                  content TEXT NOT NULL,
@@ -541,19 +850,13 @@ impl ConversationMemory {
                  seq           INTEGER NOT NULL DEFAULT 0,
                  created_at    INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_file_changes_checkpoint
-                 ON file_changes(checkpoint_id, seq);
-             CREATE INDEX IF NOT EXISTS idx_file_changes_conv
-                 ON file_changes(conv_id);",
+             ",
         )
         .context("Failed to initialize schema")?;
 
-        let role_columns = conn
-            .prepare("PRAGMA table_info(agent_roles)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if !role_columns.iter().any(|column| column == "scope") {
-            conn.execute_batch(
+        let role_columns = table_columns(&transaction, "agent_roles")?;
+        if !role_columns.contains("scope") {
+            transaction.execute_batch(
                 "DROP TRIGGER IF EXISTS agent_roles_ai;
                  DROP TRIGGER IF EXISTS agent_roles_ad;
                  DROP TRIGGER IF EXISTS agent_roles_au;
@@ -579,7 +882,7 @@ impl ConversationMemory {
             )
             .context("Failed to migrate delegated role scopes")?;
         }
-        conn.execute_batch(
+        transaction.execute_batch(
             "DROP INDEX IF EXISTS idx_agent_roles_usage;
              CREATE INDEX IF NOT EXISTS idx_agent_roles_scope_usage
                  ON agent_roles(scope, usage_count DESC, last_used_at DESC, name COLLATE NOCASE);
@@ -607,27 +910,44 @@ impl ConversationMemory {
         )
         .context("Failed to initialize delegated role search")?;
 
-        let _ = conn.execute(
-            "ALTER TABLE task_traces ADD COLUMN tools TEXT NOT NULL DEFAULT '[]'",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE task_traces ADD COLUMN session_id TEXT", []);
-        let _ = conn.execute("ALTER TABLE task_traces ADD COLUMN checkpoint_id TEXT", []);
-        let _ = conn.execute("ALTER TABLE task_traces ADD COLUMN usage TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE conversations ADD COLUMN active_tip_checkpoint_id TEXT",
-            [],
-        );
-        let flow_kind_added = conn
-            .execute("ALTER TABLE conversations ADD COLUMN flow_kind TEXT", [])
-            .is_ok();
-        let flow_status_added = conn
-            .execute("ALTER TABLE conversations ADD COLUMN flow_status TEXT", [])
-            .is_ok();
-        let _ = conn.execute("ALTER TABLE conversations ADD COLUMN role_id TEXT", []);
+        add_column_if_missing(&transaction, "agent_memories", "source_conv_id", "TEXT")?;
+        add_column_if_missing(&transaction, "agent_memories", "source_message_id", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "task_traces",
+            "tools",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        add_column_if_missing(&transaction, "task_traces", "session_id", "TEXT")?;
+        add_column_if_missing(&transaction, "task_traces", "checkpoint_id", "TEXT")?;
+        add_column_if_missing(&transaction, "task_traces", "usage", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "conversations",
+            "title_source",
+            "TEXT NOT NULL DEFAULT 'fallback'",
+        )?;
+        add_column_if_missing(&transaction, "conversations", "parent_conv_id", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "conversations",
+            "compacted_from_conv_id",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "conversations",
+            "active_tip_checkpoint_id",
+            "TEXT",
+        )?;
+        let flow_kind_added =
+            add_column_if_missing(&transaction, "conversations", "flow_kind", "TEXT")?;
+        let flow_status_added =
+            add_column_if_missing(&transaction, "conversations", "flow_status", "TEXT")?;
+        add_column_if_missing(&transaction, "conversations", "role_id", "TEXT")?;
         if flow_kind_added || flow_status_added {
             let active_checkpoints = {
-                let mut stmt = conn.prepare(
+                let mut stmt = transaction.prepare(
                     "SELECT c.id, cp.checkpoint
                      FROM conversations c
                      JOIN checkpoints cp ON cp.checkpoint_id = c.active_tip_checkpoint_id",
@@ -645,25 +965,52 @@ impl ConversationMemory {
                     continue;
                 };
                 let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
-                conn.execute(
+                transaction.execute(
                     "UPDATE conversations SET flow_kind = ?1, flow_status = ?2 WHERE id = ?3",
                     params![flow_kind, flow_status, conv_id],
                 )?;
             }
         }
-        let _ = conn.execute(
-            "ALTER TABLE branches ADD COLUMN forked_from_message_id TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE attachment_blobs ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/octet-stream'",
-            [],
-        );
-        conn.execute(
+        add_column_if_missing(&transaction, "branches", "forked_from_message_id", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "attachment_blobs",
+            "mime_type",
+            "TEXT NOT NULL DEFAULT 'application/octet-stream'",
+        )?;
+        add_column_if_missing(&transaction, "file_changes", "old_patch", "TEXT")?;
+        add_column_if_missing(&transaction, "file_changes", "old_content_z", "BLOB")?;
+        add_column_if_missing(&transaction, "file_changes", "new_content_z", "BLOB")?;
+        add_column_if_missing(&transaction, "file_changes", "new_hash", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "file_changes",
+            "seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        transaction.execute(
             "CREATE INDEX IF NOT EXISTS idx_task_traces_session_checkpoint ON task_traces(session_id, checkpoint_id, created_at DESC)",
             [],
         )?;
-
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_checkpoint ON file_changes(checkpoint_id, seq)",
+            [],
+        )?;
+        transaction.execute(
+            "CREATE INDEX IF NOT EXISTS idx_file_changes_conv ON file_changes(conv_id)",
+            [],
+        )?;
+        transaction
+            .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .context("Failed to record SQLite schema version")?;
+        transaction
+            .commit()
+            .with_context(|| {
+                format!(
+                    "Failed to migrate SQLite schema from version {version} to {CURRENT_SCHEMA_VERSION}"
+                )
+            })?;
+        validate_current_schema(&conn)?;
         Ok(Self { db_path })
     }
 
@@ -2464,7 +2811,7 @@ mod tests {
         drop(conn);
 
         let memory = ConversationMemory::try_new(dir.clone()).unwrap();
-        let conn = Connection::open(memory.db_path).unwrap();
+        let conn = Connection::open(&memory.db_path).unwrap();
         let migrated_scope: String = conn
             .query_row(
                 "SELECT scope FROM agent_roles WHERE id = 'legacy-role'",
@@ -2473,6 +2820,245 @@ mod tests {
             )
             .unwrap();
         assert_eq!(migrated_scope, "global");
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_database_is_created_at_current_schema_without_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-fresh-schema-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&memory.db_path).unwrap();
+
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(!migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unversioned_database_adds_known_legacy_columns_and_preserves_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-known-schema-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_memories (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 vector BLOB,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 last_accessed_at INTEGER NOT NULL DEFAULT 0,
+                 last_confirmed_at INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'active'
+             );
+             INSERT INTO agent_memories
+                 (id, scope, content, created_at, updated_at)
+             VALUES ('memory-1', 'global', 'keep me', 1, 2);
+
+             CREATE TABLE conversations (
+                 id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL DEFAULT '',
+                 workspace TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 is_last_active INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversations
+                 (id, title, workspace, created_at, updated_at)
+             VALUES ('conv-1', 'Legacy conversation', 'workspace', 1, 2);
+
+             CREATE TABLE branches (
+                 id TEXT PRIMARY KEY,
+                 conv_id TEXT NOT NULL,
+                 parent_branch_id TEXT,
+                 forked_from_checkpoint_id TEXT,
+                 head_checkpoint_id TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE attachment_blobs (
+                 blob_id TEXT PRIMARY KEY,
+                 data BLOB NOT NULL,
+                 byte_length INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE task_traces (
+                 id TEXT PRIMARY KEY,
+                 conv_id TEXT,
+                 task_kind TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 system_prompt TEXT NOT NULL,
+                 prompt TEXT NOT NULL,
+                 completion TEXT,
+                 status TEXT NOT NULL,
+                 error TEXT,
+                 created_at INTEGER NOT NULL
+             );
+
+             CREATE TABLE file_changes (
+                 id TEXT PRIMARY KEY,
+                 conv_id TEXT NOT NULL,
+                 checkpoint_id TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 operation TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&memory.db_path).unwrap();
+        validate_current_schema(&conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM agent_memories WHERE id = 'memory-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "keep me");
+        let (title, title_source): (String, String) = conn
+            .query_row(
+                "SELECT title, title_source FROM conversations WHERE id = 'conv-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Legacy conversation");
+        assert_eq!(title_source, "fallback");
+        assert!(migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_openers_run_legacy_migration_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-concurrent-schema-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (
+                 id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL DEFAULT '',
+                 workspace TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 is_last_active INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let handles = (0..2)
+            .map(|_| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ConversationMemory::try_new(dir)
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+        for handle in handles {
+            handle
+                .join()
+                .expect("migration thread panicked")
+                .expect("concurrent migration failed");
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newer_database_version_is_rejected_without_mutation() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-future-schema-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE future_data (value TEXT NOT NULL);
+             INSERT INTO future_data VALUES ('untouched');
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = ConversationMemory::try_new(dir.clone())
+            .err()
+            .expect("future schema must be rejected");
+        assert!(error
+            .to_string()
+            .contains("newer than this OpenAgent build"));
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        let value: String = conn
+            .query_row("SELECT value FROM future_data", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "untouched");
+        assert!(!migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_legacy_migration_rolls_back_all_schema_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-rollback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (id TEXT PRIMARY KEY);
+             INSERT INTO conversations VALUES ('legacy');",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(ConversationMemory::try_new(dir.clone()).is_err());
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 0);
+        assert!(schema_object_exists(&conn, "table", "conversations").unwrap());
+        assert!(!schema_object_exists(&conn, "table", "agent_memories").unwrap());
+        let id: String = conn
+            .query_row("SELECT id FROM conversations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, "legacy");
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
 
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();

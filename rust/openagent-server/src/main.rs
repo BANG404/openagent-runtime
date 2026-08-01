@@ -37,7 +37,7 @@ fn argument_value(name: &str) -> Option<String> {
 #[tokio::main]
 async fn main() -> Result<(), String> {
     tracing_setup::init_tracing();
-    let bootstrap = bootstrap_runtime(false);
+    let bootstrap = bootstrap_runtime(false).map_err(|error| format!("{error:#}"))?;
     let runtime = bootstrap.runtime;
     if !runtime.set_host(Arc::new(StandaloneHost)) {
         return Err("Runtime host was already initialized".to_string());
