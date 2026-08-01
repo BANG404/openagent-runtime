@@ -65,6 +65,9 @@ state transition over reconciliation or reconstruction heuristics.
   execution, checkpoint writes, interrupts, cancellation, or retry recovery.
 - Model-backend task-local state does not cross `tokio::spawn`; explicitly
   re-scope every spawned model task with the owning runtime registry.
+- Keep the multi-provider streaming future boxed at the provider-dispatch
+  boundary. The concrete Rig provider branches make its debug representation
+  large enough to overflow a default Tokio worker stack when polled inline.
 - Before every distinct provider completion, persist the complete recovery
   snapshot and evaluate compaction.
 - Start projection at the newest compaction boundary. Combine consecutive

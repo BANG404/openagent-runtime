@@ -344,7 +344,7 @@ macro_rules! with_runtime_completion_model {
             .cloned()
         {
             let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
-            $body
+            Box::pin(async { $body }).await
         } else {
             with_provider_completion_model!(
                 $agent.provider.as_str(),
@@ -352,7 +352,7 @@ macro_rules! with_runtime_completion_model {
                 &$agent.base_url,
                 $agent.model.as_str(),
                 $auth_events,
-                |$model| $body
+                |$model| { Box::pin(async { $body }).await }
             )
         }
     }};
@@ -366,7 +366,7 @@ macro_rules! with_active_completion_model {
     ($agent:expr, $auth_events:expr, |$model:ident| $body:block) => {{
         if let Some(backend) = crate::model::active_model_backend($agent.provider_id.as_str()) {
             let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
-            $body
+            Box::pin(async { $body }).await
         } else {
             with_provider_completion_model!(
                 $agent.provider.as_str(),
@@ -374,7 +374,7 @@ macro_rules! with_active_completion_model {
                 &$agent.base_url,
                 $agent.model.as_str(),
                 $auth_events,
-                |$model| $body
+                |$model| { Box::pin(async { $body }).await }
             )
         }
     }};
@@ -528,7 +528,11 @@ macro_rules! stream_chat_agent_tracked {
         $config:expr, $fallback_agent:expr, $system_prompt:expr,
         $context_compaction_threshold:expr, $checkpoint_writer:expr
     ) => {{
-        async {
+        // Keep the provider/tool streaming state on the heap. This macro is
+        // instantiated once for every concrete Rig provider branch; polling
+        // the resulting aggregate future inline can exceed Tokio's default
+        // worker-thread stack in debug builds before the first network await.
+        Box::pin(async {
             let runtime_events = $runtime.state().events.clone();
             let mut history_vec: Vec<Message> = $history.collect();
             let mut prompt_message: Message = $prompt.clone();
@@ -1065,7 +1069,7 @@ macro_rules! stream_chat_agent_tracked {
                 stream_items,
                 usage,
             ))
-        }
+        })
         .await
     }};
 }

@@ -141,6 +141,89 @@ fn embedded_config() -> Config {
     config
 }
 
+fn built_in_provider_config(base_url: String) -> Config {
+    let mut config = embedded_config();
+    config.providers = vec![ProviderConfig {
+        id: "built-in-provider".to_string(),
+        name: "Built-in provider".to_string(),
+        provider: "openai".to_string(),
+        api_key: "test-key".to_string(),
+        base_url,
+        enabled: true,
+        models: vec!["test-model".to_string()],
+        model_context_compaction_thresholds: Default::default(),
+    }];
+    let binding = DefaultModelBinding {
+        provider_id: "built-in-provider".to_string(),
+        model: "test-model".to_string(),
+    };
+    config.defaults.chat_model = binding.clone();
+    config.defaults.flash_model = binding;
+    config.model_retry.retry_count = 0;
+    config.model_retry.chat_queue.clear();
+    config.memory_retrieval_enabled = true;
+    config
+}
+
+#[test]
+fn built_in_provider_dispatch_fits_the_default_worker_stack() {
+    std::thread::Builder::new()
+        .name("runtime-stack-regression".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let tokio = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Tokio runtime");
+            tokio.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("mock provider listener");
+                let provider_address = listener.local_addr().expect("mock provider address");
+                let provider = tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        axum::Router::new().fallback(|| async {
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"error":"synthetic provider failure"}"#,
+                            )
+                        }),
+                    )
+                    .await
+                });
+                let primary_tools = RuntimeToolRegistry::new().run();
+                let recall_tools = RuntimeToolRegistry::new().run();
+                let runtime = OpenAgentRuntime::builder(built_in_provider_config(format!(
+                    "http://{provider_address}/v1"
+                )))
+                .tool_servers(primary_tools, recall_tools)
+                .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+                .build()
+                .expect("runtime")
+                .runtime;
+
+                let _ = runtime
+                    .facade()
+                    .submit_agent_input(AgentInputRequest {
+                        conv_id: "built-in-stack-regression".to_string(),
+                        text: "hello".to_string(),
+                        parent_checkpoint_id: None,
+                        branch_id: None,
+                        attachments: Vec::new(),
+                        model_binding: None,
+                        user_message_id: None,
+                        assistant_message_id: None,
+                    })
+                    .await;
+                provider.abort();
+            });
+        })
+        .expect("worker thread")
+        .join()
+        .expect("provider dispatch overflowed its worker stack");
+}
+
 #[tokio::test]
 async fn host_backend_runs_through_the_canonical_agent_loop() {
     let backend = HostModel::default();
