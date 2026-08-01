@@ -314,6 +314,12 @@ pub struct UpdateGoalArgs {
     pub summary: Option<String>,
 }
 
+fn normalize_goal_result(result: Option<String>) -> Option<String> {
+    result
+        .map(|result| result.trim().to_string())
+        .filter(|result| !result.is_empty())
+}
+
 pub struct UpdateGoalTool {
     pub runtime_handle: SharedRuntimeHandle,
 }
@@ -351,7 +357,8 @@ impl Tool for UpdateGoalTool {
                             },
                             "result": {
                                 "type": "string",
-                                "description": "Concise result or verification evidence, especially when completing a To-Do."
+                                "minLength": 1,
+                                "description": "Concise result or verification evidence. Omit this field until a concrete result exists."
                             }
                         }
                     }
@@ -418,15 +425,7 @@ impl Tool for UpdateGoalTool {
                     .as_deref()
                     .map(parse_todo_status)
                     .transpose()?;
-                if update
-                    .result
-                    .as_deref()
-                    .is_some_and(|result| result.trim().is_empty())
-                {
-                    return Err(ToolCallError(
-                        "To-Do result must not be empty when provided".to_string(),
-                    ));
-                }
+                let result = normalize_goal_result(update.result);
                 if let Some(todo) = next.todos.iter_mut().find(|todo| todo.id == id) {
                     if let Some(task) = update.task {
                         let task = task.trim();
@@ -438,7 +437,7 @@ impl Tool for UpdateGoalTool {
                     if let Some(status) = status {
                         todo.status = status;
                     }
-                    if let Some(result) = update.result {
+                    if let Some(result) = result {
                         todo.result = Some(result);
                     }
                 } else {
@@ -454,7 +453,7 @@ impl Tool for UpdateGoalTool {
                         id: id.to_string(),
                         task: task.to_string(),
                         status: status.unwrap_or(TodoStatus::Pending),
-                        result: update.result,
+                        result,
                     });
                 }
             }
@@ -658,6 +657,25 @@ fn parse_todo_status(status: &str) -> Result<TodoStatus, ToolCallError> {
         _ => Err(ToolCallError(
             "To-Do status must be one of pending, in_progress, completed".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod goal_tool_tests {
+    use super::normalize_goal_result;
+
+    #[test]
+    fn blank_todo_results_are_treated_as_omitted() {
+        assert_eq!(normalize_goal_result(Some(String::new())), None);
+        assert_eq!(normalize_goal_result(Some("   ".to_string())), None);
+    }
+
+    #[test]
+    fn concrete_todo_results_are_trimmed() {
+        assert_eq!(
+            normalize_goal_result(Some("  Three sources verified.  ".to_string())).as_deref(),
+            Some("Three sources verified.")
+        );
     }
 }
 

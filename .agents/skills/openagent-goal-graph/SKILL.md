@@ -16,6 +16,10 @@ service or event-derived state machine.
   terminal checkpoint.
 - Derive a Goal as completed only when its To-Do list is non-empty and every
   item is completed.
+- Treat an absent or blank `update_goal` To-Do result as no result. Models
+  should omit `result` until concrete evidence exists; the runtime trims and
+  persists only non-empty results so placeholder strings cannot reject the
+  surrounding atomic To-Do update.
 - Flow badges project the selected active-tip checkpoint. Events are transient
   notifications, never state authority.
 
