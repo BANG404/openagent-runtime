@@ -12,7 +12,7 @@ use crate::state::{
     ScheduledChatHookState, SharedRuntimeHandle, TriggeredChatConversation,
 };
 use glob::Pattern;
-use rig::tool::Tool;
+use rig::tool::{Tool, ToolExecutionError};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use spider::page::Page;
@@ -148,8 +148,38 @@ pub(crate) async fn resolve_workspace_path(
 
 // ─── Shared error type ────────────────────────────────────────────────────────
 
-#[derive(Debug)]
-pub struct ToolCallError(pub String);
+/// Shared tool-call failure envelope.
+///
+/// OpenAgent intentionally exposes the complete diagnostic to the model. Rig
+/// preserves an existing `ToolExecutionError`, including its model-facing
+/// output, when it erases a concrete tool implementation. The resulting tool
+/// result is therefore also preserved verbatim in conversation checkpoints.
+pub type ToolCallError = ToolExecutionError;
+
+#[allow(non_snake_case)]
+pub fn ToolCallError(message: String) -> ToolCallError {
+    ToolExecutionError::other(message)
+}
+
+#[cfg(test)]
+mod tool_call_error_tests {
+    use super::ToolCallError;
+    use rig::tool::{ToolErrorKind, ToolExecutionError, ToolResult};
+
+    #[test]
+    fn raw_diagnostic_is_the_model_visible_tool_result() {
+        let diagnostic = "The active checkpoint already has a running Goal or Graph";
+        let mapped = ToolExecutionError::from_error(ToolCallError(diagnostic.to_string()));
+
+        assert_eq!(mapped.kind(), ToolErrorKind::Other);
+        assert_eq!(mapped.message(), diagnostic);
+        assert_eq!(mapped.model_feedback(), Some(diagnostic));
+        assert_eq!(
+            ToolResult::failed(mapped).output().as_text(),
+            Some(diagnostic)
+        );
+    }
+}
 
 // Time utility helper (needs unix_now_secs)
 fn unix_now_secs() -> i64 {
@@ -157,26 +187,6 @@ fn unix_now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-}
-
-impl std::fmt::Display for ToolCallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ToolCallError {}
-
-impl From<String> for ToolCallError {
-    fn from(s: String) -> Self {
-        ToolCallError(s)
-    }
-}
-
-impl From<std::io::Error> for ToolCallError {
-    fn from(e: std::io::Error) -> Self {
-        ToolCallError(e.to_string())
-    }
 }
 
 // ─── Atomic write helper ──────────────────────────────────────────────────────
@@ -2062,7 +2072,9 @@ pub async fn persist_scheduled_chat_hooks(
 
     let path = scheduled_chat_hooks_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).await?;
+        fs::create_dir_all(parent)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
     }
     let content = serde_json::to_vec_pretty(&definitions)
         .map_err(|e| ToolCallError(format!("Cannot serialize scheduled hooks: {e}")))?;

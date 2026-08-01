@@ -34,6 +34,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Use the same terminal-snapshot path for success, interruption, cancellation,
   and failure. Preserve completed tool rounds even if no `FinalResponse`
   arrives.
+- Preserve complete OpenAgent tool error text as the model-visible tool result
+  and in checkpoint snapshots. Do not replace it with kind-level feedback;
+  callers rely on the original diagnostic to understand and recover from the
+  failure.
 - Cancellation must add cancellation results for unmatched tool calls, mark
   trailing assistant records aborted, and append the durable UI-only
   `runtime_interrupted` record. Failure appends `runtime_error`, retaining all
