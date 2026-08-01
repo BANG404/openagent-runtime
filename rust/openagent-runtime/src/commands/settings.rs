@@ -197,6 +197,30 @@ fn config_with_default_chat_model(mut config: Config, binding: DefaultModelBindi
     config
 }
 
+fn config_with_model_reasoning_effort(
+    mut config: Config,
+    provider_id: &str,
+    model: &str,
+    effort: ReasoningEffort,
+) -> Result<Config, String> {
+    let provider = config
+        .providers
+        .iter_mut()
+        .find(|provider| provider.id == provider_id && provider.enabled)
+        .ok_or_else(|| "Selected model provider is unavailable".to_string())?;
+    if provider.provider != "chatgpt" {
+        return Err("Reasoning effort is only supported for ChatGPT OAuth models".to_string());
+    }
+    if !provider.models.iter().any(|configured| configured == model) {
+        return Err("Selected model is unavailable".to_string());
+    }
+    provider
+        .model_reasoning_efforts
+        .insert(model.to_string(), effort);
+    normalize_config(&mut config);
+    Ok(config)
+}
+
 fn chatgpt_auth_file_in(config_dir: &std::path::Path) -> std::path::PathBuf {
     config_dir.join("chatgpt").join("auth.json")
 }
@@ -253,6 +277,20 @@ pub async fn set_default_chat_model(
     })
     .await?;
     Ok(saved_binding)
+}
+
+pub async fn set_model_reasoning_effort(
+    state: &AppState,
+    provider_id: String,
+    model: String,
+    effort: ReasoningEffort,
+) -> Result<ReasoningEffort, String> {
+    let (_, saved_effort) = update_config(state, move |config| {
+        *config = config_with_model_reasoning_effort(config.clone(), &provider_id, &model, effort)?;
+        Ok(effort)
+    })
+    .await?;
+    Ok(saved_effort)
 }
 
 pub async fn save_workspace_prefs(
@@ -352,6 +390,7 @@ mod tests {
             enabled: true,
             models: vec!["chat-a".into(), "chat-b".into()],
             model_context_compaction_thresholds: Default::default(),
+            model_reasoning_efforts: Default::default(),
         }];
         config.defaults.chat_model = DefaultModelBinding {
             provider_id: "provider-a".into(),
@@ -383,6 +422,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reasoning_effort_update_is_scoped_to_a_chatgpt_model() {
+        let mut config = Config::default();
+        config.providers = vec![ProviderConfig {
+            id: "chatgpt".into(),
+            name: "ChatGPT OAuth".into(),
+            provider: "chatgpt".into(),
+            api_key: String::new(),
+            base_url: String::new(),
+            enabled: true,
+            models: vec!["gpt-5.6".into()],
+            model_context_compaction_thresholds: Default::default(),
+            model_reasoning_efforts: Default::default(),
+        }];
+
+        let updated =
+            config_with_model_reasoning_effort(config, "chatgpt", "gpt-5.6", ReasoningEffort::Max)
+                .expect("save reasoning effort");
+
+        assert_eq!(
+            updated.providers[0].model_reasoning_efforts.get("gpt-5.6"),
+            Some(&ReasoningEffort::Max)
+        );
+    }
+
     fn provider_config(provider: &str, base_url: &str) -> ProviderConfig {
         ProviderConfig {
             id: "provider-a".into(),
@@ -393,6 +457,7 @@ mod tests {
             enabled: true,
             models: Vec::new(),
             model_context_compaction_thresholds: Default::default(),
+            model_reasoning_efforts: Default::default(),
         }
     }
 

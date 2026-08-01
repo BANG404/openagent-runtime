@@ -544,11 +544,17 @@ pub(super) async fn resume_interrupted_chat_impl(
                     &chat_agent,
                     Some(runtime.state().events.clone()),
                     |model| {
-                        let agent = rig::agent::AgentBuilder::new(model)
+                        let agent_builder = rig::agent::AgentBuilder::new(model)
                             .preamble(system_prompt.as_str())
                             .add_hook(chat_lifecycle_hook.clone())
-                            .tool_server_handle(tool_server_handle)
-                            .build();
+                            .tool_server_handle(tool_server_handle);
+                        let agent_builder =
+                            if let Some(params) = chat_agent.reasoning_additional_params() {
+                                agent_builder.additional_params(params)
+                            } else {
+                                agent_builder
+                            };
+                        let agent = agent_builder.build();
                         stream_chat_agent_tracked!(
                             runtime.as_ref(),
                             &conv_id,

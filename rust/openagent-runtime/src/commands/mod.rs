@@ -9,7 +9,7 @@ use crate::checkpoint::{
 };
 use crate::config::{
     self, normalize_config, AgentConfig, Config, DefaultModelBinding, FlashAgentConfig,
-    McpServerConfig, ProviderConfig, RecentWorkspace,
+    McpServerConfig, ProviderConfig, ReasoningEffort, RecentWorkspace,
 };
 use crate::context::{
     build_hook_agent_preamble, build_hook_agent_task, build_memory_agent_preamble,

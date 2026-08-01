@@ -71,6 +71,7 @@ config.providers = vec![ProviderConfig {
     enabled: true,
     models: vec!["host-model".into()],
     model_context_compaction_thresholds: Default::default(),
+    model_reasoning_efforts: Default::default(),
 }];
 config.defaults.chat_model = DefaultModelBinding {
     provider_id: "host-provider".into(),

@@ -846,6 +846,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                         .preamble(system_prompt.as_str())
                                         .add_hook(chat_lifecycle_hook.clone())
                                         .tool_server_handle(tool_server_handle.clone());
+                                    let agent_builder = if let Some(params) =
+                                        attempt_agent.reasoning_additional_params()
+                                    {
+                                        agent_builder.additional_params(params)
+                                    } else {
+                                        agent_builder
+                                    };
                                     let agent_builder =
                                         if let Some(tool_choice) = tool_choice.clone() {
                                             agent_builder.tool_choice(tool_choice)

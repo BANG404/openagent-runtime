@@ -1243,9 +1243,15 @@ where
 
     let prompt_result =
         with_active_completion_model!(agent_config, None::<crate::RuntimeEventEmitter>, |model| {
-            rig::agent::AgentBuilder::new(model)
+            let agent_builder = rig::agent::AgentBuilder::new(model)
                 .preamble(preamble)
-                .tool(tool)
+                .tool(tool);
+            let agent_builder = if let Some(params) = agent_config.reasoning_additional_params() {
+                agent_builder.additional_params(params)
+            } else {
+                agent_builder
+            };
+            agent_builder
                 .build()
                 .prompt(prompt)
                 .max_turns(STRUCTURED_TOOL_MAX_TURNS)
@@ -2890,6 +2896,7 @@ mod structured_output_env_tests {
             model: config.model.clone(),
             api_key: config.api_key.clone(),
             base_url: config.base_url.clone(),
+            reasoning_effort: None,
         };
         request_structured_tool_output(&agent_config, preamble, prompt, tool, tool_name, validate)
             .await

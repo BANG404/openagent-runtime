@@ -79,6 +79,11 @@ state transition over reconciliation or reconstruction heuristics.
   checkpoint message. Ignore provider-echoed system preambles on finalization.
 - Omit OpenAI image `detail` during provider projection for compatible
   multimodal routing.
+- Keep ChatGPT OAuth reasoning effort in the provider/model configuration, not
+  in `openagent-protocol` run inputs. Apply the resulting
+  `reasoning.effort` additional parameters to every Rig agent construction
+  path (ordinary chat, interrupt resume, and structured flash work); never
+  project that provider control to other dialects or registered host backends.
 
 ## Compaction
 
