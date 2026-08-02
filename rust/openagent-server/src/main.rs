@@ -37,7 +37,11 @@ fn argument_value(name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
-    tracing_setup::init_tracing();
+    let diagnostic_logs_enabled = openagent_runtime::config::load_config()
+        .map(|config| config.diagnostic_log_collection_enabled)
+        .unwrap_or(true);
+    tracing_setup::set_diagnostic_log_collection_enabled(diagnostic_logs_enabled);
+    tracing_setup::init_tracing(env!("CARGO_PKG_VERSION"));
     let bootstrap = bootstrap_runtime(false).map_err(|error| format!("{error:#}"))?;
     let runtime = bootstrap.runtime;
     if !runtime.set_host(Arc::new(StandaloneHost)) {

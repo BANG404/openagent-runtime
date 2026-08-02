@@ -459,6 +459,10 @@ pub struct Config {
     pub fetch: FetchConfig,
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Send privacy-filtered application diagnostics to the OpenAgent telemetry
+    /// endpoint. Local rotating logs remain available when this is disabled.
+    #[serde(default = "default_enabled")]
+    pub diagnostic_log_collection_enabled: bool,
     /// Global accelerator used to toggle the primary window's quick-chat
     /// presentation mode.
     #[serde(default = "default_quick_chat_shortcut")]
@@ -809,6 +813,7 @@ impl Default for Config {
             html_preview: HtmlPreviewConfig::default(),
             fetch: FetchConfig::default(),
             launch_on_startup: false,
+            diagnostic_log_collection_enabled: true,
             quick_chat_shortcut: default_quick_chat_shortcut(),
             mention_palette_show_global_drafts: true,
             message_layout: default_message_layout(),
@@ -1094,6 +1099,13 @@ mod tests {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn diagnostic_log_collection_defaults_enabled() {
+        let config: Config = toml::from_str("").expect("empty config should use field defaults");
+
+        assert!(config.diagnostic_log_collection_enabled);
     }
 
     #[test]

@@ -175,6 +175,13 @@ export interface HtmlPreviewFile {
   assetBaseUrl: string;
 }
 
+/** Privacy-filtered desktop diagnostic. Raw messages and stack traces are excluded. */
+export interface FrontendDiagnosticRequest {
+  eventName: string;
+  component: string;
+  errorKind: string;
+}
+
 export interface OpenAgentOperationMap {
   "agent.submit_input": {
     request: SubmitAgentInputRequest;

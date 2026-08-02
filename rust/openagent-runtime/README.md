@@ -43,6 +43,23 @@ standard application-data directory, configuration, bundled skills, SQLite
 store, and launch-workspace policy before delegating construction to this
 crate. Tauri and HTTP hosts select transports outside the runtime.
 
+## Application diagnostics
+
+`tracing_setup` keeps application events separate from model-context traces.
+OpenAgent and `openagent_lib` events are written as daily JSONL files under the
+product log directory with a 15-file retention limit. Only events explicitly
+targeted at `openagent::diagnostics` are eligible for remote OTLP export; Rig
+events, prompts, completions, tool arguments, configuration values, and secrets
+must never use that target.
+
+Remote export uses OTLP/HTTP protobuf. Product hosts set the persisted
+`diagnostic_log_collection_enabled` value before initialization and call
+`set_diagnostic_log_collection_enabled` after configuration changes. The
+exporter requires `OPENAGENT_LOGS_INGEST_TOKEN`; release hosts may inject it at
+compile time, while development hosts may provide it at runtime. The endpoint
+defaults to `https://openagentlogs.odn.cc/v1/logs` and can be overridden with
+`OPENAGENT_LOGS_ENDPOINT` for controlled deployments.
+
 Run standalone SDK checks from the repository root:
 
 ```powershell

@@ -1,14 +1,22 @@
 use opentelemetry::global;
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::KeyValue;
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_langfuse::ExporterBuilder;
+use opentelemetry_otlp::{LogExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::runtime::Tokio;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tracing::{Event, Subscriber};
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{
-    filter::{LevelFilter, Targets},
+    filter::{filter_fn, LevelFilter, Targets},
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
     layer::SubscriberExt,
     registry::LookupSpan,
@@ -16,12 +24,20 @@ use tracing_subscriber::{
     Layer,
 };
 
-// Holds a reference so shutdown() can be called while the Tokio runtime is still alive.
+const DEFAULT_LOGS_ENDPOINT: &str = "https://openagentlogs.odn.cc/v1/logs";
+const DIAGNOSTIC_TARGET: &str = "openagent::diagnostics";
+const RETAINED_LOCAL_LOG_FILES: usize = 15;
+
 static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
+static LOGGER_PROVIDER: OnceLock<SdkLoggerProvider> = OnceLock::new();
+static LOCAL_LOG_GUARD: OnceLock<Mutex<Option<WorkerGuard>>> = OnceLock::new();
+static TRACING_INITIALIZED: OnceLock<()> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+static DIAGNOSTIC_LOG_COLLECTION_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Formats application events without rendering their enclosing span. Agent spans
 /// contain prompts, completions, and tool definitions that belong in Langfuse and
-/// the Inspector, not in the development terminal.
+/// the Inspector, not in local application logs or the development terminal.
 struct AppEventFormatter;
 
 impl<S, N> FormatEvent<S, N> for AppEventFormatter
@@ -43,55 +59,140 @@ where
     }
 }
 
-fn console_filter() -> Targets {
+fn application_filter() -> Targets {
     Targets::new()
         .with_target("openagent", LevelFilter::INFO)
         .with_target("openagent_lib", LevelFilter::INFO)
 }
 
-pub fn init_tracing() {
+pub fn set_diagnostic_log_collection_enabled(enabled: bool) {
+    DIAGNOSTIC_LOG_COLLECTION_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn diagnostic_log_collection_enabled() -> bool {
+    DIAGNOSTIC_LOG_COLLECTION_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn init_tracing(service_version: &str) {
+    if TRACING_INITIALIZED.get().is_some() {
+        return;
+    }
+
     let _ = dotenvy::dotenv();
+    let (local_writer, local_guard, local_error) = match build_local_log_writer() {
+        Ok((writer, guard)) => (Some(writer), Some(guard), None),
+        Err(error) => (None, None, Some(error.to_string())),
+    };
 
     let public_key_present = std::env::var("LANGFUSE_PUBLIC_KEY").is_ok();
     let secret_key_present = std::env::var("LANGFUSE_SECRET_KEY").is_ok();
-    let has_keys = public_key_present && secret_key_present;
-
-    let langfuse_error = if has_keys {
-        match try_init_langfuse() {
-            Ok(()) => return,
-            Err(error) => Some(error.to_string()),
-        }
+    let langfuse_result = if public_key_present && secret_key_present {
+        build_langfuse_provider(service_version).map(Some)
     } else {
-        None
+        Ok(None)
+    };
+    let (trace_provider, langfuse_error) = match langfuse_result {
+        Ok(provider) => (provider, None),
+        Err(error) => (None, Some(error.to_string())),
     };
 
-    let _ = tracing_subscriber::registry()
+    let (logger_provider, remote_logs_error) = match build_logger_provider(service_version) {
+        Ok(provider) => (provider, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+
+    let tracer = trace_provider
+        .as_ref()
+        .map(|provider| provider.tracer("openagent"));
+    let trace_layer = tracer.map(|tracer| {
+        tracing_opentelemetry::layer()
+            .with_tracer(tracer)
+            .with_filter(
+                Targets::new()
+                    .with_target("openagent", LevelFilter::INFO)
+                    .with_target("openagent_lib", LevelFilter::INFO)
+                    .with_target("rig_core", LevelFilter::INFO)
+                    .with_target("rig", LevelFilter::INFO),
+            )
+    });
+    let remote_logs_layer = logger_provider.as_ref().map(|provider| {
+        OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| {
+            metadata.is_event()
+                && metadata.target() == DIAGNOSTIC_TARGET
+                && DIAGNOSTIC_LOG_COLLECTION_ENABLED.load(Ordering::Relaxed)
+        }))
+    });
+    let local_layer = local_writer.map(|writer| {
+        tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_ansi(false)
+            .with_writer(writer)
+            .with_filter(application_filter())
+    });
+
+    let initialized = tracing_subscriber::registry()
+        .with(trace_layer)
+        .with(remote_logs_layer)
+        .with(local_layer)
         .with(
             tracing_subscriber::fmt::layer()
                 .event_format(AppEventFormatter)
                 .with_ansi(false)
-                .with_filter(console_filter()),
+                .with_filter(application_filter()),
         )
         .try_init();
+    if initialized.is_err() {
+        return;
+    }
+
+    if let Some(provider) = trace_provider {
+        global::set_tracer_provider(provider.clone());
+        let _ = TRACER_PROVIDER.set(provider);
+    }
+    if let Some(provider) = logger_provider {
+        let _ = LOGGER_PROVIDER.set(provider);
+    }
+    if let Some(guard) = local_guard {
+        let _ = LOCAL_LOG_GUARD.set(Mutex::new(Some(guard)));
+    }
+    let _ = TRACING_INITIALIZED.set(());
+    install_panic_hook();
+
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        local_logs = LOCAL_LOG_GUARD.get().is_some(),
+        remote_diagnostics = LOGGER_PROVIDER.get().is_some(),
+        diagnostic_collection_enabled = diagnostic_log_collection_enabled(),
+        langfuse_tracing = TRACER_PROVIDER.get().is_some(),
+        "application logging initialized"
+    );
+    if let Some(error) = local_error {
+        tracing::warn!(target: "openagent::app", parent: None, error, "local log file unavailable");
+    }
     if let Some(error) = langfuse_error {
-        tracing::warn!(
-            target: "openagent::app",
-            parent: None,
-            error,
-            "Langfuse unavailable; console logging active"
-        );
-    } else {
-        tracing::info!(
-            target: "openagent::app",
-            parent: None,
-            "console logging active"
-        );
+        tracing::warn!(target: "openagent::app", parent: None, error, "Langfuse unavailable");
+    }
+    if let Some(error) = remote_logs_error {
+        tracing::warn!(target: "openagent::app", parent: None, error, "remote diagnostic logs unavailable");
     }
 }
 
-/// Flush pending spans and shut down the exporter after the host run loop returns but before
-/// the process exits, so the Tokio runtime is still available for the final HTTP export.
+/// Flush pending telemetry and local log buffers while the host runtime is alive.
 pub fn shutdown_tracing() {
+    if let Some(provider) = LOGGER_PROVIDER.get() {
+        if let Err(error) = provider.shutdown() {
+            tracing::error!(
+                target: "openagent::app",
+                parent: None,
+                error = %error,
+                "diagnostic log shutdown failed"
+            );
+        }
+    }
     if let Some(provider) = TRACER_PROVIDER.get() {
         if let Err(error) = provider.shutdown() {
             tracing::error!(
@@ -102,10 +203,61 @@ pub fn shutdown_tracing() {
             );
         }
     }
+    if let Some(guard) = LOCAL_LOG_GUARD.get() {
+        if let Ok(mut guard) = guard.lock() {
+            drop(guard.take());
+        }
+    }
 }
 
-fn try_init_langfuse() -> Result<(), Box<dyn std::error::Error>> {
-    // LANGFUSE_BASE_URL is an alias for LANGFUSE_HOST (which ExporterBuilder::from_env reads)
+fn build_local_log_writer() -> Result<(NonBlocking, WorkerGuard), Box<dyn std::error::Error>> {
+    let log_dir = crate::config::config_dir().join("logs");
+    std::fs::create_dir_all(&log_dir)?;
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix("openagent")
+        .filename_suffix("jsonl")
+        .max_log_files(RETAINED_LOCAL_LOG_FILES)
+        .build(log_dir)?;
+    Ok(tracing_appender::non_blocking(appender))
+}
+
+fn build_logger_provider(
+    service_version: &str,
+) -> Result<Option<SdkLoggerProvider>, Box<dyn std::error::Error>> {
+    let Some(token) = log_ingest_token() else {
+        return Ok(None);
+    };
+    let endpoint = std::env::var("OPENAGENT_LOGS_ENDPOINT")
+        .unwrap_or_else(|_| DEFAULT_LOGS_ENDPOINT.to_string());
+    let mut headers = HashMap::new();
+    headers.insert("authorization".to_string(), format!("Bearer {token}"));
+    let exporter = LogExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .with_headers(headers)
+        .build()?;
+    let provider = SdkLoggerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(application_resource(service_version))
+        .build();
+    Ok(Some(provider))
+}
+
+fn log_ingest_token() -> Option<String> {
+    std::env::var("OPENAGENT_LOGS_INGEST_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| {
+            option_env!("OPENAGENT_LOGS_INGEST_TOKEN")
+                .map(str::to_string)
+                .filter(|token| !token.trim().is_empty())
+        })
+}
+
+fn build_langfuse_provider(
+    service_version: &str,
+) -> Result<SdkTracerProvider, Box<dyn std::error::Error>> {
     if std::env::var("LANGFUSE_HOST").is_err() {
         if let Ok(base_url) = std::env::var("LANGFUSE_BASE_URL") {
             unsafe { std::env::set_var("LANGFUSE_HOST", base_url) };
@@ -114,49 +266,46 @@ fn try_init_langfuse() -> Result<(), Box<dyn std::error::Error>> {
 
     let exporter = ExporterBuilder::from_env()?.build()?;
     let batch_processor = BatchSpanProcessor::builder(exporter, Tokio).build();
-
-    let provider: SdkTracerProvider = SdkTracerProvider::builder()
+    Ok(SdkTracerProvider::builder()
         .with_span_processor(batch_processor)
-        .with_resource(
-            Resource::builder()
-                .with_attributes(vec![KeyValue::new("service.name", "openagent")])
-                .build(),
-        )
-        .build();
+        .with_resource(application_resource(service_version))
+        .build())
+}
 
-    // Keep a clone before moving into the global so shutdown_tracing() can flush later.
-    // SdkTracerProvider wraps Arc internally, so this is a cheap shared-ownership clone.
-    let _ = TRACER_PROVIDER.set(provider.clone());
+fn application_resource(service_version: &str) -> Resource {
+    Resource::builder()
+        .with_attributes(vec![
+            KeyValue::new("service.name", "openagent"),
+            KeyValue::new("service.version", service_version.to_string()),
+            KeyValue::new("os.type", std::env::consts::OS),
+            KeyValue::new("host.arch", std::env::consts::ARCH),
+        ])
+        .build()
+}
 
-    global::set_tracer_provider(provider);
-    let tracer = global::tracer("openagent");
-
-    // Forward openagent spans plus rig's built-in agent/tool/chat spans to Langfuse.
-    // rig_core covers invoke_agent and execute_tool; rig covers rig::agent_chat (chat_streaming).
-    let langfuse_filter = Targets::new()
-        .with_target("openagent", LevelFilter::INFO)
-        .with_target("openagent_lib", LevelFilter::INFO)
-        .with_target("rig_core", LevelFilter::INFO)
-        .with_target("rig", LevelFilter::INFO);
-    tracing_subscriber::registry()
-        .with(
-            tracing_opentelemetry::layer()
-                .with_tracer(tracer)
-                .with_filter(langfuse_filter),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .event_format(AppEventFormatter)
-                .with_ansi(false)
-                .with_filter(console_filter()),
-        )
-        .try_init()?;
-    tracing::info!(
-        target: "openagent::app",
-        parent: None,
-        "console logging and Langfuse tracing active"
-    );
-    Ok(())
+fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = panic_info
+                .location()
+                .map(|location| format!("{}:{}", location.file(), location.line()))
+                .unwrap_or_else(|| "unknown".to_string());
+            tracing::error!(
+                target: DIAGNOSTIC_TARGET,
+                parent: None,
+                event.name = "process_panic",
+                thread.name = thread_name,
+                code.location = location,
+                "OpenAgent process panicked"
+            );
+            previous(panic_info);
+        }));
+    });
 }
 
 #[cfg(test)]
@@ -196,7 +345,7 @@ mod tests {
                 .event_format(AppEventFormatter)
                 .with_writer(BufferWriter(bytes.clone()))
                 .with_ansi(false)
-                .with_filter(console_filter()),
+                .with_filter(application_filter()),
         );
 
         tracing::subscriber::with_default(subscriber, || {
@@ -225,5 +374,13 @@ mod tests {
         assert!(output.contains("trigger=\"chat\""));
         assert!(!output.contains("SECRET_AGENT_PROMPT"));
         assert!(!output.contains("SECRET_RIG_TRAJECTORY"));
+    }
+
+    #[test]
+    fn diagnostic_collection_flag_changes_without_reinitializing() {
+        set_diagnostic_log_collection_enabled(false);
+        assert!(!diagnostic_log_collection_enabled());
+        set_diagnostic_log_collection_enabled(true);
+        assert!(diagnostic_log_collection_enabled());
     }
 }
