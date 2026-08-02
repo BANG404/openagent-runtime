@@ -471,6 +471,9 @@ pub struct Config {
     pub message_layout: String,
     #[serde(default = "default_message_double_column_min_width")]
     pub message_double_column_min_width: usize,
+    /// Font size used by the full-window, two-column Agent reply reader.
+    #[serde(default = "default_book_mode_font_size")]
+    pub book_mode_font_size: usize,
     /// What selecting another workspace from the title-bar menu should do.
     /// `ask` is the first-run state; the user's first decision becomes the
     /// persisted default and can be changed later in General settings.
@@ -580,6 +583,10 @@ fn default_message_double_column_min_width() -> usize {
     1200
 }
 
+fn default_book_mode_font_size() -> usize {
+    17
+}
+
 fn default_enabled() -> bool {
     true
 }
@@ -632,6 +639,7 @@ pub fn normalize_config(config: &mut Config) {
     }
     config.message_double_column_min_width =
         config.message_double_column_min_width.clamp(960, 2400);
+    config.book_mode_font_size = config.book_mode_font_size.clamp(14, 24);
     if !matches!(
         config.workspace_open_mode.as_str(),
         "ask" | "new_window" | "current_window"
@@ -805,6 +813,7 @@ impl Default for Config {
             mention_palette_show_global_drafts: true,
             message_layout: default_message_layout(),
             message_double_column_min_width: default_message_double_column_min_width(),
+            book_mode_font_size: default_book_mode_font_size(),
             workspace_open_mode: default_workspace_open_mode(),
             workspace: String::new(),
             recent_workspaces: Vec::new(),
@@ -1092,13 +1101,16 @@ mod tests {
         let missing: Config = toml::from_str("").expect("empty config should use field defaults");
         assert_eq!(missing.message_layout, "single");
         assert_eq!(missing.message_double_column_min_width, 1200);
+        assert_eq!(missing.book_mode_font_size, 17);
 
         let mut invalid = Config::default();
         invalid.message_layout = "three_columns".into();
         invalid.message_double_column_min_width = 10;
+        invalid.book_mode_font_size = 100;
         normalize_config(&mut invalid);
         assert_eq!(invalid.message_layout, "single");
         assert_eq!(invalid.message_double_column_min_width, 960);
+        assert_eq!(invalid.book_mode_font_size, 24);
     }
 
     #[test]
