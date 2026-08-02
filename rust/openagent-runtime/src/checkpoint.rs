@@ -420,6 +420,28 @@ pub fn is_context_compaction_system_message(content: &str) -> bool {
         || content.starts_with(LEGACY_CONTEXT_COMPACTION_PREFIX)
 }
 
+fn is_context_compaction_user_message(message: &SerializableMessage) -> bool {
+    matches!(
+        message,
+        SerializableMessage::User { content, .. }
+            if content.iter().any(|item| matches!(
+                item,
+                SerializableContent::Text { text }
+                    if is_context_compaction_system_message(text)
+            ))
+    )
+}
+
+pub(crate) fn is_context_compaction_boundary(message: &SerializableMessage) -> bool {
+    is_context_compaction_user_message(message)
+        || matches!(
+            message,
+            SerializableMessage::System { content, tag }
+                if *tag == Some(AgentMessageTag::ContextCompaction)
+                    || is_context_compaction_system_message(content)
+        )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role")]
 pub enum SerializableMessage {
@@ -488,36 +510,32 @@ impl SerializableMessage {
     }
 }
 
-/// Tag a context-compaction system boundary after a provider round-trip.
+/// Tag a context-compaction boundary after a provider round-trip.
 pub fn tag_context_compaction_summary(messages: &mut [SerializableMessage]) -> bool {
-    let Some(message) = messages.iter_mut().rev().find(|message| {
-        matches!(message, SerializableMessage::System { content, .. } if is_context_compaction_system_message(content))
-    }) else {
+    let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|message| is_context_compaction_boundary(message))
+    else {
         return false;
     };
     message.set_tag(AgentMessageTag::ContextCompaction);
     true
 }
 
-/// Tag the complete durable compaction boundary: its summary system message and
-/// the first replayed user prompt after it. Provider runtime messages cannot
-/// carry these tags, so every application-owned persistence path must restore
-/// both sides together.
+/// Tag a durable compaction boundary after a provider round-trip. New summaries
+/// are already user messages; legacy system summaries also tag their first
+/// replayed textual user prompt so old checkpoints remain restorable.
 pub fn tag_context_compaction_boundary(messages: &mut [SerializableMessage]) -> bool {
     if !tag_context_compaction_summary(messages) {
         return false;
     }
-    let Some(boundary_index) = messages.iter().rposition(|message| {
-        matches!(
-            message,
-            SerializableMessage::System {
-                tag: Some(AgentMessageTag::ContextCompaction),
-                ..
-            }
-        )
-    }) else {
+    let Some(boundary_index) = messages.iter().rposition(is_context_compaction_boundary) else {
         return false;
     };
+    if matches!(messages[boundary_index], SerializableMessage::User { .. }) {
+        return true;
+    }
     if let Some(prompt) = messages
         .iter_mut()
         .skip(boundary_index + 1)
@@ -530,6 +548,64 @@ pub fn tag_context_compaction_boundary(messages: &mut [SerializableMessage]) -> 
         prompt.set_tag(AgentMessageTag::ContextCompaction);
     }
     true
+}
+
+/// Put compacted context and the replayed prompt into one tagged user message.
+/// New boundaries never persist a system message; legacy system boundaries are
+/// still recognized by the provider projection and checkpoint normalizer.
+pub fn merge_context_compaction_with_prompt(
+    summary: SerializableMessage,
+    replayed_prompt: SerializableMessage,
+) -> Option<SerializableMessage> {
+    let mut summary_content = match summary {
+        SerializableMessage::User { content, .. } => content,
+        SerializableMessage::System { content, .. } => {
+            let content = content
+                .rfind(CONTEXT_COMPACTION_MARKER)
+                .map(|index| content[index..].to_string())
+                .unwrap_or(content);
+            vec![SerializableContent::Text { text: content }]
+        }
+        SerializableMessage::Assistant { .. } => return None,
+    };
+    let SerializableMessage::User {
+        content: replay_content,
+        ..
+    } = replayed_prompt
+    else {
+        return None;
+    };
+    summary_content.extend(replay_content);
+    Some(SerializableMessage::User {
+        content: summary_content,
+        tag: Some(AgentMessageTag::ContextCompaction),
+    })
+}
+
+/// Recover only the replayed prompt portion of a new inline user boundary.
+/// Returns `None` for ordinary users, legacy replay records, and summary-only
+/// boundaries created by the explicit `/compact` command.
+pub(crate) fn replay_from_inline_compaction_boundary(
+    message: &SerializableMessage,
+) -> Option<SerializableMessage> {
+    let SerializableMessage::User { content, .. } = message else {
+        return None;
+    };
+    let summary_index = content.iter().position(|item| {
+        matches!(
+            item,
+            SerializableContent::Text { text }
+                if is_context_compaction_system_message(text)
+        )
+    })?;
+    let replay = content.get(summary_index + 1..)?.to_vec();
+    replay
+        .iter()
+        .any(|item| matches!(item, SerializableContent::Text { .. }))
+        .then_some(SerializableMessage::User {
+            content: replay,
+            tag: None,
+        })
 }
 
 pub fn is_text_user_message(message: &SerializableMessage) -> bool {
@@ -794,11 +870,9 @@ pub fn unify_checkpoint_messages(
     messages
 }
 
-/// Keep the provider projection and the durable rendering stream aligned: a
-/// tagged compaction summary is always immediately followed by exactly one
-/// tagged textual user replay. Provider-history merging can otherwise leave
-/// the replay at the end of the retained full transcript, or repeatedly append
-/// the same replay on successive interrupted recovery snapshots.
+/// Keep legacy system-summary boundaries paired with exactly one tagged replay.
+/// New checkpoints store summary and replay together in one tagged user record,
+/// which is already self-contained and must not be treated as an orphan replay.
 fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>) {
     let summary_indexes = messages
         .iter()
@@ -816,6 +890,19 @@ fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>
                 .iter()
                 .any(|content| matches!(content, SerializableContent::Text { .. }))
             && message.tags.contains(&AgentMessageTag::ContextCompaction)
+    };
+    let is_inline_summary_user = |message: &CheckpointMessage| {
+        is_tagged_text_user(message)
+            && message.content.iter().any(|content| {
+                matches!(
+                    content,
+                    SerializableContent::Text { text }
+                        if is_context_compaction_system_message(text)
+                )
+            })
+    };
+    let is_legacy_replay = |message: &CheckpointMessage| {
+        is_tagged_text_user(message) && !is_inline_summary_user(message)
     };
     let is_text_user = |message: &CheckpointMessage| {
         message.role == "user"
@@ -838,7 +925,7 @@ fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>
         normalized.extend(
             messages[cursor..summary_index]
                 .iter()
-                .filter(|message| !is_tagged_text_user(message))
+                .filter(|message| !is_legacy_replay(message))
                 .cloned(),
         );
         normalized.push(messages[summary_index].clone());
@@ -868,7 +955,7 @@ fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>
                 .enumerate()
                 .filter_map(|(offset, message)| {
                     let index = summary_index + 1 + offset;
-                    (Some(index) != replay_index && !is_tagged_text_user(message))
+                    (Some(index) != replay_index && !is_legacy_replay(message))
                         .then(|| message.clone())
                 }),
         );
@@ -877,7 +964,7 @@ fn normalize_context_compaction_boundaries(messages: &mut Vec<CheckpointMessage>
     normalized.extend(
         messages[cursor..]
             .iter()
-            .filter(|message| !is_tagged_text_user(message))
+            .filter(|message| !is_legacy_replay(message))
             .cloned(),
     );
     *messages = normalized;
@@ -1131,15 +1218,7 @@ pub fn messages_for_provider_from_serializable(messages: &[SerializableMessage])
     let messages = projected.as_slice();
     let messages = messages
         .iter()
-        .rposition(|message| {
-            matches!(
-                message,
-                SerializableMessage::System {
-                    tag: Some(AgentMessageTag::ContextCompaction),
-                    ..
-                }
-            )
-        })
+        .rposition(is_context_compaction_boundary)
         .map(|index| &messages[index..])
         .unwrap_or(messages);
     messages_to_rig(messages)
@@ -1193,10 +1272,9 @@ pub fn serializable_request_for_provider_with_roles(
     serializable_request_from_projected(&projected)
 }
 
-/// Durable compaction boundaries remain self-contained by storing the system
-/// prompt together with the summary. Provider requests already receive the
-/// current system prompt as their preamble, so project only the summary portion
-/// to avoid duplicate instructions and stale prompt versions on resumed turns.
+/// Legacy durable compaction boundaries stored the system prompt together with
+/// the summary. Provider requests already receive the current system prompt as
+/// their preamble, so project only the summary portion for those old records.
 fn project_compaction_system_prompts(messages: &mut [SerializableMessage]) {
     for message in messages {
         let SerializableMessage::System { content, tag } = message else {
@@ -1221,14 +1299,7 @@ fn serializable_request_from_projected(
     projected: &[SerializableMessage],
 ) -> Option<(Vec<SerializableMessage>, SerializableMessage)> {
     let messages = projected;
-    let boundary_index = messages.iter().rposition(|message| {
-        matches!(
-            message,
-            SerializableMessage::System { content, tag }
-                if *tag == Some(AgentMessageTag::ContextCompaction)
-                    || is_context_compaction_system_message(content)
-        )
-    });
+    let boundary_index = messages.iter().rposition(is_context_compaction_boundary);
     let suffix = boundary_index
         .map(|index| &messages[index..])
         .unwrap_or(messages);
@@ -1237,9 +1308,12 @@ fn serializable_request_from_projected(
     // boundary is immediately followed by the textual user prompt it replays.
     // Rig round-trips discard application tags, so validate the payload and
     // adjacency rather than requiring the replay tag here. Without this guard
-    // a damaged checkpoint would select the system summary itself as `prompt`
+    // a damaged legacy checkpoint would select the system summary itself as `prompt`
     // and providers commonly reject it as empty chat content.
-    if boundary_index.is_some() && !suffix.get(1).is_some_and(is_text_user_message) {
+    if boundary_index.is_some()
+        && matches!(suffix.first(), Some(SerializableMessage::System { .. }))
+        && !suffix.get(1).is_some_and(is_text_user_message)
+    {
         return None;
     }
 
@@ -2310,8 +2384,8 @@ mod checkpoint_message_tests {
             system_message("first summary", Some(AgentMessageTag::ContextCompaction)),
             user_message("newer", None),
             system_message("latest summary", Some(AgentMessageTag::ContextCompaction)),
-            // The prompt replayed after compaction shares the compaction label,
-            // but only the tagged system message defines the provider boundary.
+            // A legacy replay shares the compaction label, but only its preceding
+            // tagged system summary defines this old provider boundary.
             user_message("continue", Some(AgentMessageTag::ContextCompaction)),
         ];
 
@@ -2537,6 +2611,51 @@ mod checkpoint_message_tests {
         assert!(tag_context_compaction_summary(&mut messages));
         assert_eq!(messages[0].tag(), None);
         assert_eq!(messages[1].tag(), Some(AgentMessageTag::ContextCompaction));
+    }
+
+    #[test]
+    fn compaction_summary_merges_into_the_tagged_user_prompt() {
+        let summary = SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "## Compacted Conversation Context\n\nA concise summary.".into(),
+            }],
+            tag: Some(AgentMessageTag::ContextCompaction),
+        };
+        let replay = SerializableMessage::User {
+            content: vec![
+                SerializableContent::Text {
+                    text: "continue the request".into(),
+                },
+                SerializableContent::Attachment {
+                    blob_id: "sha256:attachment".into(),
+                    name: "design.png".into(),
+                    kind: AttachmentKind::Image,
+                    mime_type: "image/png".into(),
+                    data: Vec::new(),
+                },
+            ],
+            tag: None,
+        };
+
+        let boundary = merge_context_compaction_with_prompt(summary, replay)
+            .expect("merged user compaction boundary");
+        let SerializableMessage::User { content, tag } = &boundary else {
+            panic!("expected user boundary");
+        };
+        assert_eq!(*tag, Some(AgentMessageTag::ContextCompaction));
+        assert_eq!(content.len(), 3);
+        assert!(
+            matches!(content[0], SerializableContent::Text { ref text } if text.contains(CONTEXT_COMPACTION_MARKER))
+        );
+        assert!(
+            matches!(content[1], SerializableContent::Text { ref text } if text == "continue the request")
+        );
+        assert!(matches!(content[2], SerializableContent::Attachment { .. }));
+
+        let (history, prompt) = serializable_request_for_provider(&[boundary])
+            .expect("provider request from inline compaction boundary");
+        assert!(history.is_empty());
+        assert!(matches!(prompt, SerializableMessage::User { .. }));
     }
 
     #[test]

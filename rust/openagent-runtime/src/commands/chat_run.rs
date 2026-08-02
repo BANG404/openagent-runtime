@@ -603,8 +603,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // A compaction before this turn's first provider request has no tool hook
     // through which to persist itself. Write the complete recovery snapshot
     // now, before making that request, then restore its provider projection.
-    // This makes the tagged system boundary and its replayed user prompt
-    // durable even if the request is cancelled or fails before FinalResponse.
+    // This makes the tagged user boundary containing the summary and replayed
+    // prompt durable even if the request is cancelled or fails before FinalResponse.
     let mut initial_compacted_prompt = None;
     if was_compacted {
         let replayed_prompt = initial_user_prompt
@@ -613,9 +613,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let summary = history
             .iter()
             .rev()
-            .find(|message| matches!(message, Message::System { .. }))
+            .find(|message| matches!(message, Message::User { .. }))
             .cloned()
-            .ok_or_else(|| "Compacted history did not contain a system boundary".to_string())?;
+            .ok_or_else(|| "Compacted history did not contain a user boundary".to_string())?;
         let mut durable_history = history_before_compaction;
         durable_history.push(summary);
         prompt_checkpoint_writer

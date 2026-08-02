@@ -727,14 +727,8 @@ impl PromptCheckpointWriter {
             .iter()
             .rev()
             .map(to_serializable)
-            .find(|message| {
-                matches!(
-                    message,
-                    SerializableMessage::System { content, .. }
-                        if crate::checkpoint::is_context_compaction_system_message(content)
-                )
-            })
-            .ok_or_else(|| "Compacted history did not contain a system boundary".to_string())?;
+            .find(crate::checkpoint::is_context_compaction_boundary)
+            .ok_or_else(|| "Compacted history did not contain a user boundary".to_string())?;
         let snapshot = {
             let mut snapshots = self.conversation_snapshots.lock().await;
             let snapshot = snapshots
@@ -754,37 +748,15 @@ impl PromptCheckpointWriter {
                 .ok_or_else(|| {
                     "Compaction snapshot did not contain a textual user prompt".to_string()
                 })?;
-            let summary_start = snapshot.messages.len();
-            append_serializable_message(&mut snapshot.messages, summary);
-            append_serializable_message(
-                &mut snapshot.messages,
+            let boundary = crate::checkpoint::merge_context_compaction_with_prompt(
+                summary,
                 SerializableMessage::User {
                     content: replay_content,
-                    tag: Some(crate::checkpoint::AgentMessageTag::ContextCompaction),
+                    tag: None,
                 },
-            );
-            let Some(summary_message) = snapshot.messages.get_mut(summary_start) else {
-                return Err("Compaction summary was not appended".to_string());
-            };
-            if !summary_message
-                .tags
-                .contains(&crate::checkpoint::AgentMessageTag::ContextCompaction)
-            {
-                summary_message
-                    .tags
-                    .push(crate::checkpoint::AgentMessageTag::ContextCompaction);
-            }
-            let Some(replay_message) = snapshot.messages.get_mut(summary_start + 1) else {
-                return Err("Compaction replay was not appended".to_string());
-            };
-            if !replay_message
-                .tags
-                .contains(&crate::checkpoint::AgentMessageTag::ContextCompaction)
-            {
-                replay_message
-                    .tags
-                    .push(crate::checkpoint::AgentMessageTag::ContextCompaction);
-            }
+            )
+            .ok_or_else(|| "Compaction boundary was not a user message".to_string())?;
+            append_serializable_message(&mut snapshot.messages, boundary);
             snapshot.clone()
         };
         self.conversation_histories.lock().await.insert(
@@ -808,6 +780,8 @@ fn latest_text_user_prompt(
         .rev()
         .find(|message| crate::checkpoint::is_text_user_message(message))?
         .clone();
+    let message =
+        crate::checkpoint::replay_from_inline_compaction_boundary(&message).unwrap_or(message);
     crate::checkpoint::request_for_provider_from_serializable_with_roles(&[message], roles)
         .map(|(_, prompt)| prompt)
 }
@@ -817,14 +791,9 @@ fn latest_text_user_prompt(
 /// compaction boundary does not compact that boundary again before new tool
 /// context has accumulated.
 fn latest_context_compaction_boundary(messages: &[SerializableMessage]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        matches!(
-            message,
-            SerializableMessage::System { content, tag }
-                if *tag == Some(crate::checkpoint::AgentMessageTag::ContextCompaction)
-                    || crate::checkpoint::is_context_compaction_system_message(content)
-        )
-    })
+    messages
+        .iter()
+        .rposition(crate::checkpoint::is_context_compaction_boundary)
 }
 
 fn is_interrupt_tool_result(item: &crate::checkpoint::SerializableContent) -> bool {
@@ -1591,8 +1560,10 @@ mod tests {
         writer.begin_request(&[], &prompt).await;
         writer.persist(&prompt, &[]).await.expect("persist prompt");
 
-        let summary = messages_from_serializable(&[SerializableMessage::System {
-            content: "Base prompt\n\n## Compacted Conversation Context\n\nsummary".into(),
+        let summary = messages_from_serializable(&[SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "## Compacted Conversation Context\n\nsummary".into(),
+            }],
             tag: Some(AgentMessageTag::ContextCompaction),
         }])
         .pop()
@@ -1620,14 +1591,17 @@ mod tests {
             .get("conversation")
             .expect("active snapshot")
             .messages;
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].id, "stable-user-id");
         assert!(messages[0].tags.is_empty());
-        assert_eq!(messages[1].role, "system");
+        assert_eq!(messages[1].role, "user");
         assert_eq!(messages[1].tags, vec![AgentMessageTag::ContextCompaction]);
-        assert_eq!(messages[2].role, "user");
-        assert_ne!(messages[2].id, messages[0].id);
-        assert_eq!(messages[2].tags, vec![AgentMessageTag::ContextCompaction]);
+        assert_ne!(messages[1].id, messages[0].id);
+        assert!(matches!(
+            messages[1].content.as_slice(),
+            [SerializableContent::Text { text: summary }, SerializableContent::Text { text: prompt }]
+                if summary.contains("Compacted Conversation Context") && prompt == "continue"
+        ));
         drop(snapshots);
         drop(writer);
         std::fs::remove_dir_all(data_dir).expect("remove test database");
@@ -1719,6 +1693,27 @@ mod tests {
         let prompt = latest_text_user_prompt(&messages, &[]).expect("textual user prompt");
         let serialized = serde_json::to_value(crate::checkpoint::to_serializable(&prompt))
             .expect("serializable prompt");
+        assert_eq!(serialized["content"][0]["text"], "user-authored request");
+    }
+
+    #[test]
+    fn compaction_replay_prompt_strips_inline_summary_context() {
+        let messages = vec![SerializableMessage::User {
+            content: vec![
+                SerializableContent::Text {
+                    text: "## Compacted Conversation Context\n\nsummary".into(),
+                },
+                SerializableContent::Text {
+                    text: "user-authored request".into(),
+                },
+            ],
+            tag: Some(AgentMessageTag::ContextCompaction),
+        }];
+
+        let prompt = latest_text_user_prompt(&messages, &[]).expect("replayed user prompt");
+        let serialized = serde_json::to_value(crate::checkpoint::to_serializable(&prompt))
+            .expect("serializable prompt");
+        assert_eq!(serialized["content"].as_array().map(Vec::len), Some(1));
         assert_eq!(serialized["content"][0]["text"], "user-authored request");
     }
 

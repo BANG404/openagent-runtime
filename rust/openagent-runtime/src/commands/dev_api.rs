@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::checkpoint::{
-    checkpoint_message_text, AgentMessageTag, CheckpointMeta, SerializableContent,
+    checkpoint_message_text, is_context_compaction_system_message, AgentMessageTag, CheckpointMeta,
+    SerializableContent,
 };
 use axum::{
     extract::{Path as AxumPath, State as AxumState},
@@ -830,8 +831,12 @@ fn context_compaction_boundary_indices(snapshot: &CheckpointData) -> Vec<usize> 
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
-            (message.role == "system" && message.tags.contains(&AgentMessageTag::ContextCompaction))
-                .then_some(index)
+            let tagged = message.tags.contains(&AgentMessageTag::ContextCompaction);
+            let inline_user_boundary = message.role == "user"
+                && message.content.iter().any(|content| {
+                    matches!(content, SerializableContent::Text { text } if is_context_compaction_system_message(text))
+                });
+            (tagged && (message.role == "system" || inline_user_boundary)).then_some(index)
         })
         .collect()
 }
@@ -1053,6 +1058,23 @@ async fn renderability_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> Re
                 report.errors.push(format!("{id}: compaction system boundary lacks the immediately following tagged user replay"));
             }
         }
+        for (index, record) in records.iter().enumerate().filter(|(_, record)| {
+            record.role == "user" && record.tags.contains(&AgentMessageTag::ContextCompaction)
+        }) {
+            let is_inline_boundary = record.content.iter().any(|content| {
+                matches!(content, SerializableContent::Text { text } if is_context_compaction_system_message(text))
+            });
+            let is_legacy_replay = index > 0
+                && records[index - 1].role == "system"
+                && records[index - 1]
+                    .tags
+                    .contains(&AgentMessageTag::ContextCompaction);
+            if !is_inline_boundary && !is_legacy_replay {
+                report.errors.push(format!(
+                    "{id}: tagged compaction user boundary lacks compacted context"
+                ));
+            }
+        }
     }
     if let Some(tip) = active_tip_checkpoint_id {
         if !by_id.contains_key(&tip) {
@@ -1266,12 +1288,12 @@ mod tests {
     }
 
     #[test]
-    fn compaction_diagnosis_counts_only_system_boundaries() {
-        let tagged = |role: &str| CheckpointMessage {
+    fn compaction_diagnosis_counts_legacy_and_inline_user_boundaries() {
+        let tagged = |role: &str, text: &str| CheckpointMessage {
             id: uuid::Uuid::new_v4().to_string(),
             role: role.to_string(),
             content: vec![SerializableContent::Text {
-                text: role.to_string(),
+                text: text.to_string(),
             }],
             items: None,
             status: CheckpointMessageStatus::default(),
@@ -1281,13 +1303,17 @@ mod tests {
             tags: vec![AgentMessageTag::ContextCompaction],
         };
         let snapshot = CheckpointData {
-            messages: vec![tagged("system"), tagged("user")],
+            messages: vec![
+                tagged("system", "legacy summary"),
+                tagged("user", "legacy replay"),
+                tagged("user", "## Compacted Conversation Context\n\nnew summary"),
+            ],
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::FinalCompleted),
             flow: None,
         };
 
-        assert_eq!(context_compaction_boundary_indices(&snapshot), vec![0]);
+        assert_eq!(context_compaction_boundary_indices(&snapshot), vec![0, 2]);
     }
 
     #[test]

@@ -91,12 +91,14 @@ state transition over reconciliation or reconstruction heuristics.
   sections: current progress, key decisions, constraints and user preferences,
   and next steps. Preserve operationally relevant exact details, merge
   duplicates, and omit obsolete or merely chronological transcript detail.
-- A compaction boundary is a complete tagged `system prompt + summary` message,
-  immediately followed by a separately tagged textual replay of the user
-  prompt.
-- The replay is a new application message with its own UUID. Preserve its
-  attachment references; never replace or deduplicate the original user
-  message.
+- A new compaction boundary is one tagged user message containing the compacted
+  context followed by the replayed prompt content. Keep the current system
+  prompt exclusively in the provider preamble; never persist a new compaction
+  system message. Continue reading legacy `system summary + tagged user replay`
+  boundaries without emitting that shape again.
+- The combined boundary is a new application message with its own UUID.
+  Preserve the replay's attachment references; never replace or deduplicate the
+  original user message.
 - For preflight compaction, first persist `history + original prompt`; summarize
   only the preceding provider history while using the pending prompt for token
   budgeting. Then append and persist boundary + replay before streaming.
@@ -107,8 +109,9 @@ state transition over reconciliation or reconstruction heuristics.
   only response messages after its exact request boundary.
 - Do not immediately recompact a fresh boundary merely because its summary is
   large; require new post-boundary tool-result context.
-- Fail projection if a compaction boundary is not immediately followed by its
-  textual replay. Never select a protocol ToolResult as that replay.
+- Fail projection when a legacy system boundary is not immediately followed by
+  its textual replay. A new inline user boundary is itself the replay; never
+  select a protocol ToolResult as a compaction prompt.
 
 ## Interrupts, approvals, and branches
 

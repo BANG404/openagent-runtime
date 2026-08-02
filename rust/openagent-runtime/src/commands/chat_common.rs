@@ -289,7 +289,7 @@ pub(super) async fn compact_history_middleware(
         CompactionRequestOutcome::Completed(Ok(response)) => {
             match parse_summary_response(&response.summary) {
                 Some(summary) => (
-                    messages_from_serializable(&build_compacted_history(system_prompt, summary)),
+                    messages_from_serializable(&build_compacted_history(summary)),
                     true,
                     false,
                 ),
@@ -351,7 +351,7 @@ pub(super) async fn persist_compacted_history(
     };
     let mut summary_messages: Vec<_> = history.iter().map(to_serializable).collect();
     if !crate::checkpoint::tag_context_compaction_boundary(&mut summary_messages) {
-        return Err("Compacted history did not contain a system boundary".to_string());
+        return Err("Compacted history did not contain a user boundary".to_string());
     }
     for message in summary_messages {
         append_serializable_message(&mut previous.messages, message);
