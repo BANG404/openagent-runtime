@@ -73,7 +73,11 @@ pub fn diagnostic_log_collection_enabled() -> bool {
     DIAGNOSTIC_LOG_COLLECTION_ENABLED.load(Ordering::Relaxed)
 }
 
-pub fn init_tracing(service_version: &str) {
+pub fn init_tracing() {
+    init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
+}
+
+pub fn init_tracing_with_service_version(service_version: &str) {
     if TRACING_INITIALIZED.get().is_some() {
         return;
     }
