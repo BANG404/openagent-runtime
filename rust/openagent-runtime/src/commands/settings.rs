@@ -108,6 +108,9 @@ pub async fn save_settings(
         Ok(())
     })
     .await?;
+    crate::tracing_setup::set_diagnostic_log_collection_enabled(
+        saved.diagnostic_log_collection_enabled,
+    );
     let workspace = state.current_workspace.lock().await.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
         state.events.clone(),
@@ -131,6 +134,12 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if last_observed.take().is_some() {
+                    tracing::warn!(
+                        target: "openagent::diagnostics",
+                        event_name = "config_reload_failed",
+                        error_kind = "missing",
+                        "configuration reload failed"
+                    );
                     let _ = runtime.state().events.emit(
                         "settings-reload-failed",
                         serde_json::json!({ "reason": "missing" }),
@@ -140,6 +149,12 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             }
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "failed to inspect configuration");
+                tracing::warn!(
+                    target: "openagent::diagnostics",
+                    event_name = "config_reload_failed",
+                    error_kind = "inspect",
+                    "configuration reload failed"
+                );
                 continue;
             }
         };
@@ -153,6 +168,12 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             Ok(content) => content,
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "failed to read changed configuration");
+                tracing::warn!(
+                    target: "openagent::diagnostics",
+                    event_name = "config_reload_failed",
+                    error_kind = "read",
+                    "configuration reload failed"
+                );
                 continue;
             }
         };
@@ -160,6 +181,12 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "rejected invalid changed configuration");
+                tracing::warn!(
+                    target: "openagent::diagnostics",
+                    event_name = "config_reload_failed",
+                    error_kind = "invalid",
+                    "configuration reload failed"
+                );
                 let _ = runtime.state().events.emit(
                     "settings-reload-failed",
                     serde_json::json!({ "reason": "invalid" }),
@@ -172,6 +199,9 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
         if serde_json::to_value(&current).ok() == serde_json::to_value(&reloaded).ok() {
             continue;
         }
+        crate::tracing_setup::set_diagnostic_log_collection_enabled(
+            reloaded.diagnostic_log_collection_enabled,
+        );
         *runtime.state().config.lock().await = reloaded.clone();
         drop(_persistence);
 

@@ -38,11 +38,14 @@ spider = { version = "2.52.9", default-features = false, features = ["sync", "re
 sys-locale = "0.3"
 dotenvy = "0.15"
 tracing = "0.1"
-opentelemetry = "0.31"
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry = { version = "0.31", features = ["logs"] }
+opentelemetry_sdk = { version = "0.31", features = ["logs", "rt-tokio"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "logs", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry-appender-tracing = "0.31.1"
 opentelemetry-langfuse = "0.6"
 tracing-opentelemetry = "0.32"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 rmcp = { version = "2.2.0", features = [
     "client", "macros",
     "transport-streamable-http-client-reqwest",
