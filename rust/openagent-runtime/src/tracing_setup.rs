@@ -298,9 +298,9 @@ fn install_panic_hook() {
             tracing::error!(
                 target: DIAGNOSTIC_TARGET,
                 parent: None,
-                "event.name" = "process_panic",
-                "thread.name" = thread_name,
-                "code.location" = location,
+                event_name = "process_panic",
+                thread_name,
+                code_location = location,
                 "OpenAgent process panicked"
             );
             previous(panic_info);

@@ -136,8 +136,8 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
                 if last_observed.take().is_some() {
                     tracing::warn!(
                         target: "openagent::diagnostics",
-                        "event.name" = "config_reload_failed",
-                        "error.kind" = "missing",
+                        event_name = "config_reload_failed",
+                        error_kind = "missing",
                         "configuration reload failed"
                     );
                     let _ = runtime.state().events.emit(
@@ -151,8 +151,8 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
                 tracing::warn!(%error, path = %path.display(), "failed to inspect configuration");
                 tracing::warn!(
                     target: "openagent::diagnostics",
-                    "event.name" = "config_reload_failed",
-                    "error.kind" = "inspect",
+                    event_name = "config_reload_failed",
+                    error_kind = "inspect",
                     "configuration reload failed"
                 );
                 continue;
@@ -170,8 +170,8 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
                 tracing::warn!(%error, path = %path.display(), "failed to read changed configuration");
                 tracing::warn!(
                     target: "openagent::diagnostics",
-                    "event.name" = "config_reload_failed",
-                    "error.kind" = "read",
+                    event_name = "config_reload_failed",
+                    error_kind = "read",
                     "configuration reload failed"
                 );
                 continue;
@@ -183,8 +183,8 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
                 tracing::warn!(%error, path = %path.display(), "rejected invalid changed configuration");
                 tracing::warn!(
                     target: "openagent::diagnostics",
-                    "event.name" = "config_reload_failed",
-                    "error.kind" = "invalid",
+                    event_name = "config_reload_failed",
+                    error_kind = "invalid",
                     "configuration reload failed"
                 );
                 let _ = runtime.state().events.emit(
