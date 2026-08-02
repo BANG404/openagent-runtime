@@ -56,6 +56,7 @@ fn config() -> Config {
         enabled: true,
         models: vec!["host-model".to_string()],
         model_context_compaction_thresholds: Default::default(),
+        model_reasoning_efforts: Default::default(),
     }];
     let binding = DefaultModelBinding {
         provider_id: "host-provider".to_string(),
