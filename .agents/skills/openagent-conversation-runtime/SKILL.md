@@ -244,7 +244,10 @@ state transition over reconciliation or reconstruction heuristics.
   loopback listener. A nonzero wrapper exit without the child-start marker is a
   setup failure, not evidence of network isolation. Public CI may expose only
   the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the
-  captured SDK build or child-process output.
+  captured SDK build or child-process output. Keep elevated-runner failures
+  separated into fixed request-read, child-spawn, ready-write, pipe-close,
+  logon, and timeout categories so CI diagnosis never requires exposing the
+  runner message, command, paths, or environment.
 
 ## Attachments and compatibility
 

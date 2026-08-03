@@ -180,6 +180,14 @@ fn elevated_offline_account_blocks_loopback_network_access() {
             "runner-timeout"
         } else if stderr.contains("CreateProcessWithLogonW") {
             "runner-logon-failed"
+        } else if stderr.contains("runner failed during ReadSpawnRequest") {
+            "runner-read-request-failed"
+        } else if stderr.contains("runner failed during SpawnChild") {
+            "runner-spawn-child-failed"
+        } else if stderr.contains("runner failed during WriteSpawnReady") {
+            "runner-write-ready-failed"
+        } else if stderr.contains("runner pipe closed before spawn_ready") {
+            "runner-pipe-closed"
         } else if setup_root.join("setup_marker.json").is_file() {
             "runner-launch-failed"
         } else {
