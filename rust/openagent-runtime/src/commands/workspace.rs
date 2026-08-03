@@ -76,6 +76,10 @@ pub(super) enum RemoteWorkspaceAction {
     Cancel {
         conv_id: String,
     },
+    SetStreamPaused {
+        conv_id: String,
+        paused: bool,
+    },
     SkipMemoryRetrieval {
         conv_id: String,
     },

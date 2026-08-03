@@ -133,6 +133,11 @@ export class HttpTransport implements OpenAgentTransport {
         await this.write(`/api/conversations/${encodeURIComponent(convId)}/cancel`, {});
         return undefined as OpenAgentOperationMap[Operation]["response"];
       }
+      case "conversation.set_stream_paused": {
+        const { convId, paused } = request as OpenAgentOperationMap["conversation.set_stream_paused"]["request"];
+        await this.write(`/api/conversations/${encodeURIComponent(convId)}/stream/pause`, { paused });
+        return undefined as OpenAgentOperationMap[Operation]["response"];
+      }
       case "conversation.skip_memory_retrieval": {
         const { convId } = request as OpenAgentOperationMap["conversation.skip_memory_retrieval"]["request"];
         await this.write(`/api/conversations/${encodeURIComponent(convId)}/memory-retrieval/skip`, {});

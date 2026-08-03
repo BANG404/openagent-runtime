@@ -267,6 +267,10 @@ export interface OpenAgentOperationMap {
     request: { convId: string };
     response: void;
   };
+  "conversation.set_stream_paused": {
+    request: { convId: string; paused: boolean };
+    response: void;
+  };
   "attachment.upload_remote": {
     request: UploadRemoteAttachmentRequest;
     response: ChatAttachment;

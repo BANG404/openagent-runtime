@@ -14,6 +14,7 @@ const commandNames = {
   "agent.resume_interrupt": "resume_interrupted_chat",
   "agent.submit_interrupt_response": "submit_interrupt_response",
   "conversation.skip_memory_retrieval": "skip_memory_retrieval",
+  "conversation.set_stream_paused": "set_chat_stream_paused",
   "gateway.list_commands": "get_agent_commands",
 } as const satisfies Partial<Record<OpenAgentOperation, string>>;
 
