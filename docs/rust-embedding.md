@@ -55,15 +55,20 @@ those boundaries or return an error; it must never silently prepare an ambient
 process. Approvals do not change the request policy.
 
 Direct embedders opt in by registering a backend. The OpenAgent product
-composition always registers `NativeProcessSandbox`: Linux requires `bwrap` on
-`PATH`, macOS uses `/usr/bin/sandbox-exec`, and Windows uses the pinned Codex
-restricted-token/elevated wrapper. Product executables must call
+composition always registers `NativeProcessSandbox`: Linux uses the pinned Codex
+seccomp/Bubblewrap helper, macOS uses `/usr/bin/sandbox-exec`, and Windows uses
+the pinned Codex restricted-token/elevated wrapper. Product executables must call
 `openagent_app::run_native_process_sandbox_helper_if_requested` before creating
 an async runtime or user-facing application state, and construct the native
 backend with an explicit durable state root. An unavailable executable or a
 policy the selected backend cannot represent fails managed terminal preparation
-rather than falling back to an ambient child. Windows product distributions
-must bundle the pinned `codex-windows-sandbox-setup.exe` and
+rather than falling back to an ambient child. Linux product distributions must
+bundle the pinned `bwrap` under a sibling `codex-resources` directory so the
+helper has its hash-verified fallback when a suitable system Bubblewrap is
+unavailable. Release builds must set `CODEX_BWRAP_SHA256` to the digest of the
+exact stripped binary they bundle; omitting the digest is a compile error. WSL2
+uses the normal Linux path; WSL1 fails before spawn. Windows product
+distributions must bundle the pinned `codex-windows-sandbox-setup.exe` and
 `codex-command-runner.exe` beside the product executable or in a sibling
 `codex-resources` directory. Restricted networking selects Codex's elevated
 offline-account backend; first use may request UAC consent to provision the
