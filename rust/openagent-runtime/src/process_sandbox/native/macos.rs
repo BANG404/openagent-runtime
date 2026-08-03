@@ -39,8 +39,28 @@ pub(super) fn prepare(
     command.arg("-p").arg(policy).arg("--");
     snapshot.append_to(&mut command);
     snapshot.apply_environment(&mut command);
+    apply_sandbox_environment(&mut command);
     command.current_dir(&request.cwd).kill_on_drop(true);
     Ok(command)
+}
+
+fn apply_sandbox_environment(command: &mut Command) {
+    // Managed commands must not execute startup hooks or injected dynamic
+    // libraries from paths that the filesystem policy did not authorize.
+    for key in [
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+    ] {
+        command.env_remove(key);
+    }
+    // Darwin's per-user TMPDIR lives under /var/folders and is intentionally
+    // not exposed as a platform read root. Keep scratch files in the fixed
+    // temporary root already covered by PLATFORM_WRITE_ROOTS.
+    command.env("TMPDIR", "/private/tmp");
 }
 
 fn build_policy(request: &ProcessSandboxRequest) -> String {

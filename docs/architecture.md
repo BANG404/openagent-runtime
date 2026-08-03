@@ -145,7 +145,9 @@ desktop access.
   Linux (including OpenAgent running inside WSL2) and macOS. Linux uses a
   Bubblewrap mount/user/process namespace, adds a network namespace for
   restricted profiles, and fails before spawn when `bwrap` is unavailable.
-  macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy.
+  macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy;
+  managed launches pin `TMPDIR` to an allowed system scratch root and remove
+  shell-hook and dynamic-loader injection variables before exec.
   Native Windows remains on the legacy terminal launch path until its required
   restricted-token helper and setup lifecycle are available; this does not
   weaken the independently enforced in-process file-tool boundary.
