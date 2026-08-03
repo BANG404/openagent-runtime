@@ -14,6 +14,8 @@ const PLATFORM_READ_ROOTS: &[&str] = &[
     "/usr/libexec",
     "/usr/share",
     "/System/Library",
+    "/System/Cryptexes/App",
+    "/System/Cryptexes/OS",
     "/System/Volumes/Preboot",
     "/Library/Apple",
     "/Library/Filesystems/NetFSPlugins",
