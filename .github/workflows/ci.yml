@@ -19,6 +19,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Test SDK capability routing
+        run: node --test scripts/sdk-ci-changes.test.mjs
+
+      - name: Classify changed SDK capabilities
+        id: changes
+        env:
+          SDK_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SDK_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SDK_CI_FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: node scripts/sdk-ci-changes.mjs >> "$GITHUB_OUTPUT"
+
       - name: Create public CI dispatcher token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -36,4 +51,10 @@ jobs:
           gh api --method POST \
             repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches \
             -f ref=master \
-            -f "inputs[sdk_sha]=$SDK_SHA"
+            -f "inputs[sdk_sha]=$SDK_SHA" \
+            -f "inputs[rust]=${{ steps.changes.outputs.rust }}" \
+            -f "inputs[linux_sandbox]=${{ steps.changes.outputs.linuxSandbox }}" \
+            -f "inputs[macos_sandbox]=${{ steps.changes.outputs.macosSandbox }}" \
+            -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}" \
+            -f "inputs[harness]=${{ steps.changes.outputs.harness }}" \
+            -f "inputs[host]=${{ steps.changes.outputs.host }}"
