@@ -7,6 +7,7 @@ use crate::goal::{
     parse_graph_value, validate_graph, FlowState, GoalState, GoalTodo, GraphConfig, GraphState,
     RunStatus, TodoStatus,
 };
+use crate::permissions::FileSystemAccess;
 use crate::state::{
     InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
     ScheduledChatHookState, SharedRuntimeHandle, TriggeredChatConversation,
@@ -78,7 +79,14 @@ fn to_forward_slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-pub(crate) use crate::workspace_fs::authorize_workspace_path as resolve_workspace_path;
+pub(crate) async fn resolve_workspace_path(
+    raw: &str,
+    workspace: &WorkspaceArc,
+    config: &Arc<Mutex<Config>>,
+) -> Result<PathBuf, ToolCallError> {
+    crate::workspace_fs::authorize_workspace_path(raw, FileSystemAccess::Read, workspace, config)
+        .await
+}
 
 // ─── Shared error type ────────────────────────────────────────────────────────
 
@@ -945,7 +953,13 @@ impl Tool for ReadFileTool {
         _context: &mut rig::tool::ToolContext,
         args: ReadFileArgs,
     ) -> Result<String, ToolCallError> {
-        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        let path = crate::workspace_fs::authorize_workspace_path(
+            &args.file_path,
+            FileSystemAccess::Read,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         let content = fs::read_to_string(&path)
             .await
             .map_err(|e| ToolCallError(format!("Cannot read {}: {}", path.display(), e)))?;
@@ -1017,7 +1031,13 @@ impl Tool for WriteFileTool {
         _context: &mut rig::tool::ToolContext,
         args: WriteFileArgs,
     ) -> Result<String, ToolCallError> {
-        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        let path = crate::workspace_fs::authorize_workspace_path(
+            &args.file_path,
+            FileSystemAccess::Write,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         if path.exists() {
             return Err(ToolCallError(format!(
                 "{} already exists — use edit_file to modify it",
@@ -1077,7 +1097,13 @@ impl Tool for EditFileTool {
         _context: &mut rig::tool::ToolContext,
         args: EditFileArgs,
     ) -> Result<String, ToolCallError> {
-        let path = resolve_workspace_path(&args.file_path, &self.workspace, &self.config).await?;
+        let path = crate::workspace_fs::authorize_workspace_path(
+            &args.file_path,
+            FileSystemAccess::Write,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         let content = fs::read_to_string(&path)
             .await
             .map_err(|e| ToolCallError(format!("Cannot read {}: {}", path.display(), e)))?;
@@ -1159,7 +1185,13 @@ impl Tool for LsTool {
         args: LsArgs,
     ) -> Result<Vec<LsEntry>, ToolCallError> {
         let raw = args.path.as_deref().unwrap_or(".");
-        let path = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
+        let path = crate::workspace_fs::authorize_workspace_path(
+            raw,
+            FileSystemAccess::Read,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         let mut entries = Vec::new();
 
         let mut dir = fs::read_dir(&path)
@@ -1227,7 +1259,13 @@ impl Tool for GlobTool {
         args: GlobArgs,
     ) -> Result<Vec<String>, ToolCallError> {
         let raw = args.path.as_deref().unwrap_or(".");
-        let root = resolve_workspace_path(raw, &self.workspace, &self.config).await?;
+        let root = crate::workspace_fs::authorize_workspace_path(
+            raw,
+            FileSystemAccess::Read,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         let root_fwd = to_forward_slash(&root);
         let full_pattern = if args.pattern.starts_with('/') || args.pattern.contains(":/") {
             args.pattern.replace('\\', "/")
@@ -1302,7 +1340,13 @@ impl Tool for GrepTool {
         _context: &mut rig::tool::ToolContext,
         args: GrepArgs,
     ) -> Result<Vec<GrepMatch>, ToolCallError> {
-        let resolved = resolve_workspace_path(&args.path, &self.workspace, &self.config).await?;
+        let resolved = crate::workspace_fs::authorize_workspace_path(
+            &args.path,
+            FileSystemAccess::Read,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
         let resolved_args = GrepArgs {
             pattern: args.pattern,
             path: resolved.to_string_lossy().to_string(),
@@ -2837,7 +2881,13 @@ impl Tool for RenderHtmlTool {
             .map(str::trim)
             .filter(|p| !p.is_empty())
         {
-            let resolved = resolve_workspace_path(path, &self.workspace, &self.config).await?;
+            let resolved = crate::workspace_fs::authorize_workspace_path(
+                path,
+                FileSystemAccess::Read,
+                &self.workspace,
+                &self.config,
+            )
+            .await?;
             let ext = resolved
                 .extension()
                 .and_then(|e| e.to_str())

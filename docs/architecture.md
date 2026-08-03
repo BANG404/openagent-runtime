@@ -125,12 +125,17 @@ desktop access.
   dialects or registered host backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
-- Model-facing built-in file tools share the runtime workspace authorization
-  gateway. In sandbox mode it requires a canonical active workspace, rejects
-  existing and not-yet-created paths whose canonical ancestor escapes that
-  root, and is not relaxed when the user approves a tool call. This boundary
-  applies to in-process read, write, edit, list, search, and file-presentation
-  tools; terminal child-process confinement is a separate runtime capability.
+- Tool approval and runtime permissions are independent. `Config` owns a
+  canonical `managed`, `external`, or `disabled` permission profile; managed
+  filesystem entries grant `read`, `write`, or `deny` access, with the most
+  specific matching path winning and deny winning equal-path conflicts.
+  Model-facing built-in file tools share that authorization gateway, including
+  read, write, edit, list, search, and file-presentation tools. Managed paths
+  require a canonical active workspace, validate missing targets through their
+  nearest existing ancestor, and are not relaxed when a call is approved.
+  External profiles delegate confinement to the embedding host, while disabled
+  profiles explicitly retain ambient host access. The profile also declares
+  network access for the terminal process-sandbox layer to enforce.
 
 ## Persistence compatibility
 

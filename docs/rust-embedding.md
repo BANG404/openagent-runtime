@@ -30,6 +30,7 @@ openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
 | Completion model | Implement `model::ModelBackend` and register it by configured provider ID with `RuntimeBuilder::model_backend` |
 | Tools | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers` |
 | Workspace | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle` |
+| Permissions | Set `Config.permission_profile` to managed path entries, host-enforced external isolation, or explicitly disabled confinement |
 | Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
 | Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
 | Commands | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API |

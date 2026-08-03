@@ -144,16 +144,25 @@ state transition over reconciliation or reconstruction heuristics.
   authorization gateway before reading, listing, searching, creating, editing,
   or presenting a file. Do not duplicate path-containment logic in individual
   tools or transport adapters.
-- In sandbox approval mode, require an active, canonicalizable workspace and
+- Treat approval policy and permissions as independent inputs. Approval decides
+  whether a call may run; `Config.permission_profile` decides which filesystem
+  and network capabilities it receives. Never infer file access from the
+  approval mode.
+- Under a managed profile, require an active, canonicalizable workspace and
   fail closed when it cannot be established. Canonicalize existing targets;
   for new targets, canonicalize the nearest existing ancestor before restoring
   the missing suffix so `..` and existing symlink ancestors cannot escape.
+- Resolve managed entries using most-specific-path precedence. For equally
+  specific entries, `deny` wins over `write`, and `write` wins over `read`;
+  write permission includes read permission. No matching entry means deny.
 - Approval decides whether one exact tool call may execute. It must never widen
   the filesystem roots available to an in-process file tool. A request outside
   the active workspace remains denied after approval.
-- Keep model-facing file authorization distinct from trusted application file
-  operations and from terminal process isolation. A new OS or transport path
-  must declare which boundary owns it instead of inheriting ambient access.
+- `external` delegates confinement to the embedding host and `disabled`
+  explicitly requests ambient access. Keep both distinct from trusted
+  application file operations and from managed terminal process isolation. A
+  new OS or transport path must declare which boundary owns it instead of
+  inheriting ambient access.
 
 ## Attachments and compatibility
 
