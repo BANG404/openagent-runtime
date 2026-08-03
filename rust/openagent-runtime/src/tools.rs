@@ -1,5 +1,5 @@
 use crate::checkpoint::{checkpoint_message_display_text, CheckpointData};
-use crate::config::{self, ApprovalMode, Config, WebSearchProvider};
+use crate::config::{self, Config, WebSearchProvider};
 use crate::conversation_memory::{
     normalize_agent_memory_content, AgentMemoryEntry, AgentMemorySaveOutcome, ConversationMemory,
 };
@@ -70,10 +70,6 @@ tokio::task_local! {
     /// Checkpoint writer for the in-flight outer run. Long-running tools can
     /// durably advance checkpoint-owned state before performing nested work.
     pub static ACTIVE_CHECKPOINT_WRITER: crate::chat_lifecycle::PromptCheckpointWriter;
-    /// True only while replaying one exact tool call that the user approved.
-    /// This lets sandbox path guards honor that single-use approval without
-    /// changing the persisted sandbox configuration.
-    pub static APPROVED_TOOL_CALL: bool;
 }
 
 /// Normalize a path to use `/` as the separator, even on Windows.
@@ -82,69 +78,7 @@ fn to_forward_slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// Resolve a path supplied by the agent against the current workspace.
-///
-/// - When no workspace is set, the raw path is returned unchanged (back-compat).
-/// - With a workspace:
-///   - Relative paths are joined to the workspace root.
-///   - The result is canonicalized and must remain inside the workspace root.
-///   - Non-existent targets (e.g. `write_file` on a new file) are checked via
-///     their canonicalized parent — the file name is appended afterwards.
-pub(crate) async fn resolve_workspace_path(
-    raw: &str,
-    workspace: &WorkspaceArc,
-    config: &Arc<Mutex<Config>>,
-) -> Result<PathBuf, ToolCallError> {
-    let sandbox_mode = config.lock().await.approval_mode == ApprovalMode::Sandbox;
-    let approved = APPROVED_TOOL_CALL
-        .try_with(|approved| *approved)
-        .unwrap_or(false);
-    let ws_opt = workspace.lock().await.clone();
-    let Some(ws) = ws_opt else {
-        return if sandbox_mode && !approved {
-            Err(ToolCallError(
-                "Sandbox mode requires an active workspace before accessing paths".to_string(),
-            ))
-        } else {
-            Ok(PathBuf::from(raw))
-        };
-    };
-
-    let ws_root = PathBuf::from(&ws);
-    let candidate = crate::wsl::resolve_input_path(&ws_root, raw);
-
-    if !sandbox_mode || approved {
-        return Ok(candidate);
-    }
-
-    let ws_canon = fs::canonicalize(&ws_root)
-        .await
-        .unwrap_or_else(|_| ws_root.clone());
-
-    let target_canon = match fs::canonicalize(&candidate).await {
-        Ok(p) => p,
-        Err(_) => {
-            if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
-                match fs::canonicalize(parent).await {
-                    Ok(p) => p.join(name),
-                    Err(_) => candidate.clone(),
-                }
-            } else {
-                candidate.clone()
-            }
-        }
-    };
-
-    if !target_canon.starts_with(&ws_canon) {
-        return Err(ToolCallError(format!(
-            "Path '{}' escapes the workspace root '{}'",
-            target_canon.display(),
-            ws_canon.display()
-        )));
-    }
-
-    Ok(target_canon)
-}
+pub(crate) use crate::workspace_fs::authorize_workspace_path as resolve_workspace_path;
 
 // ─── Shared error type ────────────────────────────────────────────────────────
 

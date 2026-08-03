@@ -23,6 +23,7 @@ pub mod wsl;
 mod builder;
 mod cancellation;
 mod events;
+mod workspace_fs;
 
 pub use builder::{RuntimeBootstrap, RuntimeBuilder, RuntimeBuilderError};
 pub use cancellation::{ActiveModelRequestGuard, ChatCancellation};

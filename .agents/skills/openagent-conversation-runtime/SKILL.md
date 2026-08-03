@@ -134,6 +134,23 @@ state transition over reconciliation or reconstruction heuristics.
   `forked_from_checkpoint_id` must not already contain
   `forked_from_message_id`.
 
+## Filesystem authorization
+
+- Route every model-facing built-in path through the runtime workspace
+  authorization gateway before reading, listing, searching, creating, editing,
+  or presenting a file. Do not duplicate path-containment logic in individual
+  tools or transport adapters.
+- In sandbox approval mode, require an active, canonicalizable workspace and
+  fail closed when it cannot be established. Canonicalize existing targets;
+  for new targets, canonicalize the nearest existing ancestor before restoring
+  the missing suffix so `..` and existing symlink ancestors cannot escape.
+- Approval decides whether one exact tool call may execute. It must never widen
+  the filesystem roots available to an in-process file tool. A request outside
+  the active workspace remains denied after approval.
+- Keep model-facing file authorization distinct from trusted application file
+  operations and from terminal process isolation. A new OS or transport path
+  must declare which boundary owns it instead of inheriting ambient access.
+
 ## Attachments and compatibility
 
 - Store attachment bytes in content-addressed `attachment_blobs`. Checkpoint
