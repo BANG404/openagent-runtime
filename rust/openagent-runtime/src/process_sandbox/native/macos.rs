@@ -253,12 +253,12 @@ mod tests {
             network: NetworkAccess::Restricted,
         };
 
-        let mut startup = Command::new("/bin/sh");
+        let mut startup = Command::new("/bin/bash");
         startup.args(["-c", "exit 0"]);
         let startup = run_sandboxed(startup, &workspace, &policy).await;
-        assert_success("shell startup", &startup);
+        assert_success("bash startup", &startup);
 
-        let mut write = Command::new("/bin/sh");
+        let mut write = Command::new("/bin/bash");
         write.args(["-c", "printf allowed > \"$1\"", "openagent-sandbox-test"]);
         write.arg(&inside);
         let write = run_sandboxed(write, &workspace, &policy).await;
