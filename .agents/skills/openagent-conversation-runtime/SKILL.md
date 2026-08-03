@@ -174,8 +174,10 @@ state transition over reconciliation or reconstruction heuristics.
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and
   a deny-by-default Seatbelt policy. Managed macOS commands must not inherit
   shell startup hooks or dynamic-loader injection variables, and their `TMPDIR`
-  must remain inside an allowed scratch root. Missing platform executables fail
-  before spawn. Native Windows still lacks the required helper/setup lifecycle, so its
+  must remain inside an allowed scratch root. Keep the macOS 26 Preboot Cryptex
+  OS root readable and executable-mappable so dyld can load its shared cache.
+  Missing platform executables fail before spawn. Native Windows still lacks
+  the required helper/setup lifecycle, so its
   absent backend keeps the legacy terminal launch path; never describe that path
   as OS-enforced.
 - Keep the authoritative Linux runtime test backed by an installed Bubblewrap
