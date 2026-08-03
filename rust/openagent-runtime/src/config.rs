@@ -1134,7 +1134,7 @@ mod tests {
             panic!("default permission profile should be managed");
         };
 
-        assert_eq!(network, NetworkAccess::Enabled);
+        assert_eq!(network, NetworkAccess::Restricted);
         assert_eq!(file_system.entries.len(), 2);
         assert_eq!(file_system.entries[0].access, FileSystemAccess::Read);
         assert_eq!(file_system.entries[1].access, FileSystemAccess::Write);

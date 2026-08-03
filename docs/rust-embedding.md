@@ -57,15 +57,18 @@ process. Approvals do not change the request policy.
 Direct embedders opt in by registering a backend. The OpenAgent product
 composition always registers `NativeProcessSandbox`: Linux requires `bwrap` on
 `PATH`, macOS uses `/usr/bin/sandbox-exec`, and Windows uses the pinned Codex
-restricted-token wrapper. Product executables must call
+restricted-token/elevated wrapper. Product executables must call
 `openagent_app::run_native_process_sandbox_helper_if_requested` before creating
 an async runtime or user-facing application state, and construct the native
 backend with an explicit durable state root. An unavailable executable or a
 policy the selected backend cannot represent fails managed terminal preparation
-rather than falling back to an ambient child. The Windows restricted-token
-backend currently enforces filesystem policy only; a managed profile requesting
-restricted networking fails capability validation until the elevated Codex WFP
-setup lifecycle is packaged. An embedder that deliberately
+rather than falling back to an ambient child. Windows product distributions
+must bundle the pinned `codex-windows-sandbox-setup.exe` and
+`codex-command-runner.exe` beside the product executable or in a sibling
+`codex-resources` directory. Restricted networking selects Codex's elevated
+offline-account backend; first use may request UAC consent to provision the
+account and persistent WFP filters, and any setup or helper failure aborts the
+launch. An embedder that deliberately
 omits a backend retains the legacy process path; built-in read, search, write,
 edit, list, and render tools still enforce managed filesystem permissions
 in-process. External and disabled profiles do not invoke the runtime-owned

@@ -106,8 +106,8 @@ pub struct ManagedFileSystemPermissions {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkAccess {
-    Restricted,
     #[default]
+    Restricted,
     Enabled,
 }
 
@@ -147,10 +147,7 @@ impl PermissionProfile {
                     ),
                 ],
             },
-            // Keep the product usable on Windows until the elevated Codex WFP
-            // setup lifecycle is packaged. Explicit restricted-network
-            // profiles still fail closed on backends that cannot enforce them.
-            network: NetworkAccess::Enabled,
+            network: NetworkAccess::Restricted,
         }
     }
 
@@ -183,6 +180,7 @@ mod tests {
 
     #[test]
     fn workspace_write_is_the_managed_default() {
+        assert_eq!(NetworkAccess::default(), NetworkAccess::Restricted);
         let PermissionProfile::Managed {
             file_system,
             network,
@@ -194,7 +192,7 @@ mod tests {
         assert_eq!(file_system.entries.len(), 2);
         assert_eq!(file_system.entries[0].access, FileSystemAccess::Read);
         assert_eq!(file_system.entries[1].access, FileSystemAccess::Write);
-        assert_eq!(network, NetworkAccess::Enabled);
+        assert_eq!(network, NetworkAccess::Restricted);
     }
 
     #[test]
