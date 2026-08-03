@@ -266,8 +266,9 @@ state transition over reconciliation or reconstruction heuristics.
   sentinel before the workspace marker so a launched child with broken write
   ACLs is not misclassified as a runner handshake failure. Keep distinct fixed
   categories for an empty wrapper stderr, an unmatched wrapper error, common
-  path/ACL/pipe failures, and setup artifacts; do not collapse those states into
-  a generic handshake code.
+  path/ACL/pipe/logon-session/handle failures, protocol and capability errors,
+  and setup artifacts; do not collapse those states into a generic handshake
+  code.
 
 ## Attachments and compatibility
 

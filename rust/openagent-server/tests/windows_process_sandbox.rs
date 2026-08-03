@@ -59,7 +59,11 @@ fn classify_runner_launch_failure(stderr: &str, state_root: &std::path::Path) ->
         "runner-peek-failed"
     } else if stderr.contains("expected spawn_ready") {
         "runner-unexpected-ready"
-    } else if stderr.contains("access is denied") || stderr.contains("os error 5") {
+    } else if stderr.contains("set-content") {
+        "workspace-write-failed"
+    } else if (stderr.contains("access") && stderr.contains("denied"))
+        || stderr.contains("os error 5")
+    {
         "runner-access-denied"
     } else if stderr.contains("cannot find the file")
         || stderr.contains("cannot find the path")
@@ -67,12 +71,34 @@ fn classify_runner_launch_failure(stderr: &str, state_root: &std::path::Path) ->
         || stderr.contains("os error 3")
     {
         "runner-path-not-found"
+    } else if stderr.contains("os error 1312")
+        || stderr.contains("os error 1326")
+        || stderr.contains("os error 1385")
+    {
+        "runner-logon-session-failed"
     } else if stderr.contains("broken pipe")
         || stderr.contains("pipe has been ended")
         || stderr.contains("os error 109")
+        || stderr.contains("os error 230")
+        || stderr.contains("os error 231")
+        || stderr.contains("os error 232")
         || stderr.contains("os error 233")
     {
         "runner-broken-pipe"
+    } else if stderr.contains("os error 6") || stderr.contains("os error 87") {
+        "runner-invalid-handle"
+    } else if stderr.contains("os error 267") {
+        "runner-invalid-directory"
+    } else if stderr.contains("os error 740") {
+        "runner-elevation-required"
+    } else if stderr.contains("os error") {
+        "runner-os-error"
+    } else if stderr.contains("sandbox setup") || stderr.contains("sandbox credentials") {
+        "runner-setup-error"
+    } else if stderr.contains("capability sid") || stderr.contains("capability sids") {
+        "runner-capability-error"
+    } else if stderr.contains("runner") {
+        "runner-protocol-error"
     } else if setup_root.join("setup_marker.json").is_file()
         && !materialized_runner_exists(state_root)
     {
