@@ -149,7 +149,32 @@ mod tests {
         ManagedProcessSandboxPolicy, ProcessSandboxPathRule, ProcessSandboxRequest,
     };
     use std::path::PathBuf;
+    use std::process::Output;
     use tokio::process::Command;
+
+    async fn run_sandboxed(
+        command: Command,
+        cwd: &std::path::Path,
+        policy: &ManagedProcessSandboxPolicy,
+    ) -> Output {
+        let request = ProcessSandboxRequest {
+            command,
+            cwd: cwd.to_path_buf(),
+            policy: policy.clone(),
+        };
+        let snapshot = CommandSnapshot::capture(&request.command);
+        prepare(request, snapshot).unwrap().output().await.unwrap()
+    }
+
+    fn assert_success(stage: &str, output: &Output) {
+        assert!(
+            output.status.success(),
+            "{stage} status: {}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn nested_read_rule_is_excluded_from_broad_write_and_can_be_reopened() {
@@ -199,36 +224,34 @@ mod tests {
         let outside = outside.canonicalize().unwrap();
         let inside = workspace.join("inside.txt");
 
-        let mut original = Command::new("/bin/sh");
-        original.args([
-            "-c",
-            "printf allowed > \"$1\"; if cat \"$2\"; then exit 9; fi",
-            "openagent-sandbox-test",
-        ]);
-        original.arg(&inside).arg(&outside);
-        let request = ProcessSandboxRequest {
-            command: original,
-            cwd: workspace.clone(),
-            policy: ManagedProcessSandboxPolicy {
-                workspace_root: workspace.clone(),
-                file_system: vec![ProcessSandboxPathRule {
-                    root: workspace.clone(),
-                    access: FileSystemAccess::Write,
-                }],
-                network: NetworkAccess::Restricted,
-            },
+        let policy = ManagedProcessSandboxPolicy {
+            workspace_root: workspace.clone(),
+            file_system: vec![ProcessSandboxPathRule {
+                root: workspace.clone(),
+                access: FileSystemAccess::Write,
+            }],
+            network: NetworkAccess::Restricted,
         };
-        let snapshot = CommandSnapshot::capture(&request.command);
-        let output = prepare(request, snapshot).unwrap().output().await.unwrap();
 
-        assert!(
-            output.status.success(),
-            "sandbox status: {}; stdout: {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let mut startup = Command::new("/bin/sh");
+        startup.args(["-c", "exit 0"]);
+        let startup = run_sandboxed(startup, &workspace, &policy).await;
+        assert_success("shell startup", &startup);
+
+        let mut write = Command::new("/bin/sh");
+        write.args(["-c", "printf allowed > \"$1\"", "openagent-sandbox-test"]);
+        write.arg(&inside);
+        let write = run_sandboxed(write, &workspace, &policy).await;
+        assert_success("workspace write", &write);
         assert_eq!(std::fs::read_to_string(inside).unwrap(), "allowed");
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+
+        let mut read = Command::new("/bin/cat");
+        read.arg(&outside);
+        let read = run_sandboxed(read, &workspace, &policy).await;
+        assert!(
+            !read.status.success(),
+            "outside read unexpectedly succeeded"
+        );
+        assert!(!String::from_utf8_lossy(&read.stdout).contains("secret"));
     }
 }
