@@ -168,10 +168,37 @@ state transition over reconciliation or reconstruction heuristics.
   `RuntimeBuilder`. Resolve managed filesystem rules to canonical host paths
   before calling the backend, validate its filesystem and restricted-network
   capabilities, and fail before spawn if a registered backend cannot enforce
-  the request. An approval must never relax the process policy. Until
-  first-party platform backends are registered by product bootstrap, an absent
-  backend keeps the legacy terminal launch path; do not describe that path as
-  OS-enforced.
+  the request. An approval must never relax the process policy. Product
+  bootstrap registers `NativeProcessSandbox` on Linux and macOS. Linux
+  requires a trusted `bwrap` outside writable roots and uses a network namespace
+  for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and
+  a deny-by-default Seatbelt policy. Managed macOS commands must not inherit
+  shell startup hooks or dynamic-loader injection variables, and their `TMPDIR`
+  must remain inside an allowed scratch root. Keep both `/System/Cryptexes`
+  runtime roots and the macOS 26 Preboot system volume readable and
+  executable-mappable so dyld can follow versioned layouts and load its shared
+  cache. Permit a read-only handle to `/` and metadata-only traversal below it
+  for dyld and realpath, while keeping content reads constrained to explicit
+  system and permission roots.
+  Missing platform executables fail before spawn. Native Windows still lacks
+  the required helper/setup lifecycle, so its
+  absent backend keeps the legacy terminal launch path; never describe that path
+  as OS-enforced.
+- Keep the authoritative Linux runtime test backed by an installed Bubblewrap
+  executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
+  managed command can write its workspace while an adjacent host file remains
+  unreadable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
+  so this filesystem test may keep host networking; retain a separate assertion
+  that restricted profiles add `--unshare-net`. Do not replace the real
+  filesystem boundary with argv-only assertions. Ubuntu 24 CI must disable its
+  AppArmor-only restriction on unprivileged user namespaces before running the
+  test, while still invoking Bubblewrap as the ordinary runner user.
+- Keep the macOS Seatbelt runtime test in the dedicated public SDK CI job. It
+  must prove the same workspace-write/outside-read boundary using the fixed
+  system `sandbox-exec`; a cross-compile check is not sufficient evidence.
+  Public CI may expose only a generic failure because SDK command output is
+  private; reproduce a failure in a private environment when sandboxd or crash
+  diagnostics are required.
 
 ## Attachments and compatibility
 

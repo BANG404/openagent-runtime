@@ -38,6 +38,11 @@ pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap>
         .and_then(|context| context.workspace)
         .filter(|workspace| !workspace.is_empty());
     let mut builder = RuntimeBuilder::new(config).conversation_memory(conversation_memory);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        builder = builder
+            .process_sandbox(openagent_runtime::process_sandbox::NativeProcessSandbox::new());
+    }
     if let Some(workspace) = initial_workspace {
         builder = builder.workspace(workspace);
     }

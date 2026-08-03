@@ -141,9 +141,18 @@ desktop access.
   approvals, and delegated roles retain that same backend. The runtime
   canonicalizes managed roots and rejects a registered backend that lacks a
   required filesystem or restricted-network capability before it prepares a
-  child command. During the platform-backend rollout, an omitted backend keeps
-  the legacy terminal launch path and does not weaken the already-enforced
-  in-process file-tool boundary.
+  child command. OpenAgent product bootstrap registers the native backend on
+  Linux (including OpenAgent running inside WSL2) and macOS. Linux uses a
+  Bubblewrap mount/user/process namespace, adds a network namespace for
+  restricted profiles, and fails before spawn when `bwrap` is unavailable.
+  macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy;
+  managed launches pin `TMPDIR` to an allowed system scratch root and remove
+  shell-hook and dynamic-loader injection variables before exec. Seatbelt may
+  traverse filesystem metadata for dyld/firmlink resolution, but file contents
+  remain limited to system runtime roots and configured readable roots.
+  Native Windows remains on the legacy terminal launch path until its required
+  restricted-token helper and setup lifecycle are available; this does not
+  weaken the independently enforced in-process file-tool boundary.
 
 ## Persistence compatibility
 
