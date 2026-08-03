@@ -16,6 +16,11 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
 
+#[path = "process_sandbox/native.rs"]
+mod native;
+
+pub use native::NativeProcessSandbox;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessSandboxCapabilities {
     pub managed_file_system: bool,

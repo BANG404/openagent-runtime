@@ -169,9 +169,20 @@ state transition over reconciliation or reconstruction heuristics.
   before calling the backend, validate its filesystem and restricted-network
   capabilities, and fail before spawn if a registered backend cannot enforce
   the request. An approval must never relax the process policy. Until
-  first-party platform backends are registered by product bootstrap, an absent
-  backend keeps the legacy terminal launch path; do not describe that path as
-  OS-enforced.
+  product bootstrap registers `NativeProcessSandbox` on Linux and macOS. Linux
+  requires a trusted `bwrap` outside writable roots and uses a network namespace
+  for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and
+  a deny-by-default Seatbelt policy. Missing platform executables fail before
+  spawn. Native Windows still lacks the required helper/setup lifecycle, so its
+  absent backend keeps the legacy terminal launch path; never describe that path
+  as OS-enforced.
+- Keep the authoritative Linux runtime test backed by an installed Bubblewrap
+  executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
+  managed command can write its workspace while an adjacent host file remains
+  unreadable. Do not replace this with argv-only assertions.
+- Keep the macOS Seatbelt runtime test in its dedicated SDK CI job. It must
+  prove the same workspace-write/outside-read boundary using the fixed system
+  `sandbox-exec`; a cross-compile check is not sufficient evidence.
 
 ## Attachments and compatibility
 

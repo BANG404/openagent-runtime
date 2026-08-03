@@ -54,11 +54,15 @@ and delegated roles. The backend must return a command that actually enforces
 those boundaries or return an error; it must never silently prepare an ambient
 process. Approvals do not change the request policy.
 
-Registering a backend is currently opt-in while the first-party platform
-implementations are being introduced. Without one, terminal tools retain their
-legacy launch behavior; built-in read, search, write, edit, list, and render
-tools still enforce managed filesystem permissions in-process. External and
-disabled profiles do not invoke the runtime-owned process backend.
+Direct embedders opt in by registering a backend. The OpenAgent product
+composition registers `NativeProcessSandbox` on Linux and macOS: Linux requires
+`bwrap` on `PATH`, while macOS uses `/usr/bin/sandbox-exec`. An unavailable
+required executable fails managed terminal preparation rather than falling back
+to an ambient child. Native Windows registration remains pending its separate
+restricted-token helper and setup lifecycle. Without a backend, terminal tools
+retain their legacy launch behavior; built-in read, search, write, edit, list,
+and render tools still enforce managed filesystem permissions in-process.
+External and disabled profiles do not invoke the runtime-owned process backend.
 
 ## Configure an injected model
 

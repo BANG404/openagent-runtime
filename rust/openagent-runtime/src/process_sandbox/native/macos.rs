@@ -1,0 +1,215 @@
+use super::{effective_rules, CommandSnapshot};
+use crate::permissions::{FileSystemAccess, NetworkAccess};
+use crate::process_sandbox::{ProcessSandboxError, ProcessSandboxPathRule, ProcessSandboxRequest};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+const PLATFORM_READ_ROOTS: &[&str] = &[
+    "/bin",
+    "/sbin",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/usr/libexec",
+    "/System/Library",
+    "/Library/Apple",
+    "/Library/Preferences",
+    "/private/etc",
+    "/private/var/db/timezone",
+    "/opt/homebrew/lib",
+    "/usr/local/lib",
+];
+const PLATFORM_WRITE_ROOTS: &[&str] = &["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+
+pub(super) fn prepare(
+    request: ProcessSandboxRequest,
+    snapshot: CommandSnapshot,
+) -> Result<Command, ProcessSandboxError> {
+    if !Path::new(SANDBOX_EXEC).is_file() {
+        return Err(ProcessSandboxError::new(format!(
+            "Seatbelt executable is unavailable at {SANDBOX_EXEC}"
+        )));
+    }
+    let policy = build_policy(&request);
+    let mut command = Command::new(SANDBOX_EXEC);
+    command.arg("-p").arg(policy).arg("--");
+    snapshot.append_to(&mut command);
+    snapshot.apply_environment(&mut command);
+    command.current_dir(&request.cwd).kill_on_drop(true);
+    Ok(command)
+}
+
+fn build_policy(request: &ProcessSandboxRequest) -> String {
+    let user_rules = effective_rules(&request.policy);
+    let mut read_roots = PLATFORM_READ_ROOTS
+        .iter()
+        .map(|root| PathBuf::from(*root))
+        .collect::<Vec<_>>();
+    let mut write_roots = PLATFORM_WRITE_ROOTS
+        .iter()
+        .map(|root| PathBuf::from(*root))
+        .collect::<Vec<_>>();
+    for rule in &user_rules {
+        match rule.access {
+            FileSystemAccess::Read => read_roots.push(rule.root.clone()),
+            FileSystemAccess::Write => {
+                read_roots.push(rule.root.clone());
+                write_roots.push(rule.root.clone());
+            }
+            FileSystemAccess::Deny => {}
+        }
+    }
+
+    let mut sections = vec![
+        "(version 1)".to_string(),
+        "(deny default)".to_string(),
+        "(allow process-exec process-fork)".to_string(),
+        "(allow signal (target same-sandbox))".to_string(),
+        "(allow process-info* (target same-sandbox))".to_string(),
+        "(allow sysctl-read)".to_string(),
+        "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.cfprefsd.agent\") (global-name \"com.apple.cfprefsd.daemon\"))".to_string(),
+        "(allow ipc-posix-sem ipc-posix-shm-read*)".to_string(),
+        "(allow pseudo-tty)".to_string(),
+        "(allow file-read* file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/dev/fd\"))".to_string(),
+        "(allow file-read-metadata file-test-existence (literal \"/\") (path-ancestors \"/System/Volumes/Data/private\"))".to_string(),
+    ];
+    sections.extend(read_roots.into_iter().filter_map(|root| {
+        access_rule(
+            "file-read* file-test-existence file-map-executable",
+            &root,
+            &user_rules,
+            |access| access == FileSystemAccess::Deny,
+        )
+    }));
+    sections.extend(write_roots.into_iter().filter_map(|root| {
+        access_rule("file-write*", &root, &user_rules, |access| {
+            access != FileSystemAccess::Write
+        })
+    }));
+    if request.policy.network == NetworkAccess::Enabled {
+        sections.push("(allow network*)".to_string());
+    }
+    sections.join("\n")
+}
+
+fn access_rule(
+    action: &str,
+    root: &Path,
+    user_rules: &[ProcessSandboxPathRule],
+    excludes: impl Fn(FileSystemAccess) -> bool,
+) -> Option<String> {
+    if user_rules
+        .iter()
+        .filter(|rule| root.starts_with(&rule.root))
+        .max_by_key(|rule| rule.root.components().count())
+        .is_some_and(|rule| excludes(rule.access))
+    {
+        return None;
+    }
+    let mut requirements = vec![path_match(root)];
+    for rule in user_rules
+        .iter()
+        .filter(|rule| rule.root != root && rule.root.starts_with(root) && excludes(rule.access))
+    {
+        requirements.push(format!("(require-not {})", path_match(&rule.root)));
+    }
+    Some(format!(
+        "(allow {action} (require-all {}))",
+        requirements.join(" ")
+    ))
+}
+
+fn path_match(path: &Path) -> String {
+    let path = escape_sbpl(&path.to_string_lossy());
+    format!("(require-any (literal \"{path}\") (subpath \"{path}\"))")
+}
+
+fn escape_sbpl(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_policy, prepare};
+    use crate::permissions::{FileSystemAccess, NetworkAccess};
+    use crate::process_sandbox::native::CommandSnapshot;
+    use crate::process_sandbox::{
+        ManagedProcessSandboxPolicy, ProcessSandboxPathRule, ProcessSandboxRequest,
+    };
+    use std::path::PathBuf;
+    use tokio::process::Command;
+
+    #[test]
+    fn nested_read_rule_is_excluded_from_broad_write_and_can_be_reopened() {
+        let root = PathBuf::from("/workspace");
+        let protected = root.join("protected");
+        let request = ProcessSandboxRequest {
+            command: Command::new("sh"),
+            cwd: root.clone(),
+            policy: ManagedProcessSandboxPolicy {
+                workspace_root: root.clone(),
+                file_system: vec![
+                    ProcessSandboxPathRule {
+                        root,
+                        access: FileSystemAccess::Write,
+                    },
+                    ProcessSandboxPathRule {
+                        root: protected.clone(),
+                        access: FileSystemAccess::Read,
+                    },
+                ],
+                network: NetworkAccess::Restricted,
+            },
+        };
+
+        let policy = build_policy(&request);
+        assert!(policy.contains("file-write*"));
+        assert!(policy.contains("require-not"));
+        assert!(policy.contains(&protected.to_string_lossy().to_string()));
+        assert!(!policy.contains("(allow network*)"));
+    }
+
+    #[tokio::test]
+    async fn seatbelt_writes_inside_workspace_and_hides_outside_files() {
+        if std::env::var_os("OPENAGENT_SEATBELT_INTEGRATION").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let inside = workspace.join("inside.txt");
+        let outside = temp.path().join("outside.txt");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+
+        let mut original = Command::new("/bin/sh");
+        original.args([
+            "-c",
+            "printf allowed > \"$1\"; if cat \"$2\"; then exit 9; fi",
+            "openagent-sandbox-test",
+        ]);
+        original.arg(&inside).arg(&outside);
+        let request = ProcessSandboxRequest {
+            command: original,
+            cwd: workspace.clone(),
+            policy: ManagedProcessSandboxPolicy {
+                workspace_root: workspace.clone(),
+                file_system: vec![ProcessSandboxPathRule {
+                    root: workspace.clone(),
+                    access: FileSystemAccess::Write,
+                }],
+                network: NetworkAccess::Restricted,
+            },
+        };
+        let snapshot = CommandSnapshot::capture(&request.command);
+        let output = prepare(request, snapshot).unwrap().output().await.unwrap();
+
+        assert!(
+            output.status.success(),
+            "sandbox stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(inside).unwrap(), "allowed");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+    }
+}
