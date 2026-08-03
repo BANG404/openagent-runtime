@@ -6,6 +6,10 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::process::Command;
 
+fn fail_wfp_diagnostic(code: &str) -> ! {
+    panic!("OPENAGENT_WFP_DIAGNOSTIC={code}")
+}
+
 fn sandbox_environment() -> HashMap<&'static str, String> {
     [
         "PATH",
@@ -167,17 +171,28 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         .output()
         .unwrap();
 
-    assert!(
-        marker.is_file(),
-        "elevated sandbox did not launch the child; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.status.success(),
-        "offline sandbox unexpectedly connected to loopback"
-    );
-    assert!(matches!(
-        listener.accept(),
-        Err(error) if error.kind() == ErrorKind::WouldBlock
-    ));
+    if !marker.is_file() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let setup_root = state_root.join(".sandbox");
+        let code = if setup_root.join("setup_error.json").is_file() {
+            "setup-failed"
+        } else if stderr.contains("timed out") {
+            "runner-timeout"
+        } else if stderr.contains("CreateProcessWithLogonW") {
+            "runner-logon-failed"
+        } else if setup_root.join("setup_marker.json").is_file() {
+            "runner-launch-failed"
+        } else {
+            "child-not-started"
+        };
+        fail_wfp_diagnostic(code);
+    }
+    if output.status.success() {
+        fail_wfp_diagnostic("network-connect-succeeded");
+    }
+    match listener.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Ok(_) => fail_wfp_diagnostic("listener-accepted-connection"),
+        Err(_) => fail_wfp_diagnostic("listener-check-failed"),
+    }
 }

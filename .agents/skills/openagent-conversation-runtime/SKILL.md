@@ -242,7 +242,9 @@ state transition over reconciliation or reconstruction heuristics.
   place them where the test server can resolve them, and prove that the elevated
   child starts and writes inside its workspace but cannot connect to a parent
   loopback listener. A nonzero wrapper exit without the child-start marker is a
-  setup failure, not evidence of network isolation.
+  setup failure, not evidence of network isolation. Public CI may expose only
+  the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the
+  captured SDK build or child-process output.
 
 ## Attachments and compatibility
 
