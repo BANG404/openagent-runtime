@@ -10,6 +10,66 @@ fn fail_wfp_diagnostic(code: &str) -> ! {
     panic!("OPENAGENT_WFP_DIAGNOSTIC={code}")
 }
 
+fn materialized_runner_exists(state_root: &std::path::Path) -> bool {
+    std::fs::read_dir(state_root.join(".sandbox-bin"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .any(|name| name.starts_with("codex-command-runner-") && name.ends_with(".exe"))
+}
+
+fn classify_runner_launch_failure(stderr: &str, state_root: &std::path::Path) -> &'static str {
+    let stderr = stderr.to_ascii_lowercase();
+    let setup_root = state_root.join(".sandbox");
+    if setup_root.join("setup_error.json").is_file() {
+        "setup-failed"
+    } else if stderr.contains("timed out") && stderr.contains("connecting runner pipe-in") {
+        "runner-pipe-in-timeout"
+    } else if stderr.contains("timed out") && stderr.contains("connecting runner pipe-out") {
+        "runner-pipe-out-timeout"
+    } else if stderr.contains("timed out") && stderr.contains("waiting for runner spawn_ready") {
+        "runner-ready-timeout"
+    } else if stderr.contains("timed out") {
+        "runner-timeout"
+    } else if stderr.contains("createprocesswithlogonw") {
+        "runner-logon-failed"
+    } else if stderr.contains("runner failed during readspawnrequest") {
+        "runner-read-request-failed"
+    } else if stderr.contains("runner failed during spawnchild") {
+        "runner-spawn-child-failed"
+    } else if stderr.contains("runner failed during writespawnready") {
+        "runner-write-ready-failed"
+    } else if stderr.contains("runner pipe closed before spawn_ready") {
+        "runner-pipe-closed"
+    } else if stderr.contains("setup refresh") || stderr.contains("setup orchestrator") {
+        "runner-refresh-failed"
+    } else if stderr.contains("helper not found") || stderr.contains("helper copy failed") {
+        "runner-helper-failed"
+    } else if stderr.contains("connect pipe-in") {
+        "runner-pipe-in-connect-failed"
+    } else if stderr.contains("connect pipe-out") {
+        "runner-pipe-out-connect-failed"
+    } else if stderr.contains("named pipe client pid") {
+        "runner-pipe-client-mismatch"
+    } else if stderr.contains("duplicatehandle") || stderr.contains("cancelsynchronousio") {
+        "runner-connect-thread-failed"
+    } else if stderr.contains("peeknamedpipe") {
+        "runner-peek-failed"
+    } else if stderr.contains("expected spawn_ready") {
+        "runner-unexpected-ready"
+    } else if setup_root.join("setup_marker.json").is_file()
+        && !materialized_runner_exists(state_root)
+    {
+        "runner-helper-missing"
+    } else if setup_root.join("setup_marker.json").is_file() {
+        "runner-handshake-failed"
+    } else {
+        "child-not-started"
+    }
+}
+
 fn sandbox_environment() -> HashMap<&'static str, String> {
     [
         "PATH",
@@ -122,7 +182,7 @@ fn elevated_offline_account_blocks_loopback_network_access() {
     let port = listener.local_addr().unwrap().port();
     let marker = workspace.join("child-started.txt");
     let script = format!(
-        "$ErrorActionPreference='Stop'; Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1', {})",
+        "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1', {})",
         marker.display(),
         port
     );
@@ -172,27 +232,11 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         .unwrap();
 
     if !marker.is_file() {
+        if String::from_utf8_lossy(&output.stdout).contains("OPENAGENT_WFP_CHILD_STARTED") {
+            fail_wfp_diagnostic("workspace-write-failed");
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let setup_root = state_root.join(".sandbox");
-        let code = if setup_root.join("setup_error.json").is_file() {
-            "setup-failed"
-        } else if stderr.contains("timed out") {
-            "runner-timeout"
-        } else if stderr.contains("CreateProcessWithLogonW") {
-            "runner-logon-failed"
-        } else if stderr.contains("runner failed during ReadSpawnRequest") {
-            "runner-read-request-failed"
-        } else if stderr.contains("runner failed during SpawnChild") {
-            "runner-spawn-child-failed"
-        } else if stderr.contains("runner failed during WriteSpawnReady") {
-            "runner-write-ready-failed"
-        } else if stderr.contains("runner pipe closed before spawn_ready") {
-            "runner-pipe-closed"
-        } else if setup_root.join("setup_marker.json").is_file() {
-            "runner-launch-failed"
-        } else {
-            "child-not-started"
-        };
+        let code = classify_runner_launch_failure(&stderr, &state_root);
         fail_wfp_diagnostic(code);
     }
     if output.status.success() {

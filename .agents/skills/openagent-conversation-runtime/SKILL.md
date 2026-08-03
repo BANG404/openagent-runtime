@@ -227,7 +227,9 @@ state transition over reconciliation or reconstruction heuristics.
   `codex-windows-sandbox-setup.exe` and `codex-command-runner.exe` beside the
   product executable or under its `codex-resources` directory. Missing helpers,
   declined elevation, stale setup state, or runner startup failure must fail the
-  command; never retry it through the non-elevated or ambient path.
+  command; never retry it through the non-elevated or ambient path. Preserve
+  Codex's secure private-desktop default for every Windows backend rather than
+  inheriting the caller's interactive desktop.
 - Keep the authoritative Linux runtime tests backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; they must prove a
   managed command can write its workspace while an adjacent host file remains
@@ -256,8 +258,13 @@ state transition over reconciliation or reconstruction heuristics.
   the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the
   captured SDK build or child-process output. Keep elevated-runner failures
   separated into fixed request-read, child-spawn, ready-write, pipe-close,
-  logon, and timeout categories so CI diagnosis never requires exposing the
-  runner message, command, paths, or environment.
+  logon, helper-materialization, setup-refresh, pipe-handshake, and timeout
+  categories so CI diagnosis never requires exposing the runner message,
+  command, paths, or environment. When stderr is empty, distinguish a missing
+  materialized runner from a silent handshake failure using only durable setup
+  artifacts; never publish their contents. Emit a fixed child-start stdout
+  sentinel before the workspace marker so a launched child with broken write
+  ACLs is not misclassified as a runner handshake failure.
 
 ## Attachments and compatibility
 

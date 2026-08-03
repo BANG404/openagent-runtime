@@ -58,7 +58,9 @@ pub(super) fn prepare(
         &environment,
         &compiled.permission_profile,
         windows_sandbox_level,
-        false,
+        // Match Codex's secure default: sandboxed processes use a private
+        // desktop instead of inheriting the caller's interactive desktop.
+        true,
         false,
         None,
         codex_windows_sandbox::WindowsSandboxProxySettingsMode::Reconcile,
@@ -270,6 +272,9 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| { pair[0] == "--windows-sandbox-level" && pair[1] == "elevated" }));
+        assert!(args
+            .iter()
+            .any(|argument| argument == "--windows-sandbox-private-desktop"));
         let deny_write_json = args
             .windows(2)
             .find(|pair| pair[0] == "--deny-write-paths-json")
