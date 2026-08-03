@@ -177,8 +177,9 @@ state transition over reconciliation or reconstruction heuristics.
   must remain inside an allowed scratch root. Keep both `/System/Cryptexes`
   runtime roots and the macOS 26 Preboot system volume readable and
   executable-mappable so dyld can follow versioned layouts and load its shared
-  cache. Preserve metadata-only traversal from `/` for dyld and realpath, while
-  keeping content reads constrained to explicit system and permission roots.
+  cache. Permit a read-only handle to `/` and metadata-only traversal below it
+  for dyld and realpath, while keeping content reads constrained to explicit
+  system and permission roots.
   Missing platform executables fail before spawn. Native Windows still lacks
   the required helper/setup lifecycle, so its
   absent backend keeps the legacy terminal launch path; never describe that path
@@ -192,11 +193,12 @@ state transition over reconciliation or reconstruction heuristics.
   filesystem boundary with argv-only assertions. Ubuntu 24 CI must disable its
   AppArmor-only restriction on unprivileged user namespaces before running the
   test, while still invoking Bubblewrap as the ordinary runner user.
-- Keep the macOS Seatbelt runtime test in its dedicated SDK CI job. It must
-  prove the same workspace-write/outside-read boundary using the fixed system
-  `sandbox-exec`; a cross-compile check is not sufficient evidence. Preserve
-  sandboxd diagnostics on failure because Seatbelt may terminate a process
-  without returning the denied operation on stderr.
+- Keep the macOS Seatbelt runtime test in the dedicated public SDK CI job. It
+  must prove the same workspace-write/outside-read boundary using the fixed
+  system `sandbox-exec`; a cross-compile check is not sufficient evidence.
+  Public CI may expose only a generic failure because SDK command output is
+  private; reproduce a failure in a private environment when sandboxd or crash
+  diagnostics are required.
 
 ## Attachments and compatibility
 

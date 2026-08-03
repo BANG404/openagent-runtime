@@ -105,6 +105,7 @@ fn build_policy(request: &ProcessSandboxRequest) -> String {
         "(allow user-preference-read)".to_string(),
         "(allow pseudo-tty)".to_string(),
         "(allow file-read* file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/dev/fd\"))".to_string(),
+        "(allow file-read* file-test-existence (literal \"/\"))".to_string(),
         "(allow file-read-metadata file-test-existence (subpath \"/\"))".to_string(),
         "(allow file-read-metadata (subpath \"/var\") (subpath \"/private/var\"))".to_string(),
     ];
@@ -226,6 +227,7 @@ mod tests {
         assert!(policy.contains("file-write*"));
         assert!(policy.contains("require-not"));
         assert!(policy.contains(&protected.to_string_lossy().to_string()));
+        assert!(policy.contains("file-read* file-test-existence (literal \"/\")"));
         assert!(!policy.contains("(allow network*)"));
     }
 
