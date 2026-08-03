@@ -21,7 +21,8 @@ mod windows;
 /// The first-party sandbox backend for the current operating system.
 ///
 /// Linux uses Bubblewrap, macOS uses Seatbelt, and Windows delegates process
-/// construction to the pinned Codex restricted-token sandbox implementation.
+/// construction to the pinned Codex restricted-token/elevated sandbox
+/// implementation.
 #[derive(Clone, Debug, Default)]
 pub struct NativeProcessSandbox {
     state_root: Option<PathBuf>,
@@ -53,7 +54,7 @@ impl ProcessSandbox for NativeProcessSandbox {
         } else if cfg!(target_os = "macos") {
             "seatbelt"
         } else if cfg!(windows) {
-            "windows-restricted-token"
+            "windows-codex"
         } else {
             "unsupported-native"
         }
@@ -62,7 +63,7 @@ impl ProcessSandbox for NativeProcessSandbox {
     fn capabilities(&self) -> ProcessSandboxCapabilities {
         ProcessSandboxCapabilities {
             managed_file_system: Self::is_supported(),
-            restricted_network: cfg!(any(target_os = "linux", target_os = "macos")),
+            restricted_network: Self::is_supported(),
         }
     }
 
@@ -210,9 +211,9 @@ mod windows_capability_tests {
     use crate::process_sandbox::ProcessSandbox;
 
     #[test]
-    fn restricted_token_advertises_only_enforced_boundaries() {
+    fn codex_backend_advertises_enforced_boundaries() {
         let capabilities = NativeProcessSandbox::new().capabilities();
         assert!(capabilities.managed_file_system);
-        assert!(!capabilities.restricted_network);
+        assert!(capabilities.restricted_network);
     }
 }

@@ -159,16 +159,20 @@ desktop access.
   shell-hook and dynamic-loader injection variables before exec. Seatbelt may
   traverse filesystem metadata for dyld/firmlink resolution, but file contents
   remain limited to system runtime roots and configured readable roots.
-  Windows maps the compiled policy to the Codex restricted-token wrapper pinned
-  at an immutable source revision. The wrapper applies capability SIDs, ACL
-  overlays, inherited standard I/O, and a kill-on-close Job Object. OpenAgent
-  dispatches the hidden wrapper mode before
-  initializing Tokio or Tauri. Policy shapes the non-elevated restricted-token
-  backend cannot represent faithfully fail before spawn instead of widening
-  access. The non-elevated backend does not advertise restricted-network
-  enforcement because Codex requires elevated setup plus WFP for that boundary;
-  such requests currently fail before spawn on Windows. The independently
-  enforced in-process file-tool boundary remains active for managed profiles.
+  Windows maps the compiled policy to the Codex wrapper pinned at an immutable
+  source revision. Network-enabled profiles use its restricted-token backend.
+  Restricted-network profiles use its elevated offline-account backend; first
+  use provisions the account after UAC consent and installs persistent WFP
+  filters bound to that account. The wrapper preserves inherited standard I/O,
+  exit status, and termination through the elevated runner protocol. Product
+  distributions must bundle the matching setup and command-runner executables;
+  missing helpers, declined elevation, or invalid setup state fail the launch
+  without falling back. Both backends apply capability SIDs, ACL overlays, and
+  a kill-on-close Job Object. OpenAgent dispatches the hidden wrapper mode before
+  initializing Tokio or Tauri. Policy shapes the Windows backend cannot
+  represent faithfully fail before spawn instead of widening access. The
+  independently enforced in-process file-tool boundary remains active for
+  managed profiles.
 
 ## Persistence compatibility
 

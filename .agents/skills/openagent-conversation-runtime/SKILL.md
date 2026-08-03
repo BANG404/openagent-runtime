@@ -207,16 +207,20 @@ state transition over reconciliation or reconstruction heuristics.
   for dyld and realpath, while keeping content reads constrained to explicit
   system and permission roots.
   Missing platform executables fail before spawn. Windows converts the same
-  canonical policy to the Codex restricted-token wrapper pinned by immutable
+  canonical policy to the Codex wrapper pinned by immutable
   source revision. The product executable must dispatch its hidden wrapper
   mode before starting Tokio or Tauri. The backend uses capability SIDs, ACL
   overlays, inherited stdio, and a kill-on-close Job Object. Compile narrower
   read-only carve-outs inside writable roots to deny-write ACL overrides;
   reject policy shapes the restricted-token backend cannot represent without
-  weakening them. Do not advertise restricted-network enforcement for the
-  non-elevated Windows backend: Codex requires its elevated setup and WFP
-  lifecycle for that boundary. A restricted-network request must fail before
-  spawn until that lifecycle is packaged.
+  weakening them. Network-enabled profiles use the non-elevated restricted-token
+  path. Restricted-network profiles must use Codex's elevated offline-account
+  path, whose first launch provisions the account and installs persistent WFP
+  filters after UAC consent. Product packaging must place the matching
+  `codex-windows-sandbox-setup.exe` and `codex-command-runner.exe` beside the
+  product executable or under its `codex-resources` directory. Missing helpers,
+  declined elevation, stale setup state, or runner startup failure must fail the
+  command; never retry it through the non-elevated or ambient path.
 - Keep the authoritative Linux runtime test backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
   managed command can write its workspace while an adjacent host file remains
@@ -232,6 +236,13 @@ state transition over reconciliation or reconstruction heuristics.
   Public CI may expose only a generic failure because SDK command output is
   private; reproduce a failure in a private environment when sandboxd or crash
   diagnostics are required.
+- Keep the authoritative Windows WFP runtime test behind
+  `OPENAGENT_WINDOWS_WFP_INTEGRATION=1`. The public Windows job must build the
+  setup and command-runner executables from the same immutable Codex revision,
+  place them where the test server can resolve them, and prove that the elevated
+  child starts and writes inside its workspace but cannot connect to a parent
+  loopback listener. A nonzero wrapper exit without the child-start marker is a
+  setup failure, not evidence of network isolation.
 
 ## Attachments and compatibility
 

@@ -45,13 +45,19 @@ pub(super) fn prepare(
     let workspace_root = absolute_path(&request.policy.workspace_root, "workspace root")?;
     let command = snapshot.command_strings()?;
     let environment = snapshot.environment_strings()?;
+    // Codex's elevated backend launches the command under its provisioned
+    // offline account when the profile restricts networking. The setup path
+    // installs WFP filters for that account and fails closed if its bundled
+    // setup/runner helpers are unavailable or elevation is declined. Network-
+    // enabled profiles retain the lighter restricted-token backend.
+    let windows_sandbox_level = sandbox_level(request.policy.network);
     let args = codex_windows_sandbox::create_windows_sandbox_command_args_for_permission_profile(
         command,
         &command_cwd,
         &[workspace_root],
         &environment,
         &compiled.permission_profile,
-        WindowsSandboxLevel::RestrictedToken,
+        windows_sandbox_level,
         false,
         false,
         None,
@@ -68,6 +74,13 @@ pub(super) fn prepare(
     wrapper.args(args);
     wrapper.current_dir(&request.cwd).kill_on_drop(true);
     Ok(wrapper)
+}
+
+fn sandbox_level(network: NetworkAccess) -> WindowsSandboxLevel {
+    match network {
+        NetworkAccess::Restricted => WindowsSandboxLevel::Elevated,
+        NetworkAccess::Enabled => WindowsSandboxLevel::RestrictedToken,
+    }
 }
 
 struct CompiledWindowsPolicy {
@@ -182,14 +195,27 @@ fn absolute_path(path: &Path, label: &str) -> Result<AbsolutePathBuf, ProcessSan
 
 #[cfg(test)]
 mod tests {
-    use super::prepare;
+    use super::{prepare, sandbox_level};
     use crate::permissions::{FileSystemAccess, NetworkAccess};
     use crate::process_sandbox::native::CommandSnapshot;
     use crate::process_sandbox::{
         ManagedProcessSandboxPolicy, ProcessSandboxPathRule, ProcessSandboxRequest,
     };
+    use codex_protocol::config_types::WindowsSandboxLevel;
     use tempfile::tempdir;
     use tokio::process::Command;
+
+    #[test]
+    fn restricted_network_requires_the_elevated_backend() {
+        assert_eq!(
+            sandbox_level(NetworkAccess::Restricted),
+            WindowsSandboxLevel::Elevated
+        );
+        assert_eq!(
+            sandbox_level(NetworkAccess::Enabled),
+            WindowsSandboxLevel::RestrictedToken
+        );
+    }
 
     #[test]
     fn wrapper_receives_compiled_permissions_and_target_environment() {
@@ -243,7 +269,7 @@ mod tests {
         );
         assert!(args
             .windows(2)
-            .any(|pair| { pair[0] == "--windows-sandbox-level" && pair[1] == "restricted-token" }));
+            .any(|pair| { pair[0] == "--windows-sandbox-level" && pair[1] == "elevated" }));
         let deny_write_json = args
             .windows(2)
             .find(|pair| pair[0] == "--deny-write-paths-json")
