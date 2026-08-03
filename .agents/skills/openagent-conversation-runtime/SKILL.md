@@ -155,9 +155,25 @@ state transition over reconciliation or reconstruction heuristics.
 - Resolve managed entries using most-specific-path precedence. For equally
   specific entries, `deny` wins over `write`, and `write` wins over `read`;
   write permission includes read permission. No matching entry means deny.
+- Keep the built-in workspace profile layered like Codex: the host root that
+  contains the workspace is readable, the active workspace is writable, and
+  narrower protected or configured paths can reduce access again. This lets
+  native commands load host runtimes without granting writes outside the
+  workspace.
+- Treat `.git`, `.agents`, and `.codex` immediately beneath every managed
+  writable root as implicit read-only carve-outs. A more-specific explicit
+  write entry may reopen only the subtree it names. Apply this compiled policy
+  to both in-process file tools and every native process backend so a terminal
+  cannot rewrite repository history or future agent instructions merely from a
+  broad workspace grant.
+- Sanitize platform loader and shell-startup environment variables on the
+  outer native sandbox command. Variables such as `LD_PRELOAD`, `LD_AUDIT`,
+  `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, and `ENV` must not load code from a
+  managed writable root before the OS boundary is active.
 - Approval decides whether one exact tool call may execute. It must never widen
-  the filesystem roots available to an in-process file tool. A request outside
-  the active workspace remains denied after approval.
+  the filesystem roots available to an in-process file tool. A write outside
+  the active workspace remains denied after approval under the built-in
+  workspace profile.
 - `external` delegates confinement to the embedding host and `disabled`
   explicitly requests ambient access. Keep both distinct from trusted
   application file operations and from managed terminal process isolation. A
@@ -169,7 +185,7 @@ state transition over reconciliation or reconstruction heuristics.
   before calling the backend, validate its filesystem and restricted-network
   capabilities, and fail before spawn if a registered backend cannot enforce
   the request. An approval must never relax the process policy. Product
-  bootstrap registers `NativeProcessSandbox` on Linux and macOS. Linux
+  bootstrap registers `NativeProcessSandbox` on every supported platform. Linux
   requires a trusted `bwrap` outside writable roots and uses a network namespace
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and
   a deny-by-default Seatbelt policy. Managed macOS commands must not inherit
@@ -180,21 +196,28 @@ state transition over reconciliation or reconstruction heuristics.
   cache. Permit a read-only handle to `/` and metadata-only traversal below it
   for dyld and realpath, while keeping content reads constrained to explicit
   system and permission roots.
-  Missing platform executables fail before spawn. Native Windows still lacks
-  the required helper/setup lifecycle, so its
-  absent backend keeps the legacy terminal launch path; never describe that path
-  as OS-enforced.
+  Missing platform executables fail before spawn. Windows converts the same
+  canonical policy to the Codex restricted-token wrapper pinned by immutable
+  source revision. The product executable must dispatch its hidden wrapper
+  mode before starting Tokio or Tauri. The backend uses capability SIDs, ACL
+  overlays, inherited stdio, and a kill-on-close Job Object. Compile narrower
+  read-only carve-outs inside writable roots to deny-write ACL overrides;
+  reject policy shapes the restricted-token backend cannot represent without
+  weakening them. Do not advertise restricted-network enforcement for the
+  non-elevated Windows backend: Codex requires its elevated setup and WFP
+  lifecycle for that boundary. A restricted-network request must fail before
+  spawn until that lifecycle is packaged.
 - Keep the authoritative Linux runtime test backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
   managed command can write its workspace while an adjacent host file remains
-  unreadable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
+  readable but immutable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
   so this filesystem test may keep host networking; retain a separate assertion
   that restricted profiles add `--unshare-net`. Do not replace the real
   filesystem boundary with argv-only assertions. Ubuntu 24 CI must disable its
   AppArmor-only restriction on unprivileged user namespaces before running the
   test, while still invoking Bubblewrap as the ordinary runner user.
 - Keep the macOS Seatbelt runtime test in the dedicated public SDK CI job. It
-  must prove the same workspace-write/outside-read boundary using the fixed
+  must prove the workspace-writable/outside-read-only boundary using the fixed
   system `sandbox-exec`; a cross-compile check is not sufficient evidence.
   Public CI may expose only a generic failure because SDK command output is
   private; reproduce a failure in a private environment when sandboxd or crash

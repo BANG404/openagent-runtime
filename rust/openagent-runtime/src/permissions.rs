@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+/// Workspace metadata that remains read-only beneath a managed writable root
+/// unless a more-specific permission entry explicitly reopens it for writes.
+///
+/// These paths control repository history, agent instructions, and runtime
+/// policy. Treating a broad workspace write grant as authority to rewrite them
+/// would let an ordinary tool call change the rules governing later calls.
+pub const PROTECTED_METADATA_PATH_NAMES: &[&str] = &[".git", ".agents", ".codex"];
+
 /// Filesystem access granted by one managed permission entry.
 ///
 /// When equally-specific entries match, `Deny` wins over `Write`, and `Write`
@@ -42,6 +50,9 @@ impl FileSystemAccess {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileSystemPermissionPath {
+    /// The host filesystem root containing the active workspace. On Unix this
+    /// is `/`; on Windows it is the workspace volume or UNC share root.
+    HostRoot,
     /// The active workspace root, optionally narrowed to a relative subpath.
     Workspace {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +64,10 @@ pub enum FileSystemPermissionPath {
 }
 
 impl FileSystemPermissionPath {
+    pub fn host_root() -> Self {
+        Self::HostRoot
+    }
+
     pub fn workspace() -> Self {
         Self::Workspace { subpath: None }
     }
@@ -121,13 +136,20 @@ impl PermissionProfile {
     pub fn workspace_write() -> Self {
         Self::Managed {
             file_system: ManagedFileSystemPermissions {
-                entries: vec![FileSystemPermissionEntry::new(
-                    FileSystemPermissionPath::workspace(),
-                    FileSystemAccess::Write,
-                )],
+                entries: vec![
+                    FileSystemPermissionEntry::new(
+                        FileSystemPermissionPath::host_root(),
+                        FileSystemAccess::Read,
+                    ),
+                    FileSystemPermissionEntry::new(
+                        FileSystemPermissionPath::workspace(),
+                        FileSystemAccess::Write,
+                    ),
+                ],
             },
-            // Preserve current OpenAgent behavior until the process sandbox
-            // consumes this field and the product exposes a network control.
+            // Keep the product usable on Windows until the elevated Codex WFP
+            // setup lifecycle is packaged. Explicit restricted-network
+            // profiles still fail closed on backends that cannot enforce them.
             network: NetworkAccess::Enabled,
         }
     }
@@ -169,8 +191,9 @@ mod tests {
             panic!("default permissions should be managed");
         };
 
-        assert_eq!(file_system.entries.len(), 1);
-        assert_eq!(file_system.entries[0].access, FileSystemAccess::Write);
+        assert_eq!(file_system.entries.len(), 2);
+        assert_eq!(file_system.entries[0].access, FileSystemAccess::Read);
+        assert_eq!(file_system.entries[1].access, FileSystemAccess::Write);
         assert_eq!(network, NetworkAccess::Enabled);
     }
 

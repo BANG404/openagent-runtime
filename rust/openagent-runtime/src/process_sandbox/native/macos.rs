@@ -213,10 +213,12 @@ mod tests {
                     ProcessSandboxPathRule {
                         root,
                         access: FileSystemAccess::Write,
+                        host_root: false,
                     },
                     ProcessSandboxPathRule {
                         root: protected.clone(),
                         access: FileSystemAccess::Read,
+                        host_root: false,
                     },
                 ],
                 network: NetworkAccess::Restricted,
@@ -251,10 +253,18 @@ mod tests {
 
         let policy = ManagedProcessSandboxPolicy {
             workspace_root: workspace.clone(),
-            file_system: vec![ProcessSandboxPathRule {
-                root: workspace.clone(),
-                access: FileSystemAccess::Write,
-            }],
+            file_system: vec![
+                ProcessSandboxPathRule {
+                    root: std::path::PathBuf::from("/"),
+                    access: FileSystemAccess::Read,
+                    host_root: true,
+                },
+                ProcessSandboxPathRule {
+                    root: workspace.clone(),
+                    access: FileSystemAccess::Write,
+                    host_root: false,
+                },
+            ],
             network: NetworkAccess::Restricted,
         };
 
@@ -273,10 +283,17 @@ mod tests {
         let mut read = Command::new("/bin/cat");
         read.arg(&outside);
         let read = run_sandboxed(read, &workspace, &policy).await;
+        assert_success("outside read", &read);
+        assert!(String::from_utf8_lossy(&read.stdout).contains("secret"));
+
+        let mut outside_write = Command::new("/bin/bash");
+        outside_write.args(["-c", "printf escaped > \"$1\"", "openagent-sandbox-test"]);
+        outside_write.arg(&outside);
+        let outside_write = run_sandboxed(outside_write, &workspace, &policy).await;
         assert!(
-            !read.status.success(),
-            "outside read unexpectedly succeeded"
+            !outside_write.status.success(),
+            "outside write unexpectedly succeeded"
         );
-        assert!(!String::from_utf8_lossy(&read.stdout).contains("secret"));
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "secret");
     }
 }

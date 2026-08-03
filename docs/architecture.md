@@ -129,6 +129,9 @@ desktop access.
   canonical `managed`, `external`, or `disabled` permission profile; managed
   filesystem entries grant `read`, `write`, or `deny` access, with the most
   specific matching path winning and deny winning equal-path conflicts.
+  The built-in workspace profile grants host-root read access and workspace
+  write access, matching the layered Codex policy while keeping writes outside
+  the active workspace denied.
   Model-facing built-in file tools share that authorization gateway, including
   read, write, edit, list, search, and file-presentation tools. Managed paths
   require a canonical active workspace, validate missing targets through their
@@ -141,18 +144,31 @@ desktop access.
   approvals, and delegated roles retain that same backend. The runtime
   canonicalizes managed roots and rejects a registered backend that lacks a
   required filesystem or restricted-network capability before it prepares a
-  child command. OpenAgent product bootstrap registers the native backend on
-  Linux (including OpenAgent running inside WSL2) and macOS. Linux uses a
+  child command. Broad managed write roots contain implicit read-only
+  carve-outs for `.git`, `.agents`, and `.codex`; a more-specific explicit
+  write entry is required to reopen one of those metadata subtrees. The same
+  compiled rules govern in-process file tools and native child processes.
+  OpenAgent product bootstrap registers the native backend on every supported
+  platform. Linux (including OpenAgent running inside WSL2) uses a
   Bubblewrap mount/user/process namespace, adds a network namespace for
-  restricted profiles, and fails before spawn when `bwrap` is unavailable.
+  restricted profiles, removes loader and shell-startup injection variables
+  from the wrapper environment, and fails before spawn when `bwrap` is
+  unavailable.
   macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy;
   managed launches pin `TMPDIR` to an allowed system scratch root and remove
   shell-hook and dynamic-loader injection variables before exec. Seatbelt may
   traverse filesystem metadata for dyld/firmlink resolution, but file contents
   remain limited to system runtime roots and configured readable roots.
-  Native Windows remains on the legacy terminal launch path until its required
-  restricted-token helper and setup lifecycle are available; this does not
-  weaken the independently enforced in-process file-tool boundary.
+  Windows maps the compiled policy to the Codex restricted-token wrapper pinned
+  at an immutable source revision. The wrapper applies capability SIDs, ACL
+  overlays, inherited standard I/O, and a kill-on-close Job Object. OpenAgent
+  dispatches the hidden wrapper mode before
+  initializing Tokio or Tauri. Policy shapes the non-elevated restricted-token
+  backend cannot represent faithfully fail before spawn instead of widening
+  access. The non-elevated backend does not advertise restricted-network
+  enforcement because Codex requires elevated setup plus WFP for that boundary;
+  such requests currently fail before spawn on Windows. The independently
+  enforced in-process file-tool boundary remains active for managed profiles.
 
 ## Persistence compatibility
 

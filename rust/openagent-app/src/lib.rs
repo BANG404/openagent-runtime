@@ -10,6 +10,19 @@ use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
+/// Dispatch the hidden first-party sandbox wrapper mode before a product host
+/// initializes an async runtime or any user-facing application state.
+pub fn run_native_process_sandbox_helper_if_requested() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(
+            codex_windows_sandbox::CODEX_WINDOWS_SANDBOX_ARG1,
+        ))
+    {
+        codex_windows_sandbox::run_windows_sandbox_wrapper_main();
+    }
+}
+
 /// Construct the OpenAgent product runtime from its conventional application
 /// directory, persistent SQLite store, bundled skills, and launch context.
 pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
@@ -37,12 +50,12 @@ pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap>
         .then(get_workspace_launch_context)
         .and_then(|context| context.workspace)
         .filter(|workspace| !workspace.is_empty());
-    let mut builder = RuntimeBuilder::new(config).conversation_memory(conversation_memory);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        builder = builder
-            .process_sandbox(openagent_runtime::process_sandbox::NativeProcessSandbox::new());
-    }
+    let mut builder = RuntimeBuilder::new(config)
+        .conversation_memory(conversation_memory)
+        .process_sandbox(
+            openagent_runtime::process_sandbox::NativeProcessSandbox::new()
+                .with_state_root(config::config_dir().join("sandbox")),
+        );
     if let Some(workspace) = initial_workspace {
         builder = builder.workspace(workspace);
     }

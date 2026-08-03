@@ -137,16 +137,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_write_rejects_an_existing_outside_path() {
+    async fn workspace_write_reads_but_does_not_write_an_existing_outside_path() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("workspace");
         let outside = temp.path().join("outside.txt");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(&outside, "secret").unwrap();
 
-        let error = authorize_workspace_path(
+        authorize_workspace_path(
             outside.to_str().unwrap(),
             FileSystemAccess::Read,
+            &workspace(&root),
+            &config_with_permissions(PermissionProfile::workspace_write()),
+        )
+        .await
+        .unwrap();
+        let error = authorize_workspace_path(
+            outside.to_str().unwrap(),
+            FileSystemAccess::Write,
             &workspace(&root),
             &config_with_permissions(PermissionProfile::workspace_write()),
         )
@@ -270,6 +278,71 @@ mod tests {
         )
         .await
         .unwrap_err();
+
+        assert!(error.to_string().contains("write access"));
+    }
+
+    #[tokio::test]
+    async fn workspace_write_keeps_agent_metadata_read_only() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let metadata = root.join(".agents");
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(metadata.join("policy.md"), "rules").unwrap();
+        let workspace = workspace(&root);
+        let config = config_with_permissions(PermissionProfile::workspace_write());
+
+        authorize_workspace_path(
+            ".agents/policy.md",
+            FileSystemAccess::Read,
+            &workspace,
+            &config,
+        )
+        .await
+        .unwrap();
+        let error = authorize_workspace_path(
+            ".agents/policy.md",
+            FileSystemAccess::Write,
+            &workspace,
+            &config,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("write access"));
+    }
+
+    #[tokio::test]
+    async fn explicit_metadata_write_rule_reopens_only_that_subtree() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let profile = managed(vec![
+            FileSystemPermissionEntry::new(
+                FileSystemPermissionPath::workspace(),
+                FileSystemAccess::Write,
+            ),
+            FileSystemPermissionEntry::new(
+                FileSystemPermissionPath::workspace_subpath(".agents/skills"),
+                FileSystemAccess::Write,
+            ),
+        ]);
+        let workspace = workspace(&root);
+        let config = config_with_permissions(profile);
+
+        authorize_workspace_path(
+            ".agents/skills/new.md",
+            FileSystemAccess::Write,
+            &workspace,
+            &config,
+        )
+        .await
+        .unwrap();
+        let error =
+            authorize_workspace_path(".git/config", FileSystemAccess::Write, &workspace, &config)
+                .await
+                .unwrap_err();
 
         assert!(error.to_string().contains("write access"));
     }
