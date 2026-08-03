@@ -177,7 +177,8 @@ state transition over reconciliation or reconstruction heuristics.
   must remain inside an allowed scratch root. Keep both `/System/Cryptexes`
   runtime roots and the macOS 26 Preboot system volume readable and
   executable-mappable so dyld can follow versioned layouts and load its shared
-  cache.
+  cache. Preserve metadata-only traversal from `/` for dyld and realpath, while
+  keeping content reads constrained to explicit system and permission roots.
   Missing platform executables fail before spawn. Native Windows still lacks
   the required helper/setup lifecycle, so its
   absent backend keeps the legacy terminal launch path; never describe that path

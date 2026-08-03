@@ -105,7 +105,7 @@ fn build_policy(request: &ProcessSandboxRequest) -> String {
         "(allow user-preference-read)".to_string(),
         "(allow pseudo-tty)".to_string(),
         "(allow file-read* file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/dev/fd\"))".to_string(),
-        "(allow file-read-metadata file-test-existence (literal \"/\") (literal \"/etc\") (literal \"/tmp\") (literal \"/var\") (path-ancestors \"/System/Volumes/Data/private\"))".to_string(),
+        "(allow file-read-metadata file-test-existence (subpath \"/\"))".to_string(),
         "(allow file-read-metadata (subpath \"/var\") (subpath \"/private/var\"))".to_string(),
     ];
     sections.extend(read_roots.into_iter().filter_map(|root| {

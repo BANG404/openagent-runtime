@@ -147,7 +147,9 @@ desktop access.
   restricted profiles, and fails before spawn when `bwrap` is unavailable.
   macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy;
   managed launches pin `TMPDIR` to an allowed system scratch root and remove
-  shell-hook and dynamic-loader injection variables before exec.
+  shell-hook and dynamic-loader injection variables before exec. Seatbelt may
+  traverse filesystem metadata for dyld/firmlink resolution, but file contents
+  remain limited to system runtime roots and configured readable roots.
   Native Windows remains on the legacy terminal launch path until its required
   restricted-token helper and setup lifecycle are available; this does not
   weaken the independently enforced in-process file-tool boundary.
