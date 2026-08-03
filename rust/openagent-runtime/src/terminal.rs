@@ -11,6 +11,7 @@
 //! escape the active workspace.
 
 use crate::config::{ApprovalMode, Config};
+use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::SharedRuntimeHandle;
 use crate::tools::{
     resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
@@ -269,6 +270,37 @@ fn build_shell_command(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     Ok(cmd)
+}
+
+async fn apply_process_sandbox(
+    command: Command,
+    cwd: &std::path::Path,
+    config: &Arc<Mutex<Config>>,
+    workspace: &WorkspaceArc,
+    process_sandbox: Option<&SharedProcessSandbox>,
+) -> Result<Command, ToolCallError> {
+    let Some(process_sandbox) = process_sandbox else {
+        return Ok(command);
+    };
+    let permission_profile = config.lock().await.permission_profile.clone();
+    if !matches!(
+        permission_profile,
+        crate::permissions::PermissionProfile::Managed { .. }
+    ) {
+        return Ok(command);
+    }
+    let workspace_root = workspace.lock().await.clone().ok_or_else(|| {
+        ToolCallError("Managed process sandbox requires an active workspace".to_string())
+    })?;
+    crate::process_sandbox::prepare_managed_process(
+        command,
+        cwd.to_path_buf(),
+        &permission_profile,
+        std::path::Path::new(&workspace_root),
+        process_sandbox,
+    )
+    .await
+    .map_err(|error| ToolCallError(format!("Process sandbox preparation failed: {error}")))
 }
 
 pub(crate) fn approval_key(
@@ -578,6 +610,7 @@ pub struct TerminalExecTool {
     pub sessions: TerminalSessions,
     pub runtime_handle: SharedRuntimeHandle,
     pub approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<SharedProcessSandbox>,
 }
 
 impl Tool for TerminalExecTool {
@@ -677,10 +710,27 @@ impl Tool for TerminalExecTool {
             None => ShellKind::default_for_cwd(&cwd),
         };
         if args.background {
-            return start_background_session(args.command, cwd, shell, args.env, &self.sessions)
-                .await;
+            return start_background_session(
+                args.command,
+                cwd,
+                shell,
+                args.env,
+                &self.sessions,
+                &self.config,
+                &self.workspace,
+                self.process_sandbox.as_ref(),
+            )
+            .await;
         }
         let mut cmd = build_shell_command(shell, &args.command, &cwd, args.env.as_ref())?;
+        cmd = apply_process_sandbox(
+            cmd,
+            &cwd,
+            &self.config,
+            &self.workspace,
+            self.process_sandbox.as_ref(),
+        )
+        .await?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -751,6 +801,7 @@ pub struct TerminalStartTool {
     pub sessions: TerminalSessions,
     pub runtime_handle: SharedRuntimeHandle,
     pub approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<SharedProcessSandbox>,
 }
 
 impl Tool for TerminalStartTool {
@@ -842,7 +893,17 @@ impl Tool for TerminalStartTool {
             Some(s) => ShellKind::parse(s)?,
             None => ShellKind::default_for_cwd(&cwd),
         };
-        start_background_session(args.command, cwd, shell, args.env, &self.sessions).await
+        start_background_session(
+            args.command,
+            cwd,
+            shell,
+            args.env,
+            &self.sessions,
+            &self.config,
+            &self.workspace,
+            self.process_sandbox.as_ref(),
+        )
+        .await
     }
 }
 
@@ -852,6 +913,9 @@ async fn start_background_session(
     shell: ShellKind,
     env: Option<HashMap<String, String>>,
     sessions: &TerminalSessions,
+    config: &Arc<Mutex<Config>>,
+    workspace: &WorkspaceArc,
+    process_sandbox: Option<&SharedProcessSandbox>,
 ) -> Result<String, ToolCallError> {
     // Cap total sessions, but only count those still running so the agent
     // doesn't get stuck once long-finished sessions accumulate.
@@ -871,6 +935,7 @@ async fn start_background_session(
     }
 
     let mut cmd = build_shell_command(shell, &command, &cwd, env.as_ref())?;
+    cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox).await?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -973,6 +1038,7 @@ pub(crate) async fn execute_approved_terminal_call(
     sessions: TerminalSessions,
     runtime_handle: SharedRuntimeHandle,
     approval_grants: TerminalApprovalGrants,
+    process_sandbox: Option<SharedProcessSandbox>,
 ) -> Result<String, ToolCallError> {
     match tool {
         "terminal_exec" => {
@@ -984,6 +1050,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 sessions,
                 runtime_handle,
                 approval_grants,
+                process_sandbox,
             }
             .call(&mut rig::tool::ToolContext::new(), args)
             .await
@@ -997,6 +1064,7 @@ pub(crate) async fn execute_approved_terminal_call(
                 sessions,
                 runtime_handle,
                 approval_grants,
+                process_sandbox,
             }
             .call(&mut rig::tool::ToolContext::new(), args)
             .await
@@ -1343,6 +1411,9 @@ mod tests {
     #[tokio::test]
     async fn background_session_can_be_killed_through_management_tool() {
         let sessions: TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
+        let current_dir = std::env::current_dir().unwrap();
+        let config = Arc::new(Mutex::new(Config::default()));
+        let workspace = Arc::new(Mutex::new(Some(current_dir.to_string_lossy().to_string())));
         let command = if cfg!(windows) {
             "Write-Output ready; Start-Sleep -Seconds 30"
         } else {
@@ -1350,10 +1421,13 @@ mod tests {
         };
         let output = start_background_session(
             command.to_string(),
-            std::env::current_dir().unwrap(),
+            current_dir,
             ShellKind::default_for_platform(),
             None,
             &sessions,
+            &config,
+            &workspace,
+            None,
         )
         .await
         .unwrap();

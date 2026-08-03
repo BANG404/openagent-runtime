@@ -1,5 +1,6 @@
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
+use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::sub_agent::{DispatchRoleTool, SearchRolesTool};
 use crate::terminal::{
@@ -37,6 +38,7 @@ pub fn build_base_tool_server(
     runtime_handle: SharedRuntimeHandle,
     terminal_sessions: TerminalSessions,
     terminal_approval_grants: TerminalApprovalGrants,
+    process_sandbox: Option<SharedProcessSandbox>,
     conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     embedding_model: EmbeddingModel,
     conversation_recall_enabled: bool,
@@ -125,6 +127,7 @@ pub fn build_base_tool_server(
             sessions: terminal_sessions.clone(),
             runtime_handle: runtime_handle.clone(),
             approval_grants: terminal_approval_grants.clone(),
+            process_sandbox: process_sandbox.clone(),
         })
         .tool(TerminalStartTool {
             config: config.clone(),
@@ -132,6 +135,7 @@ pub fn build_base_tool_server(
             sessions: terminal_sessions.clone(),
             runtime_handle: runtime_handle.clone(),
             approval_grants: terminal_approval_grants.clone(),
+            process_sandbox: process_sandbox.clone(),
         })
         .tool(TerminalReadTool {
             sessions: terminal_sessions.clone(),
@@ -154,6 +158,7 @@ pub fn build_base_tool_server(
             embedding_model,
             terminal_sessions,
             terminal_approval_grants,
+            process_sandbox,
             cancel_flags,
         });
     if conversation_recall_enabled {

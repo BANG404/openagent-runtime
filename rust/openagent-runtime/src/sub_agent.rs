@@ -195,6 +195,7 @@ pub struct DispatchRoleTool {
     pub embedding_model: EmbeddingModel,
     pub terminal_sessions: TerminalSessions,
     pub terminal_approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<crate::process_sandbox::SharedProcessSandbox>,
     /// Shared with the chat commands so a parent cancellation can stop this
     /// sub-agent by its persisted sub-conversation id.
     pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<ChatCancellation>>>>,
@@ -494,6 +495,7 @@ impl Tool for DispatchRoleTool {
                     sessions: tool.terminal_sessions.clone(),
                     runtime_handle: tool.runtime_handle.clone(),
                     approval_grants: tool.terminal_approval_grants.clone(),
+                    process_sandbox: tool.process_sandbox.clone(),
                 })
                 .tool(TerminalStartTool {
                     config: tool.config.clone(),
@@ -501,6 +503,7 @@ impl Tool for DispatchRoleTool {
                     sessions: tool.terminal_sessions.clone(),
                     runtime_handle: tool.runtime_handle.clone(),
                     approval_grants: tool.terminal_approval_grants.clone(),
+                    process_sandbox: tool.process_sandbox.clone(),
                 })
                 .tool(TerminalReadTool {
                     sessions: tool.terminal_sessions.clone(),

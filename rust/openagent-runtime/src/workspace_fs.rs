@@ -1,12 +1,11 @@
 use crate::config::Config;
-use crate::permissions::{
-    FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath, PermissionProfile,
+use crate::permissions::{FileSystemAccess, PermissionProfile};
+use crate::process_sandbox::{
+    canonicalize_with_missing_suffix, resolve_managed_file_system_policy,
 };
 use crate::tools::{ToolCallError, WorkspaceArc};
-use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs;
 use tokio::sync::Mutex;
 
 /// Authorize a model-facing filesystem path against the active permission
@@ -40,12 +39,6 @@ pub(crate) async fn authorize_workspace_path(
         ));
     };
     let workspace_root = PathBuf::from(workspace);
-    let canonical_workspace = fs::canonicalize(&workspace_root).await.map_err(|error| {
-        ToolCallError(format!(
-            "Cannot authorize workspace root '{}': {error}",
-            workspace_root.display()
-        ))
-    })?;
     let canonical_target = canonicalize_with_missing_suffix(&candidate)
         .await
         .map_err(|error| {
@@ -56,15 +49,21 @@ pub(crate) async fn authorize_workspace_path(
         })?;
 
     let mut best_match: Option<(usize, u8, FileSystemAccess)> = None;
-    for entry in &file_system.entries {
-        let root = resolve_permission_root(entry, &workspace_root, &canonical_workspace).await?;
-        if !canonical_target.starts_with(&root) {
+    let policy = resolve_managed_file_system_policy(
+        &file_system,
+        &workspace_root,
+        crate::permissions::NetworkAccess::Enabled,
+    )
+    .await
+    .map_err(|error| ToolCallError(error.to_string()))?;
+    for rule in policy.file_system {
+        if !canonical_target.starts_with(&rule.root) {
             continue;
         }
         let candidate_match = (
-            root.components().count(),
-            entry.access.precedence(),
-            entry.access,
+            rule.root.components().count(),
+            rule.access.precedence(),
+            rule.access,
         );
         if best_match.as_ref().is_none_or(|current| {
             candidate_match.0 > current.0
@@ -84,81 +83,6 @@ pub(crate) async fn authorize_workspace_path(
     }
 
     Ok(canonical_target)
-}
-
-async fn resolve_permission_root(
-    entry: &FileSystemPermissionEntry,
-    workspace_root: &Path,
-    canonical_workspace: &Path,
-) -> Result<PathBuf, ToolCallError> {
-    let unresolved = match &entry.path {
-        FileSystemPermissionPath::Workspace { subpath: None } => {
-            return Ok(canonical_workspace.to_path_buf());
-        }
-        FileSystemPermissionPath::Workspace {
-            subpath: Some(subpath),
-        } => {
-            let relative = Path::new(subpath);
-            if relative.is_absolute()
-                || relative.components().any(|component| {
-                    matches!(
-                        component,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
-                return Err(ToolCallError(format!(
-                    "Workspace permission subpath must be relative and cannot contain '..': {subpath}"
-                )));
-            }
-            workspace_root.join(relative)
-        }
-        FileSystemPermissionPath::Absolute { path } => {
-            let resolved = crate::wsl::resolve_input_path(workspace_root, path);
-            if !resolved.is_absolute() {
-                return Err(ToolCallError(format!(
-                    "Absolute filesystem permission path is not absolute: {path}"
-                )));
-            }
-            resolved
-        }
-    };
-
-    canonicalize_with_missing_suffix(&unresolved)
-        .await
-        .map_err(|error| {
-            ToolCallError(format!(
-                "Cannot resolve filesystem permission root '{}': {error}",
-                unresolved.display()
-            ))
-        })
-}
-
-async fn canonicalize_with_missing_suffix(path: &Path) -> std::io::Result<PathBuf> {
-    let mut ancestor = path;
-    let mut suffix = Vec::<OsString>::new();
-
-    loop {
-        match fs::canonicalize(ancestor).await {
-            Ok(mut canonical) => {
-                for component in suffix.iter().rev() {
-                    canonical.push(component);
-                }
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = ancestor.file_name() else {
-                    return Err(error);
-                };
-                suffix.push(name.to_os_string());
-                let Some(parent) = ancestor.parent() else {
-                    return Err(error);
-                };
-                ancestor = parent;
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(test)]
