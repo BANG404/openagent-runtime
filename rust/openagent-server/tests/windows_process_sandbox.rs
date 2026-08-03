@@ -59,12 +59,28 @@ fn classify_runner_launch_failure(stderr: &str, state_root: &std::path::Path) ->
         "runner-peek-failed"
     } else if stderr.contains("expected spawn_ready") {
         "runner-unexpected-ready"
+    } else if stderr.contains("access is denied") || stderr.contains("os error 5") {
+        "runner-access-denied"
+    } else if stderr.contains("cannot find the file")
+        || stderr.contains("cannot find the path")
+        || stderr.contains("os error 2")
+        || stderr.contains("os error 3")
+    {
+        "runner-path-not-found"
+    } else if stderr.contains("broken pipe")
+        || stderr.contains("pipe has been ended")
+        || stderr.contains("os error 109")
+        || stderr.contains("os error 233")
+    {
+        "runner-broken-pipe"
     } else if setup_root.join("setup_marker.json").is_file()
         && !materialized_runner_exists(state_root)
     {
         "runner-helper-missing"
+    } else if stderr.trim().is_empty() && setup_root.join("setup_marker.json").is_file() {
+        "runner-stderr-empty"
     } else if setup_root.join("setup_marker.json").is_file() {
-        "runner-handshake-failed"
+        "runner-error-unclassified"
     } else {
         "child-not-started"
     }

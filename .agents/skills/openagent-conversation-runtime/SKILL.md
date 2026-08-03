@@ -264,7 +264,10 @@ state transition over reconciliation or reconstruction heuristics.
   materialized runner from a silent handshake failure using only durable setup
   artifacts; never publish their contents. Emit a fixed child-start stdout
   sentinel before the workspace marker so a launched child with broken write
-  ACLs is not misclassified as a runner handshake failure.
+  ACLs is not misclassified as a runner handshake failure. Keep distinct fixed
+  categories for an empty wrapper stderr, an unmatched wrapper error, common
+  path/ACL/pipe failures, and setup artifacts; do not collapse those states into
+  a generic handshake code.
 
 ## Attachments and compatibility
 
