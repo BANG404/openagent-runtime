@@ -169,7 +169,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::process::Command;
 
-    #[ctor::ctor]
+    #[ctor::ctor(unsafe)]
     fn dispatch_codex_linux_sandbox_for_test_reexec() {
         if std::env::args_os()
             .next()
