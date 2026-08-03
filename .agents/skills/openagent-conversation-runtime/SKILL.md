@@ -220,8 +220,11 @@ state transition over reconciliation or reconstruction heuristics.
   overlays, inherited stdio, and a kill-on-close Job Object. Compile narrower
   read-only carve-outs inside writable roots to deny-write ACL overrides;
   reject policy shapes the restricted-token backend cannot represent without
-  weakening them. Network-enabled profiles use the non-elevated restricted-token
-  path. Restricted-network profiles must use Codex's elevated offline-account
+  weakening them. Match Codex's workspace-write profile by granting the
+  `TEMP`/`TMP` special target whenever a managed policy has a writable root, so
+  runtimes can initialize under the offline account before executing the
+  command. Network-enabled profiles use the non-elevated restricted-token path.
+  Restricted-network profiles must use Codex's elevated offline-account
   path, whose first launch provisions the account and installs persistent WFP
   filters after UAC consent. Product packaging must place the matching
   `codex-windows-sandbox-setup.exe` and `codex-command-runner.exe` beside the

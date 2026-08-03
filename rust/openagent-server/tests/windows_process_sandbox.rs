@@ -182,6 +182,10 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
                 {
                     "path": { "type": "path", "path": workspace },
                     "access": "write"
+                },
+                {
+                    "path": { "type": "special", "value": { "kind": "tmpdir" } },
+                    "access": "write"
                 }
             ]
         },
@@ -268,6 +272,10 @@ fn elevated_offline_account_blocks_loopback_network_access() {
                 },
                 {
                     "path": { "type": "path", "path": workspace },
+                    "access": "write"
+                },
+                {
+                    "path": { "type": "special", "value": { "kind": "tmpdir" } },
                     "access": "write"
                 }
             ]
