@@ -72,10 +72,15 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - name: Exercise the Seatbelt filesystem boundary
         run: |
+          sudo fs_usage -w -f filesys bash > /tmp/openagent-bash-fs-usage.log 2>&1 &
+          fs_usage_pid=$!
           set +e
           cargo test -p openagent-runtime seatbelt_writes_inside_workspace_and_hides_outside_files
           status=$?
+          sudo kill "$fs_usage_pid" 2>/dev/null || true
+          wait "$fs_usage_pid" 2>/dev/null || true
           if [ "$status" -ne 0 ]; then
+            tail -n 300 /tmp/openagent-bash-fs-usage.log || true
             log show --last 2m --style compact --predicate 'process == "sandboxd"' || true
             sleep 2
             find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 \
