@@ -167,18 +167,15 @@ pub(super) async fn resume_interrupted_chat_impl(
                 .map_err(|error| format!("Failed to serialize approved tool arguments: {error}"))?;
             let tool_server = state.tool_server.lock().await.clone();
             match crate::tools::ACTIVE_CONV_ID
-                .scope(
-                    conv_id.clone(),
-                    crate::tools::APPROVED_TOOL_CALL.scope(true, async {
-                        let result = tool_server
-                            .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
-                            .await;
-                        match result.error() {
-                            Some(error) => Err(error.clone()),
-                            None => Ok(result.output().render()),
-                        }
-                    }),
-                )
+                .scope(conv_id.clone(), async {
+                    let result = tool_server
+                        .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
+                        .await;
+                    match result.error() {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(result.output().render()),
+                    }
+                })
                 .await
             {
                 Ok(output) => output.to_string(),

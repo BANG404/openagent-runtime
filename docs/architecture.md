@@ -125,6 +125,12 @@ desktop access.
   dialects or registered host backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
+- Model-facing built-in file tools share the runtime workspace authorization
+  gateway. In sandbox mode it requires a canonical active workspace, rejects
+  existing and not-yet-created paths whose canonical ancestor escapes that
+  root, and is not relaxed when the user approves a tool call. This boundary
+  applies to in-process read, write, edit, list, search, and file-presentation
+  tools; terminal child-process confinement is a separate runtime capability.
 
 ## Persistence compatibility
 
