@@ -39,7 +39,7 @@ describe("HttpTransport", () => {
           ? { type: "immediate_command", command: "compact", changed: false }
           : { type: "run_accepted" });
       }
-      if (url.endsWith("/fork-runs") || url.includes("/interrupts/") || url.endsWith("/cancel") || url.endsWith("/memory-retrieval/skip") || url.endsWith("/active-tip") || url.endsWith("/workspace/open") || url.includes("/file-changes/")) {
+      if (url.endsWith("/fork-runs") || url.includes("/interrupts/") || url.endsWith("/cancel") || url.endsWith("/stream/pause") || url.endsWith("/memory-retrieval/skip") || url.endsWith("/active-tip") || url.endsWith("/workspace/open") || url.includes("/file-changes/")) {
         return new Response(null, { status: 202 });
       }
       if (init.method === "PATCH" || init.method === "DELETE") return new Response(null, { status: 204 });
