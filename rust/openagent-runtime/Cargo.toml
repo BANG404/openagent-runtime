@@ -40,7 +40,7 @@ dotenvy = "0.15"
 tracing = "0.1"
 opentelemetry = { version = "0.31", features = ["logs"] }
 opentelemetry_sdk = { version = "0.31", features = ["logs", "rt-tokio"] }
-opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "logs", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "logs", "reqwest-blocking-client", "reqwest-client", "reqwest-rustls"] }
 opentelemetry-appender-tracing = "0.31.1"
 opentelemetry-langfuse = "0.6"
 tracing-opentelemetry = "0.32"

@@ -10,117 +10,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: sdk-ci-${{ github.ref }}
+  group: sdk-ci-dispatch-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  rust:
+  dispatch:
+    name: Dispatch public SDK CI
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Create public CI dispatcher token
+        id: app-token
+        uses: actions/create-github-app-token@v3
         with:
-          components: rustfmt, clippy
-      - uses: swatinem/rust-cache@v2
-      - name: Install process sandbox dependency
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          if sysctl -N kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features
-      - run: cargo test --workspace --all-features
-        env:
-          OPENAGENT_BWRAP_INTEGRATION: "1"
+          client-id: ${{ vars.OPENAGENT_CI_DISPATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.OPENAGENT_CI_DISPATCHER_PRIVATE_KEY }}
+          owner: BANG404
+          repositories: openagent
 
-  harness-client:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - run: cargo build -p openagent-server
-      - run: bun install --frozen-lockfile
-        working-directory: harness-typescript
-      - run: bun run check
-        working-directory: harness-typescript
-      - run: bun run check:openapi
-        working-directory: harness-typescript
-      - run: bun test
-        working-directory: harness-typescript
+      - name: Dispatch immutable SDK revision
         env:
-          OPENAGENT_SERVER_BINARY: ${{ github.workspace }}/target/debug/openagent-server${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: bun run build
-        working-directory: harness-typescript
-      - run: npm pack --dry-run
-        working-directory: harness-typescript
-
-  macos-process-sandbox:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - name: Exercise the Seatbelt filesystem boundary
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SDK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          sudo fs_usage -w -f filesys bash > /tmp/openagent-bash-fs-usage.log 2>&1 &
-          fs_usage_pid=$!
-          set +e
-          cargo test -p openagent-runtime seatbelt_writes_inside_workspace_and_hides_outside_files
-          status=$?
-          sudo kill "$fs_usage_pid" 2>/dev/null || true
-          wait "$fs_usage_pid" 2>/dev/null || true
-          if [ "$status" -ne 0 ]; then
-            tail -n 300 /tmp/openagent-bash-fs-usage.log || true
-            log show --last 2m --style compact --predicate 'process == "sandboxd"' || true
-            sleep 2
-            find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 \
-              -type f -name 'bash-*.ips' -mmin -3 -print \
-              -exec sed -n '1,220p' {} \; 2>/dev/null || true
-          fi
-          exit "$status"
-        env:
-          OPENAGENT_SEATBELT_INTEGRATION: "1"
-
-  host-compatibility:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: BANG404/openagent
-          path: host
-          submodules: false
-      - uses: actions/checkout@v4
-        with:
-          path: host/sdk
-      - name: Install Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev \
-            pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: host/src-tauri -> target
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - run: bun install --frozen-lockfile
-        working-directory: host
-      - run: bun run check
-        working-directory: host
-      - run: cargo check --manifest-path host/src-tauri/Cargo.toml --all-targets
+          gh api --method POST \
+            repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches \
+            -f ref=master \
+            -f "inputs[sdk_sha]=$SDK_SHA"
