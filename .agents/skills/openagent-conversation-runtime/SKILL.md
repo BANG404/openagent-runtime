@@ -77,6 +77,16 @@ state transition over reconciliation or reconstruction heuristics.
   contain a ToolResult only when its matching ToolCall remains in that request.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
+- Keep recalled memory in a typed `memory` item on the triggering user message.
+  Persist that item for deterministic retry and interrupt resume, omit it from
+  product rendering, memory maintenance, and compaction transcripts, and map it
+  to an explicitly untrusted user text block only at the provider boundary.
+- Treat a turn as a projection over the checkpoint stream, not a replacement
+  for checkpoint recovery. Every checkpoint created by one user execution
+  carries the same response-owned turn id and its current timing/status
+  metadata; interrupt resume retains that id, while regeneration allocates a
+  new one. Historical turn metadata is reduced from checkpoints on the selected
+  branch.
 - Omit OpenAI image `detail` during provider projection for compatible
   multimodal routing.
 - Keep ChatGPT OAuth reasoning effort in the provider/model configuration, not

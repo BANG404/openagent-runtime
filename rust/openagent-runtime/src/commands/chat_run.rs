@@ -501,9 +501,12 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     };
 
     let active_role = load_conversation_role(state, &conv_id).await;
+    let memory_entries = agent_memories
+        .iter()
+        .map(|memory| memory.content.clone())
+        .collect::<Vec<_>>();
     let mut system_prompt = build_system_prompt(
         workspace.as_deref(),
-        &agent_memories,
         &config,
         conversation_recall_enabled,
         Some(cancel_flag.clone()),
@@ -548,6 +551,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let prompt = build_user_prompt(
             runtime.as_ref(),
             &text,
+            &memory_entries,
             &attachment_paths,
             &chat_agent.provider,
             workspace.as_deref(),
@@ -708,6 +712,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     match build_user_prompt(
                         runtime.as_ref(),
                         &text,
+                        &memory_entries,
                         &attachment_paths,
                         &attempt_agent.provider,
                         workspace.as_deref(),
@@ -1025,6 +1030,12 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             tools_used.clone(),
         )
         .await?;
+    let terminal_turn = checkpoint_turn_metadata(
+        &checkpoint_data.messages,
+        backend_persistence.assistant_msg_id.as_deref(),
+        phase,
+        now_millis(),
+    );
 
     // File changes belong to the terminal snapshot selected by the branch tree.
     // The tracking ID allocated before streaming is only a temporary correlation
@@ -1099,7 +1110,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": emitted_checkpoint_id,
-                "metadata": { "step": step, "tools_used": tools_used },
+                "metadata": {
+                    "step": step,
+                    "tools_used": tools_used,
+                    "turn": terminal_turn,
+                },
                 "file_change_ids": file_change_ids,
             }),
         )

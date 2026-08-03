@@ -1,8 +1,8 @@
 use crate::checkpoint::{
-    append_serializable_message, checkpoint_agent_messages, messages_from_serializable,
-    to_serializable, unify_checkpoint_messages, CheckpointData, CheckpointMessage,
-    CheckpointMessageStatus, CheckpointMetadataFields, CheckpointPhase, ProviderRoleReference,
-    SerializableMessage,
+    append_serializable_message, checkpoint_agent_messages, checkpoint_turn_metadata,
+    messages_from_serializable, to_serializable, unify_checkpoint_messages, CheckpointData,
+    CheckpointMessage, CheckpointMessageStatus, CheckpointMetadataFields, CheckpointPhase,
+    ProviderRoleReference, SerializableContent, SerializableMessage,
 };
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
@@ -83,6 +83,13 @@ struct PromptCheckpointState {
 }
 
 impl PromptCheckpointWriter {
+    fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    }
+
     pub(crate) fn new(
         conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
         conversation_histories: Arc<Mutex<HashMap<String, Vec<SerializableMessage>>>>,
@@ -454,6 +461,12 @@ impl PromptCheckpointWriter {
         let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
             step,
             tools_used: Vec::new(),
+            turn: checkpoint_turn_metadata(
+                &snapshot.messages,
+                self.assistant_message_id.as_deref(),
+                CheckpointPhase::BeforeCompletion,
+                Self::now_ms(),
+            ),
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
@@ -587,6 +600,14 @@ impl PromptCheckpointWriter {
     /// of turning each transport chunk into an application message.
     pub(crate) async fn append_stream_message(&self, message: SerializableMessage) {
         let _update = self.snapshot_update_lock.lock().await;
+        let assistant_has_text = matches!(
+            &message,
+            SerializableMessage::Assistant { content, .. }
+                if content.iter().any(|item| matches!(
+                    item,
+                    SerializableContent::Text { text } if !text.is_empty()
+                ))
+        );
         let snapshot = {
             let mut snapshots = self.conversation_snapshots.lock().await;
             let snapshot =
@@ -617,6 +638,22 @@ impl PromptCheckpointWriter {
                     }
                 }
             }
+            if is_assistant {
+                if let Some(assistant) = snapshot
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+                {
+                    let now = Self::now_ms();
+                    if assistant.timestamp == 0 {
+                        assistant.timestamp = now;
+                    }
+                    if assistant_has_text && assistant.first_token_at.is_none() {
+                        assistant.first_token_at = Some(now);
+                    }
+                }
+            }
             snapshot.clone()
         };
         self.conversation_histories.lock().await.insert(
@@ -636,6 +673,7 @@ impl PromptCheckpointWriter {
         tools_used: Vec<String>,
     ) -> Result<(String, CheckpointData, i64), String> {
         let _update = self.snapshot_update_lock.lock().await;
+        let completed_at = Self::now_ms();
         let data = {
             let mut snapshots = self.conversation_snapshots.lock().await;
             let snapshot = snapshots
@@ -672,14 +710,21 @@ impl PromptCheckpointWriter {
                     content: vec![content],
                     items: None,
                     status: CheckpointMessageStatus::Completed,
-                    timestamp: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64,
+                    timestamp: completed_at,
                     first_token_at: None,
                     completed_at: None,
                     tags: Vec::new(),
                 });
+            }
+            if phase != CheckpointPhase::Interrupted {
+                if let Some(assistant) = snapshot
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| message.role == "assistant")
+                {
+                    assistant.completed_at = Some(completed_at);
+                }
             }
             snapshot.clone()
         };
@@ -696,6 +741,12 @@ impl PromptCheckpointWriter {
         let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
             step,
             tools_used,
+            turn: checkpoint_turn_metadata(
+                &data.messages,
+                self.assistant_message_id.as_deref(),
+                phase,
+                completed_at,
+            ),
             ..Default::default()
         })
         .map_err(|error| error.to_string())?;

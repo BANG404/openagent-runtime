@@ -412,7 +412,6 @@ pub(super) async fn compact_conversation(
     let active_role = load_conversation_role(state, &conv_id).await;
     let system_prompt = build_system_prompt(
         workspace.as_deref(),
-        &[],
         &config,
         false,
         Some(cancel_flag.clone()),
@@ -668,6 +667,7 @@ fn text_attachment_mime_type(extension: &str) -> &'static str {
 pub(super) async fn build_user_prompt(
     runtime: &crate::state::OpenAgentRuntime,
     text: &str,
+    memory_entries: &[String],
     attachment_paths: &[String],
     provider: &str,
     workspace: Option<&str>,
@@ -677,13 +677,23 @@ pub(super) async fn build_user_prompt(
         return Err("A maximum of 8 attachments is supported".to_string());
     }
 
-    let mut content = vec![UserContent::Text(Text {
+    let mut content = Vec::new();
+    let mut durable_content = Vec::new();
+    if !memory_entries.is_empty() {
+        content.push(crate::checkpoint::memory_context_user_content(
+            memory_entries,
+        ));
+        durable_content.push(SerializableContent::Memory {
+            entries: memory_entries.to_vec(),
+        });
+    }
+    content.push(UserContent::Text(Text {
         text: text.to_string(),
         additional_params: None,
-    })];
-    let mut durable_content = vec![SerializableContent::Text {
+    }));
+    durable_content.push(SerializableContent::Text {
         text: text.to_string(),
-    }];
+    });
 
     if let Some(drafts_context) = load_mentioned_drafts_context(runtime, text, workspace).await {
         content.push(UserContent::Text(Text {
