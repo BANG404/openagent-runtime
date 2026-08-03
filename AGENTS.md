@@ -114,6 +114,16 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 ## Safety and verification
 
+- Pull requests and `main` pushes dispatch the public host repository's trusted
+  `sdk-ci.yml` workflow with the immutable SDK commit SHA. The public workflow
+  owns Rust, Harness, and host-compatibility execution and reports the required
+  `Public SDK CI` commit status back to this repository. Keep this private
+  workflow limited to dispatch; never send SDK source, patches, command output,
+  build artifacts, or credentials as dispatch inputs.
+- Public logs intentionally contain only generic pass/fail diagnostics. When a
+  public SDK job fails, reproduce the named stage with the commands above in a
+  private checkout to inspect its full output.
+
 - Use `tokio::fs` for async file I/O and `spawn_blocking` for synchronous SQLite
   or directory walks.
 - Treat checkpoints, attachment blobs, reverse diffs, traces, and Inspector
