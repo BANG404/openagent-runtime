@@ -147,6 +147,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                         state.terminal_sessions.clone(),
                         state.runtime_handle.clone(),
                         state.terminal_approval_grants.clone(),
+                        state.process_sandbox.clone(),
                     ),
                 )
                 .await

@@ -2,6 +2,7 @@ use crate::checkpoint::{CheckpointData, SerializableMessage};
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::model::SharedModelBackend;
+use crate::process_sandbox::SharedProcessSandbox;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
 use crate::tools::{ScheduleChatHookArgs, WorkspaceArc};
 pub use crate::ChatCancellation;
@@ -273,6 +274,7 @@ pub struct AppState {
     /// Background terminal sessions started via `terminal_start`.
     pub terminal_sessions: TerminalSessions,
     pub terminal_approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<SharedProcessSandbox>,
     pub scheduled_chat_hooks: Arc<Mutex<HashMap<String, ScheduledChatHookState>>>,
 }
 
@@ -292,6 +294,7 @@ impl AppState {
         runtime_handle: SharedRuntimeHandle,
         terminal_sessions: TerminalSessions,
         terminal_approval_grants: TerminalApprovalGrants,
+        process_sandbox: Option<SharedProcessSandbox>,
     ) -> Self {
         AppState {
             events: event_bus.emitter(),
@@ -321,6 +324,7 @@ impl AppState {
             runtime_handle,
             terminal_sessions,
             terminal_approval_grants,
+            process_sandbox,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),
         }
     }

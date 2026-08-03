@@ -31,6 +31,7 @@ openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
 | Tools | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers` |
 | Workspace | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle` |
 | Permissions | Set `Config.permission_profile` to managed path entries, host-enforced external isolation, or explicitly disabled confinement |
+| Terminal process sandbox | Implement `process_sandbox::ProcessSandbox` and register it with `RuntimeBuilder::process_sandbox`; managed launches fail when the backend cannot enforce an advertised requirement |
 | Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
 | Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
 | Commands | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API |
@@ -44,6 +45,20 @@ accepted by `RuntimeBuilder::tool_servers`.
 The first-party `openagent-app` crate is not required. It is only the OpenAgent
 product composition for the conventional data directory, configuration file,
 bundled skills, SQLite database, and launch-workspace policy.
+
+`ProcessSandbox` is a trusted command-preparation boundary. The runtime resolves
+managed filesystem roots to canonical host paths, checks whether the backend
+advertises filesystem and restricted-network enforcement, and uses the same
+backend for foreground and background terminal launches, resumed approvals,
+and delegated roles. The backend must return a command that actually enforces
+those boundaries or return an error; it must never silently prepare an ambient
+process. Approvals do not change the request policy.
+
+Registering a backend is currently opt-in while the first-party platform
+implementations are being introduced. Without one, terminal tools retain their
+legacy launch behavior; built-in read, search, write, edit, list, and render
+tools still enforce managed filesystem permissions in-process. External and
+disabled profiles do not invoke the runtime-owned process backend.
 
 ## Configure an injected model
 

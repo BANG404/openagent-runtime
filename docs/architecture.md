@@ -136,6 +136,14 @@ desktop access.
   External profiles delegate confinement to the embedding host, while disabled
   profiles explicitly retain ambient host access. The profile also declares
   network access for the terminal process-sandbox layer to enforce.
+  Rust embedders can register one shared `ProcessSandbox` through
+  `RuntimeBuilder`; foreground terminals, background terminals, resumed
+  approvals, and delegated roles retain that same backend. The runtime
+  canonicalizes managed roots and rejects a registered backend that lacks a
+  required filesystem or restricted-network capability before it prepares a
+  child command. During the platform-backend rollout, an omitted backend keeps
+  the legacy terminal launch path and does not weaken the already-enforced
+  in-process file-tool boundary.
 
 ## Persistence compatibility
 

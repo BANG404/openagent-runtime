@@ -11,6 +11,7 @@ pub mod html_preview_protocol;
 pub mod mcp;
 pub mod model;
 pub mod permissions;
+pub mod process_sandbox;
 pub mod skills;
 pub mod state;
 pub mod structured_output;

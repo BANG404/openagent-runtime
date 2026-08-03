@@ -163,6 +163,15 @@ state transition over reconciliation or reconstruction heuristics.
   application file operations and from managed terminal process isolation. A
   new OS or transport path must declare which boundary owns it instead of
   inheriting ambient access.
+- Route every foreground, background, resumed-approval, and delegated-role
+  terminal launch through the same optional `ProcessSandbox` registered on
+  `RuntimeBuilder`. Resolve managed filesystem rules to canonical host paths
+  before calling the backend, validate its filesystem and restricted-network
+  capabilities, and fail before spawn if a registered backend cannot enforce
+  the request. An approval must never relax the process policy. Until
+  first-party platform backends are registered by product bootstrap, an absent
+  backend keeps the legacy terminal launch path; do not describe that path as
+  OS-enforced.
 
 ## Attachments and compatibility
 

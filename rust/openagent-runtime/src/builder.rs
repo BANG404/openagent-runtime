@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::model::{ModelBackend, SharedModelBackend};
+use crate::process_sandbox::{ProcessSandbox, SharedProcessSandbox};
 use crate::state::{
     AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, OpenAgentRuntime,
     SharedRuntimeHandle,
@@ -25,6 +26,7 @@ pub struct RuntimeBuilder {
     workspace: tools::WorkspaceArc,
     event_bus: RuntimeEventBus,
     model_backends: HashMap<String, SharedModelBackend>,
+    process_sandbox: Option<SharedProcessSandbox>,
     tool_servers: Option<(ToolServerHandle, ToolServerHandle)>,
 }
 
@@ -36,6 +38,7 @@ impl RuntimeBuilder {
             workspace: Arc::new(Mutex::new(None)),
             event_bus: RuntimeEventBus::default(),
             model_backends: HashMap::new(),
+            process_sandbox: None,
             tool_servers: None,
         }
     }
@@ -100,6 +103,24 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Register the process sandbox used by managed terminal commands.
+    ///
+    /// The backend is trusted to enforce its advertised capabilities. Without
+    /// a registered backend terminal commands retain the legacy launch path;
+    /// in-process filesystem tools are still governed by `permission_profile`.
+    pub fn process_sandbox<S>(mut self, sandbox: S) -> Self
+    where
+        S: ProcessSandbox,
+    {
+        self.process_sandbox = Some(Arc::new(sandbox));
+        self
+    }
+
+    pub fn shared_process_sandbox(mut self, sandbox: SharedProcessSandbox) -> Self {
+        self.process_sandbox = Some(sandbox);
+        self
+    }
+
     /// Replace the default OpenAgent tool registries. Both ordinary and recall
     /// handles participate in the same canonical Agent loop.
     pub fn tool_servers(mut self, primary: ToolServerHandle, recall: ToolServerHandle) -> Self {
@@ -143,6 +164,7 @@ impl RuntimeBuilder {
                     runtime_handle.clone(),
                     terminal_sessions.clone(),
                     terminal_approval_grants.clone(),
+                    self.process_sandbox.clone(),
                     conversation_memory.clone(),
                     embedding_model.clone(),
                     false,
@@ -156,6 +178,7 @@ impl RuntimeBuilder {
                     runtime_handle.clone(),
                     terminal_sessions.clone(),
                     terminal_approval_grants.clone(),
+                    self.process_sandbox.clone(),
                     conversation_memory.clone(),
                     embedding_model.clone(),
                     true,
@@ -179,6 +202,7 @@ impl RuntimeBuilder {
             runtime_handle.clone(),
             terminal_sessions,
             terminal_approval_grants,
+            self.process_sandbox,
         );
         let runtime = Arc::new(OpenAgentRuntime::new(state.clone()));
         if !runtime_handle.set(&runtime) {
