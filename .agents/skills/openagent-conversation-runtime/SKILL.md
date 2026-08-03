@@ -182,7 +182,9 @@ state transition over reconciliation or reconstruction heuristics.
   unreadable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
   so this filesystem test may keep host networking; retain a separate assertion
   that restricted profiles add `--unshare-net`. Do not replace the real
-  filesystem boundary with argv-only assertions.
+  filesystem boundary with argv-only assertions. Ubuntu 24 CI must disable its
+  AppArmor-only restriction on unprivileged user namespaces before running the
+  test, while still invoking Bubblewrap as the ordinary runner user.
 - Keep the macOS Seatbelt runtime test in its dedicated SDK CI job. It must
   prove the same workspace-write/outside-read boundary using the fixed system
   `sandbox-exec`; a cross-compile check is not sufficient evidence.
