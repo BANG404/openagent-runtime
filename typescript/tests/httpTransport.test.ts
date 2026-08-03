@@ -138,6 +138,7 @@ describe("HttpTransport", () => {
     await client.updateRemoteConversation("conversation-1", { pinned: true });
     await client.skipMemoryRetrieval("conversation-1");
     await client.cancelRemoteConversation("conversation-1");
+    await client.setConversationStreamPaused("conversation-1", true);
     await client.deleteRemoteConversation("conversation-1");
 
     const runCall = calls.find((call) => call.url.endsWith("/runs"));
@@ -179,6 +180,8 @@ describe("HttpTransport", () => {
       forked_from_message_id: "message-0",
       model_binding: { providerId: "p1", model: "m1" },
     });
+    const pauseCall = calls.find((call) => call.url.endsWith("/stream/pause"));
+    expect(JSON.parse(pauseCall.init.body)).toEqual({ paused: true });
     const snippetCall = calls.find((call) => call.url.endsWith("/workspace/text-snippet"));
     expect(JSON.parse(snippetCall.init.body)).toEqual({
       path: "src/main.ts",

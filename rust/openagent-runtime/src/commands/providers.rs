@@ -547,6 +547,7 @@ macro_rules! stream_chat_agent_tracked {
             let mut in_tagged_thinking = false;
             let mut stream_items: Vec<serde_json::Value> = Vec::new();
             let mut cancel_rx = $cancel.subscribe();
+            let mut pause_rx = $cancel.subscribe_stream_pause();
             let mut disconnect_rx = $cancel.subscribe_disconnect();
             let _active_model_request = $cancel.begin_model_request();
 
@@ -562,6 +563,29 @@ macro_rules! stream_chat_agent_tracked {
                 if $cancel.is_cancelled() {
                     was_cancelled = true;
                     break;
+                }
+                if $cancel.is_stream_paused() {
+                    tokio::select! {
+                        biased;
+                        changed = cancel_rx.changed() => {
+                            if changed.is_ok() && *cancel_rx.borrow() {
+                                was_cancelled = true;
+                                break;
+                            }
+                        }
+                        changed = disconnect_rx.changed() => {
+                            if changed.is_ok() {
+                                stream_error = Some("Model request disconnected from OpenAgent Dev Inspector".to_string());
+                                tracing::warn!(
+                                    conv_id = $cid,
+                                    "debug inspector disconnected active model request"
+                                );
+                                break;
+                            }
+                        }
+                        _ = pause_rx.changed() => {}
+                    }
+                    continue;
                 }
                 let item = tokio::select! {
                     biased;
@@ -583,6 +607,7 @@ macro_rules! stream_chat_agent_tracked {
                         }
                         continue;
                     }
+                    _ = pause_rx.changed() => continue,
                     item = stream.next() => item,
                 };
                 let Some(item) = item else {

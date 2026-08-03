@@ -79,6 +79,26 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
     Ok(())
 }
 
+pub async fn set_chat_stream_paused(
+    state: &AppState,
+    conv_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    let control = state
+        .cancel_flags
+        .lock()
+        .await
+        .get(&conv_id)
+        .cloned()
+        .ok_or_else(|| "No active chat stream for this conversation".to_string())?;
+    if paused {
+        control.pause_stream();
+    } else {
+        control.resume_stream();
+    }
+    Ok(())
+}
+
 /// Skip only the optional memory-retrieval preflight for the active turn.
 /// The turn remains live and proceeds to the normal model request without
 /// injecting any retrieved memory into its system prompt.

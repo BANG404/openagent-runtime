@@ -131,6 +131,10 @@ export class OpenAgentClient {
     return this.transport.request("conversation.cancel_remote", { convId });
   }
 
+  setConversationStreamPaused(convId: string, paused: boolean): Promise<void> {
+    return this.transport.request("conversation.set_stream_paused", { convId, paused });
+  }
+
   skipMemoryRetrieval(convId: string): Promise<void> {
     return this.transport.request("conversation.skip_memory_retrieval", { convId });
   }

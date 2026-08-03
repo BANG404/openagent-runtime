@@ -12,6 +12,8 @@ use tokio::sync::watch;
 pub struct ChatCancellation {
     cancelled: AtomicBool,
     sender: watch::Sender<bool>,
+    pause_control: rig::streaming::PauseControl,
+    pause_sender: watch::Sender<bool>,
     memory_retrieval_skipped: AtomicBool,
     memory_retrieval_sender: watch::Sender<bool>,
     queued_message_pending: AtomicBool,
@@ -41,11 +43,14 @@ impl Default for ChatCancellation {
 impl ChatCancellation {
     pub fn new() -> Self {
         let (sender, _) = watch::channel(false);
+        let (pause_sender, _) = watch::channel(false);
         let (memory_retrieval_sender, _) = watch::channel(false);
         let (disconnect_sender, _) = watch::channel(0);
         Self {
             cancelled: AtomicBool::new(false),
             sender,
+            pause_control: rig::streaming::PauseControl::new(),
+            pause_sender,
             memory_retrieval_skipped: AtomicBool::new(false),
             memory_retrieval_sender,
             queued_message_pending: AtomicBool::new(false),
@@ -58,11 +63,13 @@ impl ChatCancellation {
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::SeqCst);
         self.sender.send_replace(false);
+        self.resume_stream();
         self.memory_retrieval_skipped.store(false, Ordering::SeqCst);
         self.memory_retrieval_sender.send_replace(false);
     }
 
     pub fn cancel(&self) {
+        self.resume_stream();
         self.cancelled.store(true, Ordering::SeqCst);
         self.sender.send_replace(true);
     }
@@ -73,6 +80,24 @@ impl ChatCancellation {
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.sender.subscribe()
+    }
+
+    pub fn pause_stream(&self) {
+        self.pause_control.pause();
+        self.pause_sender.send_replace(true);
+    }
+
+    pub fn resume_stream(&self) {
+        self.pause_control.resume();
+        self.pause_sender.send_replace(false);
+    }
+
+    pub fn is_stream_paused(&self) -> bool {
+        self.pause_control.is_paused()
+    }
+
+    pub fn subscribe_stream_pause(&self) -> watch::Receiver<bool> {
+        self.pause_sender.subscribe()
     }
 
     pub fn skip_memory_retrieval(&self) {
@@ -168,5 +193,30 @@ mod tests {
 
         cancellation.reset();
         assert!(!cancellation.is_memory_retrieval_skipped());
+    }
+
+    #[tokio::test]
+    async fn stream_pause_uses_rig_control_and_wakes_on_resume() {
+        let cancellation = ChatCancellation::new();
+        let mut pause_rx = cancellation.subscribe_stream_pause();
+
+        cancellation.pause_stream();
+        pause_rx.wait_for(|paused| *paused).await.unwrap();
+        assert!(cancellation.is_stream_paused());
+
+        cancellation.resume_stream();
+        pause_rx.wait_for(|paused| !*paused).await.unwrap();
+        assert!(!cancellation.is_stream_paused());
+    }
+
+    #[test]
+    fn cancellation_releases_a_paused_stream() {
+        let cancellation = ChatCancellation::new();
+        cancellation.pause_stream();
+
+        cancellation.cancel();
+
+        assert!(cancellation.is_cancelled());
+        assert!(!cancellation.is_stream_paused());
     }
 }

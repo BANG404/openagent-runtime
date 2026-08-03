@@ -619,6 +619,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/conversations/{conv_id}/fork-runs", post(fork_run))
         .route("/api/conversations/{conv_id}/cancel", post(cancel_run))
         .route(
+            "/api/conversations/{conv_id}/stream/pause",
+            post(set_run_stream_paused),
+        )
+        .route(
             "/api/conversations/{conv_id}/memory-retrieval/skip",
             post(skip_run_memory_retrieval),
         )
@@ -1815,6 +1819,31 @@ async fn cancel_run(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(Deserialize)]
+struct StreamPauseRequest {
+    paused: bool,
+}
+
+async fn set_run_stream_paused(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<StreamPauseRequest>,
+) -> Result<StatusCode, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::SetStreamPaused {
+            conv_id,
+            paused: request.paused,
+        },
+    )
+    .await
+    .map_err(GatewayError::bad_request)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn skip_run_memory_retrieval(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -2613,6 +2642,12 @@ pub(super) async fn handle_workspace_action(
         RemoteWorkspaceAction::Cancel { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             cancel_chat_message(state, conv_id).await.map(|_| None)
+        }
+        RemoteWorkspaceAction::SetStreamPaused { conv_id, paused } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            set_chat_stream_paused(state, conv_id, paused)
+                .await
+                .map(|_| None)
         }
         RemoteWorkspaceAction::SkipMemoryRetrieval { conv_id } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;

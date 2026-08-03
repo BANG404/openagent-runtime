@@ -115,6 +115,10 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Interrupts, approvals, and branches
 
+- Keep stream pause as transient per-turn control backed by Rig's
+  `PauseControl`; gate polling of the canonical multi-turn stream instead of
+  dropping chunks or changing durable snapshots. Cancellation must release a
+  paused stream immediately, and every new or resumed turn starts unpaused.
 - Keep automatic and sandbox approval-model waits under the active turn's
   cancellation signal. Stop must release a pending approval classifier without
   waiting for its provider request or retry delay to finish.

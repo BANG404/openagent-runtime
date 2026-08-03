@@ -171,6 +171,14 @@ impl OpenAgentFacade {
         super::cancel_chat_message(self.runtime.state(), conv_id).await
     }
 
+    pub async fn set_conversation_stream_paused(
+        &self,
+        conv_id: String,
+        paused: bool,
+    ) -> Result<(), String> {
+        super::set_chat_stream_paused(self.runtime.state(), conv_id, paused).await
+    }
+
     pub async fn renderable_checkpoints(
         &self,
         conv_id: String,
