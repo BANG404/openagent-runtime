@@ -214,11 +214,17 @@ pub(super) async fn resume_interrupted_chat_impl(
             .iter()
             .filter(|message| message.role == "user")
             .count() as i64;
-        let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
+        let metadata_fields = CheckpointMetadataFields {
             step,
+            turn: checkpoint_turn_metadata(
+                &checkpoint_payload.messages,
+                Some(&assistant_message_id),
+                CheckpointPhase::Interrupted,
+                now_millis(),
+            ),
             ..Default::default()
-        })
-        .unwrap_or_default();
+        };
+        let metadata_json = serde_json::to_string(&metadata_fields).unwrap_or_default();
         {
             let mem = state.conversation_memory.lock().await;
             if let Some(cm) = mem.as_ref() {
@@ -309,7 +315,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                 serde_json::json!({
                     "conv_id": conv_id,
                     "checkpoint_id": checkpoint_id,
-                    "metadata": { "step": step, "tools_used": [] },
+                    "metadata": metadata_fields,
                     "file_change_ids": []
                 }),
             )
@@ -370,11 +376,17 @@ pub(super) async fn resume_interrupted_chat_impl(
         .iter()
         .filter(|message| message.role == "user")
         .count() as i64;
-    let approval_metadata = serde_json::to_string(&CheckpointMetadataFields {
+    let approval_metadata_fields = CheckpointMetadataFields {
         step: approval_step,
+        turn: checkpoint_turn_metadata(
+            &approval_checkpoint_payload.messages,
+            Some(&assistant_message_id),
+            CheckpointPhase::BeforeCompletion,
+            now_millis(),
+        ),
         ..Default::default()
-    })
-    .unwrap_or_default();
+    };
+    let approval_metadata = serde_json::to_string(&approval_metadata_fields).unwrap_or_default();
     {
         let mem = state.conversation_memory.lock().await;
         let cm = mem
@@ -414,7 +426,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": approval_checkpoint_id,
-                "metadata": { "step": approval_step, "tools_used": [] },
+                "metadata": approval_metadata_fields,
                 "file_change_ids": approval_checkpoint_payload.file_change_ids
             }),
         )
@@ -444,7 +456,6 @@ pub(super) async fn resume_interrupted_chat_impl(
     let active_role = load_conversation_role(&state, &conv_id).await;
     let system_prompt = build_system_prompt(
         workspace.as_deref(),
-        &[],
         &config,
         conversation_recall_enabled,
         Some(cancel_flag.clone()),

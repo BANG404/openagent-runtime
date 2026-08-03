@@ -448,6 +448,7 @@ async fn context_compaction_diagnostic(
     let metadata = serde_json::to_string(&CheckpointMetadataFields {
         step: 1,
         tools_used: Vec::new(),
+        turn: None,
     })
     .map_err(|error| ApiError::bad_request(error.to_string()))?;
     {

@@ -49,6 +49,30 @@ export interface CheckpointMeta {
   created_at: number;
 }
 
+export type CheckpointTurnStatus =
+  | "running"
+  | "interrupted"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface CheckpointTurnMetadata {
+  id: string;
+  input_message_id: string;
+  response_message_id: string;
+  status: CheckpointTurnStatus;
+  started_at: number;
+  first_token_at?: number | null;
+  completed_at?: number | null;
+  duration_ms?: number | null;
+}
+
+export interface CheckpointMetadataFields {
+  step: number;
+  tools_used: string[];
+  turn?: CheckpointTurnMetadata | null;
+}
+
 export interface CheckpointMessage {
   id: string;
   role: "user" | "assistant" | "system";
