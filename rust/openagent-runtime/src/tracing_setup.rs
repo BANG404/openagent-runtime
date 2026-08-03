@@ -234,18 +234,26 @@ fn build_logger_provider(
     };
     let endpoint = std::env::var("OPENAGENT_LOGS_ENDPOINT")
         .unwrap_or_else(|_| DEFAULT_LOGS_ENDPOINT.to_string());
-    let mut headers = HashMap::new();
-    headers.insert("authorization".to_string(), format!("Bearer {token}"));
-    let exporter = LogExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint)
-        .with_headers(headers)
-        .build()?;
+    let exporter = build_log_exporter(endpoint, &token)?;
     let provider = SdkLoggerProvider::builder()
         .with_batch_exporter(exporter)
         .with_resource(application_resource(service_version))
         .build();
     Ok(Some(provider))
+}
+
+fn build_log_exporter(
+    endpoint: String,
+    token: &str,
+) -> Result<LogExporter, Box<dyn std::error::Error>> {
+    let mut headers = HashMap::new();
+    headers.insert("authorization".to_string(), format!("Bearer {token}"));
+    Ok(LogExporter::builder()
+        .with_http()
+        .with_http_client(reqwest::Client::new())
+        .with_endpoint(endpoint)
+        .with_headers(headers)
+        .build()?)
 }
 
 fn log_ingest_token() -> Option<String> {
@@ -386,5 +394,19 @@ mod tests {
         assert!(!diagnostic_log_collection_enabled());
         set_diagnostic_log_collection_enabled(true);
         assert!(diagnostic_log_collection_enabled());
+    }
+
+    #[test]
+    fn diagnostic_log_exporter_uses_explicit_http_client() {
+        let exporter = build_log_exporter(
+            "https://example.invalid/v1/logs".to_string(),
+            "test-ingest-token",
+        );
+
+        assert!(
+            exporter.is_ok(),
+            "diagnostic log exporter should build: {:?}",
+            exporter.err()
+        );
     }
 }
