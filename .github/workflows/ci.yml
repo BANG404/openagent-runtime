@@ -77,6 +77,10 @@ jobs:
           status=$?
           if [ "$status" -ne 0 ]; then
             log show --last 2m --style compact --predicate 'process == "sandboxd"' || true
+            sleep 2
+            find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 \
+              -type f -name 'bash-*.ips' -mmin -3 -print \
+              -exec sed -n '1,220p' {} \; 2>/dev/null || true
           fi
           exit "$status"
         env:
