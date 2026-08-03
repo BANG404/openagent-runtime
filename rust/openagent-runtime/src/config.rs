@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::permissions::PermissionProfile;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
     #[serde(default)]
@@ -445,6 +447,10 @@ pub struct Config {
     /// or sandboxed for filesystem and terminal tools.
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    /// Filesystem and network permissions enforced independently from whether
+    /// a tool call requires user approval.
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
     #[serde(default)]
     pub mcp: McpSettings,
     #[serde(default = "default_theme")]
@@ -806,6 +812,7 @@ impl Default for Config {
             model_retry: ModelRetryConfig::default(),
             flash_agents: FlashAgentsConfig::default(),
             approval_mode: ApprovalMode::Sandbox,
+            permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
             theme: "system".to_string(),
             language: "zh".to_string(),
@@ -1009,6 +1016,9 @@ mod tests {
         Config, DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig,
         ReasoningEffort, SUPPORTED_PROVIDER_TYPES,
     };
+    use crate::permissions::{
+        FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
+    };
     use std::collections::HashMap;
 
     #[test]
@@ -1099,6 +1109,37 @@ mod tests {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn missing_permission_profile_defaults_to_workspace_write() {
+        let config: Config = toml::from_str("").expect("empty config should use field defaults");
+        let PermissionProfile::Managed {
+            file_system,
+            network,
+        } = config.permission_profile
+        else {
+            panic!("default permission profile should be managed");
+        };
+
+        assert_eq!(network, NetworkAccess::Enabled);
+        assert_eq!(file_system.entries.len(), 1);
+        assert_eq!(file_system.entries[0].access, FileSystemAccess::Write);
+        assert_eq!(
+            file_system.entries[0].path,
+            FileSystemPermissionPath::workspace()
+        );
+    }
+
+    #[test]
+    fn permission_profile_round_trips_through_toml() {
+        let mut config = Config::default();
+        config.permission_profile = PermissionProfile::read_only();
+
+        let serialized = toml::to_string_pretty(&config).expect("serialize config");
+        let restored: Config = toml::from_str(&serialized).expect("deserialize config");
+
+        assert_eq!(restored.permission_profile, config.permission_profile);
     }
 
     #[test]
