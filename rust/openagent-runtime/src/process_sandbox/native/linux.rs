@@ -285,12 +285,14 @@ mod tests {
         if std::env::var_os("OPENAGENT_BWRAP_INTEGRATION").is_none() {
             return;
         }
-        let temp = tempdir().unwrap();
+        let temp = tempdir().expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=tempdir-failed");
         let workspace = temp.path().join("workspace");
         let inside = workspace.join("inside.txt");
         let outside = temp.path().join("outside.txt");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(&outside, "secret").unwrap();
+        std::fs::create_dir(&workspace)
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=workspace-setup-failed");
+        std::fs::write(&outside, "secret")
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=outside-setup-failed");
 
         let mut original = Command::new("/bin/sh");
         original.args([
@@ -321,24 +323,38 @@ mod tests {
         };
         let snapshot = crate::process_sandbox::native::CommandSnapshot::capture(&request.command);
         let output = super::prepare(request, snapshot)
-            .unwrap()
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=filesystem-prepare-failed")
             .output()
             .await
-            .unwrap();
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=filesystem-launch-failed");
 
         assert!(
             output.status.success(),
-            "sandbox stderr: {}",
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=filesystem-command-failed\nsandbox stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(std::fs::read_to_string(inside).unwrap(), "allowed");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("secret"));
-        assert_eq!(std::fs::read_to_string(outside).unwrap(), "secret");
+        assert_eq!(
+            std::fs::read_to_string(inside)
+                .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=workspace-readback-failed"),
+            "allowed",
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=workspace-write-failed"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("secret"),
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=outside-read-failed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside)
+                .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=outside-readback-failed"),
+            "secret",
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=outside-write-succeeded"
+        );
 
         // The same authoritative invocation also proves the Codex helper gets
         // far enough to start the target before seccomp denies socket creation.
         let marker = workspace.join("child-started.txt");
-        let python = which::which("python3").unwrap();
+        let python =
+            which::which("python3").expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=python-missing");
 
         let mut original = Command::new(python);
         original
@@ -370,19 +386,19 @@ mod tests {
         let snapshot =
             crate::process_sandbox::native::CommandSnapshot::capture(&network_request.command);
         let output = super::prepare(network_request, snapshot)
-            .unwrap()
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=network-prepare-failed")
             .output()
             .await
-            .unwrap();
+            .expect("OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=network-launch-failed");
 
         assert!(
             marker.is_file(),
-            "Codex Linux sandbox did not launch the child: {}",
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=network-child-not-started\nCodex Linux sandbox did not launch the child: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
             !output.status.success(),
-            "restricted Linux sandbox unexpectedly created a network socket"
+            "OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=network-socket-succeeded\nrestricted Linux sandbox unexpectedly created a network socket"
         );
     }
 }

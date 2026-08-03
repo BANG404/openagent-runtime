@@ -235,7 +235,11 @@ state transition over reconciliation or reconstruction heuristics.
   seccomp denies socket creation. Do not replace either real boundary with
   argv-only assertions. Ubuntu 24 CI must disable its
   AppArmor-only restriction on unprivileged user namespaces before running the
-  test, while still invoking Bubblewrap as the ordinary runner user.
+  test, while still invoking Bubblewrap as the ordinary runner user. Each
+  failure stage must emit exactly one fixed
+  `OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=[a-z-]+` category before any private
+  detail so public CI can identify the boundary without exposing commands,
+  paths, environment values, or SDK source.
 - Keep the macOS Seatbelt runtime test in the dedicated public SDK CI job. It
   must prove the workspace-writable/outside-read-only boundary using the fixed
   system `sandbox-exec`; a cross-compile check is not sufficient evidence.
