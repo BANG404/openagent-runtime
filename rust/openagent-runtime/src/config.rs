@@ -830,34 +830,30 @@ impl Default for Config {
 }
 
 fn default_config_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
-    if let Some(home) = dirs::home_dir() {
-        return home.join(".openagent");
-    }
-
-    dirs::config_dir()
-        .or_else(dirs::home_dir)
+    dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("openagent")
+        .join(".openagent")
 }
 
 fn legacy_config_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        return dirs::config_dir().map(|path| path.join("openagent"));
-    }
+    dirs::config_dir().map(|path| path.join("openagent"))
+}
 
-    #[cfg(not(target_os = "linux"))]
-    None
+fn migrate_legacy_config_dir(legacy: &Path, dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(legacy, dir).with_context(|| {
+        format!(
+            "failed to migrate OpenAgent data from {} to {}",
+            legacy.display(),
+            dir.display()
+        )
+    })
 }
 
 pub fn config_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("OPENAGENT_HOME") {
-        return PathBuf::from(path);
-    }
-    // Keep the former override as an alias so existing deployments do not
-    // unexpectedly split their data across two roots.
-    if let Some(path) = std::env::var_os("OPENAGENT_CONFIG_DIR") {
         return PathBuf::from(path);
     }
     default_config_dir()
@@ -868,25 +864,14 @@ pub fn config_path() -> PathBuf {
 }
 
 /// Prepare the single application-data root before any subsystem opens files.
-/// Linux installations from before the `~/.openagent` layout are moved once
-/// when the new root does not exist yet.
+/// Installations using the former platform configuration directory are moved
+/// once when the cross-platform `~/.openagent` root does not exist yet.
 pub fn ensure_config_dir() -> Result<()> {
     let dir = config_dir();
     if !dir.exists() {
-        if std::env::var_os("OPENAGENT_HOME").is_none()
-            && std::env::var_os("OPENAGENT_CONFIG_DIR").is_none()
-        {
+        if std::env::var_os("OPENAGENT_HOME").is_none() {
             if let Some(legacy) = legacy_config_dir().filter(|path| path.exists() && path != &dir) {
-                if let Some(parent) = dir.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::rename(&legacy, &dir).with_context(|| {
-                    format!(
-                        "failed to migrate OpenAgent data from {} to {}",
-                        legacy.display(),
-                        dir.display()
-                    )
-                })?;
+                migrate_legacy_config_dir(&legacy, &dir)?;
             }
         }
     }
@@ -1004,12 +989,39 @@ pub fn ensure_global_memory() -> Result<()> {
 mod tests {
     use super::{
         agent_credentials_configured, atomic_write, configured_agent_max_turns,
-        context_compaction_threshold_for_binding, normalize_config, normalize_openai_base_url,
-        provider_default_base_url, provider_display_name, provider_requires_api_key, AgentConfig,
-        Config, DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig,
-        ReasoningEffort, SUPPORTED_PROVIDER_TYPES,
+        context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
+        normalize_config, normalize_openai_base_url, provider_default_base_url,
+        provider_display_name, provider_requires_api_key, AgentConfig, Config, DefaultModelBinding,
+        McpServerConfig, McpTransport, ProviderConfig, ReasoningEffort, SUPPORTED_PROVIDER_TYPES,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn default_config_root_follows_the_user_home() {
+        let home = dirs::home_dir().expect("user home directory");
+        assert_eq!(default_config_dir(), home.join(".openagent"));
+    }
+
+    #[test]
+    fn legacy_application_data_moves_as_one_root() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let legacy = directory.path().join("platform-config").join("openagent");
+        let target = directory.path().join("home").join(".openagent");
+        std::fs::create_dir_all(&legacy).expect("create legacy root");
+        std::fs::write(legacy.join("config.toml"), "theme = \"dark\"\n")
+            .expect("seed legacy config");
+        std::fs::write(legacy.join("messages.db"), b"conversation database")
+            .expect("seed legacy database");
+
+        migrate_legacy_config_dir(&legacy, &target).expect("migrate legacy root");
+
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.toml")).expect("read migrated config"),
+            "theme = \"dark\"\n"
+        );
+        assert!(target.join("messages.db").is_file());
+    }
 
     #[test]
     fn atomic_config_write_replaces_the_complete_file() {

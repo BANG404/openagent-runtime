@@ -39,9 +39,10 @@ persistence. See [`../../docs/rust-embedding.md`](../../docs/rust-embedding.md)
 and the compiling `tests/embedded_backend.rs` reference.
 
 `openagent-app` is the OpenAgent product composition layer. It applies the
-standard application-data directory, configuration, bundled skills, SQLite
-store, and launch-workspace policy before delegating construction to this
-crate. Tauri and HTTP hosts select transports outside the runtime.
+cross-platform `~/.openagent` application-data root, configuration, bundled
+skills, SQLite store, and launch-workspace policy before delegating construction
+to this crate. `OPENAGENT_HOME` overrides that complete root. Tauri and HTTP
+hosts select transports outside the runtime.
 
 ## Application diagnostics
 

@@ -32,7 +32,7 @@ integrationTest(
     agent = await spawnOpenAgent({
       binaryPath: serverBinary!,
       workspace,
-      env: { OPENAGENT_CONFIG_DIR: configDir },
+      env: { OPENAGENT_HOME: configDir },
     });
     const capabilities = await agent.client.capabilities();
     expect(capabilities.capabilities).toContain("runs");

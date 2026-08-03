@@ -32,9 +32,14 @@ touches the host application's transcript UI, read the host repository's
   process environment, choose application directories, install defaults, start
   transports, or otherwise apply OpenAgent product policy.
 - `rust/openagent-app/` is the thin OpenAgent product composition. It owns
-  conventional application-directory discovery, product config/default skill
-  setup, SQLite opening, launch-workspace selection, and calls
+  application-directory discovery, product config/default skill setup, SQLite
+  opening, launch-workspace selection, and calls
   `RuntimeBuilder`; do not move agent execution back into this crate.
+  User-scoped state defaults to the cross-platform `~/.openagent` root and may
+  be relocated only through `OPENAGENT_HOME`; keep configuration, SQLite,
+  logs, and other durable product state beneath that one root. Migrate the
+  former platform configuration directory only when the new default root does
+  not exist, and never merge two populated roots automatically.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
   and runtime.
