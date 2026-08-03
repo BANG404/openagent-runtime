@@ -168,8 +168,8 @@ state transition over reconciliation or reconstruction heuristics.
   `RuntimeBuilder`. Resolve managed filesystem rules to canonical host paths
   before calling the backend, validate its filesystem and restricted-network
   capabilities, and fail before spawn if a registered backend cannot enforce
-  the request. An approval must never relax the process policy. Until
-  product bootstrap registers `NativeProcessSandbox` on Linux and macOS. Linux
+  the request. An approval must never relax the process policy. Product
+  bootstrap registers `NativeProcessSandbox` on Linux and macOS. Linux
   requires a trusted `bwrap` outside writable roots and uses a network namespace
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and
   a deny-by-default Seatbelt policy. Missing platform executables fail before
@@ -179,7 +179,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Keep the authoritative Linux runtime test backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
   managed command can write its workspace while an adjacent host file remains
-  unreadable. Do not replace this with argv-only assertions.
+  unreadable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
+  so this filesystem test may keep host networking; retain a separate assertion
+  that restricted profiles add `--unshare-net`. Do not replace the real
+  filesystem boundary with argv-only assertions.
 - Keep the macOS Seatbelt runtime test in its dedicated SDK CI job. It must
   prove the same workspace-write/outside-read boundary using the fixed system
   `sandbox-exec`; a cross-compile check is not sufficient evidence.

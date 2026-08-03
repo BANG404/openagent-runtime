@@ -177,10 +177,16 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
-        let inside = workspace.join("inside.txt");
         let outside = temp.path().join("outside.txt");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(&outside, "secret").unwrap();
+        // macOS exposes temporary directories through `/var`, while Seatbelt
+        // evaluates the resolved `/private/var` path. Production policies are
+        // canonicalized by the runtime before reaching this backend, so keep
+        // this direct backend integration test on the same contract.
+        let workspace = workspace.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let inside = workspace.join("inside.txt");
 
         let mut original = Command::new("/bin/sh");
         original.args([
@@ -206,7 +212,9 @@ mod tests {
 
         assert!(
             output.status.success(),
-            "sandbox stderr: {}",
+            "sandbox status: {}; stdout: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(std::fs::read_to_string(inside).unwrap(), "allowed");

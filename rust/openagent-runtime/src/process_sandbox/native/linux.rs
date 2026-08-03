@@ -47,9 +47,7 @@ pub(super) fn prepare(
         command.args(["--dir", "/var", "--tmpfs", "/var/tmp"]);
     }
 
-    if request.policy.network == NetworkAccess::Restricted {
-        command.arg("--unshare-net");
-    }
+    append_network_policy(&mut command, request.policy.network);
 
     let mut rules = effective_rules(&request.policy);
     rules.sort_by_key(|rule| path_depth(&rule.root));
@@ -66,6 +64,12 @@ pub(super) fn prepare(
     snapshot.apply_environment(&mut command);
     command.current_dir(&request.cwd).kill_on_drop(true);
     Ok(command)
+}
+
+fn append_network_policy(command: &mut Command, network: NetworkAccess) {
+    if network == NetworkAccess::Restricted {
+        command.arg("--unshare-net");
+    }
 }
 
 fn trusted_bwrap_path(request: &ProcessSandboxRequest) -> Result<PathBuf, ProcessSandboxError> {
@@ -145,7 +149,7 @@ fn append_read_only_empty_directory(command: &mut Command, root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_mask_rule, append_writable_rule, prepare};
+    use super::{append_mask_rule, append_network_policy, append_writable_rule, prepare};
     use crate::permissions::{FileSystemAccess, NetworkAccess};
     use crate::process_sandbox::native::CommandSnapshot;
     use crate::process_sandbox::{
@@ -186,6 +190,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restricted_network_uses_an_isolated_network_namespace() {
+        let mut command = Command::new("bwrap");
+        append_network_policy(&mut command, NetworkAccess::Restricted);
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args, vec!["--unshare-net"]);
+    }
+
     #[tokio::test]
     async fn bubblewrap_writes_inside_workspace_and_hides_outside_files() {
         if std::env::var_os("OPENAGENT_BWRAP_INTEGRATION").is_none() {
@@ -214,7 +230,11 @@ mod tests {
                     root: workspace.clone(),
                     access: FileSystemAccess::Write,
                 }],
-                network: NetworkAccess::Restricted,
+                // GitHub-hosted Linux runners prohibit creating the loopback
+                // device inside an unprivileged network namespace. This test
+                // exercises the real mount namespace and filesystem boundary;
+                // the network namespace flag is covered independently above.
+                network: NetworkAccess::Enabled,
             },
         };
         let snapshot = CommandSnapshot::capture(&request.command);
