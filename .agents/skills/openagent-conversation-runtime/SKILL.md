@@ -206,8 +206,15 @@ state transition over reconciliation or reconstruction heuristics.
   cache. Permit a read-only handle to `/` and metadata-only traversal below it
   for dyld and realpath, while keeping content reads constrained to explicit
   system and permission roots.
-  Missing platform executables fail before spawn. Windows converts the same
-  canonical policy to the Codex wrapper pinned by immutable
+  Missing platform executables fail before spawn. Linux converts the canonical
+  policy to the immutable Codex Linux helper and self-invokes the product binary
+  with `argv[0] = codex-linux-sandbox` before Tokio starts. Preserve Codex's
+  `PR_SET_NO_NEW_PRIVS`, seccomp, Bubblewrap namespace, fresh `/proc`, protected
+  subtree, system-Bubblewrap preference, hash-verified bundled fallback, and
+  WSL1 rejection semantics. Product packaging must place the matching `bwrap`
+  under `codex-resources` and set `CODEX_BWRAP_SHA256` to its post-strip digest
+  for release compilation; WSL2 follows the ordinary Linux path. Windows
+  converts the same canonical policy to the Codex wrapper pinned by immutable
   source revision. The product executable must dispatch its hidden wrapper
   mode before starting Tokio or Tauri. The backend uses capability SIDs, ACL
   overlays, inherited stdio, and a kill-on-close Job Object. Compile narrower
@@ -221,15 +228,18 @@ state transition over reconciliation or reconstruction heuristics.
   product executable or under its `codex-resources` directory. Missing helpers,
   declined elevation, stale setup state, or runner startup failure must fail the
   command; never retry it through the non-elevated or ambient path.
-- Keep the authoritative Linux runtime test backed by an installed Bubblewrap
-  executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; the test must prove a
+- Keep the authoritative Linux runtime tests backed by an installed Bubblewrap
+  executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; they must prove a
   managed command can write its workspace while an adjacent host file remains
-  readable but immutable. GitHub-hosted runners cannot create Bubblewrap's loopback device,
-  so this filesystem test may keep host networking; retain a separate assertion
-  that restricted profiles add `--unshare-net`. Do not replace the real
-  filesystem boundary with argv-only assertions. Ubuntu 24 CI must disable its
+  readable but immutable, and that a restricted-network child starts before
+  seccomp denies socket creation. Do not replace either real boundary with
+  argv-only assertions. Ubuntu 24 CI must disable its
   AppArmor-only restriction on unprivileged user namespaces before running the
-  test, while still invoking Bubblewrap as the ordinary runner user.
+  test, while still invoking Bubblewrap as the ordinary runner user. Each
+  failure stage must emit exactly one fixed
+  `OPENAGENT_LINUX_SANDBOX_DIAGNOSTIC=[a-z-]+` category before any private
+  detail so public CI can identify the boundary without exposing commands,
+  paths, environment values, or SDK source.
 - Keep the macOS Seatbelt runtime test in the dedicated public SDK CI job. It
   must prove the workspace-writable/outside-read-only boundary using the fixed
   system `sandbox-exec`; a cross-compile check is not sufficient evidence.

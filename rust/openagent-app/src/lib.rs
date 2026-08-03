@@ -10,9 +10,27 @@ use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+const _: &str = env!(
+    "CODEX_BWRAP_SHA256",
+    "release Linux builds must embed the SHA-256 of the bundled Codex bwrap resource"
+);
+
 /// Dispatch the hidden first-party sandbox wrapper mode before a product host
 /// initializes an async runtime or any user-facing application state.
 pub fn run_native_process_sandbox_helper_if_requested() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .next()
+        .as_deref()
+        .and_then(|arg0| std::path::Path::new(arg0).file_name())
+        == Some(std::ffi::OsStr::new(
+            codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0,
+        ))
+    {
+        codex_linux_sandbox::run_main();
+    }
+
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(

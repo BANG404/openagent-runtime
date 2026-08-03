@@ -149,11 +149,14 @@ desktop access.
   write entry is required to reopen one of those metadata subtrees. The same
   compiled rules govern in-process file tools and native child processes.
   OpenAgent product bootstrap registers the native backend on every supported
-  platform. Linux (including OpenAgent running inside WSL2) uses a
-  Bubblewrap mount/user/process namespace, adds a network namespace for
-  restricted profiles, removes loader and shell-startup injection variables
-  from the wrapper environment, and fails before spawn when `bwrap` is
-  unavailable.
+  platform. Linux self-invokes the sandbox helper from the same immutable Codex
+  revision used for Windows. The helper applies `PR_SET_NO_NEW_PRIVS`, seccomp,
+  and Bubblewrap mount/user/process namespaces; restricted profiles also use an
+  isolated network namespace. It prefers a system `bwrap` outside the workspace
+  and falls back to the hash-verified `codex-resources/bwrap` bundled with the
+  product. OpenAgent removes loader and shell-startup injection variables before
+  entering the helper, supports the normal path inside WSL2, and rejects WSL1
+  because it cannot create the required user namespaces.
   macOS uses `/usr/bin/sandbox-exec` with a deny-by-default Seatbelt policy;
   managed launches pin `TMPDIR` to an allowed system scratch root and remove
   shell-hook and dynamic-loader injection variables before exec. Seatbelt may

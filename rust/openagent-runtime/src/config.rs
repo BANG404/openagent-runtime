@@ -953,6 +953,9 @@ pub fn update_config<R>(
         .create(true)
         .read(true)
         .write(true)
+        // The lock file is only a synchronization inode; opening it must not
+        // mutate bytes another process may still have open.
+        .truncate(false)
         .open(&lock_path)
         .map_err(|error| error.to_string())?;
     lock.lock_exclusive().map_err(|error| error.to_string())?;

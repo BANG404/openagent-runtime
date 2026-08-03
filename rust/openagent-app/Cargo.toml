@@ -15,5 +15,9 @@ openagent-runtime = { path = "../openagent-runtime" }
 anyhow = "1"
 tokio = { version = "1", features = ["sync"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+codex-linux-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }
+codex-sandboxing = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }
+
 [target.'cfg(windows)'.dependencies]
 codex-windows-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }

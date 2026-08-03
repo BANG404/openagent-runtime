@@ -20,9 +20,9 @@ mod windows;
 
 /// The first-party sandbox backend for the current operating system.
 ///
-/// Linux uses Bubblewrap, macOS uses Seatbelt, and Windows delegates process
-/// construction to the pinned Codex restricted-token/elevated sandbox
-/// implementation.
+/// Linux delegates to the pinned Codex seccomp/Bubblewrap helper, macOS uses
+/// Seatbelt, and Windows delegates process construction to the pinned Codex
+/// restricted-token/elevated sandbox implementation.
 #[derive(Clone, Debug, Default)]
 pub struct NativeProcessSandbox {
     state_root: Option<PathBuf>,
@@ -50,7 +50,7 @@ impl NativeProcessSandbox {
 impl ProcessSandbox for NativeProcessSandbox {
     fn name(&self) -> &'static str {
         if cfg!(target_os = "linux") {
-            "bubblewrap"
+            "linux-codex"
         } else if cfg!(target_os = "macos") {
             "seatbelt"
         } else if cfg!(windows) {
@@ -137,6 +137,14 @@ impl CommandSnapshot {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn command_strings(&self) -> Vec<String> {
+        std::iter::once(&self.program)
+            .chain(&self.args)
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[cfg(windows)]
