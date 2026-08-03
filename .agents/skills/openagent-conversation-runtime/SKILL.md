@@ -187,7 +187,9 @@ state transition over reconciliation or reconstruction heuristics.
   test, while still invoking Bubblewrap as the ordinary runner user.
 - Keep the macOS Seatbelt runtime test in its dedicated SDK CI job. It must
   prove the same workspace-write/outside-read boundary using the fixed system
-  `sandbox-exec`; a cross-compile check is not sufficient evidence.
+  `sandbox-exec`; a cross-compile check is not sufficient evidence. Preserve
+  sandboxd diagnostics on failure because Seatbelt may terminate a process
+  without returning the denied operation on stderr.
 
 ## Attachments and compatibility
 

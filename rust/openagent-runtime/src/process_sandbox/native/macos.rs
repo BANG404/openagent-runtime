@@ -12,11 +12,14 @@ const PLATFORM_READ_ROOTS: &[&str] = &[
     "/usr/sbin",
     "/usr/lib",
     "/usr/libexec",
+    "/usr/share",
     "/System/Library",
     "/Library/Apple",
+    "/Library/Filesystems/NetFSPlugins",
     "/Library/Preferences",
     "/private/etc",
-    "/private/var/db/timezone",
+    "/private/var/db",
+    "/Applications",
     "/opt/homebrew/lib",
     "/usr/local/lib",
 ];
@@ -73,13 +76,14 @@ fn build_policy(request: &ProcessSandboxRequest) -> String {
         "(allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))".to_string(),
         "(allow system-fsctl (fsctl-command FSIOC_CAS_BSDFLAGS))".to_string(),
         "(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))".to_string(),
-        "(allow mach-lookup (global-name \"com.apple.analyticsd\") (global-name \"com.apple.analyticsd.messagetracer\") (global-name \"com.apple.appsleep\") (global-name \"com.apple.bsd.dirhelper\") (global-name \"com.apple.cfprefsd.agent\") (global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.diagnosticd\") (global-name \"com.apple.logd\") (global-name \"com.apple.logd.events\") (global-name \"com.apple.PowerManagement.control\") (global-name \"com.apple.runningboard\") (global-name \"com.apple.secinitd\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.system.DirectoryService.libinfo_v1\") (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\") (global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.xpc.activity.unmanaged\") (local-name \"com.apple.cfprefsd.agent\"))".to_string(),
+        "(allow mach-lookup (global-name \"com.apple.analyticsd\") (global-name \"com.apple.analyticsd.messagetracer\") (global-name \"com.apple.appsleep\") (global-name \"com.apple.bsd.dirhelper\") (global-name \"com.apple.cfprefsd.agent\") (global-name \"com.apple.cfprefsd.daemon\") (global-name \"com.apple.diagnosticd\") (global-name \"com.apple.dt.automationmode.reader\") (global-name \"com.apple.espd\") (global-name \"com.apple.logd\") (global-name \"com.apple.logd.events\") (global-name \"com.apple.PowerManagement.control\") (global-name \"com.apple.runningboard\") (global-name \"com.apple.secinitd\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.system.DirectoryService.libinfo_v1\") (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.system.opendirectoryd.libinfo\") (global-name \"com.apple.system.opendirectoryd.membership\") (global-name \"com.apple.trustd\") (global-name \"com.apple.trustd.agent\") (global-name \"com.apple.xpc.activity.unmanaged\") (local-name \"com.apple.cfprefsd.agent\"))".to_string(),
         "(allow ipc-posix-sem)".to_string(),
         "(allow ipc-posix-shm-read* (ipc-posix-name-prefix \"apple.cfprefs.\") (ipc-posix-name \"apple.shm.notification_center\"))".to_string(),
         "(allow user-preference-read)".to_string(),
         "(allow pseudo-tty)".to_string(),
         "(allow file-read* file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/dev/fd\"))".to_string(),
-        "(allow file-read-metadata file-test-existence (literal \"/\") (path-ancestors \"/System/Volumes/Data/private\"))".to_string(),
+        "(allow file-read-metadata file-test-existence (literal \"/\") (literal \"/etc\") (literal \"/tmp\") (literal \"/var\") (path-ancestors \"/System/Volumes/Data/private\"))".to_string(),
+        "(allow file-read-metadata (subpath \"/var\") (subpath \"/private/var\"))".to_string(),
     ];
     sections.extend(read_roots.into_iter().filter_map(|root| {
         access_rule(
