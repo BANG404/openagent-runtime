@@ -1,14 +1,10 @@
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{ManagedProcessSandboxPolicy, ProcessSandboxPathRule};
 use super::{
     ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
 };
 use async_trait::async_trait;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::BTreeMap;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsString;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -18,22 +14,34 @@ mod linux;
 #[cfg(target_os = "macos")]
 #[path = "native/macos.rs"]
 mod macos;
+#[cfg(target_os = "windows")]
+#[path = "native/windows.rs"]
+mod windows;
 
 /// The first-party sandbox backend for the current operating system.
 ///
-/// Linux uses Bubblewrap and macOS uses Seatbelt. Native Windows intentionally
-/// remains unavailable until its restricted-token helper and setup lifecycle
-/// are installed; callers must not treat an unsupported platform as confined.
+/// Linux uses Bubblewrap, macOS uses Seatbelt, and Windows delegates process
+/// construction to the pinned Codex restricted-token sandbox implementation.
 #[derive(Clone, Debug, Default)]
-pub struct NativeProcessSandbox;
+pub struct NativeProcessSandbox {
+    state_root: Option<PathBuf>,
+}
 
 impl NativeProcessSandbox {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Set the durable, host-owned directory used by platform sandbox setup.
+    /// Windows capability identifiers and ACL setup state live beneath this
+    /// directory. Unix backends do not currently persist sandbox state.
+    pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
+        self.state_root = Some(state_root.into());
+        self
     }
 
     pub fn is_supported() -> bool {
-        cfg!(any(target_os = "linux", target_os = "macos"))
+        cfg!(any(target_os = "linux", target_os = "macos", windows))
     }
 }
 
@@ -44,6 +52,8 @@ impl ProcessSandbox for NativeProcessSandbox {
             "bubblewrap"
         } else if cfg!(target_os = "macos") {
             "seatbelt"
+        } else if cfg!(windows) {
+            "windows-restricted-token"
         } else {
             "unsupported-native"
         }
@@ -52,7 +62,7 @@ impl ProcessSandbox for NativeProcessSandbox {
     fn capabilities(&self) -> ProcessSandboxCapabilities {
         ProcessSandboxCapabilities {
             managed_file_system: Self::is_supported(),
-            restricted_network: Self::is_supported(),
+            restricted_network: cfg!(any(target_os = "linux", target_os = "macos")),
         }
     }
 
@@ -70,7 +80,17 @@ impl ProcessSandbox for NativeProcessSandbox {
             let snapshot = CommandSnapshot::capture(&request.command);
             return macos::prepare(request, snapshot);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            let snapshot = CommandSnapshot::capture(&request.command);
+            let state_root = self.state_root.as_deref().ok_or_else(|| {
+                ProcessSandboxError::new(
+                    "The Windows process sandbox requires an explicit durable state root",
+                )
+            })?;
+            return windows::prepare(request, snapshot, state_root);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = request;
             Err(ProcessSandboxError::new(
@@ -80,14 +100,12 @@ impl ProcessSandbox for NativeProcessSandbox {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct CommandSnapshot {
     program: OsString,
     args: Vec<OsString>,
     env: Vec<(OsString, Option<OsString>)>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl CommandSnapshot {
     fn capture(command: &Command) -> Self {
         let command = command.as_std();
@@ -101,10 +119,12 @@ impl CommandSnapshot {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn append_to(&self, command: &mut Command) {
         command.arg(&self.program).args(&self.args);
     }
 
+    #[cfg(unix)]
     pub(super) fn apply_environment(&self, command: &mut Command) {
         for (key, value) in &self.env {
             match value {
@@ -117,14 +137,45 @@ impl CommandSnapshot {
             }
         }
     }
+
+    #[cfg(windows)]
+    fn command_strings(&self) -> Result<Vec<String>, ProcessSandboxError> {
+        let mut command = Vec::with_capacity(self.args.len() + 1);
+        command.push(os_string(self.program.clone(), "program")?);
+        for argument in &self.args {
+            command.push(os_string(argument.clone(), "argument")?);
+        }
+        Ok(command)
+    }
+
+    #[cfg(windows)]
+    fn environment_strings(
+        &self,
+    ) -> Result<std::collections::HashMap<String, String>, ProcessSandboxError> {
+        let mut environment = std::env::vars().collect::<std::collections::HashMap<_, _>>();
+        for (key, value) in &self.env {
+            let key = os_string(key.clone(), "environment key")?;
+            match value {
+                Some(value) => {
+                    environment.insert(key, os_string(value.clone(), "environment value")?);
+                }
+                None => {
+                    environment.remove(&key);
+                }
+            }
+        }
+        Ok(environment)
+    }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn effective_rules(policy: &ManagedProcessSandboxPolicy) -> Vec<ProcessSandboxPathRule> {
     let mut by_root = BTreeMap::<PathBuf, ProcessSandboxPathRule>::new();
     for rule in &policy.file_system {
         match by_root.get(&rule.root) {
-            Some(current) if current.access.precedence() >= rule.access.precedence() => {}
+            Some(current)
+                if current.access.precedence() > rule.access.precedence()
+                    || current.access.precedence() == rule.access.precedence()
+                        && (current.host_root || !rule.host_root) => {}
             _ => {
                 by_root.insert(rule.root.clone(), rule.clone());
             }
@@ -139,7 +190,29 @@ pub(super) fn effective_rules(policy: &ManagedProcessSandboxPolicy) -> Vec<Proce
     rules
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn path_depth(path: &Path) -> usize {
     path.components().count()
+}
+
+#[cfg(windows)]
+fn os_string(value: OsString, label: &str) -> Result<String, ProcessSandboxError> {
+    value.into_string().map_err(|value| {
+        ProcessSandboxError::new(format!(
+            "Windows sandbox {label} is not valid Unicode: '{}'",
+            value.to_string_lossy()
+        ))
+    })
+}
+
+#[cfg(all(test, windows))]
+mod windows_capability_tests {
+    use super::NativeProcessSandbox;
+    use crate::process_sandbox::ProcessSandbox;
+
+    #[test]
+    fn restricted_token_advertises_only_enforced_boundaries() {
+        let capabilities = NativeProcessSandbox::new().capabilities();
+        assert!(capabilities.managed_file_system);
+        assert!(!capabilities.restricted_network);
+    }
 }

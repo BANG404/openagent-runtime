@@ -62,8 +62,24 @@ pub(super) fn prepare(
     command.arg("--chdir").arg(&request.cwd).arg("--");
     snapshot.append_to(&mut command);
     snapshot.apply_environment(&mut command);
+    apply_sandbox_environment(&mut command);
     command.current_dir(&request.cwd).kill_on_drop(true);
     Ok(command)
+}
+
+fn apply_sandbox_environment(command: &mut Command) {
+    // These variables are interpreted before the requested program starts.
+    // Leaving them pointed at a managed writable root could inject code into
+    // Bubblewrap itself or into every shell launched inside the sandbox.
+    for key in [
+        "BASH_ENV",
+        "ENV",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+    ] {
+        command.env_remove(key);
+    }
 }
 
 fn append_network_policy(command: &mut Command, network: NetworkAccess) {
@@ -149,7 +165,10 @@ fn append_read_only_empty_directory(command: &mut Command, root: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_mask_rule, append_network_policy, append_writable_rule, prepare};
+    use super::{
+        append_mask_rule, append_network_policy, append_writable_rule, apply_sandbox_environment,
+        prepare,
+    };
     use crate::permissions::{FileSystemAccess, NetworkAccess};
     use crate::process_sandbox::native::CommandSnapshot;
     use crate::process_sandbox::{
@@ -202,6 +221,44 @@ mod tests {
         assert_eq!(args, vec!["--unshare-net"]);
     }
 
+    #[test]
+    fn sandbox_wrapper_drops_loader_and_shell_startup_injection() {
+        let mut command = Command::new("bwrap");
+        command
+            .env("BASH_ENV", "/workspace/hook.sh")
+            .env("ENV", "/workspace/hook.sh")
+            .env("LD_AUDIT", "/workspace/audit.so")
+            .env("LD_LIBRARY_PATH", "/workspace/lib")
+            .env("LD_PRELOAD", "/workspace/inject.so")
+            .env("SAFE_VALUE", "preserved");
+
+        apply_sandbox_environment(&mut command);
+
+        let environment = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        for key in [
+            "BASH_ENV",
+            "ENV",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "LD_PRELOAD",
+        ] {
+            assert_eq!(environment.get(key), Some(&None));
+        }
+        assert_eq!(
+            environment.get("SAFE_VALUE"),
+            Some(&Some("preserved".to_string()))
+        );
+    }
+
     #[tokio::test]
     async fn bubblewrap_writes_inside_workspace_and_hides_outside_files() {
         if std::env::var_os("OPENAGENT_BWRAP_INTEGRATION").is_none() {
@@ -217,7 +274,7 @@ mod tests {
         let mut original = Command::new("/bin/sh");
         original.args([
             "-c",
-            "printf allowed > \"$1\"; if cat \"$2\"; then exit 9; fi",
+            "printf allowed > \"$1\"; cat \"$2\"; if printf escaped > \"$2\"; then exit 9; fi",
             "openagent-sandbox-test",
         ]);
         original.arg(&inside).arg(&outside);
@@ -226,10 +283,18 @@ mod tests {
             cwd: workspace.clone(),
             policy: ManagedProcessSandboxPolicy {
                 workspace_root: workspace.clone(),
-                file_system: vec![ProcessSandboxPathRule {
-                    root: workspace.clone(),
-                    access: FileSystemAccess::Write,
-                }],
+                file_system: vec![
+                    ProcessSandboxPathRule {
+                        root: std::path::PathBuf::from("/"),
+                        access: FileSystemAccess::Read,
+                        host_root: true,
+                    },
+                    ProcessSandboxPathRule {
+                        root: workspace.clone(),
+                        access: FileSystemAccess::Write,
+                        host_root: false,
+                    },
+                ],
                 // GitHub-hosted Linux runners prohibit creating the loopback
                 // device inside an unprivileged network namespace. This test
                 // exercises the real mount namespace and filesystem boundary;
@@ -246,6 +311,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(std::fs::read_to_string(inside).unwrap(), "allowed");
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("secret"));
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "secret");
     }
 }

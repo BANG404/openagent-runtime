@@ -55,14 +55,21 @@ those boundaries or return an error; it must never silently prepare an ambient
 process. Approvals do not change the request policy.
 
 Direct embedders opt in by registering a backend. The OpenAgent product
-composition registers `NativeProcessSandbox` on Linux and macOS: Linux requires
-`bwrap` on `PATH`, while macOS uses `/usr/bin/sandbox-exec`. An unavailable
-required executable fails managed terminal preparation rather than falling back
-to an ambient child. Native Windows registration remains pending its separate
-restricted-token helper and setup lifecycle. Without a backend, terminal tools
-retain their legacy launch behavior; built-in read, search, write, edit, list,
-and render tools still enforce managed filesystem permissions in-process.
-External and disabled profiles do not invoke the runtime-owned process backend.
+composition always registers `NativeProcessSandbox`: Linux requires `bwrap` on
+`PATH`, macOS uses `/usr/bin/sandbox-exec`, and Windows uses the pinned Codex
+restricted-token wrapper. Product executables must call
+`openagent_app::run_native_process_sandbox_helper_if_requested` before creating
+an async runtime or user-facing application state, and construct the native
+backend with an explicit durable state root. An unavailable executable or a
+policy the selected backend cannot represent fails managed terminal preparation
+rather than falling back to an ambient child. The Windows restricted-token
+backend currently enforces filesystem policy only; a managed profile requesting
+restricted networking fails capability validation until the elevated Codex WFP
+setup lifecycle is packaged. An embedder that deliberately
+omits a backend retains the legacy process path; built-in read, search, write,
+edit, list, and render tools still enforce managed filesystem permissions
+in-process. External and disabled profiles do not invoke the runtime-owned
+process backend.
 
 ## Configure an injected model
 

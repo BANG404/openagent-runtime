@@ -411,7 +411,7 @@ fn command_requires_approval(command: &str) -> Option<&'static str> {
     None
 }
 
-async fn command_references_outside_workspace(
+async fn command_references_denied_path(
     command: &str,
     workspace: &WorkspaceArc,
     config: &Arc<Mutex<Config>>,
@@ -422,9 +422,9 @@ async fn command_references_outside_workspace(
         if value.starts_with('-') {
             continue;
         }
-        // Network endpoints are command arguments, not filesystem paths. In
-        // sandbox mode networking remains unrestricted; only filesystem
-        // access is constrained to the active workspace.
+        // Network endpoints are command arguments, not filesystem paths. The
+        // process sandbox validates the independent network policy before
+        // spawning the child.
         if value.contains("://") {
             continue;
         }
@@ -652,12 +652,11 @@ impl Tool for TerminalExecTool {
             )
             .await
             .is_err();
-        let command_outside = sandbox_mode
-            && command_references_outside_workspace(&args.command, &self.workspace, &self.config)
-                .await;
+        let command_denied = sandbox_mode
+            && command_references_denied_path(&args.command, &self.workspace, &self.config).await;
         let reason = if sandbox_mode {
-            (cwd_outside || command_outside)
-                .then_some("The command references a path outside the workspace")
+            (cwd_outside || command_denied)
+                .then_some("The command references a path denied by the managed filesystem profile")
         } else {
             command_requires_approval(&args.command).or_else(|| {
                 args.env
@@ -841,12 +840,11 @@ impl Tool for TerminalStartTool {
             )
             .await
             .is_err();
-        let command_outside = sandbox_mode
-            && command_references_outside_workspace(&args.command, &self.workspace, &self.config)
-                .await;
+        let command_denied = sandbox_mode
+            && command_references_denied_path(&args.command, &self.workspace, &self.config).await;
         let reason = if sandbox_mode {
-            (cwd_outside || command_outside)
-                .then_some("The command references a path outside the workspace")
+            (cwd_outside || command_denied)
+                .then_some("The command references a path denied by the managed filesystem profile")
         } else {
             command_requires_approval(&args.command).or_else(|| {
                 args.env
@@ -1352,7 +1350,7 @@ impl Tool for TerminalListTool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_shell_command, command_references_outside_workspace, command_requires_approval,
+        build_shell_command, command_references_denied_path, command_requires_approval,
         start_background_session, ShellKind, TerminalExecArgs, TerminalKillArgs, TerminalKillTool,
         TerminalSessions,
     };
@@ -1484,31 +1482,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_only_paths_that_resolve_outside_workspace() {
+    async fn follows_the_layered_managed_read_policy() {
         let root = std::env::temp_dir().join(format!("openagent-sandbox-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("src")).unwrap();
         let workspace = Arc::new(Mutex::new(Some(root.to_string_lossy().to_string())));
         let config = Arc::new(Mutex::new(Config::default()));
 
+        assert!(!command_references_denied_path("cat ../outside.txt", &workspace, &config).await);
         assert!(
-            command_references_outside_workspace("cat ../outside.txt", &workspace, &config).await
-        );
-        assert!(
-            !command_references_outside_workspace(
+            !command_references_denied_path(
                 &format!("Get-Content {}", root.join("src").display()),
                 &workspace,
                 &config,
             )
             .await
         );
-        assert!(!command_references_outside_workspace("rg secret src", &workspace, &config).await);
+        assert!(!command_references_denied_path("rg secret src", &workspace, &config).await);
         assert!(
-            !command_references_outside_workspace(
-                "curl https://example.com/api",
-                &workspace,
-                &config,
-            )
-            .await
+            !command_references_denied_path("curl https://example.com/api", &workspace, &config,)
+                .await
         );
         std::fs::remove_dir_all(root).unwrap();
     }

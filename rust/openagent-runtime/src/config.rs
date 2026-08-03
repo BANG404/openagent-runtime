@@ -1135,10 +1135,15 @@ mod tests {
         };
 
         assert_eq!(network, NetworkAccess::Enabled);
-        assert_eq!(file_system.entries.len(), 1);
-        assert_eq!(file_system.entries[0].access, FileSystemAccess::Write);
+        assert_eq!(file_system.entries.len(), 2);
+        assert_eq!(file_system.entries[0].access, FileSystemAccess::Read);
+        assert_eq!(file_system.entries[1].access, FileSystemAccess::Write);
         assert_eq!(
             file_system.entries[0].path,
+            FileSystemPermissionPath::host_root()
+        );
+        assert_eq!(
+            file_system.entries[1].path,
             FileSystemPermissionPath::workspace()
         );
     }

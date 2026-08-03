@@ -6,7 +6,7 @@
 
 use crate::permissions::{
     FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
-    ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
+    ManagedFileSystemPermissions, NetworkAccess, PermissionProfile, PROTECTED_METADATA_PATH_NAMES,
 };
 use async_trait::async_trait;
 use std::ffi::OsString;
@@ -31,6 +31,7 @@ pub struct ProcessSandboxCapabilities {
 pub struct ProcessSandboxPathRule {
     pub root: PathBuf,
     pub access: FileSystemAccess,
+    pub host_root: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,12 +130,28 @@ pub(crate) async fn resolve_managed_file_system_policy(
             workspace_root.display()
         ))
     })?;
-    let mut rules = Vec::with_capacity(file_system.entries.len());
+    let mut rules =
+        Vec::with_capacity(file_system.entries.len() * (PROTECTED_METADATA_PATH_NAMES.len() + 1));
     for entry in &file_system.entries {
         rules.push(ProcessSandboxPathRule {
             root: resolve_permission_root(entry, workspace_root, &canonical_workspace).await?,
             access: entry.access,
+            host_root: matches!(&entry.path, FileSystemPermissionPath::HostRoot),
         });
+    }
+    let writable_roots = rules
+        .iter()
+        .filter(|rule| rule.access == FileSystemAccess::Write)
+        .map(|rule| rule.root.clone())
+        .collect::<Vec<_>>();
+    for writable_root in writable_roots {
+        for name in PROTECTED_METADATA_PATH_NAMES {
+            rules.push(ProcessSandboxPathRule {
+                root: writable_root.join(name),
+                access: FileSystemAccess::Read,
+                host_root: false,
+            });
+        }
     }
     Ok(ManagedProcessSandboxPolicy {
         workspace_root: canonical_workspace,
@@ -149,6 +166,19 @@ async fn resolve_permission_root(
     canonical_workspace: &Path,
 ) -> Result<PathBuf, ProcessSandboxError> {
     let unresolved = match &entry.path {
+        FileSystemPermissionPath::HostRoot => {
+            return canonical_workspace
+                .ancestors()
+                .last()
+                .filter(|root| !root.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    ProcessSandboxError::new(format!(
+                        "Cannot determine host root for workspace '{}'",
+                        canonical_workspace.display()
+                    ))
+                });
+        }
         FileSystemPermissionPath::Workspace { subpath: None } => {
             return Ok(canonical_workspace.to_path_buf());
         }
@@ -221,8 +251,8 @@ pub(crate) async fn canonicalize_with_missing_suffix(path: &Path) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::{
-        prepare_managed_process, ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError,
-        ProcessSandboxRequest,
+        prepare_managed_process, resolve_managed_file_system_policy, ProcessSandbox,
+        ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
@@ -349,5 +379,30 @@ mod tests {
         .unwrap();
 
         assert_eq!(sandbox.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn writable_roots_protect_agent_and_repository_metadata() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let PermissionProfile::Managed {
+            file_system,
+            network,
+        } = PermissionProfile::workspace_write()
+        else {
+            panic!("workspace profile should be managed");
+        };
+
+        let policy = resolve_managed_file_system_policy(&file_system, &workspace, network)
+            .await
+            .unwrap();
+
+        for name in [".git", ".agents", ".codex"] {
+            assert!(policy.file_system.iter().any(|rule| {
+                rule.root == workspace.canonicalize().unwrap().join(name)
+                    && rule.access == FileSystemAccess::Read
+            }));
+        }
     }
 }

@@ -1,4 +1,4 @@
-use openagent_app::bootstrap_runtime;
+use openagent_app::{bootstrap_runtime, run_native_process_sandbox_helper_if_requested};
 use openagent_runtime::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
@@ -35,8 +35,16 @@ fn argument_value(name: &str) -> Option<String> {
     None
 }
 
-#[tokio::main]
-async fn main() -> Result<(), String> {
+fn main() -> Result<(), String> {
+    run_native_process_sandbox_helper_if_requested();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Failed to create server runtime: {error}"))?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), String> {
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);
