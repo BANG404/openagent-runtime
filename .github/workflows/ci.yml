@@ -55,6 +55,7 @@ jobs:
             -f "inputs[rust]=${{ steps.changes.outputs.rust }}" \
             -f "inputs[linux_sandbox]=${{ steps.changes.outputs.linuxSandbox }}" \
             -f "inputs[macos_sandbox]=${{ steps.changes.outputs.macosSandbox }}" \
+            -f "inputs[windows_sandbox]=${{ steps.changes.outputs.windowsSandbox }}" \
             -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}" \
             -f "inputs[harness]=${{ steps.changes.outputs.harness }}" \
             -f "inputs[host]=${{ steps.changes.outputs.host }}"

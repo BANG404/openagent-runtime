@@ -116,12 +116,14 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 - Pull requests and `main` pushes dispatch the public host repository's trusted
   `sdk-ci.yml` workflow with the immutable SDK commit SHA and capability
-  booleans computed from the private base-to-head path delta. Rust, platform
-  sandbox, TypeScript, Harness, and host-compatibility ownership in
-  `scripts/sdk-ci-changes.mjs` must remain conservative; Cargo or router changes
-  force every capability. Keep this private workflow limited to classification
-  and dispatch; never send SDK paths, source, patches, command output, build
-  artifacts, or credentials as dispatch inputs.
+  booleans computed from the private base-to-head path delta. Rust, Linux,
+  macOS, and Windows sandbox, TypeScript, Harness, and host-compatibility
+  ownership in `scripts/sdk-ci-changes.mjs` must remain conservative. A
+  platform-specific sandbox source selects that platform independently; shared
+  native sandbox, Cargo, or router changes select every sandbox capability, and
+  Cargo or router changes force every capability. Keep this private workflow
+  limited to classification and dispatch; never send SDK paths, source, patches,
+  command output, build artifacts, or credentials as dispatch inputs.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a
   public SDK job fails, reproduce the named stage with the commands above in a
   private checkout to inspect its full output.
