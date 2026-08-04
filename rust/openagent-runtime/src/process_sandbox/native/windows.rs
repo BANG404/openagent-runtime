@@ -159,6 +159,17 @@ fn codex_permission_profile(
             }
         }
     }
+    // Match Codex's workspace-write profile: managed commands with any writable
+    // root also need their TEMP/TMP target writable. The elevated offline
+    // account may initialize runtime state there before executing the command.
+    if !write_roots.is_empty() {
+        entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::Tmpdir,
+            },
+            FileSystemAccessMode::Write,
+        ));
+    }
     let network = match request.policy.network {
         NetworkAccess::Restricted => NetworkSandboxPolicy::Restricted,
         NetworkAccess::Enabled => NetworkSandboxPolicy::Enabled,
@@ -301,6 +312,13 @@ mod tests {
             permission["file_system"]["entries"][0]["path"]["value"]["kind"],
             "root"
         );
+        assert!(permission["file_system"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["path"]["value"]["kind"] == "tmpdir" && entry["access"] == "write"
+            }));
         let environment_json = args
             .windows(2)
             .find(|pair| pair[0] == "--env-json")

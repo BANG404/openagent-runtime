@@ -93,10 +93,39 @@ fn classify_runner_launch_failure(stderr: &str, state_root: &std::path::Path) ->
         "runner-elevation-required"
     } else if stderr.contains("os error") {
         "runner-os-error"
-    } else if stderr.contains("sandbox setup") || stderr.contains("sandbox credentials") {
+    } else if stderr.contains("cryptprotectdata")
+        || stderr.contains("cryptunprotectdata")
+        || stderr.contains("base64 decode password")
+        || stderr.contains("password not utf-8")
+    {
+        "runner-credential-error"
+    } else if stderr.contains("invalid sid string") {
+        "runner-invalid-sid"
+    } else if stderr.contains("workspace-write sandbox has no writable root") {
+        "runner-write-root-missing"
+    } else if stderr.contains("checktokenmembership") || stderr.contains("null device") {
+        "runner-token-preflight-error"
+    } else if stderr.contains("permission profile")
+        || stderr.contains("filesystem permissions")
+        || stderr.contains("managed filesystem")
+    {
+        "runner-permission-profile-error"
+    } else if stderr.contains("sandbox setup")
+        || stderr.contains("sandbox credentials")
+        || stderr.contains("setup helper")
+        || stderr.contains("setup flight")
+    {
         "runner-setup-error"
-    } else if stderr.contains("capability sid") || stderr.contains("capability sids") {
+    } else if stderr.contains("capability sid")
+        || stderr.contains("capability sids")
+        || stderr.contains("cap sid")
+    {
         "runner-capability-error"
+    } else if stderr.contains("failed to build runtime")
+        || stderr.contains("wrapper argument")
+        || stderr.contains("missing sandboxed command")
+    {
+        "runner-wrapper-request-error"
     } else if stderr.contains("runner") {
         "runner-protocol-error"
     } else if setup_root.join("setup_marker.json").is_file()
@@ -152,6 +181,10 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
                 },
                 {
                     "path": { "type": "path", "path": workspace },
+                    "access": "write"
+                },
+                {
+                    "path": { "type": "special", "value": { "kind": "tmpdir" } },
                     "access": "write"
                 }
             ]
@@ -239,6 +272,10 @@ fn elevated_offline_account_blocks_loopback_network_access() {
                 },
                 {
                     "path": { "type": "path", "path": workspace },
+                    "access": "write"
+                },
+                {
+                    "path": { "type": "special", "value": { "kind": "tmpdir" } },
                     "access": "write"
                 }
             ]
