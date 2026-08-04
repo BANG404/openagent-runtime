@@ -24,7 +24,7 @@ test("auto-merge job grants exactly the permissions required by its policy", () 
   const workflow = readFileSync(
     new URL("../.github/workflows/ci.yml", import.meta.url),
     "utf8",
-  );
+  ).replace(/\r\n?/g, "\n");
   const autoMergeJob = workflow.slice(workflow.indexOf("\n  auto-merge:"));
   const permissions = autoMergeJob.match(
     /\n    permissions:\n((?:      [a-z-]+: (?:read|write)\n)+)/,
