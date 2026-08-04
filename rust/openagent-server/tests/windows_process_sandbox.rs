@@ -28,6 +28,25 @@ fn emit_private_network_diagnostic(output: &std::process::Output, state_root: &s
     if let Ok(report) = std::fs::read_to_string(setup_error) {
         eprintln!("setup error report:\n{report}");
     }
+    let sandbox_dir = state_root.join(".sandbox");
+    let mut logs = std::fs::read_dir(&sandbox_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sandbox.") && name.ends_with(".log"))
+        })
+        .collect::<Vec<_>>();
+    logs.sort();
+    for log in logs {
+        if let Ok(contents) = std::fs::read_to_string(&log) {
+            eprintln!("sandbox log {}:\n{contents}", log.display());
+        }
+    }
 }
 
 fn materialized_runner_exists(state_root: &std::path::Path) -> bool {
