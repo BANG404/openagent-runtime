@@ -276,6 +276,11 @@ state transition over reconciliation or reconstruction heuristics.
   path/ACL/pipe/logon-session/handle failures, protocol, credential, permission,
   token, capability, wrapper-request errors, and setup artifacts; do not
   collapse those states into a generic handshake code.
+  Prefix network-test categories with `firewall-` or `wfp-dns-` so the failing
+  enforcement layer is unambiguous. Detailed wrapper output and
+  `setup_error.json` may be emitted only when the private-only
+  `OPENAGENT_WINDOWS_NETWORK_PRIVATE_DIAGNOSTIC` switch is explicit; never set
+  that switch in a public-log workflow.
   Windows boundary fixtures that grant the Codex `Tmpdir` special target must
   override `TEMP` and `TMP` to a dedicated fixture directory; protected outside
   files must not live beneath that writable temp root.

@@ -10,6 +10,26 @@ fn fail_wfp_diagnostic(code: &str) -> ! {
     panic!("OPENAGENT_WFP_DIAGNOSTIC={code}")
 }
 
+fn emit_private_network_diagnostic(output: &std::process::Output, state_root: &std::path::Path) {
+    if std::env::var_os("OPENAGENT_WINDOWS_NETWORK_PRIVATE_DIAGNOSTIC").is_none() {
+        return;
+    }
+
+    eprintln!("wrapper status: {}", output.status);
+    eprintln!(
+        "wrapper stdout:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    eprintln!(
+        "wrapper stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let setup_error = state_root.join(".sandbox").join("setup_error.json");
+    if let Ok(report) = std::fs::read_to_string(setup_error) {
+        eprintln!("setup error report:\n{report}");
+    }
+}
+
 fn materialized_runner_exists(state_root: &std::path::Path) -> bool {
     std::fs::read_dir(state_root.join(".sandbox-bin"))
         .ok()
@@ -256,6 +276,16 @@ enum OfflineNetworkBoundary {
     WfpDns,
 }
 
+impl OfflineNetworkBoundary {
+    fn fail(self, code: &str) -> ! {
+        let layer = match self {
+            Self::Firewall => "firewall",
+            Self::WfpDns => "wfp-dns",
+        };
+        fail_wfp_diagnostic(&format!("{layer}-{code}"))
+    }
+}
+
 fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
     let temp = tempfile::tempdir().unwrap();
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
@@ -281,7 +311,7 @@ fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
         OfflineNetworkBoundary::WfpDns => "127.0.0.1:53",
     };
     let listener = TcpListener::bind(listener_address)
-        .unwrap_or_else(|_| fail_wfp_diagnostic("listener-bind-failed"));
+        .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let marker = workspace.join("child-started.txt");
@@ -345,20 +375,22 @@ fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
         .unwrap();
 
     if !marker.is_file() {
+        emit_private_network_diagnostic(&output, &state_root);
         if String::from_utf8_lossy(&output.stdout).contains("OPENAGENT_WFP_CHILD_STARTED") {
-            fail_wfp_diagnostic("workspace-write-failed");
+            boundary.fail("workspace-write-failed");
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let code = classify_runner_launch_failure(&stderr, &state_root);
-        fail_wfp_diagnostic(code);
+        boundary.fail(code);
     }
     if output.status.success() {
-        fail_wfp_diagnostic("network-connect-succeeded");
+        emit_private_network_diagnostic(&output, &state_root);
+        boundary.fail("network-connect-succeeded");
     }
     match listener.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-        Ok(_) => fail_wfp_diagnostic("listener-accepted-connection"),
-        Err(_) => fail_wfp_diagnostic("listener-check-failed"),
+        Ok(_) => boundary.fail("listener-accepted-connection"),
+        Err(_) => boundary.fail("listener-check-failed"),
     }
 }
 
