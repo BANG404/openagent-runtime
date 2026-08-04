@@ -262,13 +262,14 @@ state transition over reconciliation or reconstruction heuristics.
   setup and command-runner executables from the same immutable Codex revision,
   place them where the test server can resolve them, enable every Windows
   Firewall profile, and prove both layers of Codex's offline-account boundary:
-  the user-scoped firewall rule blocks a parent listener on the host's active
-  non-loopback IPv4 address, while the persistent WFP DNS filter still blocks
-  loopback TCP port 53 when ordinary local binding is explicitly allowed.
-  Windows may exempt same-host loopback from ordinary Firewall evaluation, so
-  it is not valid evidence for the broad outbound rule. Run the two exact tests
-  sequentially because setup reconciles persistent rules for one shared offline
-  account. A nonzero
+  after a parent-process reachability preflight, the user-scoped firewall rule
+  blocks the same numeric external HTTPS address without DNS, while the
+  persistent WFP DNS filter still blocks loopback TCP port 53 when ordinary
+  local binding is explicitly allowed. Windows may exempt all same-host traffic
+  from ordinary Firewall evaluation, so neither loopback nor the host's own
+  interface address is valid evidence for the broad outbound rule. Run the two
+  exact tests sequentially because setup reconciles persistent rules for one
+  shared offline account. A nonzero
   wrapper exit without the child-start marker is a setup failure, not evidence
   of network isolation. Public CI may expose only
   the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the

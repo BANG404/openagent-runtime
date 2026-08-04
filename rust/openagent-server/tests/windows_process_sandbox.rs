@@ -3,8 +3,9 @@
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
+use std::time::Duration;
 
 fn fail_wfp_diagnostic(code: &str) -> ! {
     panic!("OPENAGENT_WFP_DIAGNOSTIC={code}")
@@ -322,45 +323,41 @@ fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
     std::fs::create_dir(&state_root).unwrap();
     std::fs::create_dir(&sandbox_temp).unwrap();
 
-    let (listener, connect_host) = match boundary {
+    let (listener, connect_address) = match boundary {
         OfflineNetworkBoundary::Firewall => {
-            // A UDP connect selects the active local interface without sending
-            // traffic. Windows can exempt same-host loopback from ordinary
-            // Firewall evaluation, so exercise Codex's broad non-loopback
-            // outbound rule against the host's real interface address.
-            let route_probe = UdpSocket::bind("0.0.0.0:0")
-                .unwrap_or_else(|_| boundary.fail("route-probe-bind-failed"));
-            route_probe
-                .connect("192.0.2.1:9")
-                .unwrap_or_else(|_| boundary.fail("route-probe-connect-failed"));
-            let host = route_probe
-                .local_addr()
-                .unwrap_or_else(|_| boundary.fail("route-probe-address-failed"))
-                .ip();
-            if host.is_loopback() || host.is_unspecified() || !matches!(host, IpAddr::V4(_)) {
-                boundary.fail("route-probe-address-invalid");
-            }
-            let listener = TcpListener::bind(SocketAddr::new(host, 0))
-                .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
-            (listener, host.to_string())
+            // Windows can exempt all same-host traffic from ordinary Firewall
+            // evaluation. Resolve and connect an endpoint in the parent first,
+            // then give the sandbox the same numeric address so DNS/WFP cannot
+            // satisfy the broad outbound-rule assertion.
+            let address = ("api.github.com", 443)
+                .to_socket_addrs()
+                .unwrap_or_else(|_| boundary.fail("external-resolve-failed"))
+                .filter(SocketAddr::is_ipv4)
+                .find(|address| TcpStream::connect_timeout(address, Duration::from_secs(5)).is_ok())
+                .unwrap_or_else(|| boundary.fail("external-preflight-connect-failed"));
+            (None, address)
         }
         // Codex's persistent WFP filters independently block TCP and UDP DNS
         // traffic for the offline account. Allow ordinary local binding for
         // this case so the firewall loopback rule cannot satisfy the WFP test.
-        OfflineNetworkBoundary::WfpDns => (
-            TcpListener::bind("127.0.0.1:53")
-                .unwrap_or_else(|_| boundary.fail("listener-bind-failed")),
-            "127.0.0.1".to_string(),
-        ),
+        OfflineNetworkBoundary::WfpDns => {
+            let listener = TcpListener::bind("127.0.0.1:53")
+                .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
+            let address = listener
+                .local_addr()
+                .unwrap_or_else(|_| boundary.fail("listener-address-failed"));
+            (Some(listener), address)
+        }
     };
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    if let Some(listener) = &listener {
+        listener.set_nonblocking(true).unwrap();
+    }
     let marker = workspace.join("child-started.txt");
     let script = format!(
         "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('{}', {})",
         marker.display(),
-        connect_host,
-        port
+        connect_address.ip(),
+        connect_address.port()
     );
     let profile = json!({
         "type": "managed",
@@ -429,10 +426,12 @@ fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
         emit_private_network_diagnostic(&output, &state_root);
         boundary.fail("network-connect-succeeded");
     }
-    match listener.accept() {
-        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-        Ok(_) => boundary.fail("listener-accepted-connection"),
-        Err(_) => boundary.fail("listener-check-failed"),
+    if let Some(listener) = listener {
+        match listener.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Ok(_) => boundary.fail("listener-accepted-connection"),
+            Err(_) => boundary.fail("listener-check-failed"),
+        }
     }
 }
 
