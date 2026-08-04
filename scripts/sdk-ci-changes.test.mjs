@@ -7,6 +7,7 @@ const none = {
   rust: false,
   linuxSandbox: false,
   macosSandbox: false,
+  windowsSandbox: false,
   typescript: false,
   harness: false,
   host: false,
@@ -50,12 +51,24 @@ test("platform sandbox paths select only the affected sandbox platform", () => {
     classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/macos.rs"]),
     { ...none, rust: true, macosSandbox: true, harness: true, host: true },
   );
+  assert.deepEqual(
+    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/windows.rs"]),
+    { ...none, rust: true, windowsSandbox: true, harness: true, host: true },
+  );
 });
 
 test("shared sandbox and Cargo changes select every affected platform", () => {
   assert.deepEqual(
     classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native.rs"]),
-    { ...none, rust: true, linuxSandbox: true, macosSandbox: true, harness: true, host: true },
+    {
+      ...none,
+      rust: true,
+      linuxSandbox: true,
+      macosSandbox: true,
+      windowsSandbox: true,
+      harness: true,
+      host: true,
+    },
   );
   assert.deepEqual(classifySdkChanges(["Cargo.lock"]), all);
 });
