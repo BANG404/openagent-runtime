@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 const ZERO_SHA = /^0+$/;
 const ALL_CAPABILITIES = Object.freeze({
   rust: true,
+  rustPackages: "workspace",
   linuxSandbox: true,
   macosSandbox: true,
   windowsSandbox: true,
@@ -27,13 +28,27 @@ export function classifySdkChanges(files, forceAll = false) {
   const cargoChanged = normalized.some(
     (file) => file === "Cargo.toml" || file === "Cargo.lock" || /\/Cargo\.toml$/.test(file),
   );
-  const rustChanged = normalized.some((file) => file.startsWith("rust/"));
-  const hostRustChanged = normalized.some(
+  const rustPackages = [
+    ["rust/openagent-protocol/", "openagent-protocol"],
+    ["rust/openagent-runtime/", "openagent-runtime"],
+    ["rust/openagent-app/", "openagent-app"],
+    ["rust/openagent-server/", "openagent-server"],
+  ]
+    .filter(([prefix]) => normalized.some((file) => file.startsWith(prefix)))
+    .map(([, packageName]) => packageName);
+  if (normalized.some((file) => file.startsWith("rust/static/"))) {
+    rustPackages.push("openagent-runtime");
+  }
+  const selectedRustPackages = [...new Set(rustPackages)];
+  const rustChanged = selectedRustPackages.length > 0;
+  const hostContractChanged = normalized.some(
     (file) =>
       file.startsWith("rust/openagent-protocol/") ||
-      file.startsWith("rust/openagent-runtime/") ||
       file.startsWith("rust/openagent-app/") ||
-      file.startsWith("rust/static/"),
+      file === "rust/openagent-runtime/src/lib.rs" ||
+      file === "rust/openagent-runtime/src/builder.rs" ||
+      file === "rust/openagent-runtime/src/embedding.rs" ||
+      file === "rust/openagent-runtime/src/events.rs",
   );
   const sandboxCommonChanged = normalized.some(
     (file) =>
@@ -51,15 +66,20 @@ export function classifySdkChanges(files, forceAll = false) {
   );
   const typescriptChanged = normalized.some((file) => file.startsWith("typescript/"));
   const harnessChanged = normalized.some((file) => file.startsWith("harness-typescript/"));
+  const harnessContractChanged = normalized.some(
+    (file) =>
+      file.startsWith("rust/openagent-protocol/") || file.startsWith("rust/openagent-server/"),
+  );
 
   return {
     rust: cargoChanged || rustChanged,
+    rustPackages: cargoChanged ? "workspace" : selectedRustPackages.join(",") || "workspace",
     linuxSandbox: cargoChanged || sandboxCommonChanged || linuxSandboxChanged,
     macosSandbox: cargoChanged || sandboxCommonChanged || macosSandboxChanged,
     windowsSandbox: cargoChanged || sandboxCommonChanged || windowsSandboxChanged,
     typescript: cargoChanged || typescriptChanged,
-    harness: cargoChanged || rustChanged || harnessChanged,
-    host: cargoChanged || hostRustChanged || typescriptChanged,
+    harness: cargoChanged || harnessContractChanged || harnessChanged,
+    host: cargoChanged || hostContractChanged || typescriptChanged,
   };
 }
 
