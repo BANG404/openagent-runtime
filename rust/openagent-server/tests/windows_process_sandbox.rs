@@ -257,7 +257,15 @@ fn elevated_offline_account_blocks_loopback_network_access() {
     }
 
     let temp = tempfile::tempdir().unwrap();
-    let workspace = temp.path().join("workspace");
+    // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
+    // explicit child allow ACE cannot override. Codex's elevated integration
+    // path operates on a normal checkout/workspace root, so keep this fixture
+    // under the checkout as well while leaving sandbox state in RUNNER_TEMP.
+    let workspace_temp = tempfile::Builder::new()
+        .prefix(".openagent-wfp-workspace-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
+    let workspace = workspace_temp.path().join("workspace");
     let state_root = temp.path().join("state");
     let sandbox_temp = temp.path().join("sandbox-temp");
     std::fs::create_dir(&workspace).unwrap();

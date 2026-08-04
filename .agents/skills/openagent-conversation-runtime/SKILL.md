@@ -275,6 +275,9 @@ state transition over reconciliation or reconstruction heuristics.
   Windows boundary fixtures that grant the Codex `Tmpdir` special target must
   override `TEMP` and `TMP` to a dedicated fixture directory; protected outside
   files must not live beneath that writable temp root.
+  Keep elevated workspace fixtures beneath the checkout rather than
+  `RUNNER_TEMP`, whose inherited runner-account-only deny ACEs can override the
+  capability allow ACE being tested.
 
 ## Attachments and compatibility
 
