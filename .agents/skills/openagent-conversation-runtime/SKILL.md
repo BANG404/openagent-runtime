@@ -60,6 +60,12 @@ state transition over reconciliation or reconstruction heuristics.
 
 - Convert `SerializableMessage` / `SerializableContent` to Rig messages only at
   the request boundary.
+- Keep model-facing tool definitions within the portable provider schema subset.
+  Every exposed property must resolve to a concrete provider type; omit optional
+  mixed-type hints that cannot be represented faithfully instead of emitting an
+  unconstrained node that a provider adapter can serialize as an invalid type.
+  Exercise the complete built-in registry through each distinct Rig provider
+  schema converter so a new tool cannot bypass this contract.
 - A host-registered `ModelBackend` must receive that same projected Rig request
   and run inside the standard agent driver. Custom models must not bypass tool
   execution, checkpoint writes, interrupts, cancellation, or retry recovery.

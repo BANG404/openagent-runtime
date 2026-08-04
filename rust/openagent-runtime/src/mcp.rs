@@ -357,15 +357,61 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 
 #[cfg(test)]
 mod tests {
+    use super::build_base_tool_server;
+    use crate::config::Config;
+    use crate::state::SharedRuntimeHandle;
     use rig::tool::rmcp::McpClientHandler;
     use rig::tool::server::ToolServer;
     use rmcp::model::{
         ClientInfo, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerInfo, Tool,
+        ServerCapabilities, ServerInfo, Tool as McpTool,
     };
     use rmcp::service::{RequestContext, RoleServer};
     use rmcp::{ErrorData, ServerHandler, ServiceExt};
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn assert_portable_schema(schema: &serde_json::Value, path: &str) {
+        if let Some(properties) = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, property) in properties {
+                let property_path = format!("{path}.properties.{name}");
+                assert!(
+                    property
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|schema_type| !schema_type.is_empty()),
+                    "{property_path} must declare a non-empty portable type"
+                );
+                assert_portable_schema(property, &property_path);
+            }
+        }
+        if let Some(items) = schema.get("items") {
+            assert_portable_schema(items, &format!("{path}.items"));
+        }
+    }
+
+    fn assert_no_empty_provider_types(schema: &serde_json::Value, path: &str) {
+        if schema.get("type").and_then(serde_json::Value::as_str) == Some("") {
+            panic!("{path}.type must not be empty");
+        }
+        match schema {
+            serde_json::Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    assert_no_empty_provider_types(value, &format!("{path}[{index}]"));
+                }
+            }
+            serde_json::Value::Object(object) => {
+                for (name, value) in object {
+                    assert_no_empty_provider_types(value, &format!("{path}.{name}"));
+                }
+            }
+            _ => {}
+        }
+    }
 
     #[derive(Clone)]
     struct SingleToolServer;
@@ -382,7 +428,7 @@ mod tests {
             _request: Option<PaginatedRequestParams>,
             _context: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, ErrorData> {
-            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+            Ok(ListToolsResult::with_all_items(vec![McpTool::new(
                 "mirrored_tool".to_string(),
                 "Available through both tool servers".to_string(),
                 Arc::new(serde_json::Map::new()),
@@ -416,5 +462,64 @@ mod tests {
             .expect("failed to read tool definitions");
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].name, "mirrored_tool");
+    }
+
+    #[tokio::test]
+    async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
+        let server = build_base_tool_server(
+            Arc::new(Mutex::new(Config::default())),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            SharedRuntimeHandle::default(),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashSet::new())),
+            None,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            true,
+            true,
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let definitions = server
+            .get_tool_defs(None)
+            .await
+            .expect("built-in tool definitions should be available");
+
+        let mut names = HashSet::new();
+        for definition in &definitions {
+            assert!(
+                names.insert(definition.name.as_str()),
+                "duplicate built-in tool"
+            );
+            assert_portable_schema(&definition.parameters, &definition.name);
+        }
+        assert!(names.contains("websearch"));
+        assert!(names.contains("search_conversation_messages"));
+
+        let gemini = rig::providers::gemini::completion::gemini_api_types::Tool::try_from(
+            definitions.clone(),
+        )
+        .expect("all built-in tools should convert through Rig's Gemini adapter");
+        let gemini = serde_json::to_value(gemini).expect("Gemini tools should serialize");
+        assert_no_empty_provider_types(&gemini, "gemini.tools[0]");
+
+        for definition in definitions {
+            serde_json::to_value(rig::providers::openai::completion::ToolDefinition::from(
+                definition.clone(),
+            ))
+            .expect("OpenAI-compatible tool should serialize");
+            serde_json::to_value(
+                rig::providers::openai::responses_api::ResponsesToolDefinition::from(
+                    definition.clone(),
+                ),
+            )
+            .expect("OpenAI Responses tool should serialize");
+            serde_json::to_value(rig::providers::cohere::completion::Tool::from(
+                definition.clone(),
+            ))
+            .expect("Cohere tool should serialize");
+            serde_json::to_value(rig::providers::ollama::ToolDefinition::from(definition))
+                .expect("Ollama tool should serialize");
+        }
     }
 }
