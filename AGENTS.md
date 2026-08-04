@@ -124,9 +124,17 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   all-feature, cross-platform qualification. Cargo and CI-router changes remain
   conservative and select every capability even on pull requests. Keep package
   classification in `scripts/sdk-ci-changes.mjs` aligned with crate ownership.
-  Keep the private workflow limited to classification and dispatch; never send
-  SDK paths, source, patches, command output, build artifacts, or credentials as
-  dispatch inputs.
+  Keep the pull-request dispatch path limited to classification and dispatch;
+  never send SDK paths, source, patches, command output, build artifacts, or
+  credentials as dispatch inputs.
+- A successful `Public SDK CI` commit status triggers the default branch's
+  automatic-merge policy. It squash-merges only one open, owner-authored,
+  non-draft pull request targeting `main` at the exact validated head. Run this
+  policy from the trusted default-branch workflow, never from PR code, and use
+  the repository `GITHUB_TOKEN` without an administrator bypass so branch
+  protection remains the final authority for the reporter App-bound status.
+  Superseded, ambiguous, third-party, draft, or policy-blocked pull requests
+  remain open for explicit review.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a
   public SDK job fails, reproduce the named stage with the commands above in a
   private checkout to inspect its full output.
