@@ -306,6 +306,7 @@ pub fn format_skills_for_prompt(skills: &[SkillMetadata], language: &str) -> Str
         return String::new();
     }
     let is_en = language == "en";
+    let has_find_skills = skills.iter().any(|skill| skill.name == "find-skills");
     let mut categorized = BTreeMap::<String, Vec<&SkillMetadata>>::new();
     let mut uncategorized = Vec::new();
     for skill in skills {
@@ -389,14 +390,22 @@ pub fn format_skills_for_prompt(skills: &[SkillMetadata], language: &str) -> Str
         sections.push(format!("{title}\n\n{detailed_list}"));
     }
 
+    let proactive_discovery = if !has_find_skills {
+        ""
+    } else if is_en {
+        "\n\nFor a specialized, complex, or deep task, check whether an available skill fits before substantial execution. If a material capability or workflow is missing, load `find-skills` and proactively search for a suitable skill. Prefer project scope for repository-specific skills and global scope only for capabilities reusable across unrelated workspaces; review third-party content and obtain installation consent unless the user already authorized it."
+    } else {
+        "\n\n对于专业、复杂或需要深入处理的任务，在开始大量执行前先判断现有技能是否适用。若存在实质性的能力或工作流缺口，请加载 `find-skills` 并主动寻找合适技能。仓库专用技能优先安装到项目作用域，只有可跨无关工作区复用的能力才安装到全局作用域；安装前需审查第三方内容，并在用户尚未授权时征得同意。"
+    };
+
     if is_en {
         format!(
-            "## Available Skills\n\nSkills with a category are disclosed compactly by category and name. Call `get_skill_descriptions` with the category and one or more skill names to retrieve their descriptions, scopes, and SKILL.md paths. Uncategorized skills retain their full discovery metadata; use `read_file` only when you need a selected skill's complete instructions.\n\n{}",
+            "## Available Skills\n\nSkills with a category are disclosed compactly by category and name. Call `get_skill_descriptions` with the category and one or more skill names to retrieve their descriptions, scopes, and SKILL.md paths. Uncategorized skills retain their full discovery metadata; use `read_file` only when you need a selected skill's complete instructions.{proactive_discovery}\n\n{}",
             sections.join("\n\n")
         )
     } else {
         format!(
-            "## 可用 Skills\n\n已分组技能仅按分组和名称展示。需要详细了解时，调用 `get_skill_descriptions`，传入分组和一个或多个技能名称，即可获取描述、作用域与 SKILL.md 路径。未分组技能保留完整发现信息；只有选定技能并需要完整指令时才使用 `read_file`。\n\n{}",
+            "## 可用 Skills\n\n已分组技能仅按分组和名称展示。需要详细了解时，调用 `get_skill_descriptions`，传入分组和一个或多个技能名称，即可获取描述、作用域与 SKILL.md 路径。未分组技能保留完整发现信息；只有选定技能并需要完整指令时才使用 `read_file`。{proactive_discovery}\n\n{}",
             sections.join("\n\n")
         )
     }
@@ -491,6 +500,14 @@ metadata:
     fn prompt_groups_categorized_skills_and_preserves_uncategorized_details() {
         let skills = vec![
             SkillMetadata {
+                name: "find-skills".to_string(),
+                description: "Discover skills".to_string(),
+                category: Some("skill-management".to_string()),
+                dir_name: "find-skills".to_string(),
+                path: "global/find-skills".to_string(),
+                scope: "global".to_string(),
+            },
+            SkillMetadata {
                 name: "documents".to_string(),
                 description: "Create documents".to_string(),
                 category: Some("productivity".to_string()),
@@ -514,6 +531,12 @@ metadata:
         assert!(prompt.contains("custom** [project]: A custom workflow"));
         assert!(prompt.contains("project/custom/SKILL.md"));
         assert!(prompt.contains("get_skill_descriptions"));
+        assert!(prompt.contains("load `find-skills` and proactively search"));
+        assert!(prompt.contains("Prefer project scope"));
+
+        let chinese_prompt = format_skills_for_prompt(&skills, "zh-CN");
+        assert!(chinese_prompt.contains("加载 `find-skills` 并主动寻找"));
+        assert!(chinese_prompt.contains("优先安装到项目作用域"));
     }
 
     #[test]
