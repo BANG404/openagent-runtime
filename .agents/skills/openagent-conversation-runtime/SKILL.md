@@ -325,6 +325,9 @@ state transition over reconciliation or reconstruction heuristics.
 - Multiple workspace processes share the database. Wait for the SQLite write
   lock and reread `user_version` after acquiring it so a second opener observes
   a migration completed by the first instead of replaying the same step.
+  Configure WAL within the same bounded lock budget; SQLite may return
+  `BUSY`/`LOCKED` while changing journal mode without invoking the connection's
+  busy handler, so retry only those lock errors before inspecting the schema.
 - Before upgrading a populated unversioned or older database, create a
   SQLite-consistent backup that includes committed WAL data. Preserve that
   backup if the migration fails.

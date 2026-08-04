@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentMemoryEntry {
@@ -69,6 +69,35 @@ pub struct ConversationMemory {
 }
 
 const CURRENT_SCHEMA_VERSION: i64 = 1;
+const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+fn is_sqlite_lock_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn configure_sqlite_journal_mode(conn: &Connection) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if is_sqlite_lock_error(&error)
+                    && started.elapsed() < SQLITE_MIGRATION_LOCK_TIMEOUT =>
+            {
+                std::thread::sleep(SQLITE_LOCK_RETRY_INTERVAL);
+            }
+            Err(error) => return Err(error).context("Failed to configure SQLite journal mode"),
+        }
+    }
+}
 
 fn schema_version(conn: &Connection) -> Result<i64> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -640,10 +669,9 @@ impl ConversationMemory {
         let db_path = data_dir.join("messages.db");
 
         let mut conn = Connection::open(&db_path).context("Failed to open SQLite database")?;
-        conn.busy_timeout(Duration::from_secs(30))
+        conn.busy_timeout(SQLITE_MIGRATION_LOCK_TIMEOUT)
             .context("Failed to configure SQLite migration lock timeout")?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;")
-            .context("Failed to configure SQLite journal mode")?;
+        configure_sqlite_journal_mode(&conn)?;
         let version = schema_version(&conn)?;
         if version > CURRENT_SCHEMA_VERSION {
             bail!(
