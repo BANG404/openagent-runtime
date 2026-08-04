@@ -3,8 +3,16 @@ name: SDK CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+      - release/**
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run release-grade cross-platform qualification
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -31,7 +39,7 @@ jobs:
         env:
           SDK_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           SDK_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SDK_CI_FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' }}
+          SDK_CI_FORCE_ALL: ${{ github.event_name != 'pull_request' }}
         run: node scripts/sdk-ci-changes.mjs >> "$GITHUB_OUTPUT"
 
       - name: Create public CI dispatcher token
@@ -52,7 +60,9 @@ jobs:
             repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches \
             -f ref=master \
             -f "inputs[sdk_sha]=$SDK_SHA" \
+            -f "inputs[full]=${{ startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && inputs.full) }}" \
             -f "inputs[rust]=${{ steps.changes.outputs.rust }}" \
+            -f "inputs[rust_packages]=${{ steps.changes.outputs.rustPackages }}" \
             -f "inputs[linux_sandbox]=${{ steps.changes.outputs.linuxSandbox }}" \
             -f "inputs[macos_sandbox]=${{ steps.changes.outputs.macosSandbox }}" \
             -f "inputs[windows_sandbox]=${{ steps.changes.outputs.windowsSandbox }}" \

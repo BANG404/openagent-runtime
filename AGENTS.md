@@ -114,16 +114,19 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 ## Safety and verification
 
-- Pull requests and `main` pushes dispatch the public host repository's trusted
-  `sdk-ci.yml` workflow with the immutable SDK commit SHA and capability
-  booleans computed from the private base-to-head path delta. Rust, Linux,
-  macOS, and Windows sandbox, TypeScript, Harness, and host-compatibility
-  ownership in `scripts/sdk-ci-changes.mjs` must remain conservative. A
-  platform-specific sandbox source selects that platform independently; shared
-  native sandbox, Cargo, or router changes select every sandbox capability, and
-  Cargo or router changes force every capability. Keep this private workflow
-  limited to classification and dispatch; never send SDK paths, source, patches,
-  command output, build artifacts, or credentials as dispatch inputs.
+- Pull requests, `main` pushes, and `release/**` pushes dispatch the public host
+  repository's trusted `sdk-ci.yml` workflow at the immutable SDK commit. An
+  ordinary pull request selects only changed Rust packages and directly owned
+  TypeScript, Harness, host-contract, or platform-sandbox checks; it does not
+  run workspace-wide, all-feature, or unrelated downstream compilation. A
+  `main` push runs every capability's fast contract as forward integration. A
+  `release/**` push, or an explicit full dispatch, runs workspace-wide,
+  all-feature, cross-platform qualification. Cargo and CI-router changes remain
+  conservative and select every capability even on pull requests. Keep package
+  classification in `scripts/sdk-ci-changes.mjs` aligned with crate ownership.
+  Keep the private workflow limited to classification and dispatch; never send
+  SDK paths, source, patches, command output, build artifacts, or credentials as
+  dispatch inputs.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a
   public SDK job fails, reproduce the named stage with the commands above in a
   private checkout to inspect its full output.
