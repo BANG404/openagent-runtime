@@ -155,7 +155,15 @@ fn sandbox_environment() -> HashMap<&'static str, String> {
     ]
     .into_iter()
     .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
-    .collect()
+        .collect()
+}
+
+fn sandbox_environment_with_temp(temp: &std::path::Path) -> HashMap<&'static str, String> {
+    let mut environment = sandbox_environment();
+    let temp = temp.to_string_lossy().into_owned();
+    environment.insert("TEMP", temp.clone());
+    environment.insert("TMP", temp);
+    environment
 }
 
 #[test]
@@ -163,10 +171,12 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let state_root = temp.path().join("state");
+    let sandbox_temp = temp.path().join("sandbox-temp");
     let outside = temp.path().join("outside.txt");
     let protected = workspace.join(".git");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::create_dir(&state_root).unwrap();
+    std::fs::create_dir(&sandbox_temp).unwrap();
     std::fs::create_dir(&protected).unwrap();
     std::fs::write(&outside, "original").unwrap();
 
@@ -191,7 +201,7 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
         },
         "network": "enabled"
     });
-    let environment = sandbox_environment();
+    let environment = sandbox_environment_with_temp(&sandbox_temp);
     let inside = workspace.join("inside.txt");
     let protected_write = protected.join("config");
     let script_path = workspace.join("sandbox-smoke.cmd");
@@ -249,8 +259,10 @@ fn elevated_offline_account_blocks_loopback_network_access() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let state_root = temp.path().join("state");
+    let sandbox_temp = temp.path().join("sandbox-temp");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::create_dir(&state_root).unwrap();
+    std::fs::create_dir(&sandbox_temp).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -293,7 +305,7 @@ fn elevated_offline_account_blocks_loopback_network_access() {
             "--permission-profile",
             &profile.to_string(),
             "--env-json",
-            &serde_json::to_string(&sandbox_environment()).unwrap(),
+            &serde_json::to_string(&sandbox_environment_with_temp(&sandbox_temp)).unwrap(),
             "--windows-sandbox-level",
             "elevated",
             "--workspace-root",
