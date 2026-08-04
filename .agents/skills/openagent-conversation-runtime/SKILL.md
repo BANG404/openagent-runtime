@@ -251,13 +251,17 @@ state transition over reconciliation or reconstruction heuristics.
   Public CI may expose only a generic failure because SDK command output is
   private; reproduce a failure in a private environment when sandboxd or crash
   diagnostics are required.
-- Keep the authoritative Windows WFP runtime test behind
+- Keep the authoritative Windows offline-network runtime test behind
   `OPENAGENT_WINDOWS_WFP_INTEGRATION=1`. The public Windows job must build the
   setup and command-runner executables from the same immutable Codex revision,
-  place them where the test server can resolve them, and prove that the elevated
-  child starts and writes inside its workspace but cannot connect to a parent
-  loopback listener. A nonzero wrapper exit without the child-start marker is a
-  setup failure, not evidence of network isolation. Public CI may expose only
+  place them where the test server can resolve them, enable every Windows
+  Firewall profile, and prove both layers of Codex's offline-account boundary:
+  the user-scoped firewall rule blocks an arbitrary parent loopback listener,
+  while the persistent WFP DNS filter still blocks TCP port 53 when ordinary
+  local binding is explicitly allowed. Run those cases sequentially because
+  setup reconciles persistent rules for one shared offline account. A nonzero
+  wrapper exit without the child-start marker is a setup failure, not evidence
+  of network isolation. Public CI may expose only
   the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the
   captured SDK build or child-process output. Keep elevated-runner failures
   separated into fixed request-read, child-spawn, ready-write, pipe-close,

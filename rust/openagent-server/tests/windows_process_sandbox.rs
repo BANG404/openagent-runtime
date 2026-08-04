@@ -250,12 +250,13 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
     assert!(!protected_write.exists());
 }
 
-#[test]
-fn elevated_offline_account_blocks_loopback_network_access() {
-    if std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_none() {
-        return;
-    }
+#[derive(Clone, Copy)]
+enum OfflineNetworkBoundary {
+    Firewall,
+    WfpDns,
+}
 
+fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
     let temp = tempfile::tempdir().unwrap();
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
     // explicit child allow ACE cannot override. Codex's elevated integration
@@ -272,7 +273,15 @@ fn elevated_offline_account_blocks_loopback_network_access() {
     std::fs::create_dir(&state_root).unwrap();
     std::fs::create_dir(&sandbox_temp).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_address = match boundary {
+        OfflineNetworkBoundary::Firewall => "127.0.0.1:0",
+        // Codex's persistent WFP filters independently block TCP and UDP DNS
+        // traffic for the offline account. Allow ordinary local binding for
+        // this case so the firewall loopback rule cannot satisfy the WFP test.
+        OfflineNetworkBoundary::WfpDns => "127.0.0.1:53",
+    };
+    let listener = TcpListener::bind(listener_address)
+        .unwrap_or_else(|_| fail_wfp_diagnostic("listener-bind-failed"));
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let marker = workspace.join("child-started.txt");
@@ -303,6 +312,11 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         "network": "restricted"
     });
 
+    let mut environment = sandbox_environment_with_temp(&sandbox_temp);
+    if matches!(boundary, OfflineNetworkBoundary::WfpDns) {
+        environment.insert("CODEX_NETWORK_ALLOW_LOCAL_BINDING", "1".to_string());
+    }
+
     let output = Command::new(env!("CARGO_BIN_EXE_openagent-server"))
         .args([
             "--run-as-windows-sandbox",
@@ -313,7 +327,7 @@ fn elevated_offline_account_blocks_loopback_network_access() {
             "--permission-profile",
             &profile.to_string(),
             "--env-json",
-            &serde_json::to_string(&sandbox_environment_with_temp(&sandbox_temp)).unwrap(),
+            &serde_json::to_string(&environment).unwrap(),
             "--windows-sandbox-level",
             "elevated",
             "--workspace-root",
@@ -346,4 +360,18 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         Ok(_) => fail_wfp_diagnostic("listener-accepted-connection"),
         Err(_) => fail_wfp_diagnostic("listener-check-failed"),
     }
+}
+
+#[test]
+fn elevated_offline_account_blocks_firewall_and_wfp_loopback_paths() {
+    if std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_none() {
+        return;
+    }
+
+    // Codex uses a user-scoped Windows Firewall rule as the broad offline
+    // boundary and persistent WFP filters as an independent DNS/SMB/ICMP
+    // backstop. Exercise the two layers separately and sequentially because
+    // both setup paths reconcile the same persistent offline account rules.
+    assert_offline_account_blocks_loopback(OfflineNetworkBoundary::Firewall);
+    assert_offline_account_blocks_loopback(OfflineNetworkBoundary::WfpDns);
 }
