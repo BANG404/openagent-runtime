@@ -30,7 +30,7 @@ openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
 | Completion model | Implement `model::ModelBackend` and register it by configured provider ID with `RuntimeBuilder::model_backend` |
 | Tools | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers` |
 | Workspace | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle` |
-| Permissions | Set `Config.permission_profile` to managed path entries, host-enforced external isolation, or explicitly disabled confinement |
+| Permissions | Set `Config.permission_profile` to managed path entries or explicitly disabled confinement |
 | Terminal process sandbox | Implement `process_sandbox::ProcessSandbox` and register it with `RuntimeBuilder::process_sandbox`; managed launches fail when the backend cannot enforce an advertised requirement |
 | Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
 | Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
@@ -75,9 +75,9 @@ offline-account backend; first use may request UAC consent to provision the
 account and persistent WFP filters, and any setup or helper failure aborts the
 launch. An embedder that deliberately
 omits a backend retains the legacy process path; built-in read, search, write,
-edit, list, and render tools still enforce managed filesystem permissions
-in-process. External and disabled profiles do not invoke the runtime-owned
-process backend.
+edit, list, and render tools still enforce the same canonical managed
+filesystem permissions in-process. Disabled profiles do not invoke the
+runtime-owned process backend.
 
 ## Configure an injected model
 

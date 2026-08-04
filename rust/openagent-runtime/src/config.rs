@@ -1178,6 +1178,20 @@ mod tests {
     }
 
     #[test]
+    fn external_permission_profile_is_rejected() {
+        let error = toml::from_str::<Config>(
+            r#"
+[permission_profile]
+enforcement = "external"
+network = "restricted"
+"#,
+        )
+        .expect_err("external isolation must not bypass runtime filesystem permissions");
+
+        assert!(error.to_string().contains("unknown variant `external`"));
+    }
+
+    #[test]
     fn diagnostic_log_collection_defaults_enabled() {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 

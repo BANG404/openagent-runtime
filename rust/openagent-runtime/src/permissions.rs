@@ -122,12 +122,6 @@ pub enum PermissionProfile {
         #[serde(default)]
         network: NetworkAccess,
     },
-    /// The embedding host is responsible for filesystem confinement. Built-in
-    /// in-process tools therefore receive ambient host access.
-    External {
-        #[serde(default)]
-        network: NetworkAccess,
-    },
     /// No OpenAgent filesystem or network confinement is requested.
     Disabled,
 }
