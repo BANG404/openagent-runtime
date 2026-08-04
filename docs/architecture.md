@@ -129,7 +129,7 @@ desktop access.
   flash-model `auto`, or `off`; it never selects a confinement boundary. The
   removed legacy `sandbox` approval value is read once as `off` so the next
   configuration save writes the canonical value. `Config` separately owns a
-  canonical `managed`, `external`, or `disabled` permission profile; managed
+  canonical `managed` or `disabled` permission profile; managed
   filesystem entries grant `read`, `write`, or `deny` access, with the most
   specific matching path winning and deny winning equal-path conflicts.
   The built-in workspace profile grants host-root read access and workspace
@@ -139,9 +139,8 @@ desktop access.
   read, write, edit, list, search, and file-presentation tools. Managed paths
   require a canonical active workspace, validate missing targets through their
   nearest existing ancestor, and are not relaxed when a call is approved.
-  External profiles delegate confinement to the embedding host, while disabled
-  profiles explicitly retain ambient host access. The profile also declares
-  network access for the terminal process-sandbox layer to enforce.
+  Disabled profiles explicitly retain ambient host access. Managed profiles
+  also declare network access for the terminal process-sandbox layer to enforce.
   Rust embedders can register one shared `ProcessSandbox` through
   `RuntimeBuilder`; foreground terminals, background terminals, resumed
   approvals, and delegated roles retain that same backend. The runtime
@@ -178,7 +177,9 @@ desktop access.
   initializing Tokio or Tauri. Policy shapes the Windows backend cannot
   represent faithfully fail before spawn instead of widening access. The
   independently enforced in-process file-tool boundary remains active for
-  managed profiles.
+  managed profiles and compiles the same canonical filesystem rules used by the
+  terminal process sandbox. Embedding hosts cannot bypass that boundary by
+  selecting a separate external-isolation profile.
 
 ## Persistence compatibility
 

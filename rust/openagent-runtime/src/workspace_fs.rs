@@ -30,8 +30,9 @@ pub(crate) async fn authorize_workspace_path(
         None => PathBuf::from(raw),
     };
 
-    let PermissionProfile::Managed { file_system, .. } = permission_profile else {
-        return Ok(candidate);
+    let file_system = match permission_profile {
+        PermissionProfile::Managed { file_system, .. } => file_system,
+        PermissionProfile::Disabled => return Ok(candidate),
     };
     let Some(workspace) = workspace else {
         return Err(ToolCallError(
@@ -384,29 +385,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_and_external_profiles_leave_access_to_the_host() {
+    async fn disabled_profile_leaves_access_to_the_host() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("file.txt");
         std::fs::write(&file, "content").unwrap();
         let no_workspace = Arc::new(Mutex::new(None));
-        let profiles = [
-            PermissionProfile::disabled(),
-            PermissionProfile::External {
-                network: NetworkAccess::Restricted,
-            },
-        ];
+        let authorized = authorize_workspace_path(
+            file.to_str().unwrap(),
+            FileSystemAccess::Read,
+            &no_workspace,
+            &config_with_permissions(PermissionProfile::disabled()),
+        )
+        .await
+        .unwrap();
 
-        for profile in profiles {
-            let authorized = authorize_workspace_path(
-                file.to_str().unwrap(),
-                FileSystemAccess::Read,
-                &no_workspace,
-                &config_with_permissions(profile),
-            )
-            .await
-            .unwrap();
-            assert_eq!(authorized, file);
-        }
+        assert_eq!(authorized, file);
     }
 
     #[tokio::test]
