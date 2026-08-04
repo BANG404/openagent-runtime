@@ -2,6 +2,7 @@ name: SDK CI
 
 on:
   pull_request:
+  status:
   push:
     branches:
       - main
@@ -18,12 +19,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: sdk-ci-dispatch-${{ github.event.pull_request.number || github.ref }}
+  group: sdk-ci-${{ github.event.pull_request.number || github.event.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   dispatch:
     name: Dispatch public SDK CI
+    if: github.event_name != 'status'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -32,7 +34,7 @@ jobs:
           fetch-depth: 0
 
       - name: Test SDK capability routing
-        run: node --test scripts/sdk-ci-changes.test.mjs
+        run: node --test scripts/sdk-ci-changes.test.mjs scripts/sdk-auto-merge.test.mjs
 
       - name: Classify changed SDK capabilities
         id: changes
@@ -69,3 +71,32 @@ jobs:
             -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}" \
             -f "inputs[harness]=${{ steps.changes.outputs.harness }}" \
             -f "inputs[host]=${{ steps.changes.outputs.host }}"
+
+  auto-merge:
+    name: Auto-merge validated owner PR
+    if: >-
+      github.event_name == 'status' &&
+      github.event.context == 'Public SDK CI' &&
+      github.event.state == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test automatic merge policy
+        run: node --test scripts/sdk-auto-merge.test.mjs
+
+      - name: Squash-merge the exact validated head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_REPOSITORY: ${{ github.repository }}
+          SDK_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          SDK_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SDK_STATUS_CONTEXT: ${{ github.event.context }}
+          SDK_STATUS_STATE: ${{ github.event.state }}
+          SDK_STATUS_TARGET_URL: ${{ github.event.target_url }}
+          SDK_VALIDATED_SHA: ${{ github.event.sha }}
+        run: node scripts/sdk-auto-merge.mjs

@@ -19,6 +19,8 @@ export function classifySdkChanges(files, forceAll = false) {
   const normalized = files.map((file) => file.replaceAll("\\", "/"));
   const routerFiles = new Set([
     ".github/workflows/ci.yml",
+    "scripts/sdk-auto-merge.mjs",
+    "scripts/sdk-auto-merge.test.mjs",
     "scripts/sdk-ci-changes.mjs",
     "scripts/sdk-ci-changes.test.mjs",
   ]);
