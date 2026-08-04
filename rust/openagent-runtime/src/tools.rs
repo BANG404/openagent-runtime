@@ -3263,7 +3263,7 @@ impl Tool for AskUserTool {
                 "cancel_label": { "type": "string", "description": "Label for the cancel button (default: 'Cancel')." },
                 "fields": {
                     "type": "array",
-                    "description": "Form fields. Each field uses a `type` from the enum. For select and checkbox_group, `options` MUST be an array of plain strings, e.g. [\"Option A\", \"Option B\"]. Do not use {label, value} objects.",
+                    "description": "Form fields. Each field uses a `type` from the enum. For select and checkbox_group, `options` MUST be an array of plain strings, e.g. [\"Option A\", \"Option B\"]. Do not use {label, value} objects. Defaults are intentionally omitted because their string, boolean, and string-array union is not portable across provider tool schemas.",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -3274,7 +3274,6 @@ impl Tool for AskUserTool {
                             "label": { "type": "string" },
                             "placeholder": { "type": "string" },
                             "options": { "type": "array", "items": { "type": "string" }, "description": "Required for select and checkbox_group. Use plain strings only." },
-                            "default": { "description": "Optional default. Use a string for text, textarea, select, and date; a boolean for checkbox and confirm; a string array for checkbox_group." },
                             "required": { "type": "boolean" }
                         }
                     }
