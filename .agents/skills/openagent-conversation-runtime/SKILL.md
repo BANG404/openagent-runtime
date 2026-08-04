@@ -272,6 +272,9 @@ state transition over reconciliation or reconstruction heuristics.
   path/ACL/pipe/logon-session/handle failures, protocol, credential, permission,
   token, capability, wrapper-request errors, and setup artifacts; do not
   collapse those states into a generic handshake code.
+  Windows boundary fixtures that grant the Codex `Tmpdir` special target must
+  override `TEMP` and `TMP` to a dedicated fixture directory; protected outside
+  files must not live beneath that writable temp root.
 
 ## Attachments and compatibility
 
