@@ -125,7 +125,10 @@ desktop access.
   dialects or registered host backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
-- Tool approval and runtime permissions are independent. `Config` owns a
+- Tool approval and runtime permissions are independent. Approval is `manual`,
+  flash-model `auto`, or `off`; it never selects a confinement boundary. The
+  removed legacy `sandbox` approval value is read once as `off` so the next
+  configuration save writes the canonical value. `Config` separately owns a
   canonical `managed`, `external`, or `disabled` permission profile; managed
   filesystem entries grant `read`, `write`, or `deny` access, with the most
   specific matching path winning and deny winning equal-path conflicts.
