@@ -7,7 +7,7 @@ use crate::checkpoint::{
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::state::{ChatCancellation, SharedRuntimeHandle};
-use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
+use crate::tools::AskUserInterruptEnvelope;
 use crate::RuntimeEventEmitter;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, ObservationAction, StepEventKind,
@@ -36,7 +36,6 @@ pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message
 /// `crate::tool_approval`.
 pub(crate) struct ChatLifecycleHook {
     config: Arc<Mutex<Config>>,
-    workspace: WorkspaceArc,
     runtime_handle: SharedRuntimeHandle,
     events: RuntimeEventEmitter,
     conv_id: String,
@@ -868,7 +867,6 @@ fn request_from_checkpoint(
 impl ChatLifecycleHook {
     pub(crate) fn new(
         config: Arc<Mutex<Config>>,
-        workspace: WorkspaceArc,
         runtime_handle: SharedRuntimeHandle,
         events: RuntimeEventEmitter,
         conv_id: String,
@@ -879,7 +877,6 @@ impl ChatLifecycleHook {
     ) -> Self {
         Self {
             config,
-            workspace,
             runtime_handle,
             events,
             conv_id,
@@ -940,8 +937,6 @@ impl AgentHook for ChatLifecycleHook {
         let decision = self
             .wait_for_tool_approval(crate::tool_approval::classify(
                 &config,
-                &self.workspace,
-                &self.config,
                 event.tool_name,
                 event.args,
             ))
@@ -1096,7 +1091,6 @@ mod tests {
         let turn_control = Arc::new(ChatCancellation::new());
         let hook = ChatLifecycleHook::new(
             Arc::new(Mutex::new(crate::config::Config::default())),
-            Arc::new(Mutex::new(None)),
             crate::state::SharedRuntimeHandle::default(),
             crate::RuntimeEventBus::default().emitter(),
             "conversation".into(),
@@ -1118,7 +1112,6 @@ mod tests {
         let turn_control = Arc::new(ChatCancellation::new());
         let hook = ChatLifecycleHook::new(
             Arc::new(Mutex::new(crate::config::Config::default())),
-            Arc::new(Mutex::new(None)),
             crate::state::SharedRuntimeHandle::default(),
             crate::RuntimeEventBus::default().emitter(),
             "conversation".into(),

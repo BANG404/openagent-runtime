@@ -135,9 +135,11 @@ state transition over reconciliation or reconstruction heuristics.
   `PauseControl`; gate polling of the canonical multi-turn stream instead of
   dropping chunks or changing durable snapshots. Cancellation must release a
   paused stream immediately, and every new or resumed turn starts unpaused.
-- Keep automatic and sandbox approval-model waits under the active turn's
-  cancellation signal. Stop must release a pending approval classifier without
-  waiting for its provider request or retry delay to finish.
+- Keep automatic approval-model waits under the active turn's cancellation
+  signal. Stop must release a pending approval classifier without waiting for
+  its provider request or retry delay to finish. Approval modes must remain
+  limited to manual, automatic, and off; filesystem or network confinement is
+  represented only by `permission_profile`.
 - Match every pending `ToolCall` to its `ToolResult`; do not assume only the
   final call is unresolved. Keep the phase interrupted until none remain.
 - Remove synthetic interrupt results. Append the real answer/approval/denial

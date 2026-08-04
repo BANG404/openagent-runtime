@@ -7,15 +7,16 @@
 //!   - Windows : pwsh.exe → powershell.exe (whichever resolves first on PATH)
 //!   - *nix    : /bin/bash → /bin/sh
 //!
-//! All cwd values pass through `resolve_workspace_path`, so the agent cannot
-//! escape the active workspace.
+//! Managed permission profiles apply the same canonical filesystem policy to
+//! foreground and background commands. Approval controls whether a command may
+//! run; it never changes the process sandbox policy.
 
 use crate::config::{ApprovalMode, Config};
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::SharedRuntimeHandle;
 use crate::tools::{
-    resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
-    ToolCallError, WorkspaceArc, ACTIVE_CONV_ID,
+    AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload, ToolCallError, WorkspaceArc,
+    ACTIVE_CONV_ID,
 };
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
@@ -411,40 +412,6 @@ fn command_requires_approval(command: &str) -> Option<&'static str> {
     None
 }
 
-async fn command_references_denied_path(
-    command: &str,
-    workspace: &WorkspaceArc,
-    config: &Arc<Mutex<Config>>,
-) -> bool {
-    let words: Vec<_> = command.trim().split_whitespace().collect();
-    for word in words.iter().skip(1) {
-        let value = word.trim_matches(|c| c == '\'' || c == '"');
-        if value.starts_with('-') {
-            continue;
-        }
-        // Network endpoints are command arguments, not filesystem paths. The
-        // process sandbox validates the independent network policy before
-        // spawning the child.
-        if value.contains("://") {
-            continue;
-        }
-        let path = std::path::Path::new(value);
-        let path_like = path.is_absolute()
-            || value.starts_with('/')
-            || value.starts_with("~")
-            || value.contains("..")
-            || value.contains(':');
-        if path_like
-            && resolve_workspace_path(value, workspace, config)
-                .await
-                .is_err()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 async fn require_terminal_approval(
     config: &Arc<Mutex<Config>>,
     runtime_handle: &SharedRuntimeHandle,
@@ -468,27 +435,13 @@ async fn require_terminal_approval(
     drop(config_guard);
     match approval_mode {
         ApprovalMode::Off => return Ok(None),
-        ApprovalMode::Auto | ApprovalMode::Sandbox => {
+        ApprovalMode::Auto => {
             let args =
                 serde_json::json!({ "command": command, "cwd": cwd, "shell": shell }).to_string();
-            match crate::tool_approval::classify_with_flash(
-                &classifier_config,
-                tool,
-                &args,
-                approval_mode == ApprovalMode::Sandbox,
-            )
-            .await
-            {
+            match crate::tool_approval::classify_with_flash(&classifier_config, tool, &args).await {
                 crate::tool_approval::ApprovalDecision::Allow => return Ok(None),
                 crate::tool_approval::ApprovalDecision::Deny(reason) => {
                     return Err(ToolCallError(format!("Terminal command denied: {reason}")));
-                }
-                crate::tool_approval::ApprovalDecision::Require(reason)
-                    if approval_mode == ApprovalMode::Sandbox =>
-                {
-                    return Err(ToolCallError(format!(
-                        "Terminal command denied: sandbox approval did not return a final decision: {reason}"
-                    )));
                 }
                 crate::tool_approval::ApprovalDecision::Require(_) => {}
             }
@@ -564,13 +517,8 @@ async fn require_terminal_approval(
 async fn resolve_cwd(
     raw: Option<&str>,
     workspace: &WorkspaceArc,
-    config: &Arc<Mutex<Config>>,
-    allow_sandbox_escape: bool,
 ) -> Result<PathBuf, ToolCallError> {
     let raw = raw.unwrap_or(".");
-    if config.lock().await.approval_mode == ApprovalMode::Sandbox && !allow_sandbox_escape {
-        return resolve_workspace_path(raw, workspace, config).await;
-    }
     let workspace = workspace.lock().await.clone();
     Ok(match workspace {
         Some(root) => crate::wsl::resolve_input_path(std::path::Path::new(&root), raw),
@@ -643,40 +591,13 @@ impl Tool for TerminalExecTool {
         _context: &mut rig::tool::ToolContext,
         args: TerminalExecArgs,
     ) -> Result<String, ToolCallError> {
-        let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
-        let cwd_outside = sandbox_mode
-            && resolve_workspace_path(
-                args.cwd.as_deref().unwrap_or("."),
-                &self.workspace,
-                &self.config,
-            )
-            .await
-            .is_err();
-        let command_denied = sandbox_mode
-            && command_references_denied_path(&args.command, &self.workspace, &self.config).await;
-        let reason = if sandbox_mode {
-            (cwd_outside || command_denied)
-                .then_some("The command references a path denied by the managed filesystem profile")
-        } else {
-            command_requires_approval(&args.command).or_else(|| {
-                args.env
-                    .as_ref()
-                    .filter(|env| !env.is_empty())
-                    .map(|_| "Custom environment variables are not auto-approved")
-            })
-        };
-        let mut sandbox_escape_approved = false;
+        let reason = command_requires_approval(&args.command).or_else(|| {
+            args.env
+                .as_ref()
+                .filter(|env| !env.is_empty())
+                .map(|_| "Custom environment variables are not auto-approved")
+        });
         if let Some(reason) = reason {
-            if sandbox_mode {
-                if let Some(key) = approval_key(
-                    Self::NAME,
-                    &args.command,
-                    args.cwd.as_deref(),
-                    args.shell.as_deref(),
-                ) {
-                    sandbox_escape_approved = self.approval_grants.lock().await.contains(&key);
-                }
-            }
             if let Some(interrupt) = require_terminal_approval(
                 &self.config,
                 &self.runtime_handle,
@@ -697,13 +618,7 @@ impl Tool for TerminalExecTool {
             .unwrap_or(DEFAULT_FG_TIMEOUT_SECS)
             .min(MAX_FG_TIMEOUT_SECS);
 
-        let cwd = resolve_cwd(
-            args.cwd.as_deref(),
-            &self.workspace,
-            &self.config,
-            sandbox_escape_approved,
-        )
-        .await?;
+        let cwd = resolve_cwd(args.cwd.as_deref(), &self.workspace).await?;
         let shell = match args.shell.as_deref() {
             Some(s) => ShellKind::parse(s)?,
             None => ShellKind::default_for_cwd(&cwd),
@@ -831,40 +746,13 @@ impl Tool for TerminalStartTool {
         _context: &mut rig::tool::ToolContext,
         args: TerminalStartArgs,
     ) -> Result<String, ToolCallError> {
-        let sandbox_mode = self.config.lock().await.approval_mode == ApprovalMode::Sandbox;
-        let cwd_outside = sandbox_mode
-            && resolve_workspace_path(
-                args.cwd.as_deref().unwrap_or("."),
-                &self.workspace,
-                &self.config,
-            )
-            .await
-            .is_err();
-        let command_denied = sandbox_mode
-            && command_references_denied_path(&args.command, &self.workspace, &self.config).await;
-        let reason = if sandbox_mode {
-            (cwd_outside || command_denied)
-                .then_some("The command references a path denied by the managed filesystem profile")
-        } else {
-            command_requires_approval(&args.command).or_else(|| {
-                args.env
-                    .as_ref()
-                    .filter(|env| !env.is_empty())
-                    .map(|_| "Custom environment variables are not auto-approved")
-            })
-        };
-        let mut sandbox_escape_approved = false;
+        let reason = command_requires_approval(&args.command).or_else(|| {
+            args.env
+                .as_ref()
+                .filter(|env| !env.is_empty())
+                .map(|_| "Custom environment variables are not auto-approved")
+        });
         if let Some(reason) = reason {
-            if sandbox_mode {
-                if let Some(key) = approval_key(
-                    Self::NAME,
-                    &args.command,
-                    args.cwd.as_deref(),
-                    args.shell.as_deref(),
-                ) {
-                    sandbox_escape_approved = self.approval_grants.lock().await.contains(&key);
-                }
-            }
             if let Some(interrupt) = require_terminal_approval(
                 &self.config,
                 &self.runtime_handle,
@@ -880,13 +768,7 @@ impl Tool for TerminalStartTool {
                 return Ok(interrupt);
             }
         }
-        let cwd = resolve_cwd(
-            args.cwd.as_deref(),
-            &self.workspace,
-            &self.config,
-            sandbox_escape_approved,
-        )
-        .await?;
+        let cwd = resolve_cwd(args.cwd.as_deref(), &self.workspace).await?;
         let shell = match args.shell.as_deref() {
             Some(s) => ShellKind::parse(s)?,
             None => ShellKind::default_for_cwd(&cwd),
@@ -1350,9 +1232,8 @@ impl Tool for TerminalListTool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_shell_command, command_references_denied_path, command_requires_approval,
-        start_background_session, ShellKind, TerminalExecArgs, TerminalKillArgs, TerminalKillTool,
-        TerminalSessions,
+        build_shell_command, command_requires_approval, start_background_session, ShellKind,
+        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions,
     };
     use crate::config::Config;
     use rig::tool::Tool;
@@ -1479,29 +1360,5 @@ mod tests {
         ] {
             assert!(command_requires_approval(command).is_some(), "{command}");
         }
-    }
-
-    #[tokio::test]
-    async fn follows_the_layered_managed_read_policy() {
-        let root = std::env::temp_dir().join(format!("openagent-sandbox-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let workspace = Arc::new(Mutex::new(Some(root.to_string_lossy().to_string())));
-        let config = Arc::new(Mutex::new(Config::default()));
-
-        assert!(!command_references_denied_path("cat ../outside.txt", &workspace, &config).await);
-        assert!(
-            !command_references_denied_path(
-                &format!("Get-Content {}", root.join("src").display()),
-                &workspace,
-                &config,
-            )
-            .await
-        );
-        assert!(!command_references_denied_path("rg secret src", &workspace, &config).await);
-        assert!(
-            !command_references_denied_path("curl https://example.com/api", &workspace, &config,)
-                .await
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

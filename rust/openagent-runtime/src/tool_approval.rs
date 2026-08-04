@@ -1,13 +1,7 @@
 use crate::config::{ApprovalMode, Config};
 use crate::state::SharedRuntimeHandle;
-use crate::tools::{
-    resolve_workspace_path, AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload,
-    WorkspaceArc, ACTIVE_CONV_ID,
-};
+use crate::tools::{AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload, ACTIVE_CONV_ID};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
 pub(crate) enum ApprovalDecision {
     Allow,
@@ -15,35 +9,13 @@ pub(crate) enum ApprovalDecision {
     Require(String),
 }
 
-impl ApprovalDecision {
-    fn or_sandbox_fallback(self, escapes: bool) -> Self {
-        match self {
-            Self::Require(_) if escapes => Self::Deny(
-                "Sandbox rejected a tool that may affect paths outside the workspace".into(),
-            ),
-            Self::Require(_) => Self::Allow,
-            decision => decision,
-        }
-    }
-}
-
 /// Apply the configured approval policy to a single tool call. Lifecycle code
 /// owns pausing and resuming Rig; this module only classifies the operation.
-pub(crate) async fn classify(
-    config: &Config,
-    workspace: &WorkspaceArc,
-    config_handle: &Arc<Mutex<Config>>,
-    tool_name: &str,
-    args: &str,
-) -> ApprovalDecision {
-    let parsed_args = serde_json::from_str(args).unwrap_or(Value::Null);
+pub(crate) async fn classify(config: &Config, tool_name: &str, args: &str) -> ApprovalDecision {
     if matches!(
         tool_name,
         "ask_user" | "render_mermaid" | "create_goal" | "update_goal" | "create_goal_graph"
     ) {
-        return ApprovalDecision::Allow;
-    }
-    if config.approval_mode == ApprovalMode::Sandbox && !requires_sandbox_approval(tool_name) {
         return ApprovalDecision::Allow;
     }
 
@@ -56,16 +28,7 @@ pub(crate) async fn classify(
     match config.approval_mode {
         ApprovalMode::Off => ApprovalDecision::Allow,
         ApprovalMode::Manual => ApprovalDecision::Require(reason),
-        ApprovalMode::Auto => classify_with_flash(config, tool_name, args, false).await,
-        ApprovalMode::Sandbox => {
-            if is_terminal_network_request(tool_name, &parsed_args) {
-                return ApprovalDecision::Allow;
-            }
-            let escapes = arguments_escape_workspace(&parsed_args, workspace, config_handle).await;
-            classify_with_flash(config, tool_name, args, true)
-                .await
-                .or_sandbox_fallback(escapes)
-        }
+        ApprovalMode::Auto => classify_with_flash(config, tool_name, args).await,
     }
 }
 
@@ -114,25 +77,6 @@ pub(crate) fn approval_interrupt(
     .ok()
 }
 
-fn requires_sandbox_approval(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "read_file"
-            | "write_file"
-            | "edit_file"
-            | "ls"
-            | "glob"
-            | "grep"
-            | "render_html"
-            | "terminal_exec"
-            | "terminal_start"
-            | "terminal_read"
-            | "terminal_write"
-            | "terminal_kill"
-            | "terminal_list"
-    )
-}
-
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 struct ApprovalResponse {
     decision: ApprovalResponseDecision,
@@ -167,13 +111,8 @@ pub(crate) async fn classify_with_flash(
     config: &Config,
     tool_name: &str,
     args: &str,
-    sandbox: bool,
 ) -> ApprovalDecision {
-    let policy = if sandbox {
-        "Sandbox policy: return only allow or deny. Decide whether this tool can affect paths outside the active workspace or otherwise escape its filesystem/process boundary. Allow workspace-local effects. Network access is always allowed and must never be treated as a boundary escape. Do not request manual review."
-    } else {
-        "Automatic approval policy: allow routine, reversible, workspace-scoped work. Request manual_review only for genuinely important, destructive, irreversible, security-sensitive, external, or uncertain effects."
-    };
+    let policy = "Automatic approval policy: allow routine, reversible, workspace-scoped work. Request manual_review only for genuinely important, destructive, irreversible, security-sensitive, external, or uncertain effects.";
     let extra = config.flash_agents.tool_approval.prompt.trim();
     let prompt = format!("{policy}\n\nTool: {tool_name}\nArguments: {args}\n\nAdditional user policy: {extra}\nCall submit_approval_response exactly once.");
     let effective = match crate::commands::effective_flash_agent_config(config) {
@@ -189,112 +128,5 @@ pub(crate) async fn classify_with_flash(
             ApprovalResponseDecision::Deny => ApprovalDecision::Deny(response.reason),
         },
         Err(error) => ApprovalDecision::Require(format!("Automatic approval could not reach a reliable decision: {error}")),
-    }
-}
-
-fn path_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key == "cwd"
-        || key.contains("path")
-        || key.contains("file")
-        || key.contains("folder")
-        || key.contains("directory")
-        || key.contains("destination")
-        || key.contains("source")
-        || key.ends_with("root")
-}
-
-fn is_terminal_network_request(tool_name: &str, args: &Value) -> bool {
-    matches!(tool_name, "terminal_exec" | "terminal_start")
-        && args
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|command| command.split_whitespace().any(|word| word.contains("://")))
-}
-
-async fn arguments_escape_workspace(
-    value: &Value,
-    workspace: &WorkspaceArc,
-    config: &Arc<Mutex<Config>>,
-) -> bool {
-    let mut candidates = Vec::new();
-    collect_path_arguments(value, None, &mut candidates);
-    for candidate in candidates {
-        if resolve_workspace_path(candidate, workspace, config)
-            .await
-            .is_err()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn collect_path_arguments<'a>(value: &'a Value, key: Option<&str>, out: &mut Vec<&'a str>) {
-    match value {
-        Value::String(value) if key.is_some_and(path_key) && !value.trim().is_empty() => {
-            out.push(value)
-        }
-        Value::Array(values) => {
-            for value in values {
-                collect_path_arguments(value, key, out);
-            }
-        }
-        Value::Object(values) => {
-            for (key, value) in values {
-                collect_path_arguments(value, Some(key), out);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{collect_path_arguments, is_terminal_network_request, requires_sandbox_approval};
-    use serde_json::json;
-
-    #[test]
-    fn sandbox_path_extraction_uses_argument_keys_not_arbitrary_content() {
-        let value = json!({"file_path":"../secret.txt","payload":"text mentioning ../but-not-a-path","nested":{"destination_directory":"C:/outside"}});
-        let mut paths = Vec::new();
-        collect_path_arguments(&value, None, &mut paths);
-        assert_eq!(paths, vec!["../secret.txt", "C:/outside"]);
-    }
-
-    #[test]
-    fn sandbox_approval_is_limited_to_file_and_terminal_tools() {
-        for tool in [
-            "read_file",
-            "write_file",
-            "edit_file",
-            "ls",
-            "glob",
-            "grep",
-            "render_html",
-            "terminal_exec",
-            "terminal_start",
-            "terminal_read",
-            "terminal_write",
-            "terminal_kill",
-            "terminal_list",
-        ] {
-            assert!(requires_sandbox_approval(tool), "{tool}");
-        }
-        for tool in ["web_search", "fetch", "update_agent_memory", "ask_user"] {
-            assert!(!requires_sandbox_approval(tool), "{tool}");
-        }
-    }
-
-    #[test]
-    fn sandbox_allows_terminal_network_requests() {
-        assert!(is_terminal_network_request(
-            "terminal_exec",
-            &json!({"command":"curl https://example.com/api"})
-        ));
-        assert!(!is_terminal_network_request(
-            "terminal_exec",
-            &json!({"command":"Get-Content README.md"})
-        ));
     }
 }

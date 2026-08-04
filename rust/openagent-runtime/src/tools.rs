@@ -79,15 +79,6 @@ fn to_forward_slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-pub(crate) async fn resolve_workspace_path(
-    raw: &str,
-    workspace: &WorkspaceArc,
-    config: &Arc<Mutex<Config>>,
-) -> Result<PathBuf, ToolCallError> {
-    crate::workspace_fs::authorize_workspace_path(raw, FileSystemAccess::Read, workspace, config)
-        .await
-}
-
 // ─── Shared error type ────────────────────────────────────────────────────────
 
 /// Shared tool-call failure envelope.

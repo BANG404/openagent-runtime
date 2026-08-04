@@ -364,11 +364,11 @@ pub struct FlashAgentsConfig {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
-    #[default]
     Manual,
     Auto,
+    #[default]
+    #[serde(alias = "sandbox")]
     Off,
-    Sandbox,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -443,8 +443,7 @@ pub struct Config {
     pub model_retry: ModelRetryConfig,
     #[serde(default)]
     pub flash_agents: FlashAgentsConfig,
-    /// How tool calls are approved: manually, by the flash model, never gated,
-    /// or sandboxed for filesystem and terminal tools.
+    /// How tool calls are approved: manually, by the flash model, or never gated.
     #[serde(default)]
     pub approval_mode: ApprovalMode,
     /// Filesystem and network permissions enforced independently from whether
@@ -656,10 +655,7 @@ pub fn normalize_config(config: &mut Config) {
     ) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
-    config.flash_agents.tool_approval.enabled = matches!(
-        config.approval_mode,
-        ApprovalMode::Auto | ApprovalMode::Sandbox
-    );
+    config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
     if config.agent_max_turns == 0 {
         config.agent_max_turns = default_agent_max_turns();
     }
@@ -811,7 +807,7 @@ impl Default for Config {
             defaults: DefaultModelsConfig::default(),
             model_retry: ModelRetryConfig::default(),
             flash_agents: FlashAgentsConfig::default(),
-            approval_mode: ApprovalMode::Sandbox,
+            approval_mode: ApprovalMode::Off,
             permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
             theme: "system".to_string(),
@@ -1001,8 +997,9 @@ mod tests {
         agent_credentials_configured, atomic_write, configured_agent_max_turns,
         context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
         normalize_config, normalize_openai_base_url, provider_default_base_url,
-        provider_display_name, provider_requires_api_key, AgentConfig, Config, DefaultModelBinding,
-        McpServerConfig, McpTransport, ProviderConfig, ReasoningEffort, SUPPORTED_PROVIDER_TYPES,
+        provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode, Config,
+        DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig, ReasoningEffort,
+        SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
@@ -1124,6 +1121,24 @@ mod tests {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn approval_defaults_off_and_migrates_legacy_sandbox_value() {
+        assert_eq!(Config::default().approval_mode, ApprovalMode::Off);
+        assert_eq!(
+            toml::from_str::<Config>("")
+                .expect("deserialize missing approval")
+                .approval_mode,
+            ApprovalMode::Off
+        );
+
+        let legacy: Config =
+            toml::from_str("approval_mode = \"sandbox\"").expect("deserialize legacy approval");
+        assert_eq!(legacy.approval_mode, ApprovalMode::Off);
+        assert!(!toml::to_string_pretty(&legacy)
+            .expect("serialize migrated approval")
+            .contains("sandbox"));
     }
 
     #[test]
