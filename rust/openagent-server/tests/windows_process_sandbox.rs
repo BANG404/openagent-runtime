@@ -3,11 +3,51 @@
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
+use std::time::Duration;
 
 fn fail_wfp_diagnostic(code: &str) -> ! {
     panic!("OPENAGENT_WFP_DIAGNOSTIC={code}")
+}
+
+fn emit_private_network_diagnostic(output: &std::process::Output, state_root: &std::path::Path) {
+    if std::env::var_os("OPENAGENT_WINDOWS_NETWORK_PRIVATE_DIAGNOSTIC").is_none() {
+        return;
+    }
+
+    eprintln!("wrapper status: {}", output.status);
+    eprintln!(
+        "wrapper stdout:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    eprintln!(
+        "wrapper stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let setup_error = state_root.join(".sandbox").join("setup_error.json");
+    if let Ok(report) = std::fs::read_to_string(setup_error) {
+        eprintln!("setup error report:\n{report}");
+    }
+    let sandbox_dir = state_root.join(".sandbox");
+    let mut logs = std::fs::read_dir(&sandbox_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("sandbox.") && name.ends_with(".log"))
+        })
+        .collect::<Vec<_>>();
+    logs.sort();
+    for log in logs {
+        if let Ok(contents) = std::fs::read_to_string(&log) {
+            eprintln!("sandbox log {}:\n{contents}", log.display());
+        }
+    }
 }
 
 fn materialized_runner_exists(state_root: &std::path::Path) -> bool {
@@ -250,12 +290,23 @@ fn restricted_token_writes_workspace_and_blocks_outside_and_metadata() {
     assert!(!protected_write.exists());
 }
 
-#[test]
-fn elevated_offline_account_blocks_loopback_network_access() {
-    if std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_none() {
-        return;
-    }
+#[derive(Clone, Copy)]
+enum OfflineNetworkBoundary {
+    Firewall,
+    WfpDns,
+}
 
+impl OfflineNetworkBoundary {
+    fn fail(self, code: &str) -> ! {
+        let layer = match self {
+            Self::Firewall => "firewall",
+            Self::WfpDns => "wfp-dns",
+        };
+        fail_wfp_diagnostic(&format!("{layer}-{code}"))
+    }
+}
+
+fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
     let temp = tempfile::tempdir().unwrap();
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
     // explicit child allow ACE cannot override. Codex's elevated integration
@@ -272,14 +323,41 @@ fn elevated_offline_account_blocks_loopback_network_access() {
     std::fs::create_dir(&state_root).unwrap();
     std::fs::create_dir(&sandbox_temp).unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, connect_address) = match boundary {
+        OfflineNetworkBoundary::Firewall => {
+            // Windows can exempt all same-host traffic from ordinary Firewall
+            // evaluation. Resolve and connect an endpoint in the parent first,
+            // then give the sandbox the same numeric address so DNS/WFP cannot
+            // satisfy the broad outbound-rule assertion.
+            let address = ("api.github.com", 443)
+                .to_socket_addrs()
+                .unwrap_or_else(|_| boundary.fail("external-resolve-failed"))
+                .filter(SocketAddr::is_ipv4)
+                .find(|address| TcpStream::connect_timeout(address, Duration::from_secs(5)).is_ok())
+                .unwrap_or_else(|| boundary.fail("external-preflight-connect-failed"));
+            (None, address)
+        }
+        // Codex's persistent WFP filters independently block TCP and UDP DNS
+        // traffic for the offline account. Allow ordinary local binding for
+        // this case so the firewall loopback rule cannot satisfy the WFP test.
+        OfflineNetworkBoundary::WfpDns => {
+            let listener = TcpListener::bind("127.0.0.1:53")
+                .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
+            let address = listener
+                .local_addr()
+                .unwrap_or_else(|_| boundary.fail("listener-address-failed"));
+            (Some(listener), address)
+        }
+    };
+    if let Some(listener) = &listener {
+        listener.set_nonblocking(true).unwrap();
+    }
     let marker = workspace.join("child-started.txt");
     let script = format!(
-        "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1', {})",
+        "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('{}', {})",
         marker.display(),
-        port
+        connect_address.ip(),
+        connect_address.port()
     );
     let profile = json!({
         "type": "managed",
@@ -303,6 +381,11 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         "network": "restricted"
     });
 
+    let mut environment = sandbox_environment_with_temp(&sandbox_temp);
+    if matches!(boundary, OfflineNetworkBoundary::WfpDns) {
+        environment.insert("CODEX_NETWORK_ALLOW_LOCAL_BINDING", "1".to_string());
+    }
+
     let output = Command::new(env!("CARGO_BIN_EXE_openagent-server"))
         .args([
             "--run-as-windows-sandbox",
@@ -313,7 +396,7 @@ fn elevated_offline_account_blocks_loopback_network_access() {
             "--permission-profile",
             &profile.to_string(),
             "--env-json",
-            &serde_json::to_string(&sandbox_environment_with_temp(&sandbox_temp)).unwrap(),
+            &serde_json::to_string(&environment).unwrap(),
             "--windows-sandbox-level",
             "elevated",
             "--workspace-root",
@@ -331,19 +414,45 @@ fn elevated_offline_account_blocks_loopback_network_access() {
         .unwrap();
 
     if !marker.is_file() {
+        emit_private_network_diagnostic(&output, &state_root);
         if String::from_utf8_lossy(&output.stdout).contains("OPENAGENT_WFP_CHILD_STARTED") {
-            fail_wfp_diagnostic("workspace-write-failed");
+            boundary.fail("workspace-write-failed");
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let code = classify_runner_launch_failure(&stderr, &state_root);
-        fail_wfp_diagnostic(code);
+        boundary.fail(code);
     }
     if output.status.success() {
-        fail_wfp_diagnostic("network-connect-succeeded");
+        emit_private_network_diagnostic(&output, &state_root);
+        boundary.fail("network-connect-succeeded");
     }
-    match listener.accept() {
-        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-        Ok(_) => fail_wfp_diagnostic("listener-accepted-connection"),
-        Err(_) => fail_wfp_diagnostic("listener-check-failed"),
+    if let Some(listener) = listener {
+        match listener.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Ok(_) => boundary.fail("listener-accepted-connection"),
+            Err(_) => boundary.fail("listener-check-failed"),
+        }
     }
+}
+
+fn windows_network_integration_enabled() -> bool {
+    std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_some()
+}
+
+#[test]
+fn elevated_offline_account_firewall_blocks_non_loopback_network_access() {
+    if !windows_network_integration_enabled() {
+        return;
+    }
+
+    assert_offline_account_blocks_network(OfflineNetworkBoundary::Firewall);
+}
+
+#[test]
+fn elevated_offline_account_wfp_blocks_dns_network_access() {
+    if !windows_network_integration_enabled() {
+        return;
+    }
+
+    assert_offline_account_blocks_network(OfflineNetworkBoundary::WfpDns);
 }

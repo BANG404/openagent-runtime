@@ -239,6 +239,12 @@ state transition over reconciliation or reconstruction heuristics.
   command; never retry it through the non-elevated or ambient path. Preserve
   Codex's secure private-desktop default for every Windows backend rather than
   inheriting the caller's interactive desktop.
+  Before the dedicated Windows wrapper enters Codex setup, qualify a bare
+  `USERNAME` as `USERDOMAIN\\USERNAME`. Codex resolves that value to protect its
+  setup marker; a bare name can resolve to the computer account when the machine
+  and login names coincide, leaving the real caller unable to read the marker.
+  Do this only in the pre-runtime wrapper process after the target environment
+  is serialized, never by mutating the long-lived product process.
 - Keep the authoritative Linux runtime tests backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; they must prove a
   managed command can write its workspace while an adjacent host file remains
@@ -257,13 +263,21 @@ state transition over reconciliation or reconstruction heuristics.
   Public CI may expose only a generic failure because SDK command output is
   private; reproduce a failure in a private environment when sandboxd or crash
   diagnostics are required.
-- Keep the authoritative Windows WFP runtime test behind
+- Keep the authoritative Windows offline-network runtime test behind
   `OPENAGENT_WINDOWS_WFP_INTEGRATION=1`. The public Windows job must build the
   setup and command-runner executables from the same immutable Codex revision,
-  place them where the test server can resolve them, and prove that the elevated
-  child starts and writes inside its workspace but cannot connect to a parent
-  loopback listener. A nonzero wrapper exit without the child-start marker is a
-  setup failure, not evidence of network isolation. Public CI may expose only
+  place them where the test server can resolve them, enable every Windows
+  Firewall profile, and prove both layers of Codex's offline-account boundary:
+  after a parent-process reachability preflight, the user-scoped firewall rule
+  blocks the same numeric external HTTPS address without DNS, while the
+  persistent WFP DNS filter still blocks loopback TCP port 53 when ordinary
+  local binding is explicitly allowed. Windows may exempt all same-host traffic
+  from ordinary Firewall evaluation, so neither loopback nor the host's own
+  interface address is valid evidence for the broad outbound rule. Run the two
+  exact tests sequentially because setup reconciles persistent rules for one
+  shared offline account. A nonzero
+  wrapper exit without the child-start marker is a setup failure, not evidence
+  of network isolation. Public CI may expose only
   the test's fixed `OPENAGENT_WFP_DIAGNOSTIC` category; never publish the
   captured SDK build or child-process output. Keep elevated-runner failures
   separated into fixed request-read, child-spawn, ready-write, pipe-close,
@@ -278,6 +292,11 @@ state transition over reconciliation or reconstruction heuristics.
   path/ACL/pipe/logon-session/handle failures, protocol, credential, permission,
   token, capability, wrapper-request errors, and setup artifacts; do not
   collapse those states into a generic handshake code.
+  Prefix network-test categories with `firewall-` or `wfp-dns-` so the failing
+  enforcement layer is unambiguous. Detailed wrapper output and
+  `setup_error.json` may be emitted only when the private-only
+  `OPENAGENT_WINDOWS_NETWORK_PRIVATE_DIAGNOSTIC` switch is explicit; never set
+  that switch in a public-log workflow.
   Windows boundary fixtures that grant the Codex `Tmpdir` special target must
   override `TEMP` and `TMP` to a dedicated fixture directory; protected outside
   files must not live beneath that writable temp root.

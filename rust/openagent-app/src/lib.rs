@@ -37,8 +37,40 @@ pub fn run_native_process_sandbox_helper_if_requested() {
             codex_windows_sandbox::CODEX_WINDOWS_SANDBOX_ARG1,
         ))
     {
+        qualify_windows_sandbox_setup_user();
         codex_windows_sandbox::run_windows_sandbox_wrapper_main();
     }
+}
+
+#[cfg(windows)]
+fn qualify_windows_sandbox_setup_user() {
+    let Some(account) = qualified_windows_account_name(
+        std::env::var("USERNAME").ok().as_deref(),
+        std::env::var("USERDOMAIN").ok().as_deref(),
+    ) else {
+        return;
+    };
+
+    // This is the dedicated wrapper process, before Tokio or Tauri starts.
+    // The target command environment was already serialized into argv by the
+    // parent, so qualifying Codex's setup lookup cannot leak into the child.
+    std::env::set_var("USERNAME", account);
+}
+
+#[cfg(windows)]
+fn qualified_windows_account_name(username: Option<&str>, domain: Option<&str>) -> Option<String> {
+    let username = username?.trim();
+    if username.is_empty() {
+        return None;
+    }
+    if username.contains('\\') || username.contains('@') {
+        return Some(username.to_string());
+    }
+    let domain = domain?.trim();
+    if domain.is_empty() {
+        return None;
+    }
+    Some(format!("{domain}\\{username}"))
 }
 
 /// Construct the OpenAgent product runtime from its conventional application
@@ -78,4 +110,25 @@ pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap>
         builder = builder.workspace(workspace);
     }
     builder.build().map_err(Into::into)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::qualified_windows_account_name;
+
+    #[test]
+    fn qualifies_bare_windows_username_for_sandbox_setup_acl() {
+        assert_eq!(
+            qualified_windows_account_name(Some("agent"), Some("WORKSTATION")),
+            Some(r"WORKSTATION\agent".to_string())
+        );
+        assert_eq!(
+            qualified_windows_account_name(Some(r"DOMAIN\agent"), Some("WORKSTATION")),
+            Some(r"DOMAIN\agent".to_string())
+        );
+        assert_eq!(
+            qualified_windows_account_name(Some("agent@example.com"), Some("WORKSTATION")),
+            Some("agent@example.com".to_string())
+        );
+    }
 }
