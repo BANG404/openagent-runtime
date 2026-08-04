@@ -233,6 +233,12 @@ state transition over reconciliation or reconstruction heuristics.
   command; never retry it through the non-elevated or ambient path. Preserve
   Codex's secure private-desktop default for every Windows backend rather than
   inheriting the caller's interactive desktop.
+  Before the dedicated Windows wrapper enters Codex setup, qualify a bare
+  `USERNAME` as `USERDOMAIN\\USERNAME`. Codex resolves that value to protect its
+  setup marker; a bare name can resolve to the computer account when the machine
+  and login names coincide, leaving the real caller unable to read the marker.
+  Do this only in the pre-runtime wrapper process after the target environment
+  is serialized, never by mutating the long-lived product process.
 - Keep the authoritative Linux runtime tests backed by an installed Bubblewrap
   executable. SDK CI sets `OPENAGENT_BWRAP_INTEGRATION=1`; they must prove a
   managed command can write its workspace while an adjacent host file remains
