@@ -155,7 +155,7 @@ fn sandbox_environment() -> HashMap<&'static str, String> {
     ]
     .into_iter()
     .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
-        .collect()
+    .collect()
 }
 
 fn sandbox_environment_with_temp(temp: &std::path::Path) -> HashMap<&'static str, String> {
