@@ -125,6 +125,12 @@ desktop access.
   dialects or registered host backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
+- When the bundled `find-skills` skill is available, skill discovery guidance
+  is always visible even if category compaction hides its description. Agents
+  should proactively search only for material capability gaps in specialized,
+  complex, or deep work, prefer project installation for repository-specific
+  skills, reserve global installation for cross-workspace capabilities, and
+  review third-party content before requesting or relying on an installation.
 - Tool approval and runtime permissions are independent. Approval is `manual`,
   flash-model `auto`, or `off`; it never selects a confinement boundary. The
   removed legacy `sandbox` approval value is read once as `off` so the next
