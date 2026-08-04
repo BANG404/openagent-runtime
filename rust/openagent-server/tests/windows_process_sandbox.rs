@@ -3,7 +3,7 @@
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::process::Command;
 
 fn fail_wfp_diagnostic(code: &str) -> ! {
@@ -305,7 +305,7 @@ impl OfflineNetworkBoundary {
     }
 }
 
-fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
+fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
     let temp = tempfile::tempdir().unwrap();
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
     // explicit child allow ACE cannot override. Codex's elevated integration
@@ -322,21 +322,44 @@ fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
     std::fs::create_dir(&state_root).unwrap();
     std::fs::create_dir(&sandbox_temp).unwrap();
 
-    let listener_address = match boundary {
-        OfflineNetworkBoundary::Firewall => "127.0.0.1:0",
+    let (listener, connect_host) = match boundary {
+        OfflineNetworkBoundary::Firewall => {
+            // A UDP connect selects the active local interface without sending
+            // traffic. Windows can exempt same-host loopback from ordinary
+            // Firewall evaluation, so exercise Codex's broad non-loopback
+            // outbound rule against the host's real interface address.
+            let route_probe = UdpSocket::bind("0.0.0.0:0")
+                .unwrap_or_else(|_| boundary.fail("route-probe-bind-failed"));
+            route_probe
+                .connect("192.0.2.1:9")
+                .unwrap_or_else(|_| boundary.fail("route-probe-connect-failed"));
+            let host = route_probe
+                .local_addr()
+                .unwrap_or_else(|_| boundary.fail("route-probe-address-failed"))
+                .ip();
+            if host.is_loopback() || host.is_unspecified() || !matches!(host, IpAddr::V4(_)) {
+                boundary.fail("route-probe-address-invalid");
+            }
+            let listener = TcpListener::bind(SocketAddr::new(host, 0))
+                .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
+            (listener, host.to_string())
+        }
         // Codex's persistent WFP filters independently block TCP and UDP DNS
         // traffic for the offline account. Allow ordinary local binding for
         // this case so the firewall loopback rule cannot satisfy the WFP test.
-        OfflineNetworkBoundary::WfpDns => "127.0.0.1:53",
+        OfflineNetworkBoundary::WfpDns => (
+            TcpListener::bind("127.0.0.1:53")
+                .unwrap_or_else(|_| boundary.fail("listener-bind-failed")),
+            "127.0.0.1".to_string(),
+        ),
     };
-    let listener = TcpListener::bind(listener_address)
-        .unwrap_or_else(|_| boundary.fail("listener-bind-failed"));
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let marker = workspace.join("child-started.txt");
     let script = format!(
-        "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1', {})",
+        "$ErrorActionPreference='Stop'; [Console]::Out.WriteLine('OPENAGENT_WFP_CHILD_STARTED'); Set-Content -LiteralPath '{}' -Value started; $client = [Net.Sockets.TcpClient]::new(); $client.Connect('{}', {})",
         marker.display(),
+        connect_host,
         port
     );
     let profile = json!({
@@ -413,16 +436,24 @@ fn assert_offline_account_blocks_loopback(boundary: OfflineNetworkBoundary) {
     }
 }
 
+fn windows_network_integration_enabled() -> bool {
+    std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_some()
+}
+
 #[test]
-fn elevated_offline_account_blocks_firewall_and_wfp_loopback_paths() {
-    if std::env::var_os("OPENAGENT_WINDOWS_WFP_INTEGRATION").is_none() {
+fn elevated_offline_account_firewall_blocks_non_loopback_network_access() {
+    if !windows_network_integration_enabled() {
         return;
     }
 
-    // Codex uses a user-scoped Windows Firewall rule as the broad offline
-    // boundary and persistent WFP filters as an independent DNS/SMB/ICMP
-    // backstop. Exercise the two layers separately and sequentially because
-    // both setup paths reconcile the same persistent offline account rules.
-    assert_offline_account_blocks_loopback(OfflineNetworkBoundary::Firewall);
-    assert_offline_account_blocks_loopback(OfflineNetworkBoundary::WfpDns);
+    assert_offline_account_blocks_network(OfflineNetworkBoundary::Firewall);
+}
+
+#[test]
+fn elevated_offline_account_wfp_blocks_dns_network_access() {
+    if !windows_network_integration_enabled() {
+        return;
+    }
+
+    assert_offline_account_blocks_network(OfflineNetworkBoundary::WfpDns);
 }
