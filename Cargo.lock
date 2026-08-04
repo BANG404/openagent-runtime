@@ -6525,6 +6525,7 @@ dependencies = [
  "codex-linux-sandbox",
  "codex-sandboxing",
  "codex-windows-sandbox",
+ "dirs 5.0.1",
  "openagent-runtime",
  "tokio",
 ]

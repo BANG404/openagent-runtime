@@ -42,7 +42,10 @@ and the compiling `tests/embedded_backend.rs` reference.
 cross-platform `~/.openagent` application-data root, configuration, bundled
 skills, SQLite store, and launch-workspace policy before delegating construction
 to this crate. `OPENAGENT_HOME` overrides that complete root. Tauri and HTTP
-hosts select transports outside the runtime.
+hosts select transports outside the runtime. The Tauri debug composition opts
+into `~/.openagent-dev` when the override is absent. Product bootstrap stops
+when both the primary configuration and its backup are unreadable, preserving
+the files instead of substituting a writable default configuration.
 
 ## Application diagnostics
 

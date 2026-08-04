@@ -40,6 +40,11 @@ touches the host application's transcript UI, read the host repository's
   logs, and other durable product state beneath that one root. Migrate the
   former platform configuration directory only when the new default root does
   not exist, and never merge two populated roots automatically.
+  The Tauri debug composition uses `~/.openagent-dev` unless
+  `OPENAGENT_HOME` is explicit, so development schemas cannot rewrite an
+  installed release's state. Treat a configuration that neither the primary
+  file nor its backup can deserialize as a fatal bootstrap error; never expose
+  `Config::default()` as a writable recovery snapshot for an existing file.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
   and runtime.

@@ -76,11 +76,28 @@ fn qualified_windows_account_name(username: Option<&str>, domain: Option<&str>) 
 /// Construct the OpenAgent product runtime from its conventional application
 /// directory, persistent SQLite store, bundled skills, and launch context.
 pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
+    bootstrap_runtime_inner(agent_server)
+}
+
+/// Construct a development desktop runtime without sharing writable product
+/// state with an installed release. An explicit `OPENAGENT_HOME` still wins so
+/// developers can deliberately select another fixture or test root.
+pub fn bootstrap_development_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
+    if std::env::var_os("OPENAGENT_HOME").is_none() {
+        let home = dirs::home_dir().context("Failed to resolve development user home")?;
+        // Bootstrap runs before the product creates worker threads or child
+        // processes, so establishing the process-wide product root is safe.
+        std::env::set_var("OPENAGENT_HOME", home.join(".openagent-dev"));
+    }
+    bootstrap_runtime_inner(agent_server)
+}
+
+fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
     config::ensure_config_dir().context("Failed to prepare application data directory")?;
-    let mut config = load_config().unwrap_or_else(|error| {
-        eprintln!("[openagent] Failed to load config, using defaults: {error}");
-        Default::default()
-    });
+    // A malformed or forward-incompatible persisted configuration is user
+    // data, not evidence that this is a first launch. Abort before exposing a
+    // default snapshot that a settings surface could save over the original.
+    let mut config = load_config().context("Failed to load persisted OpenAgent configuration")?;
     if !config::config_path().exists() {
         match config::update_config(config.clone(), |_| Ok(())) {
             Ok((saved, ())) => config = saved,
