@@ -132,7 +132,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   non-draft pull request targeting `main` at the exact validated head. Run this
   policy from the trusted default-branch workflow, never from PR code, and use
   the repository `GITHUB_TOKEN` without an administrator bypass so branch
-  protection remains the final authority for the reporter App-bound status.
+  protection remains the final authority for the reporter App-bound status. The
+  merge job's least-privileged contract is `contents: write`,
+  `pull-requests: read`, and `statuses: read`: it must re-read the exact commit's
+  trusted status before merging rather than trusting only the triggering event.
   Superseded, ambiguous, third-party, draft, or policy-blocked pull requests
   remain open for explicit review.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a

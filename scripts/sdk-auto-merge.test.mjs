@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -18,6 +19,27 @@ const eligiblePullRequest = {
   draft: false,
   state: "open",
 };
+
+test("auto-merge job grants exactly the permissions required by its policy", () => {
+  const workflow = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  const autoMergeJob = workflow.slice(workflow.indexOf("\n  auto-merge:"));
+  const permissions = autoMergeJob.match(
+    /\n    permissions:\n((?:      [a-z-]+: (?:read|write)\n)+)/,
+  );
+
+  assert.ok(permissions, "auto-merge job permissions block is required");
+  assert.deepEqual(
+    permissions[1]
+      .trim()
+      .split("\n")
+      .map((line) => line.trim())
+      .sort(),
+    ["contents: write", "pull-requests: read", "statuses: read"],
+  );
+});
 
 test("accepts only an open owner-authored PR at the exact validated head", () => {
   assert.equal(isEligibleOwnerPullRequest(eligiblePullRequest, expected), true);
