@@ -65,6 +65,8 @@ zstd = "0.13"
 sha2 = "0.10"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+lark-channel = { version = "0.6", features = ["websocket"] }
+qq-bot-rs = "0.1"
 bytes = "1"
 hnsw_rs = "0.3.4"
 html2text = "0.17.1"

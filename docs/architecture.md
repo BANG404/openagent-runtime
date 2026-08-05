@@ -104,8 +104,10 @@ desktop access.
 - Product hosts explicitly start channel supervisors after runtime construction.
   Channel adapters use `OpenAgentFacade` for conversation creation and raw input,
   persist only transport login/routing state beneath the product root, and never
-  expose QR login material through the shared runtime event bus. The WeChat
-  adapter maps one iLink user to one durable conversation per active workspace.
+  expose credentials or QR login material through the shared runtime event bus.
+  Feishu/Lark, Telegram, QQ, WeChat, Discord, and Slack map one external peer to
+  one durable conversation per active workspace; `/new` rotates only that peer's
+  mapping.
 - `CheckpointData.messages` and `CheckpointData.flow` remain the durable
   authorities. Transport events and SSE snapshots are projections only.
 - Remote workspaces execute in their existing workspace process. The gateway
