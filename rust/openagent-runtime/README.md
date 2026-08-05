@@ -13,6 +13,12 @@ start a transport. Persistent storage and a workspace are explicit builder
 inputs; a runtime without conversation storage is valid for focused embedded
 and test scenarios.
 
+Product hosts may explicitly call `channels::start_channel_supervisor` after
+construction. Messaging adapters enter through `OpenAgentFacade`, so channel
+turns retain the same durable conversation and execution semantics. QR login
+material remains in the runtime's local-only channel status and is never sent
+through the shared event bus.
+
 ```rust
 use openagent_runtime::{config::Config, OpenAgentRuntime};
 
