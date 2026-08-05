@@ -418,6 +418,22 @@ pub struct RemoteGatewayConfig {
     pub allowed_workspaces: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WechatChannelConfig {
+    /// The adapter is inert until explicitly enabled in Settings.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Empty allows any direct-message user; otherwise only listed iLink user IDs are accepted.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelConfig {
+    #[serde(default)]
+    pub wechat: WechatChannelConfig,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -494,6 +510,8 @@ pub struct Config {
     pub recent_workspaces: Vec<RecentWorkspace>,
     #[serde(default)]
     pub remote_gateway: RemoteGatewayConfig,
+    #[serde(default)]
+    pub channels: ChannelConfig,
 }
 
 fn default_theme() -> String {
@@ -681,6 +699,16 @@ pub fn normalize_config(config: &mut Config) {
         .retain(|path| !path.trim().is_empty());
     config.remote_gateway.allowed_workspaces.sort();
     config.remote_gateway.allowed_workspaces.dedup();
+    config.channels.wechat.allowed_user_ids = config
+        .channels
+        .wechat
+        .allowed_user_ids
+        .iter()
+        .map(|user_id| user_id.trim().to_string())
+        .filter(|user_id| !user_id.is_empty())
+        .collect();
+    config.channels.wechat.allowed_user_ids.sort();
+    config.channels.wechat.allowed_user_ids.dedup();
     for provider in &mut config.providers {
         if !SUPPORTED_PROVIDER_TYPES.contains(&provider.provider.as_str()) {
             provider.enabled = false;
@@ -826,6 +854,7 @@ impl Default for Config {
             workspace: String::new(),
             recent_workspaces: Vec::new(),
             remote_gateway: RemoteGatewayConfig::default(),
+            channels: ChannelConfig::default(),
         };
         normalize_config(&mut config);
         config

@@ -276,6 +276,8 @@ pub struct AppState {
     pub terminal_approval_grants: TerminalApprovalGrants,
     pub process_sandbox: Option<SharedProcessSandbox>,
     pub scheduled_chat_hooks: Arc<Mutex<HashMap<String, ScheduledChatHookState>>>,
+    /// Runtime-owned channel lifecycle and local-only connection status.
+    pub channels: crate::channels::ChannelRegistry,
 }
 
 impl AppState {
@@ -326,6 +328,7 @@ impl AppState {
             terminal_approval_grants,
             process_sandbox,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),
+            channels: crate::channels::ChannelRegistry::default(),
         }
     }
 }

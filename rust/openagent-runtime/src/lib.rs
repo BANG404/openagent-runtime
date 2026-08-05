@@ -1,3 +1,4 @@
+pub mod channels;
 pub mod chat_lifecycle;
 pub mod checkpoint;
 pub mod commands;
