@@ -119,30 +119,18 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 ## Safety and verification
 
-- Pull requests, `main` pushes, and `release/**` pushes dispatch the public host
-  repository's trusted `sdk-ci.yml` workflow at the immutable SDK commit. An
-  ordinary pull request selects only changed Rust packages and directly owned
-  TypeScript, Harness, host-contract, or platform-sandbox checks; it does not
-  run workspace-wide, all-feature, or unrelated downstream compilation. A
-  `main` push runs every capability's fast contract as forward integration. A
-  `release/**` push, or an explicit full dispatch, runs workspace-wide,
-  all-feature, cross-platform qualification. Cargo and CI-router changes remain
-  conservative and select every capability even on pull requests. Keep package
-  classification in `scripts/sdk-ci-changes.mjs` aligned with crate ownership.
-  Keep the pull-request dispatch path limited to classification and dispatch;
-  never send SDK paths, source, patches, command output, build artifacts, or
-  credentials as dispatch inputs.
-- A successful `Public SDK CI` commit status triggers the default branch's
-  automatic-merge policy. It squash-merges only one open, owner-authored,
-  non-draft pull request targeting `main` at the exact validated head. Run this
-  policy from the trusted default-branch workflow, never from PR code, and use
-  the repository `GITHUB_TOKEN` without an administrator bypass so branch
-  protection remains the final authority for the reporter App-bound status. The
-  merge job's least-privileged contract is `contents: write`,
-  `pull-requests: read`, and `statuses: read`: it must re-read the exact commit's
-  trusted status before merging rather than trusting only the triggering event.
-  Superseded, ambiguous, third-party, draft, or policy-blocked pull requests
-  remain open for explicit review.
+- This private repository uses direct, focused pushes to `main`; it does not use
+  pull requests or run CI for ordinary `main` updates. Local verification is the
+  authoring gate, so run the affected commands above before each push.
+- SDK release tags, the nightly schedule, and explicit workflow dispatches send
+  the immutable SDK commit to the public host repository's trusted `sdk-ci.yml`
+  workflow with every capability and the full cross-platform tier selected.
+  The SDK Release workflow must observe the exact commit's successful
+  `Public SDK full validation passed` status before any build or publish job.
+  Keep package classification in `scripts/sdk-ci-changes.mjs` aligned with crate
+  ownership even though these authoritative runs currently force every
+  capability. Never send SDK paths, source, patches, command output, build
+  artifacts, or credentials as dispatch inputs.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a
   public SDK job fails, reproduce the named stage with the commands above in a
   private checkout to inspect its full output.
@@ -159,6 +147,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 ## Git workflow
 
-Create focused Conventional Commits, stage explicit paths only, and never mix
-unrelated host changes into an SDK commit. After committing here, update the
-host repository's submodule gitlink in its own focused commit.
+Create focused Conventional Commits, stage explicit paths only, push them
+directly to `main`, and never mix unrelated host changes into an SDK commit.
+After committing here, update the host repository's submodule gitlink in its
+own focused commit.

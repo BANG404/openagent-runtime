@@ -10,8 +10,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
-  actions: write
 
 jobs:
   prepare:
@@ -33,18 +31,15 @@ jobs:
           cargo check --workspace
           node scripts/release.mjs --verify-tag "sdk-v$VERSION"
           git diff --check
-      - name: Open release pull request
+      - name: Push synchronized release commit
         env:
-          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
           tag="sdk-v$VERSION"
-          branch="release/$tag"
           if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
             echo "Immutable tag $tag already exists" >&2
             exit 1
           fi
-          git switch -c "$branch"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.lock \
@@ -54,10 +49,11 @@ jobs:
             harness-typescript/package.json \
             harness-typescript/openapi.yaml
           git commit -m "chore(release): prepare $tag"
-          git push origin "HEAD:refs/heads/$branch"
-          gh pr create \
-            --base main \
-            --head "$branch" \
-            --title "chore(release): prepare $tag" \
-            --body "Synchronizes the private daemon and public harness client at $VERSION. Merge after SDK CI passes, then create tag \`$tag\` on the merge commit to publish."
-          gh workflow run ci.yml --ref "$branch"
+          git push origin "HEAD:refs/heads/main"
+          {
+            echo "### SDK release source ready"
+            echo
+            echo "- Commit: \`$(git rev-parse HEAD)\`"
+            echo "- Release tag: \`$tag\`"
+            echo "- Next: push the immutable tag; release qualification runs before any build or publish job"
+          } >> "$GITHUB_STEP_SUMMARY"

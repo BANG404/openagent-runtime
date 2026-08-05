@@ -118,6 +118,5 @@ test("shared sandbox and Cargo changes select every affected platform", () => {
 
 test("CI router changes and explicit forcing select every capability", () => {
   assert.deepEqual(classifySdkChanges([".github/workflows/ci.yml"]), all);
-  assert.deepEqual(classifySdkChanges(["scripts/sdk-auto-merge.mjs"]), all);
   assert.deepEqual(classifySdkChanges([], true), all);
 });

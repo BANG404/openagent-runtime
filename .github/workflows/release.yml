@@ -7,9 +7,42 @@ on:
 permissions:
   contents: write
   id-token: write
+  statuses: read
 
 jobs:
+  qualify:
+    name: Wait for complete public qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    steps:
+      - name: Require successful full SDK status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_SHA: ${{ github.sha }}
+          SDK_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          for attempt in {1..180}; do
+            status="$(
+              gh api "repos/$SDK_REPOSITORY/commits/$SDK_SHA/status" \
+                --jq '[.statuses[] | select(.context == "Public SDK CI")][0]
+                  | if . == null then "missing\t" else [.state, .description] | @tsv end'
+            )"
+            IFS=$'\t' read -r state description <<< "$status"
+            if [[ "$state" == "success" && "$description" == "Public SDK full validation passed" ]]; then
+              exit 0
+            fi
+            if [[ "$state" == "failure" && "$description" == "Public SDK full validation failed" ]]; then
+              echo "Complete public SDK qualification failed for $SDK_SHA." >&2
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "Timed out waiting for complete public SDK qualification for $SDK_SHA." >&2
+          exit 1
+
   verify:
+    needs: qualify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

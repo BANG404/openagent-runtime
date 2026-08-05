@@ -1,31 +1,23 @@
 name: SDK CI
 
 on:
-  pull_request:
-  status:
   push:
-    branches:
-      - main
-      - release/**
+    tags:
+      - sdk-v*
+  schedule:
+    - cron: "41 18 * * *"
   workflow_dispatch:
-    inputs:
-      full:
-        description: Run release-grade cross-platform qualification
-        required: true
-        default: false
-        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: sdk-ci-${{ github.event.pull_request.number || github.event.sha || github.ref }}
+  group: sdk-ci-${{ github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
   dispatch:
     name: Dispatch public SDK CI
-    if: github.event_name != 'status'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,14 +26,14 @@ jobs:
           fetch-depth: 0
 
       - name: Test SDK capability routing
-        run: node --test scripts/sdk-ci-changes.test.mjs scripts/sdk-auto-merge.test.mjs
+        run: node --test scripts/sdk-ci-changes.test.mjs
 
       - name: Classify changed SDK capabilities
         id: changes
         env:
           SDK_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          SDK_CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          SDK_CI_FORCE_ALL: ${{ github.event_name != 'pull_request' }}
+          SDK_CI_HEAD_SHA: ${{ github.sha }}
+          SDK_CI_FORCE_ALL: true
         run: node scripts/sdk-ci-changes.mjs >> "$GITHUB_OUTPUT"
 
       - name: Create public CI dispatcher token
@@ -56,13 +48,13 @@ jobs:
       - name: Dispatch immutable SDK revision
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          SDK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SDK_SHA: ${{ github.sha }}
         run: |
           gh api --method POST \
             repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches \
             -f ref=master \
             -f "inputs[sdk_sha]=$SDK_SHA" \
-            -f "inputs[full]=${{ startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && inputs.full) }}" \
+            -f "inputs[full]=true" \
             -f "inputs[rust]=${{ steps.changes.outputs.rust }}" \
             -f "inputs[rust_packages]=${{ steps.changes.outputs.rustPackages }}" \
             -f "inputs[linux_sandbox]=${{ steps.changes.outputs.linuxSandbox }}" \
@@ -72,32 +64,3 @@ jobs:
             -f "inputs[harness]=${{ steps.changes.outputs.harness }}" \
             -f "inputs[host]=${{ steps.changes.outputs.host }}"
 
-  auto-merge:
-    name: Auto-merge validated owner PR
-    if: >-
-      github.event_name == 'status' &&
-      github.event.context == 'Public SDK CI' &&
-      github.event.state == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      pull-requests: read
-      statuses: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Test automatic merge policy
-        run: node --test scripts/sdk-auto-merge.test.mjs
-
-      - name: Squash-merge the exact validated head
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SDK_REPOSITORY: ${{ github.repository }}
-          SDK_REPOSITORY_OWNER: ${{ github.repository_owner }}
-          SDK_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          SDK_STATUS_CONTEXT: ${{ github.event.context }}
-          SDK_STATUS_STATE: ${{ github.event.state }}
-          SDK_STATUS_TARGET_URL: ${{ github.event.target_url }}
-          SDK_VALIDATED_SHA: ${{ github.event.sha }}
-        run: node scripts/sdk-auto-merge.mjs

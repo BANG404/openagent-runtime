@@ -93,15 +93,18 @@ await agent.stop();
 
 ## CI and releases
 
-`.github/workflows/ci.yml` verifies Rust formatting, Clippy, workspace tests,
-the public package on Linux and Windows, a real daemon/client contract smoke
-test, and compatibility with the current public desktop host.
+Ordinary changes are pushed directly to `main` after local verification; pull
+requests and per-push CI are intentionally not part of the private SDK flow.
+The nightly schedule and manual CI dispatch run complete qualification through
+the public host's trusted runners.
 
-Run **Prepare SDK Release** with an exact SemVer to open a synchronized release
-PR. After it passes and merges, create immutable tag `sdk-vX.Y.Z`. The tag
-workflow rebuilds and tests the source, publishes the thin npm client through
-npm Trusted Publishing, builds checksummed private server binaries for Windows,
-Linux, and macOS, and creates a release in this private repository.
+Run **Prepare SDK Release** with an exact SemVer to push the synchronized
+version commit directly to `main`, then create immutable tag `sdk-vX.Y.Z` at
+that commit. The tag dispatches complete public qualification. The Release
+workflow waits for that exact full result before it rebuilds and tests the
+source, publishes the thin npm client through npm Trusted Publishing, builds
+checksummed private server binaries for Windows, Linux, and macOS, and creates
+a release in this private repository.
 
 Before the first automated npm release, reserve
 `@bang404/openagent-harness` with one manual publish, create the `npm` GitHub
