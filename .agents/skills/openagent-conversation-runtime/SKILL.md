@@ -54,6 +54,10 @@ state transition over reconciliation or reconstruction heuristics.
   trailing assistant records aborted, and append the durable UI-only
   `runtime_interrupted` record. Failure appends `runtime_error`, retaining all
   retry/fallback attempts in order.
+- Automatic model recovery retries each configured model three times by default
+  and waits the configured delay between failed attempts; the default delay is
+  30 seconds. Keep that wait cancellation-aware, retain explicit user settings,
+  and emit each failed attempt in order within the same logical assistant turn.
 - UI-only records are durable but must be filtered from provider projection.
 
 ## Provider projection

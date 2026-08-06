@@ -323,7 +323,7 @@ fn default_model_retry_count() -> usize {
 }
 
 fn default_model_retry_delay_ms() -> u64 {
-    1_000
+    30_000
 }
 
 impl Default for ModelRetryConfig {
@@ -1289,6 +1289,17 @@ mod tests {
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn model_retry_defaults_to_three_retries_with_a_thirty_second_delay() {
+        for config in [
+            Config::default(),
+            toml::from_str::<Config>("").expect("empty config should use field defaults"),
+        ] {
+            assert_eq!(config.model_retry.retry_count, 3);
+            assert_eq!(config.model_retry.retry_delay_ms, 30_000);
+        }
     }
 
     #[test]
