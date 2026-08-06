@@ -731,7 +731,7 @@ fn default_memory_retrieval_enabled() -> bool {
 }
 
 fn default_context_compaction_threshold() -> usize {
-    24_000
+    200_000
 }
 
 fn default_html_preview_fixed_height() -> usize {
@@ -1225,6 +1225,11 @@ mod tests {
     #[test]
     fn agent_turn_limit_is_disabled_by_default() {
         assert!(!Config::default().agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn context_compaction_defaults_to_two_hundred_thousand_tokens() {
+        assert_eq!(Config::default().context_compaction_threshold, 200_000);
     }
 
     #[test]

@@ -110,6 +110,9 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Compaction
 
+- The global context-compaction trigger defaults to 200,000 approximate tokens.
+  Preserve an explicit user-configured global threshold, and let a per-model
+  threshold override it for that model.
 - Compaction summaries are concise continuation briefs with four ordered
   sections: current progress, key decisions, constraints and user preferences,
   and next steps. Preserve operationally relevant exact details, merge
