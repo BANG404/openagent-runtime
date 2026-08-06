@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 
 use crate::permissions::PermissionProfile;
 
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigCompatibility {
+    Missing,
+    Current,
+    Legacy(u32),
+    Future(u32),
+    Invalid,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AgentConfig {
     #[serde(default)]
@@ -510,6 +521,10 @@ fn default_feishu_domain() -> String {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Version of the persisted configuration shape. Missing values identify
+    /// configurations written before the versioned compatibility baseline.
+    #[serde(default)]
+    pub config_version: u32,
     #[serde(default = "default_agent_turn_limit_enabled")]
     pub agent_turn_limit_enabled: bool,
     #[serde(default = "default_agent_max_turns")]
@@ -728,6 +743,7 @@ fn default_fetch_page_size() -> usize {
 }
 
 pub fn normalize_config(config: &mut Config) {
+    config.config_version = CURRENT_CONFIG_VERSION;
     if !valid_quick_chat_shortcut(&config.quick_chat_shortcut) {
         config.quick_chat_shortcut = default_quick_chat_shortcut();
     }
@@ -905,6 +921,7 @@ pub fn context_compaction_threshold_for_binding(
 impl Default for Config {
     fn default() -> Self {
         let mut config = Config {
+            config_version: CURRENT_CONFIG_VERSION,
             agent_turn_limit_enabled: default_agent_turn_limit_enabled(),
             agent_max_turns: default_agent_max_turns(),
             context_compaction_enabled: default_context_compaction_enabled(),
@@ -1023,9 +1040,40 @@ pub fn load_config() -> Result<Config> {
     }
 }
 
+pub fn inspect_config_compatibility() -> ConfigCompatibility {
+    let path = config_path();
+    let candidate = if path.exists() {
+        path
+    } else {
+        let backup = path.with_extension("toml.bak");
+        if !backup.exists() {
+            return ConfigCompatibility::Missing;
+        }
+        backup
+    };
+    let Ok(content) = std::fs::read_to_string(candidate) else {
+        return ConfigCompatibility::Invalid;
+    };
+    let Ok(config) = toml::from_str::<Config>(&content) else {
+        return ConfigCompatibility::Invalid;
+    };
+    match config.config_version.cmp(&CURRENT_CONFIG_VERSION) {
+        std::cmp::Ordering::Less => ConfigCompatibility::Legacy(config.config_version),
+        std::cmp::Ordering::Equal => ConfigCompatibility::Current,
+        std::cmp::Ordering::Greater => ConfigCompatibility::Future(config.config_version),
+    }
+}
+
 fn load_config_from_path(path: &Path) -> Result<Config> {
     let content = std::fs::read_to_string(path)?;
     let mut config: Config = toml::from_str(&content)?;
+    if config.config_version != CURRENT_CONFIG_VERSION {
+        anyhow::bail!(
+            "Configuration version {} is incompatible with supported version {}",
+            config.config_version,
+            CURRENT_CONFIG_VERSION
+        );
+    }
     normalize_config(&mut config);
     Ok(config)
 }
@@ -1041,6 +1089,7 @@ pub fn save_config(config: &Config) -> Result<()> {
         if std::str::from_utf8(&previous)
             .ok()
             .and_then(|content| toml::from_str::<Config>(content).ok())
+            .filter(|config| config.config_version == CURRENT_CONFIG_VERSION)
             .is_some()
         {
             atomic_write(&path.with_extension("toml.bak"), &previous)?;
@@ -1110,7 +1159,7 @@ mod tests {
         normalize_config, normalize_openai_base_url, provider_default_base_url,
         provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode, Config,
         DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig, ReasoningEffort,
-        SUPPORTED_PROVIDER_TYPES,
+        CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
@@ -1340,6 +1389,18 @@ network = "restricted"
         invalid.quick_chat_shortcut = "KeyK".into();
         normalize_config(&mut invalid);
         assert_eq!(invalid.quick_chat_shortcut, "CommandOrControl+Shift+Space");
+    }
+
+    #[test]
+    fn configuration_version_distinguishes_legacy_and_fresh_shapes() {
+        let legacy: Config = toml::from_str("").expect("legacy config should deserialize");
+        assert_eq!(legacy.config_version, 0);
+
+        let fresh = Config::default();
+        assert_eq!(fresh.config_version, CURRENT_CONFIG_VERSION);
+        assert!(toml::to_string(&fresh)
+            .expect("serialize config")
+            .contains("config_version = 1"));
     }
 
     #[test]

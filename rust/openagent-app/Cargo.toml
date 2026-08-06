@@ -15,6 +15,7 @@ openagent-runtime = { path = "../openagent-runtime" }
 anyhow = "1"
 dirs = "5"
 tokio = { version = "1", features = ["sync"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 codex-linux-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }

@@ -42,9 +42,14 @@ touches the host application's transcript UI, read the host repository's
   not exist, and never merge two populated roots automatically.
   The Tauri debug composition uses `~/.openagent-dev` unless
   `OPENAGENT_HOME` is explicit, so development schemas cannot rewrite an
-  installed release's state. Treat a configuration that neither the primary
-  file nor its backup can deserialize as a fatal bootstrap error; never expose
-  `Config::default()` as a writable recovery snapshot for an existing file.
+  installed release's state. Persist an explicit configuration version and
+  inspect configuration plus SQLite compatibility before runtime bootstrap.
+  An interactive product host may replace incompatible state only after the
+  user confirms the reported transition and the SDK has durably backed up every
+  file in the affected settings/conversation scope. Non-interactive hosts must
+  stop with an actionable transition-required error. Never expose
+  `Config::default()` as a writable recovery snapshot for existing state before
+  that backup-and-consent boundary.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
   and runtime.

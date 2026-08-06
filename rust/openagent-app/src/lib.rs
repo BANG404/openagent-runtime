@@ -10,6 +10,12 @@ use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
+mod persistence;
+
+pub use persistence::{
+    apply_persistence_transition, pending_persistence_transition, PersistenceTransitionPlan,
+};
+
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 const _: &str = env!(
     "CODEX_BWRAP_SHA256",
@@ -83,17 +89,35 @@ pub fn bootstrap_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap>
 /// state with an installed release. An explicit `OPENAGENT_HOME` still wins so
 /// developers can deliberately select another fixture or test root.
 pub fn bootstrap_development_runtime(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
+    ensure_development_data_root()?;
+    bootstrap_runtime_inner(agent_server)
+}
+
+pub fn pending_development_persistence_transition(
+) -> anyhow::Result<Option<PersistenceTransitionPlan>> {
+    ensure_development_data_root()?;
+    pending_persistence_transition()
+}
+
+fn ensure_development_data_root() -> anyhow::Result<()> {
     if std::env::var_os("OPENAGENT_HOME").is_none() {
         let home = dirs::home_dir().context("Failed to resolve development user home")?;
         // Bootstrap runs before the product creates worker threads or child
         // processes, so establishing the process-wide product root is safe.
         std::env::set_var("OPENAGENT_HOME", home.join(".openagent-dev"));
     }
-    bootstrap_runtime_inner(agent_server)
+    Ok(())
 }
 
 fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
     config::ensure_config_dir().context("Failed to prepare application data directory")?;
+    if let Some(plan) = pending_persistence_transition()? {
+        anyhow::bail!(
+            "A confirmed persistence transition is required for {} before startup; back up data under {}",
+            plan.scope_label(),
+            plan.backup_dir.display()
+        );
+    }
     // A malformed or forward-incompatible persisted configuration is user
     // data, not evidence that this is a first launch. Abort before exposing a
     // default snapshot that a settings surface could save over the original.

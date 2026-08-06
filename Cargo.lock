@@ -6548,6 +6548,7 @@ dependencies = [
  "codex-windows-sandbox",
  "dirs 5.0.1",
  "openagent-runtime",
+ "rusqlite",
  "tokio",
 ]
 

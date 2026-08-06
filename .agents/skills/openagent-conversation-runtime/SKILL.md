@@ -320,6 +320,13 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Persistence evolution
 
+- Treat the explicit configuration version and SQLite `user_version` as one
+  product-startup compatibility boundary. Supported older shapes require an
+  explicit migration or normalization path. State outside the declared support
+  window must be reported before runtime construction; never silently replace
+  it or surface writable defaults. An interactive host may create a fresh
+  settings or conversation store only after explicit user consent and a durable
+  backup of every affected file; non-interactive hosts must stop.
 - Treat SQLite `user_version` as the schema authority. Upgrade only through an
   explicit version step, and reject databases newer than the running build.
 - Make every schema step atomic: schema changes, data backfills, and the version

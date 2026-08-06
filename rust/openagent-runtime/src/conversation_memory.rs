@@ -72,6 +72,15 @@ const CURRENT_SCHEMA_VERSION: i64 = 1;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationSchemaCompatibility {
+    MissingOrEmpty,
+    Current,
+    Legacy(i64),
+    Future(i64),
+    Invalid,
+}
+
 fn is_sqlite_lock_error(error: &rusqlite::Error) -> bool {
     matches!(
         error,
@@ -369,6 +378,57 @@ fn backup_before_migration(
         });
     }
     Ok(Some(backup_path))
+}
+
+pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompatibility {
+    let db_path = data_dir.join("messages.db");
+    if !db_path.exists() {
+        return ConversationSchemaCompatibility::MissingOrEmpty;
+    }
+
+    let Ok(conn) =
+        Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return ConversationSchemaCompatibility::Invalid;
+    };
+    let Ok(version) = schema_version(&conn) else {
+        return ConversationSchemaCompatibility::Invalid;
+    };
+    if version > CURRENT_SCHEMA_VERSION {
+        return ConversationSchemaCompatibility::Future(version);
+    }
+    if version == CURRENT_SCHEMA_VERSION {
+        return if validate_current_schema(&conn).is_ok() {
+            ConversationSchemaCompatibility::Current
+        } else {
+            ConversationSchemaCompatibility::Invalid
+        };
+    }
+    if version == 0 && contains_application_tables(&conn).ok() == Some(false) {
+        return ConversationSchemaCompatibility::MissingOrEmpty;
+    }
+    ConversationSchemaCompatibility::Legacy(version)
+}
+
+pub fn backup_conversation_database(data_dir: &Path, destination: &Path) -> Result<()> {
+    let db_path = data_dir.join("messages.db");
+    if !db_path.exists() {
+        return Ok(());
+    }
+    if destination.exists() {
+        bail!("Conversation backup destination already exists");
+    }
+    let conn = Connection::open(&db_path).context("Failed to open conversation database")?;
+    let destination = destination.to_string_lossy().into_owned();
+    conn.execute("VACUUM main INTO ?1", params![destination])
+        .context("Failed to create a consistent conversation database backup")?;
+    drop(conn);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&destination)?
+        .sync_all()
+        .context("Failed to synchronize conversation database backup")?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
