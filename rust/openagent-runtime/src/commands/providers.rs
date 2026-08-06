@@ -34,6 +34,18 @@ pub(super) fn make_anthropic_client(
     builder.build().map_err(|e| e.to_string())
 }
 
+pub(super) fn make_anthropic_completion_model(
+    api_key: &str,
+    base_url: &str,
+    model_name: &str,
+) -> Result<anthropic::completion::CompletionModel, String> {
+    let client = make_anthropic_client(api_key, base_url)?;
+    Ok(
+        anthropic::completion::CompletionModel::with_model(client, model_name)
+            .with_automatic_caching(),
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpenAiCompatibilityHttpClient {
     inner: ReqwestClient,
@@ -164,9 +176,7 @@ macro_rules! with_provider_completion_model {
     ($provider:expr, $api_key:expr, $base_url:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
         match $provider {
             "anthropic" => {
-                let client = make_anthropic_client($api_key, $base_url)?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name)
-                    .with_automatic_caching();
+                let $model = make_anthropic_completion_model($api_key, $base_url, $model_name)?;
                 $body
             }
             "openai" => {
@@ -419,7 +429,9 @@ pub(crate) fn split_thinking_segments(input: &str, in_thinking: &mut bool) -> Ve
 
 #[cfg(test)]
 mod compatibility_http_client_tests {
-    use super::{emit_provider_auth_device_code, omit_openai_image_detail};
+    use super::{
+        emit_provider_auth_device_code, make_anthropic_completion_model, omit_openai_image_detail,
+    };
     use rig::http_client::Request;
 
     #[test]
@@ -474,6 +486,14 @@ mod compatibility_http_client_tests {
         let request = omit_openai_image_detail(request);
 
         assert_eq!(request.body().as_ref(), body);
+    }
+
+    #[test]
+    fn anthropic_compatible_model_has_required_max_tokens_fallback() {
+        let model = make_anthropic_completion_model("test-key", "", "MiniMax-M3")
+            .expect("Anthropic-compatible model");
+
+        assert_eq!(model.default_max_tokens, Some(2_048));
     }
 
     #[tokio::test]

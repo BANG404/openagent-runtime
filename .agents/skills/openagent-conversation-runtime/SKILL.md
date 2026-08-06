@@ -60,6 +60,9 @@ state transition over reconciliation or reconstruction heuristics.
 
 - Convert `SerializableMessage` / `SerializableContent` to Rig messages only at
   the request boundary.
+- Construct Anthropic models through Rig's fallback-bearing model entry point
+  so Anthropic-compatible model names outside Rig's Claude catalog still carry
+  the required conservative `max_tokens` value.
 - Keep model-facing tool definitions within the portable provider schema subset.
   Every exposed property must resolve to a concrete provider type; omit optional
   mixed-type hints that cannot be represented faithfully instead of emitting an
