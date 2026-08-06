@@ -198,6 +198,17 @@ mod tests {
     }
 
     #[test]
+    fn current_last_known_good_config_prevents_an_unnecessary_transition() {
+        with_data_root(|root| {
+            config::save_config(&Config::default()).unwrap();
+            fs::rename(root.join("config.toml"), root.join("config.toml.bak")).unwrap();
+            fs::write(root.join("config.toml"), "theme = \"dark\"\n").unwrap();
+
+            assert!(pending_persistence_transition().unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn legacy_database_is_backed_up_before_fresh_storage_is_created() {
         with_data_root(|root| {
             config::save_config(&Config::default()).unwrap();

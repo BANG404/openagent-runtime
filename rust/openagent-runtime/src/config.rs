@@ -1042,26 +1042,34 @@ pub fn load_config() -> Result<Config> {
 
 pub fn inspect_config_compatibility() -> ConfigCompatibility {
     let path = config_path();
-    let candidate = if path.exists() {
-        path
-    } else {
-        let backup = path.with_extension("toml.bak");
-        if !backup.exists() {
-            return ConfigCompatibility::Missing;
-        }
-        backup
-    };
-    let Ok(content) = std::fs::read_to_string(candidate) else {
-        return ConfigCompatibility::Invalid;
-    };
-    let Ok(config) = toml::from_str::<Config>(&content) else {
-        return ConfigCompatibility::Invalid;
-    };
-    match config.config_version.cmp(&CURRENT_CONFIG_VERSION) {
-        std::cmp::Ordering::Less => ConfigCompatibility::Legacy(config.config_version),
-        std::cmp::Ordering::Equal => ConfigCompatibility::Current,
-        std::cmp::Ordering::Greater => ConfigCompatibility::Future(config.config_version),
+    let backup = path.with_extension("toml.bak");
+    if !path.exists() && !backup.exists() {
+        return ConfigCompatibility::Missing;
     }
+    let inspect = |candidate: &Path| {
+        let Ok(content) = std::fs::read_to_string(candidate) else {
+            return ConfigCompatibility::Invalid;
+        };
+        let Ok(config) = toml::from_str::<Config>(&content) else {
+            return ConfigCompatibility::Invalid;
+        };
+        match config.config_version.cmp(&CURRENT_CONFIG_VERSION) {
+            std::cmp::Ordering::Less => ConfigCompatibility::Legacy(config.config_version),
+            std::cmp::Ordering::Equal => ConfigCompatibility::Current,
+            std::cmp::Ordering::Greater => ConfigCompatibility::Future(config.config_version),
+        }
+    };
+    if path.exists() {
+        let primary = inspect(&path);
+        if primary == ConfigCompatibility::Current {
+            return primary;
+        }
+        if backup.exists() && inspect(&backup) == ConfigCompatibility::Current {
+            return ConfigCompatibility::Current;
+        }
+        return primary;
+    }
+    inspect(&backup)
 }
 
 fn load_config_from_path(path: &Path) -> Result<Config> {
