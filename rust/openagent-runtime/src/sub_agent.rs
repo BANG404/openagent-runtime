@@ -90,7 +90,7 @@ impl Tool for SearchRolesTool {
     type Output = Vec<AgentRole>;
 
     fn description(&self) -> String {
-        "Hybrid-search global roles and roles from the active project by name and workflow description. Project roles are available only inside their project. Search before dispatching when you need to discover a reusable role or are unsure of its exact name.".to_string()
+        "Hybrid-search reusable global roles and roles from the active project by name and workflow description. The current conversation's active role is excluded because a role cannot reuse itself. Project roles are available only inside their project. Search before dispatching when you need to discover a different reusable role or are unsure of its exact name.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -228,7 +228,7 @@ impl Tool for DispatchRoleTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Dispatch a reusable global or project role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, scope, and instruction; the role is saved automatically. For an existing role, provide role_name and instruction, with an optional scope to disambiguate. Without a scope, the active project's role is preferred over a global role with the same name. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover saved roles.".to_string()
+        "Dispatch a reusable global or project role other than the current conversation's active role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, scope, and instruction; the role is saved automatically. For an existing role, provide role_name and instruction, with an optional scope to disambiguate. Without a scope, the active project's role is preferred over a global role with the same name. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover a different saved role.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -238,7 +238,7 @@ impl Tool for DispatchRoleTool {
             "properties": {
                 "role_name": {
                     "type": "string",
-                    "description": "Stable, reusable role name. Use the exact saved name when reusing a role."
+                    "description": "Stable, reusable role name. Use the exact saved name when reusing a role, and never provide the current conversation's active role."
                 },
                 "instruction": {
                     "type": "string",

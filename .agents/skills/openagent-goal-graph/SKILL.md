@@ -45,6 +45,10 @@ service or event-derived state machine.
   active tip before starting more nested work.
 - Emit `subagent-started` with the node's preallocated assistant message ID and
   branch ID so the frontend can mount its live row before content arrives.
+- Treat the active role as the current conversation's execution identity, not a
+  reusable role candidate. Exclude it from role search, state that boundary in
+  the active-role system prompt and tool descriptions, and reject dispatch to
+  the same role before creating a child conversation.
 
 ## Verification
 

@@ -302,12 +302,12 @@ print('hello')\n\
     let identity = if let Some(role) = active_role {
         if is_en {
             format!(
-                "## Active Role\n\nYour name is {}. Follow the complete role description below as your active identity and operating instructions.\n\n{}",
+                "## Active Role\n\nYour name is {}. Follow the complete role description below as your active identity and operating instructions. This active role is your current identity, not a reusable delegation candidate within this conversation. Never present it as a `search_roles` result and never call `dispatch_role` with this same role; continue the work directly instead.\n\n{}",
                 role.name, role.description
             )
         } else {
             format!(
-                "## 当前角色\n\n你的名称是“{}”。将下面的完整角色描述作为你当前的身份与工作要求。\n\n{}",
+                "## 当前角色\n\n你的名称是“{}”。将下面的完整角色描述作为你当前的身份与工作要求。当前角色是你在本对话中的身份，不是可复用的委派候选；不得将其作为 `search_roles` 的结果列出，也不得使用同一角色调用 `dispatch_role`，而应直接继续完成任务。\n\n{}",
                 role.name, role.description
             )
         }
@@ -697,6 +697,9 @@ mod title_tests {
 
         assert!(prompt.contains("Your name is Research lead"));
         assert!(prompt.contains(&role.description));
+        assert!(prompt.contains("not a reusable delegation candidate"));
+        assert!(prompt.contains("Never present it as a `search_roles` result"));
+        assert!(prompt.contains("never call `dispatch_role` with this same role"));
         assert!(!prompt.contains("capable AI coding assistant"));
     }
 

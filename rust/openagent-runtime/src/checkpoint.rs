@@ -839,15 +839,15 @@ pub fn checkpoint_message_display_text(message: &CheckpointMessage) -> String {
     checkpoint_message_text(&message.content)
 }
 
-/// Return the textual portion of a Rig tool result without discarding its
-/// non-text content from the durable representation.
+/// Return the concise live/UI projection of a Rig tool result without
+/// discarding its complete content from the durable representation.
 pub fn tool_result_text(content: &[ToolResultContent]) -> String {
     content
         .iter()
         .filter_map(|item| match item {
             ToolResultContent::Text(text) => Some(text.text.clone()),
             ToolResultContent::Json { value } => Some(value.to_string()),
-            ToolResultContent::Image(_) => None,
+            ToolResultContent::Image(_) => Some("[image]".to_string()),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -2671,6 +2671,7 @@ mod checkpoint_message_tests {
             ToolResultContent::text("screenshot"),
             ToolResultContent::Image(image.clone()),
         ];
+        assert_eq!(tool_result_text(&result_content), "screenshot\n[image]");
         let messages = vec![
             user_message("inspect the page", None),
             SerializableMessage::Assistant {
