@@ -199,6 +199,7 @@ pub struct DispatchRoleTool {
     /// Shared with the chat commands so a parent cancellation can stop this
     /// sub-agent by its persisted sub-conversation id.
     pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<ChatCancellation>>>>,
+    pub agent_plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
 }
 
 impl Tool for DispatchRoleTool {
@@ -454,6 +455,7 @@ impl Tool for DispatchRoleTool {
                 })
                 .tool(GetSkillDescriptionsTool {
                     workspace: tool.workspace.clone(),
+                    plugin_roots: tool.agent_plugin_roots.clone(),
                 });
             sub_tools = sub_tools.tool(FetchTool {
                 config: tool.config.clone(),

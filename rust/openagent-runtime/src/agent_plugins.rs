@@ -1,0 +1,915 @@
+use crate::config::{McpServerConfig, McpTransport};
+use crate::skills::SkillMetadata;
+use http::{HeaderName, HeaderValue};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use walkdir::WalkDir;
+
+pub const PLUGIN_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+pub const MCP_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPluginRoots {
+    pub packages: PathBuf,
+    pub data: PathBuf,
+}
+
+impl AgentPluginRoots {
+    pub fn under(application_data_root: impl AsRef<Path>) -> Self {
+        let root = application_data_root.as_ref();
+        Self {
+            packages: root.join("plugins"),
+            data: root.join("plugin-data"),
+        }
+    }
+}
+
+const MANIFEST_FIELDS: &[&str] = &[
+    "$schema",
+    "name",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "extensions",
+];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginSkillSummary {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginMcpSummary {
+    pub name: String,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub path: String,
+    pub skills: Vec<AgentPluginSkillSummary>,
+    pub mcp_servers: Vec<AgentPluginMcpSummary>,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedAgentPlugin {
+    pub summary: AgentPluginSummary,
+    pub skills: Vec<SkillMetadata>,
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug)]
+struct Manifest {
+    name: String,
+    version: Option<String>,
+    description: Option<String>,
+    warnings: Vec<String>,
+}
+
+fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
+    let id = root
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("invalid-plugin")
+        .to_string();
+    LoadedAgentPlugin {
+        summary: AgentPluginSummary {
+            id: id.clone(),
+            name: id,
+            version: None,
+            description: None,
+            path: root.to_string_lossy().into_owned(),
+            skills: Vec::new(),
+            mcp_servers: Vec::new(),
+            warnings: Vec::new(),
+            error: Some(error.into()),
+        },
+        skills: Vec::new(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn is_plugin_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("--")
+        && !value.contains("..")
+}
+
+fn string_field(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    object
+        .get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("plugin.json field '{key}' must be a string"))
+        })
+        .transpose()
+}
+
+fn validate_manifest(root: &Path) -> Result<Manifest, String> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|error| format!("failed to resolve plugin root: {error}"))?;
+    let manifest_path = root.join("plugin.json");
+    let resolved_manifest = std::fs::canonicalize(&manifest_path)
+        .map_err(|error| format!("plugin.json is missing or unreadable: {error}"))?;
+    if !resolved_manifest.starts_with(&root) {
+        return Err("plugin.json resolves outside the plugin root".to_string());
+    }
+    if !std::fs::metadata(&resolved_manifest)
+        .map_err(|error| format!("failed to inspect plugin.json: {error}"))?
+        .is_file()
+    {
+        return Err("plugin.json must be a regular file".to_string());
+    }
+    let value: Value = serde_json::from_slice(
+        &std::fs::read(&resolved_manifest)
+            .map_err(|error| format!("failed to read plugin.json: {error}"))?,
+    )
+    .map_err(|error| format!("plugin.json is not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "plugin.json must contain a JSON object".to_string())?;
+    let schema = string_field(object, "$schema")?
+        .ok_or_else(|| "plugin.json is missing required '$schema'".to_string())?;
+    if schema != PLUGIN_SCHEMA_1_0 {
+        return Err(format!("unsupported Agent Plugins schema: {schema}"));
+    }
+    let name = string_field(object, "name")?
+        .ok_or_else(|| "plugin.json is missing required 'name'".to_string())?;
+    if !is_plugin_name(&name) {
+        return Err("plugin name must follow the Agent Plugins 1.0 naming rules".to_string());
+    }
+
+    for key in [
+        "version",
+        "description",
+        "homepage",
+        "repository",
+        "license",
+    ] {
+        string_field(object, key)?;
+    }
+    if let Some(author) = object.get("author") {
+        let author = author
+            .as_object()
+            .ok_or_else(|| "plugin.json field 'author' must be an object".to_string())?;
+        if author
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "email" | "url"))
+            || author.values().any(|value| !value.is_string())
+        {
+            return Err("plugin.json field 'author' contains an invalid member".to_string());
+        }
+    }
+    if let Some(keywords) = object.get("keywords") {
+        let keywords = keywords
+            .as_array()
+            .ok_or_else(|| "plugin.json field 'keywords' must be an array".to_string())?;
+        if keywords.iter().any(|value| !value.is_string()) {
+            return Err("plugin.json field 'keywords' must contain only strings".to_string());
+        }
+    }
+
+    let mut warnings = object
+        .keys()
+        .filter(|key| !MANIFEST_FIELDS.contains(&key.as_str()))
+        .map(|key| format!("Ignored unknown plugin.json field '{key}'"))
+        .collect::<Vec<_>>();
+    if object
+        .get("extensions")
+        .is_some_and(|extensions| !extensions.is_object())
+    {
+        warnings.push("Ignored non-object plugin.json field 'extensions'".to_string());
+    }
+
+    Ok(Manifest {
+        name,
+        version: string_field(object, "version")?,
+        description: string_field(object, "description")?,
+        warnings,
+    })
+}
+
+fn contained_existing(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|error| format!("failed to resolve {}: {error}", path.display()))?;
+    if !resolved.starts_with(root) {
+        return Err(format!(
+            "{} resolves outside the plugin root",
+            path.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PortableSkillFrontmatter {
+    name: String,
+    description: String,
+    #[serde(default)]
+    #[serde(rename = "license")]
+    _license: Option<String>,
+    #[serde(default)]
+    compatibility: Option<String>,
+    #[serde(default)]
+    #[serde(rename = "metadata")]
+    _metadata: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, rename = "allowed-tools")]
+    _allowed_tools: Option<String>,
+}
+
+fn skill_frontmatter(content: &str) -> Result<PortableSkillFrontmatter, String> {
+    let normalized = content.trim_start_matches('\u{feff}').trim_start();
+    let mut lines = normalized.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return Err("SKILL.md must begin with YAML frontmatter".to_string());
+    }
+    let mut yaml = String::new();
+    for line in lines {
+        if matches!(line.trim(), "---" | "...") {
+            return serde_yaml::from_str(&yaml)
+                .map_err(|error| format!("invalid SKILL.md frontmatter: {error}"));
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    Err("SKILL.md frontmatter is not closed".to_string())
+}
+
+fn is_skill_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("--")
+}
+
+fn discover_skills(
+    root: &Path,
+    plugin_name: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<SkillMetadata> {
+    let skills_path = root.join("skills");
+    if !skills_path.exists() {
+        return Vec::new();
+    }
+    let resolved = match contained_existing(root, &skills_path) {
+        Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) => path,
+        Ok(_) => {
+            warnings.push("Disabled skills because 'skills/' is not a directory".to_string());
+            return Vec::new();
+        }
+        Err(error) => {
+            warnings.push(format!("Disabled skills: {error}"));
+            return Vec::new();
+        }
+    };
+    let mut skills = Vec::new();
+    let entries = match std::fs::read_dir(&resolved) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warnings.push(format!("Disabled skills: failed to read skills/: {error}"));
+            return skills;
+        }
+    };
+    for entry in entries.flatten() {
+        let directory_name = entry.file_name().to_string_lossy().into_owned();
+        if !std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
+        let skill_md = entry.path().join("SKILL.md");
+        let resolved_skill = match contained_existing(root, &skill_md) {
+            Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) => path,
+            Ok(_) => continue,
+            Err(error) => {
+                warnings.push(format!("Skipped skill '{directory_name}': {error}"));
+                continue;
+            }
+        };
+        let content = match std::fs::read_to_string(&resolved_skill) {
+            Ok(content) => content,
+            Err(error) => {
+                warnings.push(format!("Skipped skill '{directory_name}': {error}"));
+                continue;
+            }
+        };
+        let frontmatter = match skill_frontmatter(&content) {
+            Ok(frontmatter)
+                if is_skill_name(frontmatter.name.trim())
+                    && frontmatter.name.trim() == directory_name
+                    && (1..=1024).contains(&frontmatter.description.trim().chars().count())
+                    && frontmatter
+                        .compatibility
+                        .as_ref()
+                        .is_none_or(|value| (1..=500).contains(&value.trim().chars().count())) =>
+            {
+                frontmatter
+            }
+            Ok(_) => {
+                warnings.push(format!(
+                    "Skipped skill '{directory_name}': name or description violates the Agent Skills specification"
+                ));
+                continue;
+            }
+            Err(error) => {
+                warnings.push(format!("Skipped skill '{directory_name}': {error}"));
+                continue;
+            }
+        };
+        skills.push(SkillMetadata {
+            name: frontmatter.name,
+            description: frontmatter.description,
+            category: None,
+            dir_name: directory_name,
+            path: entry.path().to_string_lossy().into_owned(),
+            scope: format!("plugin:{plugin_name}"),
+        });
+    }
+    skills.sort_by(|left, right| left.name.cmp(&right.name));
+    skills
+}
+
+fn expand_plugin_variables(value: &str, plugin_root: &Path, plugin_data: &Path) -> String {
+    value
+        .replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy())
+        .replace("${PLUGIN_DATA}", &plugin_data.to_string_lossy())
+}
+
+fn path_from_portable_cwd(
+    value: Option<&str>,
+    plugin_root: &Path,
+    plugin_data: &Path,
+) -> Result<PathBuf, String> {
+    let Some(value) = value else {
+        return Ok(plugin_root.to_path_buf());
+    };
+    let (candidate, boundary, create) = if value.starts_with("./") {
+        (plugin_root.join(&value[2..]), plugin_root, false)
+    } else if value == "${PLUGIN_ROOT}" || value.starts_with("${PLUGIN_ROOT}/") {
+        (
+            PathBuf::from(expand_plugin_variables(value, plugin_root, plugin_data)),
+            plugin_root,
+            false,
+        )
+    } else if value == "${PLUGIN_DATA}" || value.starts_with("${PLUGIN_DATA}/") {
+        (
+            PathBuf::from(expand_plugin_variables(value, plugin_root, plugin_data)),
+            plugin_data,
+            true,
+        )
+    } else {
+        return Err("cwd must be plugin-relative or rooted at PLUGIN_ROOT/PLUGIN_DATA".to_string());
+    };
+    if create {
+        std::fs::create_dir_all(&candidate)
+            .map_err(|error| format!("failed to create plugin data cwd: {error}"))?;
+    }
+    let resolved = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("failed to resolve MCP cwd: {error}"))?;
+    let resolved_boundary = std::fs::canonicalize(boundary)
+        .map_err(|error| format!("failed to resolve MCP cwd boundary: {error}"))?;
+    if !resolved.starts_with(resolved_boundary) || !resolved.is_dir() {
+        return Err("MCP cwd escapes its permitted root or is not a directory".to_string());
+    }
+    Ok(resolved)
+}
+
+fn string_map(value: Option<&Value>, field: &str) -> Result<HashMap<String, String>, String> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("'{field}' must be an object"))?;
+    object
+        .iter()
+        .map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.clone(), value.to_string()))
+                .ok_or_else(|| format!("'{field}' values must be strings"))
+        })
+        .collect()
+}
+
+fn string_array(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| format!("'{field}' must be an array"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("'{field}' must contain only strings"))
+        })
+        .collect()
+}
+
+fn validate_remote_url(value: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(value).map_err(|error| format!("invalid MCP URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.username() != ""
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("MCP URL must be absolute HTTP(S) without user info or a fragment".to_string());
+    }
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    if url.scheme() == "http" && !loopback {
+        return Err("non-loopback MCP endpoints must use HTTPS".to_string());
+    }
+    Ok(())
+}
+
+fn parse_mcp_servers(
+    root: &Path,
+    data_root: &Path,
+    plugin_name: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<McpServerConfig> {
+    let path = root.join("mcp.json");
+    if !path.exists() {
+        return Vec::new();
+    }
+    let path = match contained_existing(root, &path) {
+        Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) => path,
+        Ok(_) => {
+            warnings.push("Disabled MCP because mcp.json is not a regular file".to_string());
+            return Vec::new();
+        }
+        Err(error) => {
+            warnings.push(format!("Disabled MCP: {error}"));
+            return Vec::new();
+        }
+    };
+    let document: Value = match std::fs::read(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+    {
+        Ok(value) => value,
+        Err(error) => {
+            warnings.push(format!("Disabled MCP: invalid mcp.json ({error})"));
+            return Vec::new();
+        }
+    };
+    let Some(document) = document.as_object() else {
+        warnings.push("Disabled MCP: mcp.json must contain an object".to_string());
+        return Vec::new();
+    };
+    if document
+        .keys()
+        .any(|key| !matches!(key.as_str(), "$schema" | "mcpServers"))
+        || document.get("$schema").and_then(Value::as_str) != Some(MCP_SCHEMA_1_0)
+    {
+        warnings.push("Disabled MCP: invalid or unsupported top-level mcp.json".to_string());
+        return Vec::new();
+    }
+    let Some(entries) = document.get("mcpServers").and_then(Value::as_object) else {
+        warnings.push("Disabled MCP: missing object field 'mcpServers'".to_string());
+        return Vec::new();
+    };
+    let plugin_data = data_root.join(plugin_name);
+    if let Err(error) = std::fs::create_dir_all(&plugin_data) {
+        warnings.push(format!(
+            "Disabled MCP: failed to create PLUGIN_DATA ({error})"
+        ));
+        return Vec::new();
+    }
+    let plugin_data = match std::fs::canonicalize(&plugin_data) {
+        Ok(path) => path,
+        Err(error) => {
+            warnings.push(format!(
+                "Disabled MCP: failed to resolve PLUGIN_DATA ({error})"
+            ));
+            return Vec::new();
+        }
+    };
+
+    let mut result = Vec::new();
+    for (server_name, value) in entries {
+        let parsed = (|| -> Result<McpServerConfig, String> {
+            let entry = value
+                .as_object()
+                .ok_or_else(|| "server entry must be an object".to_string())?;
+            let transport = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "server entry is missing string field 'type'".to_string())?;
+            match transport {
+                "stdio" => {
+                    if entry.keys().any(|key| {
+                        !matches!(key.as_str(), "type" | "command" | "args" | "env" | "cwd")
+                    }) {
+                        return Err("stdio entry contains an unknown field".to_string());
+                    }
+                    let command =
+                        entry
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                "stdio entry is missing string field 'command'".to_string()
+                            })?;
+                    if command.is_empty() || command.chars().any(char::is_whitespace) {
+                        return Err("stdio command must be one executable token".to_string());
+                    }
+                    let command = if let Some(relative) = command.strip_prefix("./") {
+                        let resolved = contained_existing(root, &root.join(relative))?;
+                        if !std::fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file()) {
+                            return Err(
+                                "plugin-relative command must resolve to a file".to_string()
+                            );
+                        }
+                        resolved.to_string_lossy().into_owned()
+                    } else {
+                        if Path::new(command).components().count() != 1 {
+                            return Err("command must be bare or begin with './'".to_string());
+                        }
+                        command.to_string()
+                    };
+                    let mut env = string_map(entry.get("env"), "env")?;
+                    if env.keys().any(|key| {
+                        key.eq_ignore_ascii_case("PLUGIN_ROOT")
+                            || key.eq_ignore_ascii_case("PLUGIN_DATA")
+                    }) {
+                        return Err("env must not override PLUGIN_ROOT or PLUGIN_DATA".to_string());
+                    }
+                    for value in env.values_mut() {
+                        *value = expand_plugin_variables(value, root, &plugin_data);
+                    }
+                    env.insert(
+                        "PLUGIN_ROOT".to_string(),
+                        root.to_string_lossy().into_owned(),
+                    );
+                    env.insert(
+                        "PLUGIN_DATA".to_string(),
+                        plugin_data.to_string_lossy().into_owned(),
+                    );
+                    let args = string_array(entry.get("args"), "args")?
+                        .into_iter()
+                        .map(|value| expand_plugin_variables(&value, root, &plugin_data))
+                        .collect();
+                    let cwd = path_from_portable_cwd(
+                        entry.get("cwd").and_then(Value::as_str),
+                        root,
+                        &plugin_data,
+                    )?;
+                    Ok(McpServerConfig {
+                        id: format!("plugin:{plugin_name}:{server_name}"),
+                        name: format!("{plugin_name} / {server_name}"),
+                        enabled: true,
+                        transport: McpTransport::Stdio,
+                        url: String::new(),
+                        bearer_token: String::new(),
+                        headers: HashMap::new(),
+                        command,
+                        args,
+                        env,
+                        cwd: cwd.to_string_lossy().into_owned(),
+                    })
+                }
+                "streamable-http" => {
+                    if entry
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "type" | "url" | "headers"))
+                    {
+                        return Err("streamable-http entry contains an unknown field".to_string());
+                    }
+                    let url = entry.get("url").and_then(Value::as_str).ok_or_else(|| {
+                        "streamable-http entry is missing string field 'url'".to_string()
+                    })?;
+                    validate_remote_url(url)?;
+                    let headers = string_map(entry.get("headers"), "headers")?;
+                    let mut names = BTreeSet::new();
+                    for (name, value) in &headers {
+                        if !names.insert(name.to_ascii_lowercase())
+                            || HeaderName::from_str(name).is_err()
+                            || HeaderValue::from_str(value).is_err()
+                        {
+                            return Err("headers contain an invalid or duplicate field".to_string());
+                        }
+                    }
+                    Ok(McpServerConfig {
+                        id: format!("plugin:{plugin_name}:{server_name}"),
+                        name: format!("{plugin_name} / {server_name}"),
+                        enabled: true,
+                        transport: McpTransport::Http,
+                        url: url.to_string(),
+                        bearer_token: String::new(),
+                        headers,
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: HashMap::new(),
+                        cwd: String::new(),
+                    })
+                }
+                "sse" => Err("legacy SSE transport is not supported".to_string()),
+                _ => Err(format!("unsupported transport '{transport}'")),
+            }
+        })();
+        match parsed {
+            Ok(server) => result.push(server),
+            Err(error) => warnings.push(format!("Skipped MCP server '{server_name}': {error}")),
+        }
+    }
+    result
+}
+
+fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
+    let root = match std::fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) => {
+            return invalid_summary(root, format!("failed to resolve plugin root: {error}"))
+        }
+    };
+    let manifest = match validate_manifest(&root) {
+        Ok(manifest) => manifest,
+        Err(error) => return invalid_summary(&root, error),
+    };
+    let mut warnings = manifest.warnings;
+    let skills = discover_skills(&root, &manifest.name, &mut warnings);
+    let mcp_servers = parse_mcp_servers(&root, data_root, &manifest.name, &mut warnings);
+    let summary = AgentPluginSummary {
+        id: manifest.name.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version,
+        description: manifest.description,
+        path: root.to_string_lossy().into_owned(),
+        skills: skills
+            .iter()
+            .map(|skill| AgentPluginSkillSummary {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+            })
+            .collect(),
+        mcp_servers: mcp_servers
+            .iter()
+            .map(|server| AgentPluginMcpSummary {
+                name: server
+                    .name
+                    .rsplit(" / ")
+                    .next()
+                    .unwrap_or(&server.name)
+                    .to_string(),
+                transport: match server.transport {
+                    McpTransport::Http => "streamable-http",
+                    McpTransport::Stdio => "stdio",
+                }
+                .to_string(),
+            })
+            .collect(),
+        warnings,
+        error: None,
+    };
+    LoadedAgentPlugin {
+        summary,
+        skills,
+        mcp_servers,
+    }
+}
+
+fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentPlugin> {
+    let entries = match std::fs::read_dir(packages_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    let mut plugins = entries
+        .flatten()
+        .filter(|entry| std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()))
+        .map(|entry| load_one(&entry.path(), data_root))
+        .collect::<Vec<_>>();
+    plugins.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
+    plugins
+}
+
+pub async fn load_installed_plugins(
+    packages_root: &Path,
+    data_root: &Path,
+) -> Vec<LoadedAgentPlugin> {
+    let packages_root = packages_root.to_path_buf();
+    let data_root = data_root.to_path_buf();
+    tokio::task::spawn_blocking(move || load_all_blocking(&packages_root, &data_root))
+        .await
+        .unwrap_or_default()
+}
+
+fn copy_package(source: &Path, destination: &Path) -> Result<(), String> {
+    let source = std::fs::canonicalize(source)
+        .map_err(|error| format!("failed to resolve plugin source: {error}"))?;
+    std::fs::create_dir_all(destination)
+        .map_err(|error| format!("failed to create plugin staging directory: {error}"))?;
+    for entry in WalkDir::new(&source).follow_links(true) {
+        let entry = entry.map_err(|error| format!("failed to inspect plugin package: {error}"))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let resolved = std::fs::canonicalize(entry.path())
+            .map_err(|error| format!("failed to resolve package path: {error}"))?;
+        if !resolved.starts_with(&source) {
+            return Err(format!(
+                "package path escapes the plugin root: {}",
+                entry.path().display()
+            ));
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&source)
+            .map_err(|_| "failed to derive package-relative path".to_string())?;
+        let target = destination.join(relative);
+        let metadata = std::fs::metadata(entry.path())
+            .map_err(|error| format!("failed to inspect package path: {error}"))?;
+        if metadata.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|error| format!("failed to create plugin directory: {error}"))?;
+        } else if metadata.is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("failed to create plugin directory: {error}"))?;
+            }
+            std::fs::copy(entry.path(), &target)
+                .map_err(|error| format!("failed to copy plugin file: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn install_plugin(
+    source: PathBuf,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+) -> Result<AgentPluginSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        if !std::fs::metadata(&source).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err("Agent Plugin source must be a directory".to_string());
+        }
+        let source = std::fs::canonicalize(&source)
+            .map_err(|error| format!("failed to resolve plugin source: {error}"))?;
+        let validated = load_one(&source, &data_root);
+        if let Some(error) = validated.summary.error {
+            return Err(error);
+        }
+        std::fs::create_dir_all(&packages_root)
+            .map_err(|error| format!("failed to create plugins directory: {error}"))?;
+        std::fs::create_dir_all(&data_root)
+            .map_err(|error| format!("failed to create plugin data directory: {error}"))?;
+        let destination = packages_root.join(&validated.summary.name);
+        if destination.exists() {
+            return Err(format!(
+                "Agent Plugin '{}' is already installed",
+                validated.summary.name
+            ));
+        }
+        let staging = packages_root.join(format!(
+            ".{}.{}.installing",
+            validated.summary.name,
+            uuid::Uuid::new_v4()
+        ));
+        let result = copy_package(&source, &staging).and_then(|_| {
+            std::fs::rename(&staging, &destination)
+                .map_err(|error| format!("failed to activate plugin: {error}"))
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result?;
+        let installed = load_one(&destination, &data_root);
+        installed
+            .summary
+            .error
+            .clone()
+            .map_or(Ok(installed.summary), Err)
+    })
+    .await
+    .map_err(|error| format!("plugin installation task failed: {error}"))?
+}
+
+pub async fn uninstall_plugin(id: String, packages_root: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        if !is_plugin_name(&id) {
+            return Err("invalid Agent Plugin id".to_string());
+        }
+        let packages_root = std::fs::canonicalize(&packages_root)
+            .map_err(|error| format!("failed to resolve plugins directory: {error}"))?;
+        let target = std::fs::canonicalize(packages_root.join(&id))
+            .map_err(|error| format!("Agent Plugin '{id}' is not installed: {error}"))?;
+        if target.parent() != Some(packages_root.as_path()) || !target.is_dir() {
+            return Err("plugin removal target escapes the plugins directory".to_string());
+        }
+        std::fs::remove_dir_all(&target)
+            .map_err(|error| format!("failed to uninstall Agent Plugin '{id}': {error}"))
+    })
+    .await
+    .map_err(|error| format!("plugin removal task failed: {error}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn isolates_invalid_skills_and_mcp_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","future":true}}"#
+            ),
+        );
+        write(
+            &root.join("skills/good/SKILL.md"),
+            "---\nname: good\ndescription: Use for good work.\n---\n",
+        );
+        write(
+            &root.join("skills/bad/SKILL.md"),
+            "---\nname: mismatch\ndescription: Invalid.\n---\n",
+        );
+        write(
+            &root.join("mcp.json"),
+            &format!(
+                r#"{{"$schema":"{MCP_SCHEMA_1_0}","mcpServers":{{"remote":{{"type":"streamable-http","url":"https://example.com/mcp"}},"legacy":{{"type":"sse","url":"https://example.com/sse"}}}}}}"#
+            ),
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(loaded.skills.len(), 1);
+        assert_eq!(loaded.mcp_servers.len(), 1);
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("future")));
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("legacy")));
+    }
+
+    #[tokio::test]
+    async fn installs_a_valid_package_and_preserves_data_on_uninstall() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        write(
+            &source.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin"}}"#),
+        );
+        write(
+            &source.join("mcp.json"),
+            &format!(r#"{{"$schema":"{MCP_SCHEMA_1_0}","mcpServers":{{}}}}"#),
+        );
+        let summary = install_plugin(source, packages.clone(), data.clone())
+            .await
+            .unwrap();
+        assert_eq!(summary.name, "portable-plugin");
+        std::fs::create_dir_all(data.join("portable-plugin")).unwrap();
+        std::fs::write(data.join("portable-plugin/state"), "saved").unwrap();
+
+        uninstall_plugin("portable-plugin".to_string(), packages.clone())
+            .await
+            .unwrap();
+        assert!(!packages.join("portable-plugin").exists());
+        assert!(data.join("portable-plugin/state").exists());
+    }
+}

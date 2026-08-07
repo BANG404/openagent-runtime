@@ -1,3 +1,4 @@
+use crate::agent_plugins::AgentPluginRoots;
 use crate::checkpoint::{CheckpointData, SerializableMessage};
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
@@ -267,6 +268,9 @@ pub struct AppState {
     pub tool_server: Arc<Mutex<ToolServerHandle>>,
     pub recall_tool_server: Arc<Mutex<ToolServerHandle>>,
     pub mcp_join_handles: Arc<Mutex<Vec<crate::mcp::McpConnectionHandle>>>,
+    /// Product-selected roots for installed portable Agent Plugins and their
+    /// persistent writable data. Embedders opt in explicitly through the builder.
+    pub agent_plugin_roots: Option<AgentPluginRoots>,
     /// Per-interrupt oneshot channels for `ask_user` tool support.
     pub interrupt_channels: InterruptChannels,
     /// Weak runtime handle made available to tools after construction.
@@ -297,6 +301,7 @@ impl AppState {
         terminal_sessions: TerminalSessions,
         terminal_approval_grants: TerminalApprovalGrants,
         process_sandbox: Option<SharedProcessSandbox>,
+        agent_plugin_roots: Option<AgentPluginRoots>,
     ) -> Self {
         AppState {
             events: event_bus.emitter(),
@@ -322,6 +327,7 @@ impl AppState {
             tool_server: Arc::new(Mutex::new(tool_server)),
             recall_tool_server: Arc::new(Mutex::new(recall_tool_server)),
             mcp_join_handles: Arc::new(Mutex::new(Vec::new())),
+            agent_plugin_roots,
             interrupt_channels,
             runtime_handle,
             terminal_sessions,

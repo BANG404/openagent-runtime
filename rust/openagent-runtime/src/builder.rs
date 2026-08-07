@@ -1,3 +1,4 @@
+use crate::agent_plugins::AgentPluginRoots;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::model::{ModelBackend, SharedModelBackend};
@@ -28,6 +29,7 @@ pub struct RuntimeBuilder {
     model_backends: HashMap<String, SharedModelBackend>,
     process_sandbox: Option<SharedProcessSandbox>,
     tool_servers: Option<(ToolServerHandle, ToolServerHandle)>,
+    agent_plugin_roots: Option<AgentPluginRoots>,
 }
 
 impl RuntimeBuilder {
@@ -40,6 +42,7 @@ impl RuntimeBuilder {
             model_backends: HashMap::new(),
             process_sandbox: None,
             tool_servers: None,
+            agent_plugin_roots: None,
         }
     }
 
@@ -128,6 +131,13 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Enable portable Agent Plugins beneath an explicit application-data root.
+    /// The runtime never discovers this location from process environment.
+    pub fn agent_plugins(mut self, application_data_root: impl Into<PathBuf>) -> Self {
+        self.agent_plugin_roots = Some(AgentPluginRoots::under(application_data_root.into()));
+        self
+    }
+
     pub fn build(self) -> Result<RuntimeBootstrap, RuntimeBuilderError> {
         for provider_id in self.model_backends.keys() {
             if !self
@@ -170,6 +180,7 @@ impl RuntimeBuilder {
                     false,
                     web_search_enabled,
                     cancel_flags.clone(),
+                    self.agent_plugin_roots.clone(),
                 ),
                 mcp::build_base_tool_server(
                     config.clone(),
@@ -184,6 +195,7 @@ impl RuntimeBuilder {
                     true,
                     web_search_enabled,
                     cancel_flags.clone(),
+                    self.agent_plugin_roots.clone(),
                 ),
             )
         });
@@ -203,6 +215,7 @@ impl RuntimeBuilder {
             terminal_sessions,
             terminal_approval_grants,
             self.process_sandbox,
+            self.agent_plugin_roots,
         );
         let runtime = Arc::new(OpenAgentRuntime::new(state.clone()));
         if !runtime_handle.set(&runtime) {

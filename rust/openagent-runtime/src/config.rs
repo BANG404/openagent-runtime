@@ -239,6 +239,10 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::HashMap<String, String>,
+    /// Optional working directory for stdio transports. Native entries leave
+    /// this empty; portable Agent Plugins supply a validated absolute path.
+    #[serde(default)]
+    pub cwd: String,
 }
 
 impl McpServerConfig {
@@ -1499,6 +1503,7 @@ network = "restricted"
             command: String::new(),
             args: vec![],
             env: HashMap::new(),
+            cwd: String::new(),
         }];
 
         normalize_config(&mut config);

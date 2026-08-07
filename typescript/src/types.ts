@@ -6,6 +6,28 @@ export interface ChatAttachment {
   previewUrl?: string;
 }
 
+export interface AgentPluginSkillSummary {
+  name: string;
+  description: string;
+}
+
+export interface AgentPluginMcpSummary {
+  name: string;
+  transport: "stdio" | "streamable-http";
+}
+
+export interface AgentPluginSummary {
+  id: string;
+  name: string;
+  version: string | null;
+  description: string | null;
+  path: string;
+  skills: AgentPluginSkillSummary[];
+  mcp_servers: AgentPluginMcpSummary[];
+  warnings: string[];
+  error: string | null;
+}
+
 export type ContextCompactionStage =
   | "checking"
   | "summarizing"

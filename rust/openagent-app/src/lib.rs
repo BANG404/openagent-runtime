@@ -143,6 +143,7 @@ fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstra
         .filter(|workspace| !workspace.is_empty());
     let mut builder = RuntimeBuilder::new(config)
         .conversation_memory(conversation_memory)
+        .agent_plugins(config::config_dir())
         .process_sandbox(
             openagent_runtime::process_sandbox::NativeProcessSandbox::new()
                 .with_state_root(config::config_dir().join("sandbox")),

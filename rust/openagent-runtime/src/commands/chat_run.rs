@@ -510,6 +510,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         &config,
         conversation_recall_enabled,
         Some(cancel_flag.clone()),
+        state.agent_plugin_roots.as_ref(),
         active_role.as_ref(),
     )
     .await;

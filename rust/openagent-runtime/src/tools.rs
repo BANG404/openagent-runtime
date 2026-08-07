@@ -793,6 +793,7 @@ struct MissingSkillDescription {
 
 pub struct GetSkillDescriptionsTool {
     pub workspace: WorkspaceArc,
+    pub plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
 }
 
 impl Tool for GetSkillDescriptionsTool {
@@ -849,7 +850,9 @@ impl Tool for GetSkillDescriptionsTool {
             ));
         }
         let workspace = self.workspace.lock().await.clone();
-        let skills = crate::skills::load_skills_for_lookup(workspace.as_deref()).await;
+        let skills =
+            crate::skills::load_skills_for_lookup(workspace.as_deref(), self.plugin_roots.as_ref())
+                .await;
         let mut found = Vec::new();
         let mut not_found = Vec::new();
 

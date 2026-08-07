@@ -138,6 +138,7 @@ pub async fn build_system_prompt(
     config: &Config,
     conversation_recall_enabled: bool,
     _cancellation: Option<Arc<ChatCancellation>>,
+    plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
     active_role: Option<&AgentRole>,
 ) -> String {
     let language = config.language.as_str();
@@ -289,7 +290,7 @@ print('hello')\n\
         parts.push(branch_info);
     }
 
-    let loaded_skills = skills::load_all_skills(workspace_path).await;
+    let loaded_skills = skills::load_all_skills_with_plugins(workspace_path, plugin_roots).await;
     let skills_section = skills::format_skills_for_prompt(&loaded_skills, language);
     if !skills_section.is_empty() {
         parts.push(skills_section);
@@ -656,7 +657,7 @@ mod title_tests {
         let mut config = Config::default();
         config.language = "en".to_string();
         config.flash_agents.skill_category.enabled = false;
-        let prompt = build_system_prompt(None, &config, false, None, None).await;
+        let prompt = build_system_prompt(None, &config, false, None, None, None).await;
 
         assert!(prompt.starts_with("## Collaboration Principles"));
         assert!(prompt.contains("capable general-purpose AI agent"));
@@ -692,7 +693,7 @@ mod title_tests {
             updated_at: 0,
             last_used_at: 0,
         };
-        let prompt = build_system_prompt(None, &config, false, None, Some(&role)).await;
+        let prompt = build_system_prompt(None, &config, false, None, None, Some(&role)).await;
 
         assert!(prompt.contains("Your name is Research lead"));
         assert!(prompt.contains(&role.description));

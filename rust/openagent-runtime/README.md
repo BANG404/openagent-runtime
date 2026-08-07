@@ -13,6 +13,16 @@ start a transport. Persistent storage and a workspace are explicit builder
 inputs; a runtime without conversation storage is valid for focused embedded
 and test scenarios.
 
+Portable Agent Plugins are opt-in through
+`RuntimeBuilder::agent_plugins(application_data_root)`. The runtime keeps
+installed packages under `plugins/` and persistent per-plugin writable state
+under `plugin-data/` beneath that explicit root. It validates the locally
+supported Agent Plugins 1.0.0 contract without fetching schemas at load time,
+enforces filesystem-resolved package containment, discovers immediate-child
+Agent Skills, and isolates invalid skill and MCP entries. Portable MCP supports
+stdio and Streamable HTTP; legacy HTTP+SSE entries are reported and skipped.
+Plugin package removal deliberately preserves `plugin-data/`.
+
 Product hosts may explicitly call `channels::start_channel_supervisor` after
 construction. Messaging adapters enter through `OpenAgentFacade`, so channel
 turns retain the same durable conversation and execution semantics. QR login

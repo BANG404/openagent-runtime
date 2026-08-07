@@ -415,6 +415,7 @@ pub(super) async fn compact_conversation(
         &config,
         false,
         Some(cancel_flag.clone()),
+        state.agent_plugin_roots.as_ref(),
         active_role.as_ref(),
     )
     .await;

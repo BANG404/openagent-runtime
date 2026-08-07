@@ -461,6 +461,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         &config,
         conversation_recall_enabled,
         Some(cancel_flag.clone()),
+        state.agent_plugin_roots.as_ref(),
         active_role.as_ref(),
     )
     .await;

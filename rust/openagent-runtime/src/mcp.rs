@@ -1,3 +1,4 @@
+use crate::agent_plugins::AgentPluginRoots;
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
 use crate::process_sandbox::SharedProcessSandbox;
@@ -44,6 +45,7 @@ pub fn build_base_tool_server(
     conversation_recall_enabled: bool,
     web_search_enabled: bool,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
+    agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
     let mut server = ToolServer::new()
         .tool(ReadFileTool {
@@ -72,6 +74,7 @@ pub fn build_base_tool_server(
         })
         .tool(GetSkillDescriptionsTool {
             workspace: workspace.clone(),
+            plugin_roots: agent_plugin_roots.clone(),
         });
     server = server.tool(FetchTool {
         config: config.clone(),
@@ -160,6 +163,7 @@ pub fn build_base_tool_server(
             terminal_approval_grants,
             process_sandbox,
             cancel_flags,
+            agent_plugin_roots,
         });
     if conversation_recall_enabled {
         server
@@ -187,6 +191,30 @@ fn build_http_transport_config(cfg: &McpServerConfig) -> StreamableHttpClientTra
     transport_cfg
 }
 
+fn build_same_origin_http_client() -> Result<reqwest_mcp::Client, String> {
+    let policy = reqwest_mcp::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.stop();
+        }
+        let Some(original) = attempt.previous().first() else {
+            return attempt.follow();
+        };
+        let destination = attempt.url();
+        if original.scheme() == destination.scheme()
+            && original.host_str() == destination.host_str()
+            && original.port_or_known_default() == destination.port_or_known_default()
+        {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest_mcp::Client::builder()
+        .redirect(policy)
+        .build()
+        .map_err(|error| format!("failed to build MCP HTTP client: {error}"))
+}
+
 fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, String> {
     if cfg.command.trim().is_empty() {
         return Err("command is empty".to_string());
@@ -199,6 +227,9 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
     cmd.args(&cfg.args);
     for (k, v) in &cfg.env {
         cmd.env(k, v);
+    }
+    if !cfg.cwd.trim().is_empty() {
+        cmd.current_dir(&cfg.cwd);
     }
     #[cfg(windows)]
     {
@@ -256,7 +287,8 @@ pub fn connect_mcp_servers(
                             if cfg.url.trim().is_empty() {
                                 return Err("no URL configured".to_string());
                             }
-                            let transport = StreamableHttpClientTransport::from_config(
+                            let transport = StreamableHttpClientTransport::with_client(
+                                build_same_origin_http_client()?,
                                 build_http_transport_config(&cfg),
                             );
                             handler.connect(transport).await.map_err(|e| e.to_string())
@@ -309,8 +341,10 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
             if cfg.url.trim().is_empty() {
                 return Err("URL is empty".to_string());
             }
-            let transport =
-                StreamableHttpClientTransport::from_config(build_http_transport_config(cfg));
+            let transport = StreamableHttpClientTransport::with_client(
+                build_same_origin_http_client()?,
+                build_http_transport_config(cfg),
+            );
             ClientInfo::default()
                 .serve(transport)
                 .await
@@ -479,6 +513,7 @@ mod tests {
             true,
             true,
             Arc::new(Mutex::new(HashMap::new())),
+            None,
         );
         let definitions = server
             .get_tool_defs(None)

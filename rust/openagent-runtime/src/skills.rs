@@ -161,6 +161,19 @@ pub async fn load_all_skills(workspace: Option<&str>) -> Vec<SkillMetadata> {
     all
 }
 
+pub async fn load_all_skills_with_plugins(
+    workspace: Option<&str>,
+    plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
+) -> Vec<SkillMetadata> {
+    let mut all = load_all_skills(workspace).await;
+    if let Some(roots) = plugin_roots {
+        let plugins =
+            crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
+        all.extend(plugins.into_iter().flat_map(|plugin| plugin.skills));
+    }
+    all
+}
+
 fn frontmatter_bounds(content: &str) -> Option<(usize, usize)> {
     let mut lines = content.split_inclusive('\n');
     let first = lines.next()?;
@@ -297,8 +310,11 @@ pub async fn persist_skill_categories(skills: &[SkillMetadata]) -> Result<usize,
     Ok(updated_count)
 }
 
-pub async fn load_skills_for_lookup(workspace: Option<&str>) -> Vec<SkillMetadata> {
-    load_all_skills(workspace).await
+pub async fn load_skills_for_lookup(
+    workspace: Option<&str>,
+    plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
+) -> Vec<SkillMetadata> {
+    load_all_skills_with_plugins(workspace, plugin_roots).await
 }
 
 pub fn format_skills_for_prompt(skills: &[SkillMetadata], language: &str) -> String {
