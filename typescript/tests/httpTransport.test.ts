@@ -90,6 +90,7 @@ describe("HttpTransport", () => {
       interruptId: "interrupt-1",
       response: JSON.stringify({ values: { approved: true } }),
       assistantMessageId: "assistant-resume-1",
+      modelBinding: { providerId: "p1", model: "m1" },
     });
     await client.submitInterruptResponse({
       convId: "conversation-1",
@@ -163,6 +164,7 @@ describe("HttpTransport", () => {
     expect(JSON.parse(interruptCall.init.body)).toEqual({
       response: { values: { approved: true } },
       assistant_message_id: "assistant-resume-1",
+      model_binding: { providerId: "p1", model: "m1" },
     });
     const mermaidCall = calls.find((call) => call.url.endsWith("/interrupts/mermaid-1/response"));
     expect(JSON.parse(mermaidCall.init.body)).toEqual({

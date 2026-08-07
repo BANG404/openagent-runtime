@@ -41,6 +41,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         response,
         branch_id,
         assistant_message_id,
+        model_binding,
     } = request;
     // Batched tool calls can expose several approval cards at once. Serialize
     // their resume commands so every caller observes the checkpoint produced
@@ -53,8 +54,9 @@ pub(super) async fn resume_interrupted_chat_impl(
         (c, w)
     };
     let provider_roles = load_provider_role_references(&state, workspace.as_deref()).await;
-    let chat_agent = selected_chat_agent(&config, None)?;
-    let context_compaction_threshold = selected_chat_compaction_threshold(&config, None);
+    let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
+    let context_compaction_threshold =
+        selected_chat_compaction_threshold(&config, model_binding.as_ref());
     if !crate::model::model_credentials_available(&chat_agent) {
         return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }

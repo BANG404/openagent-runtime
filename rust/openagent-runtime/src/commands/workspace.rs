@@ -54,7 +54,7 @@ enum WorkspaceWindowRequest {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum RemoteWorkspaceAction {
+pub(crate) enum RemoteWorkspaceAction {
     Submit {
         conv_id: String,
         text: String,
@@ -72,6 +72,9 @@ pub(super) enum RemoteWorkspaceAction {
         response: String,
         branch_id: Option<String>,
         assistant_message_id: String,
+        model_binding: Option<openagent_protocol::ChatModelBinding>,
+        #[serde(default)]
+        await_outcome: bool,
     },
     Cancel {
         conv_id: String,
@@ -903,7 +906,7 @@ async fn registered_or_open_workspace(
     Err("Workspace process did not become ready".to_string())
 }
 
-pub(super) async fn send_remote_workspace_action(
+pub(crate) async fn send_remote_workspace_action(
     path: &str,
     action: RemoteWorkspaceAction,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -911,6 +914,9 @@ pub(super) async fn send_remote_workspace_action(
     let timeout = if matches!(
         &action,
         RemoteWorkspaceAction::Submit {
+            await_outcome: true,
+            ..
+        } | RemoteWorkspaceAction::Resume {
             await_outcome: true,
             ..
         }

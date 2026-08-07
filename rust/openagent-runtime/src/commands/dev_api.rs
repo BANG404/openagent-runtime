@@ -1234,6 +1234,7 @@ async fn resume(
             response,
             branch_id: None,
             assistant_message_id: uuid::Uuid::new_v4().to_string(),
+            model_binding: None,
         })
         .await
         .map_err(ApiError::bad_request)

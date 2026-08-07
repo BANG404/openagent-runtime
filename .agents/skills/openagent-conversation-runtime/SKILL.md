@@ -161,6 +161,10 @@ state transition over reconciliation or reconstruction heuristics.
   result or starting another provider request.
 - Resume from the explicit frontend branch head, otherwise from the durable
   active tip; never choose by global checkpoint creation time.
+- Messaging channels must derive `ask_user` and approval state from the selected
+  branch-head checkpoint, bind the reply to the owning peer and conversation,
+  and resume it in the selected workspace process with the original model
+  binding. Never persist a second pending-interrupt authority in adapter state.
 - Editing a historical user message branches from the parent of the first
   checkpoint on the selected recovery path containing that message ID.
   `forked_from_checkpoint_id` must not already contain

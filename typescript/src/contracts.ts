@@ -51,6 +51,7 @@ export interface ResumeInterruptedChatRequest {
   response: string;
   branchId?: string | null;
   assistantMessageId: string;
+  modelBinding?: ChatModelBinding | null;
 }
 
 export interface SubmitInterruptResponseRequest {

@@ -1,7 +1,6 @@
+use super::conversation::{handle_channel_text, ConversationLink};
 use super::{ChannelAdapter, ChannelConnectionState, ChannelRegistry, WechatChannelStatus};
-use crate::checkpoint::SerializableContent;
 use crate::state::OpenAgentRuntime;
-use crate::{AgentInputRequest, CreateConversationRequest};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -257,106 +256,31 @@ impl WechatAdapter {
             return Ok(());
         }
 
-        if text == "/whoami" {
-            return self
-                .send_text(
-                    credentials,
-                    &message.from_user_id,
-                    &message.context_token,
-                    &format!("WeChat User ID: {}", message.from_user_id),
-                    cancellation,
-                )
-                .await
-                .map_err(|error| error.message);
-        }
-        if text == "/help" {
-            return self
-                .send_text(
-                    credentials,
-                    &message.from_user_id,
-                    &message.context_token,
-                    "OpenAgent 微信命令：\n/new 开始新会话\n/whoami 查看用户 ID\n/help 查看帮助",
-                    cancellation,
-                )
-                .await
-                .map_err(|error| error.message);
-        }
-
-        let workspace = self
-            .runtime
-            .state()
-            .current_workspace
-            .lock()
-            .await
-            .clone()
-            .filter(|workspace| !workspace.trim().is_empty())
-            .ok_or("OpenAgent 当前没有活动工作区")?;
-        let facade = self.runtime.facade();
-
-        if text == "/new" {
-            let link = create_conversation(&facade, &message.from_user_id, &workspace).await?;
-            session
-                .conversations
-                .insert(message.from_user_id.clone(), link);
+        let existing_link = session.conversations.get(&message.from_user_id).cloned();
+        let outcome = handle_channel_text(
+            self.runtime.clone(),
+            "WeChat",
+            &message.from_user_id,
+            existing_link.clone(),
+            &text,
+            MAX_MESSAGE_LENGTH,
+        )
+        .await?;
+        if outcome.link != existing_link {
+            match outcome.link.clone() {
+                Some(link) => {
+                    session
+                        .conversations
+                        .insert(message.from_user_id.clone(), link);
+                }
+                None => {
+                    session.conversations.remove(&message.from_user_id);
+                }
+            }
             write_private_json(&self.session_path(), session).await?;
-            return self
-                .send_text(
-                    credentials,
-                    &message.from_user_id,
-                    &message.context_token,
-                    "已开始新的 OpenAgent 会话。",
-                    cancellation,
-                )
-                .await
-                .map_err(|error| error.message);
         }
 
-        let link = match session.conversations.get(&message.from_user_id) {
-            Some(link)
-                if link.workspace == workspace
-                    && facade
-                        .conversation(link.conversation_id.clone())
-                        .await?
-                        .is_some() =>
-            {
-                link.clone()
-            }
-            _ => {
-                let link = create_conversation(&facade, &message.from_user_id, &workspace).await?;
-                session
-                    .conversations
-                    .insert(message.from_user_id.clone(), link.clone());
-                write_private_json(&self.session_path(), session).await?;
-                link
-            }
-        };
-
-        let assistant_message_id = Uuid::new_v4().to_string();
-        facade
-            .submit_agent_input(AgentInputRequest {
-                conv_id: link.conversation_id.clone(),
-                text,
-                parent_checkpoint_id: None,
-                branch_id: None,
-                attachments: Vec::new(),
-                model_binding: None,
-                user_message_id: Some(Uuid::new_v4().to_string()),
-                assistant_message_id: Some(assistant_message_id.clone()),
-            })
-            .await?;
-        let checkpoints = facade
-            .renderable_checkpoints(link.conversation_id.clone())
-            .await?;
-        let response = checkpoints
-            .iter()
-            .rev()
-            .flat_map(|checkpoint| checkpoint.data.messages.iter().rev())
-            .find(|item| item.id == assistant_message_id)
-            .map(|item| render_message_text(&item.content))
-            .filter(|response| !response.trim().is_empty())
-            .ok_or("OpenAgent completed without a text response")?;
-
-        for chunk in split_message(&response, MAX_MESSAGE_LENGTH) {
+        for chunk in outcome.replies {
             self.send_text(
                 credentials,
                 &message.from_user_id,
@@ -524,12 +448,6 @@ struct WechatSession {
     recent_message_ids: Vec<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ConversationLink {
-    conversation_id: String,
-    workspace: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope {
     ret: Option<i64>,
@@ -647,58 +565,6 @@ fn extract_text(items: &[MessageItem]) -> String {
         .join("\n")
 }
 
-fn render_message_text(content: &[SerializableContent]) -> String {
-    content
-        .iter()
-        .filter_map(|item| match item {
-            SerializableContent::Text { text } => Some(text.as_str()),
-            SerializableContent::RuntimeError { reason }
-            | SerializableContent::RuntimeInterrupted { reason } => Some(reason.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn split_message(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for character in text.chars() {
-        if current.chars().count() == max_chars {
-            chunks.push(std::mem::take(&mut current));
-        }
-        current.push(character);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
-}
-
-async fn create_conversation(
-    facade: &crate::commands::OpenAgentFacade,
-    user_id: &str,
-    workspace: &str,
-) -> Result<ConversationLink, String> {
-    let conversation_id = Uuid::new_v4().to_string();
-    facade
-        .create_conversation(CreateConversationRequest {
-            id: conversation_id.clone(),
-            title: format!("WeChat · {user_id}"),
-            workspace: workspace.to_string(),
-            parent_conv_id: None,
-            role_id: None,
-        })
-        .await?;
-    Ok(ConversationLink {
-        conversation_id,
-        workspace: workspace.to_string(),
-    })
-}
-
 async fn read_json_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
@@ -744,7 +610,7 @@ mod tests {
 
     #[test]
     fn splits_unicode_by_characters_without_breaking_codepoints() {
-        let chunks = split_message("你好吗abc", 3);
+        let chunks = crate::channels::conversation::split_message("你好吗abc", 3);
         assert_eq!(chunks, vec!["你好吗", "abc"]);
     }
 

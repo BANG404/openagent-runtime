@@ -353,6 +353,8 @@ struct InterruptResponseRequest {
     response: serde_json::Value,
     #[serde(default)]
     assistant_message_id: Option<String>,
+    #[serde(default)]
+    model_binding: Option<ChatModelBinding>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1124,6 +1126,8 @@ async fn respond_harness_interrupt(
             response,
             branch_id: None,
             assistant_message_id: uuid::Uuid::new_v4().to_string(),
+            model_binding: None,
+            await_outcome: false,
         },
     )
     .await
@@ -2475,6 +2479,9 @@ async fn resume_interrupt(
     Json(request): Json<InterruptResponseRequest>,
 ) -> Result<StatusCode, GatewayError> {
     authorize_write(&state, &headers).await?;
+    if let Some(binding) = request.model_binding.as_ref() {
+        validate_model_binding(&state, binding).await?;
+    }
     let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
     let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
     let interrupt = snapshot
@@ -2496,6 +2503,8 @@ async fn resume_interrupt(
             response,
             branch_id: None,
             assistant_message_id,
+            model_binding: request.model_binding,
+            await_outcome: false,
         },
     )
     .await
@@ -2537,7 +2546,7 @@ async fn submit_remote_interrupt_response(
     Ok(StatusCode::ACCEPTED)
 }
 
-pub(super) async fn handle_workspace_action(
+pub(crate) async fn handle_workspace_action(
     runtime: Arc<OpenAgentRuntime>,
     action: RemoteWorkspaceAction,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -2617,9 +2626,25 @@ pub(super) async fn handle_workspace_action(
             response,
             branch_id,
             assistant_message_id,
+            model_binding,
+            await_outcome,
         } => {
             validate_local_conversation_workspace(&state, &conv_id).await?;
             mark_remote_conversation_active(&conv_id).await?;
+            if await_outcome {
+                let outcome = OpenAgentFacade::new(runtime.clone())
+                    .resume_interrupt(ResumeInterruptRequest {
+                        conv_id: conv_id.clone(),
+                        interrupt_id,
+                        response,
+                        branch_id,
+                        assistant_message_id,
+                        model_binding,
+                    })
+                    .await;
+                clear_remote_conversation_active(&conv_id).await;
+                return outcome.map(|_| None);
+            }
             let run_runtime = runtime.clone();
             tokio::spawn(async move {
                 let sdk = OpenAgentFacade::new(run_runtime);
@@ -2630,6 +2655,7 @@ pub(super) async fn handle_workspace_action(
                         response,
                         branch_id,
                         assistant_message_id,
+                        model_binding,
                     })
                     .await
                 {

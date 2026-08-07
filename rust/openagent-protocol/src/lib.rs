@@ -126,6 +126,8 @@ pub struct ResumeInterruptRequest {
     #[serde(default)]
     pub branch_id: Option<String>,
     pub assistant_message_id: String,
+    #[serde(default)]
+    pub model_binding: Option<ChatModelBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
