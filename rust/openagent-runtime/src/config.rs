@@ -568,6 +568,9 @@ pub struct Config {
     pub fetch: FetchConfig,
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Whether the user has completed the first-run product setup flow.
+    #[serde(default)]
+    pub onboarding_completed: bool,
     /// Send privacy-filtered application diagnostics to the OpenAgent telemetry
     /// endpoint. Local rotating logs remain available when this is disabled.
     #[serde(default = "default_enabled")]
@@ -943,6 +946,7 @@ impl Default for Config {
             html_preview: HtmlPreviewConfig::default(),
             fetch: FetchConfig::default(),
             launch_on_startup: false,
+            onboarding_completed: false,
             diagnostic_log_collection_enabled: true,
             quick_chat_shortcut: default_quick_chat_shortcut(),
             mention_palette_show_global_drafts: true,
@@ -1380,6 +1384,19 @@ network = "restricted"
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(config.diagnostic_log_collection_enabled);
+    }
+
+    #[test]
+    fn onboarding_completion_defaults_false_and_round_trips() {
+        let missing: Config = toml::from_str("").expect("empty config should use field defaults");
+        assert!(!missing.onboarding_completed);
+
+        let mut completed = Config::default();
+        completed.onboarding_completed = true;
+        let serialized = toml::to_string(&completed).expect("config should serialize");
+        let restored: Config = toml::from_str(&serialized).expect("config should deserialize");
+
+        assert!(restored.onboarding_completed);
     }
 
     #[test]

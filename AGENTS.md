@@ -49,7 +49,9 @@ touches the host application's transcript UI, read the host repository's
   file in the affected settings/conversation scope. Non-interactive hosts must
   stop with an actionable transition-required error. Never expose
   `Config::default()` as a writable recovery snapshot for existing state before
-  that backup-and-consent boundary.
+  that backup-and-consent boundary. First-run onboarding completion is durable
+  product configuration; keep it in the versioned config beneath the selected
+  application root rather than in host- or WebView-local storage.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
   and runtime.
