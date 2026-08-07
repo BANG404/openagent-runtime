@@ -121,7 +121,7 @@ pub(crate) enum RemoteWorkspaceAction {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct RemoteAttachmentInput {
+pub(crate) struct RemoteAttachmentInput {
     pub locator: String,
     pub name: String,
 }
