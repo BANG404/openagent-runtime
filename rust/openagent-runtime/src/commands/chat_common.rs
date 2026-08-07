@@ -904,6 +904,7 @@ pub(super) async fn load_conversation_role(state: &AppState, conv_id: &str) -> O
 pub(super) async fn load_provider_role_references(
     state: &AppState,
     workspace: Option<&str>,
+    excluded_role_id: Option<&str>,
 ) -> Vec<ProviderRoleReference> {
     let db_path = {
         let memory = state.conversation_memory.lock().await;
@@ -927,8 +928,10 @@ pub(super) async fn load_provider_role_references(
     let mut seen = std::collections::HashSet::new();
     roles
         .into_iter()
+        .filter(|role| Some(role.id.as_str()) != excluded_role_id)
         .filter(|role| seen.insert(role.name.to_lowercase()))
         .map(|role| ProviderRoleReference {
+            id: role.id,
             name: role.name,
             description: role.description,
         })

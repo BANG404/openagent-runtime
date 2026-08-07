@@ -1287,6 +1287,7 @@ pub fn normalize_message_metadata_for_provider(provider: &str, messages: &mut [M
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderRoleReference {
+    pub id: String,
     pub name: String,
     pub description: String,
 }
@@ -2032,6 +2033,7 @@ mod checkpoint_message_tests {
         }];
         let original = source.clone();
         let roles = vec![ProviderRoleReference {
+            id: "role-1".to_string(),
             name: "代码 审查".to_string(),
             description: "界".repeat(60),
         }];

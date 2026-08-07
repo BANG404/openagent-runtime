@@ -101,6 +101,9 @@ desktop access.
 
 - `submit_agent_input` remains the single raw-input route. Adapters never choose
   chat, Goal, or Graph execution themselves.
+- A delegated role cannot dispatch the same saved role again. The runtime
+  rejects that self-delegation before creating a child conversation, while a
+  primary conversation or a different delegated role may still dispatch it.
 - Product hosts explicitly start channel supervisors after runtime construction.
   Channel adapters use `OpenAgentFacade` for conversation creation and raw input,
   persist only transport login/routing state beneath the product root, and never

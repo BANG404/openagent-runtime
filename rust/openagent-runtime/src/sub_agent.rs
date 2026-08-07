@@ -90,7 +90,7 @@ impl Tool for SearchRolesTool {
     type Output = Vec<AgentRole>;
 
     fn description(&self) -> String {
-        "Hybrid-search global roles and roles from the active project by name and workflow description. Project roles are available only inside their project. Search before dispatching when you need to discover a reusable role or are unsure of its exact name.".to_string()
+        "Hybrid-search global roles and roles from the active project by name and workflow description. Project roles are available only inside their project. The active delegated role is excluded, because a role cannot dispatch itself. Search before dispatching when you need to discover a reusable role or are unsure of its exact name.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -130,7 +130,16 @@ impl Tool for SearchRolesTool {
         let query_embedding = embed_text(&self.embedding_model, query.clone()).await;
         let workspace = self.workspace.lock().await.clone();
         let scopes = visible_role_scopes(workspace.as_deref());
-        ConversationMemory::from_path(db_path)
+        let role_memory = ConversationMemory::from_path(db_path);
+        let active_role_id = match ACTIVE_CONV_ID.try_with(|conv_id| conv_id.clone()).ok() {
+            Some(conv_id) => role_memory
+                .get_conversation(conv_id)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+                .and_then(|conversation| conversation.role_id),
+            None => None,
+        };
+        role_memory
             .hybrid_search_agent_roles(
                 &query,
                 query_embedding,
@@ -138,6 +147,12 @@ impl Tool for SearchRolesTool {
                 &scopes,
             )
             .await
+            .map(|roles| {
+                roles
+                    .into_iter()
+                    .filter(|role| Some(role.id.as_str()) != active_role_id.as_deref())
+                    .collect()
+            })
             .map_err(|error| ToolCallError(error.to_string()))
     }
 }
@@ -166,6 +181,10 @@ fn dispatch_role_result(return_output: bool, sub_conv_id: &str, output: String) 
             "Delegated role dispatched successfully. The user can follow its progress in child conversation {sub_conv_id}."
         )
     }
+}
+
+fn is_self_role_dispatch(parent_role_id: Option<&str>, role_id: &str) -> bool {
+    parent_role_id == Some(role_id)
 }
 
 async fn register_delegated_cancellation(
@@ -209,7 +228,7 @@ impl Tool for DispatchRoleTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Dispatch a reusable global or project role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, scope, and instruction; the role is saved automatically. For an existing role, provide role_name and instruction, with an optional scope to disambiguate. Without a scope, the active project's role is preferred over a global role with the same name. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover saved roles.".to_string()
+        "Dispatch a reusable global or project role. A delegated role must never dispatch itself. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, scope, and instruction; the role is saved automatically. For an existing role, provide role_name and instruction, with an optional scope to disambiguate. Without a scope, the active project's role is preferred over a global role with the same name. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover saved roles.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -304,7 +323,8 @@ impl Tool for DispatchRoleTool {
             memory.as_ref().map(|value| value.db_path.clone())
         }
         .ok_or_else(|| ToolCallError("Role storage is not initialized".into()))?;
-        let role = ConversationMemory::from_path(role_db_path)
+        let role_memory = ConversationMemory::from_path(role_db_path);
+        let role = role_memory
             .use_agent_role(
                 role_name,
                 role_description,
@@ -315,6 +335,20 @@ impl Tool for DispatchRoleTool {
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
         let role_id = role.id.clone();
+        let parent_role_id = match parent_conv_id.as_deref() {
+            Some(parent_conv_id) => role_memory
+                .get_conversation(parent_conv_id.to_string())
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+                .and_then(|conversation| conversation.role_id),
+            None => None,
+        };
+        if is_self_role_dispatch(parent_role_id.as_deref(), &role_id) {
+            return Err(ToolCallError(
+                "A delegated role cannot dispatch itself. Delegate to a different role or continue the task directly."
+                    .into(),
+            ));
+        }
         let task_msg_id = uuid::Uuid::new_v4().to_string();
         let asst_msg_id = uuid::Uuid::new_v4().to_string();
         let branch_id = uuid::Uuid::new_v4().to_string();
@@ -645,5 +679,12 @@ mod tests {
         }))
         .expect("dispatch args should deserialize");
         assert!(args.return_output);
+    }
+
+    #[test]
+    fn delegated_role_cannot_dispatch_itself() {
+        assert!(is_self_role_dispatch(Some("role-a"), "role-a"));
+        assert!(!is_self_role_dispatch(Some("role-a"), "role-b"));
+        assert!(!is_self_role_dispatch(None, "role-a"));
     }
 }

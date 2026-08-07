@@ -53,7 +53,13 @@ pub(super) async fn resume_interrupted_chat_impl(
         let w = state.current_workspace.lock().await.clone();
         (c, w)
     };
-    let provider_roles = load_provider_role_references(&state, workspace.as_deref()).await;
+    let active_role = load_conversation_role(&state, &conv_id).await;
+    let provider_roles = load_provider_role_references(
+        &state,
+        workspace.as_deref(),
+        active_role.as_ref().map(|role| role.id.as_str()),
+    )
+    .await;
     let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
     let context_compaction_threshold =
         selected_chat_compaction_threshold(&config, model_binding.as_ref());
@@ -455,7 +461,6 @@ pub(super) async fn resume_interrupted_chat_impl(
         flag.reset();
         flag.clone()
     };
-    let active_role = load_conversation_role(&state, &conv_id).await;
     let system_prompt = build_system_prompt(
         workspace.as_deref(),
         &config,

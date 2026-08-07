@@ -198,7 +198,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .map(|memory| ConversationMemory {
             db_path: memory.db_path.clone(),
         });
-    let provider_roles = load_provider_role_references(state, workspace.as_deref()).await;
+    let active_role = load_conversation_role(state, &conv_id).await;
+    let provider_roles = load_provider_role_references(
+        state,
+        workspace.as_deref(),
+        active_role.as_ref().map(|role| role.id.as_str()),
+    )
+    .await;
 
     let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
     let context_compaction_threshold =
@@ -500,7 +506,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         Vec::<AgentMemoryEntry>::new()
     };
 
-    let active_role = load_conversation_role(state, &conv_id).await;
     let memory_entries = agent_memories
         .iter()
         .map(|memory| memory.content.clone())
