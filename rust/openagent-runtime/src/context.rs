@@ -302,12 +302,12 @@ print('hello')\n\
     let identity = if let Some(role) = active_role {
         if is_en {
             format!(
-                "## Active Role\n\nYour name is {}. Follow the complete role description below as your active identity and operating instructions. You must not dispatch this same role to itself; continue the task directly or dispatch a different role.\n\n{}",
+                "## Active Role\n\nYour name is {}. Follow the complete role description below as your active identity and operating instructions.\n\n{}",
                 role.name, role.description
             )
         } else {
             format!(
-                "## 当前角色\n\n你的名称是“{}”。将下面的完整角色描述作为你当前的身份与工作要求。不得将此同一角色派发给自己；请直接继续任务或派发其他角色。\n\n{}",
+                "## 当前角色\n\n你的名称是“{}”。将下面的完整角色描述作为你当前的身份与工作要求。\n\n{}",
                 role.name, role.description
             )
         }
@@ -697,7 +697,6 @@ mod title_tests {
 
         assert!(prompt.contains("Your name is Research lead"));
         assert!(prompt.contains(&role.description));
-        assert!(prompt.contains("must not dispatch this same role to itself"));
         assert!(!prompt.contains("capable AI coding assistant"));
     }
 
