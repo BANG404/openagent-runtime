@@ -1,5 +1,6 @@
 use crate::checkpoint::{
-    BranchMeta, CheckpointData, CheckpointMeta, CheckpointPhase, ConvPatch, ConversationMeta,
+    checkpoint_turn_metadata, finalize_cancelled_checkpoint, BranchMeta, CheckpointData,
+    CheckpointMeta, CheckpointMetadataFields, CheckpointPhase, ConvPatch, ConversationMeta,
     FileChange, RenderableCheckpoint, TaskTrace,
 };
 use anyhow::{bail, Context, Result};
@@ -504,7 +505,7 @@ fn checkpoint_rows_for_conversation(
     let mut stmt = conn.prepare(
         "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at
          FROM checkpoints WHERE thread_id = ?1
-         ORDER BY created_at ASC",
+         ORDER BY created_at ASC, rowid ASC",
     )?;
     let rows = stmt.query_map(params![conv_id], |row| {
         let checkpoint_json: String = row.get(4)?;
@@ -1825,6 +1826,112 @@ impl ConversationMemory {
         .await?
     }
 
+    /// Recover a selected startup conversation whose first run ended with the
+    /// process before any branch tip became durable. The transaction deliberately
+    /// requires one unheaded branch and no renderable checkpoint so it cannot
+    /// guess between branch lineages or rewrite a completed conversation.
+    pub(crate) async fn recover_orphaned_startup_conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(&db_path)?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let active_tip = transaction
+                .query_row(
+                    "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
+                    params![conv_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            if active_tip.is_some() {
+                return Ok(None);
+            }
+
+            let branches = {
+                let mut statement = transaction.prepare(
+                    "SELECT id, head_checkpoint_id FROM branches WHERE conv_id = ?1 ORDER BY created_at ASC",
+                )?;
+                let rows = statement
+                    .query_map(params![conv_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            if branches.len() != 1 || branches[0].1.is_some() {
+                return Ok(None);
+            }
+
+            let checkpoints = checkpoint_rows_for_conversation(&transaction, &conv_id)?;
+            if checkpoints.is_empty()
+                || !renderable_checkpoints_from_rows(checkpoints.clone()).is_empty()
+            {
+                return Ok(None);
+            }
+            let (latest_meta, mut terminal_data) = checkpoints
+                .last()
+                .cloned()
+                .expect("a non-empty checkpoint list");
+            if terminal_data.phase != Some(CheckpointPhase::BeforeCompletion) {
+                return Ok(None);
+            }
+
+            let completed_at = now_secs().saturating_mul(1000);
+            finalize_cancelled_checkpoint(&mut terminal_data, completed_at);
+            let mut metadata =
+                serde_json::from_str::<CheckpointMetadataFields>(&latest_meta.metadata)?;
+            let response_message_id = metadata
+                .turn
+                .as_ref()
+                .map(|turn| turn.response_message_id.clone());
+            metadata.turn = checkpoint_turn_metadata(
+                &terminal_data.messages,
+                response_message_id.as_deref(),
+                CheckpointPhase::FinalCancelled,
+                completed_at,
+            );
+            let terminal_checkpoint_id = uuid::Uuid::new_v4().to_string();
+            transaction.execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    conv_id,
+                    terminal_checkpoint_id,
+                    latest_meta.checkpoint_id,
+                    serde_json::to_string(&metadata)?,
+                    serde_json::to_string(&terminal_data)?,
+                    now_secs(),
+                ],
+            )?;
+            let branch_updated = transaction.execute(
+                "UPDATE branches SET head_checkpoint_id = ?1, updated_at = ?2
+                 WHERE id = ?3 AND head_checkpoint_id IS NULL",
+                params![terminal_checkpoint_id, now_secs(), branches[0].0],
+            )?;
+            let (flow_kind, flow_status) = checkpoint_flow_fields(&terminal_data);
+            let conversation_updated = transaction.execute(
+                "UPDATE conversations
+                 SET active_tip_checkpoint_id = ?1, flow_kind = ?2, flow_status = ?3
+                 WHERE id = ?4 AND active_tip_checkpoint_id IS NULL",
+                params![
+                    terminal_checkpoint_id,
+                    flow_kind,
+                    flow_status,
+                    conv_id,
+                ],
+            )?;
+            if branch_updated != 1 || conversation_updated != 1 {
+                bail!("orphaned startup conversation changed during recovery");
+            }
+            transaction.commit()?;
+            Ok(Some(terminal_checkpoint_id))
+        })
+        .await?
+    }
+
     pub async fn get_checkpoint(
         &self,
         checkpoint_id: String,
@@ -2712,6 +2819,10 @@ fn row_to_file_change(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::{
+        checkpoint_agent_messages, CheckpointMessage, CheckpointMessageStatus,
+        CheckpointTurnMetadata, CheckpointTurnStatus, SerializableContent,
+    };
 
     fn test_conversation(id: &str, title: &str, updated_at: i64, pinned: bool) -> ConversationMeta {
         ConversationMeta {
@@ -2728,6 +2839,217 @@ mod tests {
             flow_status: None,
             role_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_terminalizes_an_orphaned_first_run_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-orphaned-startup-conversation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_active_conversation(test_conversation("conv", "Orphaned", 1, false))
+            .await
+            .unwrap();
+        memory
+            .create_branch(BranchMeta {
+                id: "branch".into(),
+                conv_id: "conv".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        let recovery = CheckpointData {
+            messages: vec![
+                CheckpointMessage {
+                    id: "user".into(),
+                    role: "user".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "unfinished request".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 10,
+                    first_token_at: None,
+                    completed_at: None,
+                    tags: Vec::new(),
+                },
+                CheckpointMessage {
+                    id: "assistant".into(),
+                    role: "assistant".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "partial response".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 11,
+                    first_token_at: Some(12),
+                    completed_at: None,
+                    tags: Vec::new(),
+                },
+            ],
+            file_change_ids: vec!["change".into()],
+            phase: Some(CheckpointPhase::BeforeCompletion),
+            flow: None,
+        };
+        let metadata = CheckpointMetadataFields {
+            step: 1,
+            tools_used: vec!["tool".into()],
+            turn: Some(CheckpointTurnMetadata {
+                id: "assistant".into(),
+                input_message_id: "user".into(),
+                response_message_id: "assistant".into(),
+                status: CheckpointTurnStatus::Running,
+                started_at: 10,
+                first_token_at: Some(12),
+                completed_at: None,
+                duration_ms: None,
+            }),
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "recovery".into(),
+                None,
+                serde_json::to_string(&metadata).unwrap(),
+                &recovery,
+            )
+            .await
+            .unwrap();
+
+        let terminal_id = memory
+            .recover_orphaned_startup_conversation("conv".into())
+            .await
+            .unwrap()
+            .expect("orphaned run should be recovered");
+        assert_eq!(
+            memory.get_active_branch_tip("conv".into()).await.unwrap(),
+            Some(terminal_id.clone())
+        );
+        assert_eq!(
+            memory.get_branches("conv".into()).await.unwrap()[0].head_checkpoint_id,
+            Some(terminal_id.clone())
+        );
+        let (terminal_meta, terminal) = memory
+            .get_checkpoint(terminal_id.clone())
+            .await
+            .unwrap()
+            .expect("terminal checkpoint");
+        assert_eq!(
+            terminal_meta.parent_checkpoint_id.as_deref(),
+            Some("recovery")
+        );
+        assert_eq!(terminal.phase, Some(CheckpointPhase::FinalCancelled));
+        assert_eq!(terminal.file_change_ids, vec!["change"]);
+        assert_eq!(
+            terminal.messages[1].status,
+            CheckpointMessageStatus::Aborted
+        );
+        assert!(matches!(
+            terminal.messages.last().unwrap().content.as_slice(),
+            [SerializableContent::RuntimeInterrupted { .. }]
+        ));
+        assert_eq!(checkpoint_agent_messages(&terminal.messages).len(), 2);
+        let terminal_metadata: CheckpointMetadataFields =
+            serde_json::from_str(&terminal_meta.metadata).unwrap();
+        assert_eq!(terminal_metadata.tools_used, vec!["tool"]);
+        assert_eq!(
+            terminal_metadata.turn.unwrap().status,
+            CheckpointTurnStatus::Cancelled
+        );
+        let renderable = memory
+            .get_renderable_checkpoints("conv".into())
+            .await
+            .unwrap();
+        assert_eq!(renderable.len(), 1);
+        assert_eq!(renderable[0].meta.checkpoint_id, terminal_id);
+        assert_eq!(renderable[0].meta.parent_checkpoint_id, None);
+        assert_eq!(
+            memory
+                .recover_orphaned_startup_conversation("conv".into())
+                .await
+                .unwrap(),
+            None,
+            "startup recovery must be idempotent"
+        );
+
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_does_not_guess_between_unheaded_branches() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-ambiguous-startup-conversation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_active_conversation(test_conversation("conv", "Ambiguous", 1, false))
+            .await
+            .unwrap();
+        for branch_id in ["branch-a", "branch-b"] {
+            memory
+                .create_branch(BranchMeta {
+                    id: branch_id.into(),
+                    conv_id: "conv".into(),
+                    parent_branch_id: None,
+                    forked_from_checkpoint_id: None,
+                    forked_from_message_id: None,
+                    head_checkpoint_id: None,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .await
+                .unwrap();
+        }
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "recovery".into(),
+                None,
+                "{\"step\":1,\"tools_used\":[]}".into(),
+                &CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: Some(CheckpointPhase::BeforeCompletion),
+                    flow: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory
+                .recover_orphaned_startup_conversation("conv".into())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            memory
+                .get_latest_checkpoint("conv".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .phase,
+            Some(CheckpointPhase::BeforeCompletion)
+        );
+        assert!(memory
+            .get_renderable_checkpoints("conv".into())
+            .await
+            .unwrap()
+            .is_empty());
+
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

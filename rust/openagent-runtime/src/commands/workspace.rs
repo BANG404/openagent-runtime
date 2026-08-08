@@ -271,6 +271,18 @@ async fn startup_conversation_bundle(
     memory: &ConversationMemory,
     conv_id: &str,
 ) -> Result<StartupConversationBundle, String> {
+    if let Some(checkpoint_id) = memory
+        .recover_orphaned_startup_conversation(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        tracing::warn!(
+            target: "openagent::startup",
+            conversation_id = %conv_id,
+            checkpoint_id = %checkpoint_id,
+            "recovered an orphaned active conversation as interrupted"
+        );
+    }
     let (checkpoints, active_branch_tip, branches, file_changes) = tokio::try_join!(
         memory.get_renderable_checkpoints(conv_id.to_string()),
         memory.get_active_branch_tip(conv_id.to_string()),

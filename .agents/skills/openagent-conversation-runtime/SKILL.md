@@ -46,6 +46,12 @@ state transition over reconciliation or reconstruction heuristics.
 - Use the same terminal-snapshot path for success, interruption, cancellation,
   and failure. Preserve completed tool rounds even if no `FinalResponse`
   arrives.
+- During startup restoration of the selected durable conversation, atomically
+  recover a first run left with only `before_completion` snapshots, one branch
+  with no head, and no active tip. Persist the latest complete snapshot through
+  the normal cancelled terminal representation and advance both tips in the
+  same transaction. Do not scan unrelated conversations or guess between
+  multiple unheaded branches.
 - Preserve complete OpenAgent tool error text as the model-visible tool result
   and in checkpoint snapshots. Do not replace it with kind-level feedback;
   callers rely on the original diagnostic to understand and recover from the

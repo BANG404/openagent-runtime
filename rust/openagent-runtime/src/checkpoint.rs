@@ -266,6 +266,31 @@ pub struct CheckpointData {
     pub flow: Option<crate::goal::FlowState>,
 }
 
+/// Convert a complete recovery snapshot into the canonical cancelled terminal
+/// representation used when an active run can no longer continue.
+pub fn finalize_cancelled_checkpoint(data: &mut CheckpointData, completed_at: i64) {
+    data.phase = Some(CheckpointPhase::FinalCancelled);
+    for message in data.messages.iter_mut().rev() {
+        if message.role != "assistant" {
+            break;
+        }
+        message.status = CheckpointMessageStatus::Aborted;
+    }
+    data.messages.push(CheckpointMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: "assistant".to_string(),
+        content: vec![SerializableContent::RuntimeInterrupted {
+            reason: "The agent run was interrupted.".to_string(),
+        }],
+        items: None,
+        status: CheckpointMessageStatus::Completed,
+        timestamp: completed_at,
+        first_token_at: None,
+        completed_at: Some(completed_at),
+        tags: Vec::new(),
+    });
+}
+
 impl Serialize for CheckpointData {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

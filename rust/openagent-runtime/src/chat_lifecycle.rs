@@ -1,8 +1,9 @@
 use crate::checkpoint::{
     append_serializable_message, checkpoint_agent_messages, checkpoint_turn_metadata,
-    messages_from_serializable, to_serializable, unify_checkpoint_messages, CheckpointData,
-    CheckpointMessage, CheckpointMessageStatus, CheckpointMetadataFields, CheckpointPhase,
-    ProviderRoleReference, SerializableContent, SerializableMessage,
+    finalize_cancelled_checkpoint, messages_from_serializable, to_serializable,
+    unify_checkpoint_messages, CheckpointData, CheckpointMessage, CheckpointMessageStatus,
+    CheckpointMetadataFields, CheckpointPhase, ProviderRoleReference, SerializableContent,
+    SerializableMessage,
 };
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
@@ -678,15 +679,11 @@ impl PromptCheckpointWriter {
             let snapshot = snapshots
                 .get_mut(&self.conv_id)
                 .ok_or_else(|| "Cannot persist an empty conversation snapshot".to_string())?;
-            snapshot.phase = Some(phase);
             snapshot.file_change_ids.extend(file_change_ids);
             if phase == CheckpointPhase::FinalCancelled {
-                for message in snapshot.messages.iter_mut().rev() {
-                    if message.role != "assistant" {
-                        break;
-                    }
-                    message.status = CheckpointMessageStatus::Aborted;
-                }
+                finalize_cancelled_checkpoint(snapshot, completed_at);
+            } else {
+                snapshot.phase = Some(phase);
             }
             let runtime_content = match phase {
                 CheckpointPhase::FinalFailed => {
@@ -695,11 +692,7 @@ impl PromptCheckpointWriter {
                             .unwrap_or_else(|| "The agent run failed.".to_string()),
                     })
                 }
-                CheckpointPhase::FinalCancelled => {
-                    Some(crate::checkpoint::SerializableContent::RuntimeInterrupted {
-                        reason: "The agent run was interrupted.".to_string(),
-                    })
-                }
+                CheckpointPhase::FinalCancelled => None,
                 _ => None,
             };
             if let Some(content) = runtime_content {
