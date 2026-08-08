@@ -1826,11 +1826,44 @@ impl ConversationMemory {
         .await?
     }
 
-    /// Recover a selected startup conversation whose first run ended with the
-    /// process before any branch tip became durable. The transaction deliberately
-    /// requires one unheaded branch and no renderable checkpoint so it cannot
-    /// guess between branch lineages or rewrite a completed conversation.
-    pub(crate) async fn recover_orphaned_startup_conversation(
+    /// Recover every orphaned first run owned by the workspace being started.
+    /// Workspace ownership is established before this scan, so another process's
+    /// active workspace conversations remain outside the recovery boundary.
+    pub(crate) async fn recover_orphaned_startup_conversations(
+        &self,
+        workspace: String,
+    ) -> Result<Vec<String>> {
+        let db_path = self.db_path.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let mut statement = conn.prepare(
+                "SELECT id FROM conversations
+                 WHERE workspace = ?1 AND active_tip_checkpoint_id IS NULL
+                 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = statement
+                .query_map(params![workspace], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await??;
+        let mut recovered = Vec::new();
+        for conv_id in candidates {
+            if self
+                .recover_orphaned_startup_conversation(conv_id.clone())
+                .await?
+                .is_some()
+            {
+                recovered.push(conv_id);
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// The transaction deliberately requires one unheaded branch and no
+    /// renderable checkpoint so it cannot guess between branch lineages or
+    /// rewrite a completed conversation.
+    async fn recover_orphaned_startup_conversation(
         &self,
         conv_id: String,
     ) -> Result<Option<String>> {
@@ -2923,8 +2956,13 @@ mod tests {
             .await
             .unwrap();
 
+        let recovered = memory
+            .recover_orphaned_startup_conversations("workspace".into())
+            .await
+            .unwrap();
+        assert_eq!(recovered, vec!["conv"]);
         let terminal_id = memory
-            .recover_orphaned_startup_conversation("conv".into())
+            .get_active_branch_tip("conv".into())
             .await
             .unwrap()
             .expect("orphaned run should be recovered");
@@ -2972,10 +3010,10 @@ mod tests {
         assert_eq!(renderable[0].meta.parent_checkpoint_id, None);
         assert_eq!(
             memory
-                .recover_orphaned_startup_conversation("conv".into())
+                .recover_orphaned_startup_conversations("workspace".into())
                 .await
                 .unwrap(),
-            None,
+            Vec::<String>::new(),
             "startup recovery must be idempotent"
         );
 
@@ -3027,10 +3065,10 @@ mod tests {
 
         assert_eq!(
             memory
-                .recover_orphaned_startup_conversation("conv".into())
+                .recover_orphaned_startup_conversations("workspace".into())
                 .await
                 .unwrap(),
-            None
+            Vec::<String>::new()
         );
         assert_eq!(
             memory

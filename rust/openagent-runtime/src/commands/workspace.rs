@@ -271,18 +271,6 @@ async fn startup_conversation_bundle(
     memory: &ConversationMemory,
     conv_id: &str,
 ) -> Result<StartupConversationBundle, String> {
-    if let Some(checkpoint_id) = memory
-        .recover_orphaned_startup_conversation(conv_id.to_string())
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        tracing::warn!(
-            target: "openagent::startup",
-            conversation_id = %conv_id,
-            checkpoint_id = %checkpoint_id,
-            "recovered an orphaned active conversation as interrupted"
-        );
-    }
     let (checkpoints, active_branch_tip, branches, file_changes) = tokio::try_join!(
         memory.get_renderable_checkpoints(conv_id.to_string()),
         memory.get_active_branch_tip(conv_id.to_string()),
@@ -329,6 +317,19 @@ pub async fn get_startup_bootstrap(
 
     let workspace_task = tokio::spawn(workspace_context_for_path(workspace_value.clone()));
     let memory = state.conversation_memory.lock().await;
+    if let Some(memory) = memory.as_ref() {
+        let recovered = memory
+            .recover_orphaned_startup_conversations(workspace_path.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        if !recovered.is_empty() {
+            tracing::warn!(
+                target: "openagent::startup",
+                conversation_count = recovered.len(),
+                "recovered orphaned workspace conversations as interrupted"
+            );
+        }
+    }
     let (mut conversations, conversation_next_cursor, durable_active_id) = match memory.as_ref() {
         Some(memory) => {
             let (page, active_id) = tokio::try_join!(
