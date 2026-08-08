@@ -22,6 +22,10 @@ service or event-derived state machine.
   surrounding atomic To-Do update.
 - Flow badges project the selected active-tip checkpoint. Events are transient
   notifications, never state authority.
+- Project the complete current `FlowState` through every `goal-run-updated`
+  event. Emit after each Goal tool mutation and each serialized parent Graph
+  node reduction so live clients can render the checkpoint-owned in-memory
+  state; durable checkpoint restoration remains authoritative after streaming.
 
 ## Provider boundary and continuation
 

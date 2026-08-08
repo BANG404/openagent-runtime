@@ -2,6 +2,30 @@ use super::*;
 
 const MAX_AUTONOMOUS_ITERATIONS: u32 = 50;
 
+#[derive(Serialize)]
+struct GoalRunUpdatedEvent<'a> {
+    conv_id: &'a str,
+    kind: &'a str,
+    status: &'static str,
+    flow: FlowState,
+}
+
+pub(crate) fn emit_goal_run_updated(state: &AppState, conv_id: &str, kind: &str, flow: FlowState) {
+    let status = flow.status().as_str();
+    state
+        .events
+        .emit(
+            "goal-run-updated",
+            GoalRunUpdatedEvent {
+                conv_id,
+                kind,
+                status,
+                flow,
+            },
+        )
+        .ok();
+}
+
 fn emit_goal_iteration_started(
     state: &AppState,
     conv_id: &str,
@@ -41,13 +65,12 @@ pub(super) async fn start_goal_or_graph_loop(
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
 ) -> Result<(), String> {
-    state
-        .events
-        .emit(
-            "goal-run-updated",
-            serde_json::json!({ "conv_id": conv_id, "kind": kind, "status": "running" }),
-        )
-        .ok();
+    let initial_flow = if kind == "graph" {
+        FlowState::Graph(GraphState::new(objective.clone()))
+    } else {
+        FlowState::Goal(GoalState::new(objective.clone()))
+    };
+    emit_goal_run_updated(state, &conv_id, &kind, initial_flow);
 
     if kind == "graph" {
         run_graph_loop(
@@ -162,7 +185,7 @@ pub(super) async fn run_goal_loop(
         if let Some(current) = checkpoint_goal_state(state, &conv_id).await {
             goal = current;
         }
-        emit_status(state, &conv_id, "goal", goal.status);
+        emit_goal_run_updated(state, &conv_id, "goal", FlowState::Goal(goal.clone()));
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -266,7 +289,7 @@ pub(super) async fn run_graph_loop(
         if let Some(current) = checkpoint_graph_state(state, &conv_id).await {
             graph = current;
         }
-        emit_status(&state, &conv_id, "graph", graph.status);
+        emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -364,6 +387,9 @@ pub(crate) async fn execute_goal_graph_from_tool(
             let result = handle.await.map_err(|error| error.to_string())??;
             completed_outputs.push((result.node_id.clone(), result.output.clone()));
             update_graph_node_state(&state, &conv_id, &result).await?;
+            if let Some(graph) = checkpoint_graph_state(&state, &conv_id).await {
+                emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph));
+            }
             if result.status.stops_graph() {
                 level_stops_graph = true;
             }
@@ -374,7 +400,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
         if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
             writer.persist_current_snapshot_and_select().await?;
         }
-        emit_status(&state, &conv_id, "graph", graph.status);
+        emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
         if level_stops_graph {
             return Ok(graph_tool_result(&conv_id, &graph, &completed_outputs));
         }
@@ -383,7 +409,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
     let graph = checkpoint_graph_state(&state, &conv_id)
         .await
         .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
-    emit_status(&state, &conv_id, "graph", graph.status);
+    emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
     Ok(graph_tool_result(&conv_id, &graph, &completed_outputs))
 }
 
@@ -533,7 +559,12 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
         if let Some(current) = checkpoint_goal_state(&state, &conv_id).await {
             goal = current;
         }
-        emit_status(&state, &conv_id, "graph-node", goal.status);
+        emit_goal_run_updated(
+            &state,
+            &conv_id,
+            "graph-node",
+            FlowState::Goal(goal.clone()),
+        );
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
@@ -628,20 +659,6 @@ fn build_goal_continuation_prompt(goal: &GoalState, previous_output: &str) -> St
     )
 }
 
-fn emit_status(state: &AppState, conv_id: &str, kind: &str, status: RunStatus) {
-    state
-        .events
-        .emit(
-            "goal-run-updated",
-            serde_json::json!({
-                "conv_id": conv_id,
-                "kind": kind,
-                "status": status.as_str()
-            }),
-        )
-        .ok();
-}
-
 fn graph_tool_result(
     conv_id: &str,
     graph: &GraphState,
@@ -668,4 +685,38 @@ pub(super) async fn latest_checkpoint_id(state: &AppState, conv_id: &str) -> Opt
         .ok()
         .flatten()
         .map(|(meta, _)| meta.checkpoint_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::goal::{GoalTodo, TodoStatus};
+
+    #[test]
+    fn goal_run_update_serializes_the_complete_live_flow() {
+        let mut goal = GoalState::new("show live progress");
+        goal.todos.push(GoalTodo {
+            id: "frontend".into(),
+            task: "Refresh the panel".into(),
+            status: TodoStatus::InProgress,
+            result: None,
+        });
+        let event = GoalRunUpdatedEvent {
+            conv_id: "conversation",
+            kind: "goal",
+            status: goal.status.as_str(),
+            flow: FlowState::Goal(goal),
+        };
+
+        let payload = serde_json::to_value(event).unwrap();
+
+        assert_eq!(payload["status"], "running");
+        assert_eq!(payload["flow"]["kind"], "goal");
+        assert_eq!(payload["flow"]["state"]["objective"], "show live progress");
+        assert_eq!(payload["flow"]["state"]["todos"][0]["id"], "frontend");
+        assert_eq!(
+            payload["flow"]["state"]["todos"][0]["status"],
+            "in_progress"
+        );
+    }
 }

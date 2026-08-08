@@ -220,15 +220,9 @@ impl Tool for CreateGoalTool {
                     "The active checkpoint already has a running Goal or Graph".to_string(),
                 ));
             }
-            snapshot.flow = Some(FlowState::Goal(goal));
+            snapshot.flow = Some(FlowState::Goal(goal.clone()));
         }
-        state
-            .events
-            .emit(
-                "goal-run-updated",
-                serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": "running" }),
-            )
-            .ok();
+        crate::commands::emit_goal_run_updated(state, &conv_id, "goal", FlowState::Goal(goal));
 
         Ok(serde_json::json!({
             "conv_id": conv_id,
@@ -436,14 +430,12 @@ impl Tool for UpdateGoalTool {
             snapshot.flow = Some(FlowState::Goal(next.clone()));
             next
         };
-        let status = goal.status.as_str();
-        state
-            .events
-            .emit(
-                "goal-run-updated",
-                serde_json::json!({ "conv_id": conv_id, "kind": "goal", "status": status }),
-            )
-            .ok();
+        crate::commands::emit_goal_run_updated(
+            state,
+            &conv_id,
+            "goal",
+            FlowState::Goal(goal.clone()),
+        );
         Ok(serde_json::json!({
             "conv_id": conv_id,
             "goal": goal
@@ -557,7 +549,7 @@ impl Tool for CreateGoalGraphTool {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-        {
+        let graph_state = {
             let mut snapshots = state.conversation_snapshots.lock().await;
             let snapshot = snapshots
                 .get_mut(&conv_id)
@@ -569,8 +561,9 @@ impl Tool for CreateGoalGraphTool {
             let mut graph_state = GraphState::new(objective);
             graph_state.iteration = iteration;
             graph_state.configure(&graph_config);
-            snapshot.flow = Some(FlowState::Graph(graph_state));
-        }
+            snapshot.flow = Some(FlowState::Graph(graph_state.clone()));
+            graph_state
+        };
         ACTIVE_CHECKPOINT_WRITER
             .try_with(Clone::clone)
             .map_err(|_| {
@@ -579,13 +572,12 @@ impl Tool for CreateGoalGraphTool {
             .persist_current_snapshot_and_select()
             .await
             .map_err(ToolCallError)?;
-        state
-            .events
-            .emit(
-                "goal-run-updated",
-                serde_json::json!({ "conv_id": conv_id, "kind": "graph", "status": "running" }),
-            )
-            .ok();
+        crate::commands::emit_goal_run_updated(
+            state,
+            &conv_id,
+            "graph",
+            FlowState::Graph(graph_state),
+        );
         crate::commands::execute_goal_graph_from_tool(app, conv_id, graph)
             .await
             .map_err(ToolCallError)
