@@ -61,17 +61,21 @@ fn compact_ui_contract(base_prompt: &str, is_en: bool) -> String {
         r#"## UI Component Syntax (AGUI)
 
 Emit components as bare function-call text, never inside backticks or code fences:
-- `File(path: ..., lines?: ..., label?: ...)` and `Url(href: ..., title?: ...)` for project references and external links.
+- Follow the parser grammar exactly: quote every string value with double quotes (including paths, labels, titles, and URLs); bare identifiers are valid only as argument or object keys. Separate arguments and collection items with commas.
+- Numbers may be unsigned or negative, but never use a leading `+` (`0.8`, not `+0.8`). Arrays contain values such as `["Mon", "Tue"]`; objects use `{name: "Series", data: [1, 2]}`.
+- `File(path: "src/lib/x.ts", lines?: "10-20", label?: "Display name")` and `Url(href: "https://example.com", title?: "Title")` for project references and external links.
 - `Image(src: ..., alt?: ..., caption?: ...)` and `Video(src: ..., caption?: ...)` only for HTTP(S) or active-workspace media; never use `file://`, data URLs, or paths outside the workspace.
-- `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], series?: [...], title?: ...)` when quantitative comparison is materially clearer.
+- `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")` for one series. For multiple series, use `series: [{name: "Series A", data: [...]}, ...]`, never a string-name array or one flat `data` array; every series data array must match `labels` in length.
 - For custom in-chat visuals, create a reusable workspace `.html` file and call `render_html`; do not emit `Html(...)` or inline HTML. Mention that image export may omit cross-origin media or fonts."#
     } else {
         r#"## UI 组件语法（AGUI）
 
 组件必须以裸函数调用文本输出，不能放在反引号或代码块中：
-- 项目引用和外部链接使用 `File(path: ..., lines?: ..., label?: ...)`、`Url(href: ..., title?: ...)`。
+- 必须严格遵守解析器语法：所有字符串值都用双引号包裹，包括路径、标签、标题和 URL；裸标识符只能作为参数名或对象键。参数与集合元素之间用逗号分隔。
+- 数字可以无符号或为负数，但绝不能带前置 `+`（写 `0.8`，不要写 `+0.8`）。数组写成 `["周一", "周二"]`，对象写成 `{name: "系列", data: [1, 2]}`。
+- 项目引用和外部链接使用 `File(path: "src/lib/x.ts", lines?: "10-20", label?: "展示名")`、`Url(href: "https://example.com", title?: "标题")`。
 - `Image(src: ..., alt?: ..., caption?: ...)`、`Video(src: ..., caption?: ...)` 只能引用 HTTP(S) 或当前工作区媒体；禁止 `file://`、data URL 和工作区外路径。
-- 定量对比用图表确实更清晰时，使用 `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], series?: [...], title?: ...)`。
+- 单系列图表使用 `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")`。多系列必须使用 `series: [{name: "系列 A", data: [...]}, ...]`，不能只传系列名称字符串数组，也不能把多个系列摊平成一个 `data` 数组；每个系列的 data 长度必须与 labels 一致。
 - 自定义聊天内可视化应创建可复用的工作区 `.html` 文件并调用 `render_html`；不要输出 `Html(...)` 或内联 HTML，并说明图片导出可能遗漏跨域媒体或字体。"#
     };
     format!("{}\n\n{contract}", prefix.trim_end())
@@ -666,6 +670,18 @@ mod title_tests {
         assert!(!prompt.contains("## Current Time"));
         assert_eq!(prompt.matches("`ask_user`").count(), 1);
         assert!(!prompt.contains("Usage rules:"));
+        assert!(prompt.contains("quote every string value with double quotes"));
+        assert!(prompt.contains("never use a leading `+`"));
+        assert!(prompt.contains("series: [{name: \"Series A\", data: [...]}, ...]"));
+    }
+
+    #[test]
+    fn compact_agui_contract_keeps_chinese_parser_constraints() {
+        let prompt = compact_ui_contract("prefix\n\n## UI 组件语法（AGUI）\n\nlegacy", false);
+
+        assert!(prompt.contains("所有字符串值都用双引号包裹"));
+        assert!(prompt.contains("绝不能带前置 `+`"));
+        assert!(prompt.contains("series: [{name: \"系列 A\", data: [...]}, ...]"));
     }
 
     #[test]

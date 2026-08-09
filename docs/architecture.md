@@ -99,6 +99,11 @@ desktop access.
 
 ## Runtime invariants
 
+- The stable system prompt's compact AGUI contract must mirror the frontend
+  parser grammar: string values are double-quoted, positive numbers omit a
+  leading `+`, and multi-series charts use `{name, data}` objects whose data
+  lengths match the label count. Keep both English and Chinese prompt variants
+  aligned whenever the rendered component grammar changes.
 - `submit_agent_input` remains the single raw-input route. Adapters never choose
   chat, Goal, or Graph execution themselves.
 - A delegated role cannot dispatch the same saved role again. The runtime
