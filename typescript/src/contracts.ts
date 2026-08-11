@@ -156,7 +156,7 @@ export interface ForkRemoteRunRequest {
 }
 
 export interface AttachmentPreviewPayload {
-  kind: "image" | "text" | "pdf" | "file";
+  kind: "image" | "text" | "file";
   data_url?: string;
   text?: string;
 }

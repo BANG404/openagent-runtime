@@ -332,6 +332,10 @@ state transition over reconciliation or reconstruction heuristics.
   content stores blob ID, filename, MIME type, and display kind—never source
   paths or inline bytes.
 - Hydrate bytes on load and omit them from checkpoint JSON/IPC payloads.
+- Keep attachment previews bounded to image data URLs and short plain-text
+  excerpts from the explicit lightweight-text allowlist. PDF remains a supported
+  model attachment but must return the generic file preview state; never encode
+  PDF bytes into a preview response.
 - Keep the legacy path-based rendering fallback only for existing checkpoints
   lacking complete display metadata; do not add new compatibility machinery.
 

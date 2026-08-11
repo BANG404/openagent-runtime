@@ -221,7 +221,11 @@ pub async fn read_attachment_preview(
         return Err("Attachment preview is unavailable".to_string());
     }
 
-    let image_mime = match extension.as_str() {
+    Ok(attachment_preview_from_bytes(&extension, bytes))
+}
+
+fn attachment_preview_from_bytes(extension: &str, bytes: Vec<u8>) -> AttachmentPreview {
+    let image_mime = match extension {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "png" => Some("image/png"),
         "gif" => Some("image/gif"),
@@ -230,29 +234,18 @@ pub async fn read_attachment_preview(
         _ => None,
     };
     if let Some(mime_type) = image_mime {
-        return Ok(AttachmentPreview {
+        return AttachmentPreview {
             kind: "image",
             data_url: Some(format!(
                 "data:{mime_type};base64,{}",
                 base64::engine::general_purpose::STANDARD.encode(bytes)
             )),
             text: None,
-        });
-    }
-
-    if extension == "pdf" {
-        return Ok(AttachmentPreview {
-            kind: "pdf",
-            data_url: Some(format!(
-                "data:application/pdf;base64,{}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
-            )),
-            text: None,
-        });
+        };
     }
 
     let is_text = matches!(
-        extension.as_str(),
+        extension,
         "txt"
             | "json"
             | "yaml"
@@ -277,18 +270,18 @@ pub async fn read_attachment_preview(
             .chars()
             .take(MAX_TEXT_PREVIEW_CHARS)
             .collect();
-        return Ok(AttachmentPreview {
+        return AttachmentPreview {
             kind: "text",
             data_url: None,
             text: Some(text),
-        });
+        };
     }
 
-    Ok(AttachmentPreview {
+    AttachmentPreview {
         kind: "file",
         data_url: None,
         text: None,
-    })
+    }
 }
 
 fn attachment_mime_type(name: &str) -> &'static str {
@@ -400,4 +393,30 @@ async fn load_attachment_blob_with_recovery(
 
 fn attachment_materialization_dir() -> PathBuf {
     config::config_dir().join("pasted-attachments")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_attachments_do_not_expose_preview_bytes() {
+        let preview = attachment_preview_from_bytes("pdf", b"%PDF-private".to_vec());
+
+        assert_eq!(preview.kind, "file");
+        assert!(preview.data_url.is_none());
+        assert!(preview.text.is_none());
+    }
+
+    #[test]
+    fn lightweight_text_attachments_keep_a_bounded_plain_text_preview() {
+        let preview = attachment_preview_from_bytes("md", "a".repeat(1_500).into_bytes());
+
+        assert_eq!(preview.kind, "text");
+        assert!(preview.data_url.is_none());
+        assert_eq!(
+            preview.text.as_deref().map(str::len),
+            Some(MAX_TEXT_PREVIEW_CHARS)
+        );
+    }
 }

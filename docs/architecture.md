@@ -63,7 +63,8 @@ The shared cross-transport surface currently covers:
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
   history, branch selection, edit-and-fork, and file-change rollback;
-- attachment upload, durable previews, and hash-verified blob repair;
+- attachment upload, bounded image and lightweight-text previews, and
+  hash-verified blob repair; PDF remains uploadable but has no content preview;
 - workspace-scoped file snippets, OS path opening, local media, and HTML
   preview assets used by the shared transcript components;
 - chat streaming events for the desktop client;
