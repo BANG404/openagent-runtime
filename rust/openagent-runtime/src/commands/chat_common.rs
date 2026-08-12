@@ -1205,6 +1205,33 @@ mod draft_mention_tests {
     }
 }
 
+pub(crate) fn emit_after_run_guard_released(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    emit: impl FnOnce(),
+) {
+    drop(guard);
+    emit();
+}
+
+#[cfg(test)]
+mod run_guard_tests {
+    use super::emit_after_run_guard_released;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn terminal_handoff_runs_after_conversation_guard_release() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+
+        emit_after_run_guard_released(guard, || {
+            assert!(
+                lock.clone().try_lock_owned().is_ok(),
+                "terminal handoff must observe an available conversation lock"
+            );
+        });
+    }
+}
+
 pub(crate) struct BackendChatMessagePersistence {
     pub(crate) user_msg: Option<ChatMessageRecord>,
     pub(crate) assistant_msg_id: Option<String>,

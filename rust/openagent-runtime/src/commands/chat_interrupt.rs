@@ -690,36 +690,6 @@ pub(super) async fn resume_interrupted_chat_impl(
             }),
         )
         .ok();
-    if was_cancelled {
-        state
-            .events
-            .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
-            .ok();
-    } else if let Some(ref intr) = interrupt {
-        state
-            .events
-            .emit(
-                "chat-interrupted",
-                serde_json::json!({
-                    "conv_id": conv_id,
-                    "request_id": intr.request.request_id,
-                    "kind": "ask_user"
-                }),
-            )
-            .ok();
-    } else {
-        state
-            .events
-            .emit(
-                "chat-done",
-                serde_json::json!({
-                    "conv_id": conv_id,
-                    "asst_msg_id": assistant_message_id,
-                    "error": stream_error
-                }),
-            )
-            .ok();
-    }
     state.conversation_histories.lock().await.insert(
         conv_id.clone(),
         checkpoint_agent_messages(&checkpoint_payload.messages),
@@ -753,6 +723,41 @@ pub(super) async fn resume_interrupted_chat_impl(
         )
         .await;
     }
+
+    // A terminal event permits clients to dispatch their next queued turn.
+    // Release the resumed transition's guard before exposing that handoff.
+    emit_after_run_guard_released(_resume_guard, || {
+        if was_cancelled {
+            state
+                .events
+                .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+                .ok();
+        } else if let Some(ref intr) = interrupt {
+            state
+                .events
+                .emit(
+                    "chat-interrupted",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "request_id": intr.request.request_id,
+                        "kind": "ask_user"
+                    }),
+                )
+                .ok();
+        } else {
+            state
+                .events
+                .emit(
+                    "chat-done",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "asst_msg_id": assistant_message_id,
+                        "error": stream_error
+                    }),
+                )
+                .ok();
+        }
+    });
 
     Ok(())
 }

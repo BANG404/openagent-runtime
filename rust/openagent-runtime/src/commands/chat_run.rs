@@ -1125,37 +1125,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         )
         .ok();
 
-    if was_cancelled {
-        state
-            .events
-            .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
-            .ok();
-    } else if let Some(ref intr) = interrupt {
-        state
-            .events
-            .emit(
-                "chat-interrupted",
-                serde_json::json!({
-                    "conv_id": conv_id,
-                    "request_id": intr.request.request_id,
-                    "kind": "ask_user"
-                }),
-            )
-            .ok();
-    } else {
-        state
-            .events
-            .emit(
-                "chat-done",
-                serde_json::json!({
-                    "conv_id": conv_id,
-                    "asst_msg_id": backend_asst_msg_id,
-                    "error": stream_error
-                }),
-            )
-            .ok();
-    }
-
     // ── Update in-memory history ──────────────────────────────────────────────
 
     state
@@ -1193,6 +1162,42 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         )
         .await;
     }
+
+    // Terminal events are the client's handoff signal for a queued follow-up.
+    // Release the per-conversation guard first so an event handler can submit
+    // that follow-up immediately without colliding with this completed run.
+    emit_after_run_guard_released(_run_guard, || {
+        if was_cancelled {
+            state
+                .events
+                .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+                .ok();
+        } else if let Some(ref intr) = interrupt {
+            state
+                .events
+                .emit(
+                    "chat-interrupted",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "request_id": intr.request.request_id,
+                        "kind": "ask_user"
+                    }),
+                )
+                .ok();
+        } else {
+            state
+                .events
+                .emit(
+                    "chat-done",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "asst_msg_id": backend_asst_msg_id,
+                        "error": stream_error
+                    }),
+                )
+                .ok();
+        }
+    });
 
     Ok(ChatTurnOutcome {
         conv_id,

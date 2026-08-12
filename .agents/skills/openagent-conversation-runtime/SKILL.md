@@ -46,6 +46,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Use the same terminal-snapshot path for success, interruption, cancellation,
   and failure. Preserve completed tool rounds even if no `FinalResponse`
   arrives.
+- Emit `chat-done`, `chat-cancelled`, and `chat-interrupted` only after the
+  canonical in-memory snapshot is current and the per-conversation run guard is
+  released. Clients use terminal events to dispatch queued follow-up turns, so
+  observing one must mean that the next ordinary run can acquire the guard.
 - During startup restoration, scan only conversations owned by the starting
   workspace and atomically recover a first run left with only
   `before_completion` snapshots, one branch with no head, and no active tip.
