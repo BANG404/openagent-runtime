@@ -58,27 +58,6 @@ touches the host application's transcript UI, read the host repository's
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
-- `dotnet/` owns the private C# product client, bearer-authenticated HTTP/SSE
-  transport, and standalone server lifecycle used by native Windows hosts. It
-  mirrors the shared product operation surface and must not duplicate runtime
-  state transitions or expose durable product records through the public
-  Harness package. Keep SSE consumption cancellation-aware and asynchronous
-  end to end; never probe `StreamReader.EndOfStream` or otherwise perform a
-  synchronous network read that can block a native UI synchronization context.
-- Native product administration routes live under `/api/native/*`, require the
-  process-scoped Bearer credential, and must never authorize paired browser
-  sessions. Keep configuration secrets and editable memory/role/skill state on
-  this private host boundary.
-- Interactive native hosts must inspect persistence through the standalone
-  server maintenance mode before startup and may invoke the SDK-owned
-  backup/reset transition only after explicit user approval. Do not duplicate
-  version inspection or file operations in C#.
-- The C# process wrapper starts `openagent-server` in native-client mode. That
-  mode owns the product background services normally supplied by a desktop
-  host: channel supervision, scheduled-hook restoration, MCP connections, and
-  optional bundled embedding initialization. Packaged clients place the model
-  below `resources/models/all-MiniLM-L6-v2-q` beside the server, while
-  development hosts may set `OPENAGENT_EMBEDDING_MODEL_DIR`.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
@@ -128,7 +107,6 @@ cd typescript && bun test
 cd typescript && bun run check
 cd harness-typescript && bun install --frozen-lockfile
 cd harness-typescript && bun run check && bun run check:openapi && bun test
-dotnet run --project dotnet/OpenAgent.Sdk.Tests/OpenAgent.Sdk.Tests.csproj
 ```
 
 The SDK workspace supplies the application package and dependencies:

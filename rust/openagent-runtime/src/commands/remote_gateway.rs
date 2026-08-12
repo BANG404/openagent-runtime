@@ -144,13 +144,6 @@ struct SessionResponse {
 }
 
 #[derive(Serialize)]
-struct ProductCapabilities {
-    protocol_version: u32,
-    server_version: &'static str,
-    capabilities: Vec<&'static str>,
-}
-
-#[derive(Serialize)]
 struct RemoteWorkspace {
     id: String,
     name: String,
@@ -432,49 +425,6 @@ struct RemoteHtmlPreviewFile {
     asset_base_url: String,
 }
 
-#[derive(Serialize)]
-struct NativeMemoryView {
-    content: String,
-    agent_memories: Vec<crate::conversation_memory::AgentMemoryEntry>,
-}
-
-#[derive(Deserialize)]
-struct NativeMemoryUpdate {
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct NativeRoleUpdate {
-    id: Option<String>,
-    scope: String,
-    name: String,
-    description: String,
-}
-
-#[derive(Deserialize)]
-struct NativeSkillCreate {
-    scope: String,
-    name: String,
-    description: String,
-}
-
-#[derive(Deserialize)]
-struct NativeSkillPath {
-    path: String,
-}
-
-#[derive(Deserialize)]
-struct NativeSkillContentUpdate {
-    path: String,
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct NativeSettingsUpdate {
-    config: Config,
-    base_config: Option<Config>,
-}
-
 #[derive(Debug)]
 struct GatewayError {
     status: StatusCode,
@@ -631,7 +581,6 @@ fn gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/api/pair", post(pair))
         .route("/api/session", get(session))
-        .route("/api/capabilities", get(product_capabilities))
         .route("/api/workspaces", get(workspaces))
         .route("/api/workspaces/{workspace_id}/roles", get(roles))
         .route("/api/workspaces/{workspace_id}/files", get(workspace_files))
@@ -642,33 +591,6 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/models", get(models))
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
-        .route(
-            "/api/native/memory/{scope}",
-            get(native_memory).put(update_native_memory),
-        )
-        .route(
-            "/api/native/memory/entries/{id}",
-            axum::routing::delete(delete_native_memory_entry),
-        )
-        .route("/api/native/roles", post(save_native_role))
-        .route(
-            "/api/native/roles/{id}",
-            axum::routing::delete(delete_native_role),
-        )
-        .route(
-            "/api/native/skills",
-            get(native_skills)
-                .post(create_native_skill)
-                .delete(delete_native_skill),
-        )
-        .route(
-            "/api/native/skills/content",
-            get(native_skill_content).put(update_native_skill_content),
-        )
-        .route(
-            "/api/native/settings",
-            get(native_settings).put(update_native_settings),
-        )
         .route("/api/attachments", post(upload_attachment))
         .route(
             "/api/attachments/{blob_id}",
@@ -763,206 +685,6 @@ fn harness_router() -> Router<GatewayState> {
             "/v1/runs/{run_id}/interrupts/{interrupt_id}/response",
             post(respond_harness_interrupt),
         )
-}
-
-async fn product_capabilities(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-) -> Result<Json<ProductCapabilities>, GatewayError> {
-    authorize_read(&state, &headers).await?;
-    let mut capabilities = vec![
-        "conversations",
-        "streaming",
-        "interrupts",
-        "attachments",
-        "branches",
-        "file-changes",
-        "workspace-assets",
-    ];
-    if authenticate_bearer(&state, &headers) {
-        capabilities.extend([
-            "native-memory",
-            "native-roles",
-            "native-skills",
-            "native-settings",
-        ]);
-    }
-    Ok(Json(ProductCapabilities {
-        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
-        server_version: env!("CARGO_PKG_VERSION"),
-        capabilities,
-    }))
-}
-
-async fn native_memory(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(scope): AxumPath<String>,
-) -> Result<Json<NativeMemoryView>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let app_state = state.runtime.state();
-    let content = super::memory_drafts_agents::get_memory(&state.runtime, app_state, scope.clone())
-        .await
-        .map_err(GatewayError::bad_request)?;
-    let agent_scope =
-        super::memory_drafts_agents::agent_memory_scope(&state.runtime, app_state, &scope)
-            .await
-            .map_err(GatewayError::bad_request)?;
-    let agent_memories =
-        super::memory_drafts_agents::get_agent_memories(app_state, agent_scope, None)
-            .await
-            .map_err(GatewayError::bad_request)?;
-    Ok(Json(NativeMemoryView {
-        content,
-        agent_memories,
-    }))
-}
-
-async fn update_native_memory(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(scope): AxumPath<String>,
-    Json(request): Json<NativeMemoryUpdate>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::memory_drafts_agents::save_memory(
-        &state.runtime,
-        state.runtime.state(),
-        scope,
-        request.content,
-    )
-    .await
-    .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn delete_native_memory_entry(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::memory_drafts_agents::delete_agent_memory(state.runtime.state(), id)
-        .await
-        .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn save_native_role(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<NativeRoleUpdate>,
-) -> Result<Json<AgentRole>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::roles::save_agent_role(
-        state.runtime.state(),
-        request.id,
-        request.scope,
-        request.name,
-        request.description,
-    )
-    .await
-    .map(Json)
-    .map_err(GatewayError::bad_request)
-}
-
-async fn delete_native_role(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::roles::delete_agent_role(state.runtime.state(), id)
-        .await
-        .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn native_skills(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<crate::skills::SkillMetadata>>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::skills_files_mcp::list_skills(state.runtime.state())
-        .await
-        .map(Json)
-        .map_err(GatewayError::bad_request)
-}
-
-async fn create_native_skill(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<NativeSkillCreate>,
-) -> Result<Json<crate::skills::SkillMetadata>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::skills_files_mcp::create_skill(
-        state.runtime.state(),
-        request.scope,
-        request.name,
-        request.description,
-    )
-    .await
-    .map(Json)
-    .map_err(GatewayError::bad_request)
-}
-
-async fn delete_native_skill(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<NativeSkillPath>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::skills_files_mcp::delete_skill(request.path)
-        .await
-        .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn native_skill_content(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Query(request): Query<NativeSkillPath>,
-) -> Result<Json<String>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::skills_files_mcp::get_skill_content(request.path)
-        .await
-        .map(Json)
-        .map_err(GatewayError::bad_request)
-}
-
-async fn update_native_skill_content(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<NativeSkillContentUpdate>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::skills_files_mcp::save_skill_content(request.path, request.content)
-        .await
-        .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn native_settings(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-) -> Result<Json<Config>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::settings::get_settings(state.runtime.state())
-        .await
-        .map(Json)
-        .map_err(GatewayError::bad_request)
-}
-
-async fn update_native_settings(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<NativeSettingsUpdate>,
-) -> Result<Json<Config>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    super::settings::save_settings(state.runtime.state(), request.config, request.base_config)
-        .await
-        .map(Json)
-        .map_err(GatewayError::bad_request)
 }
 
 fn authorize_harness(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
@@ -3671,20 +3393,16 @@ async fn ensure_enabled(state: &GatewayState) -> Result<(), GatewayError> {
     }
 }
 
-async fn authorize_read(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
-    if authenticate_bearer(state, headers) {
-        return Ok(());
-    }
+async fn authorize_read(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<GatewaySession, GatewayError> {
     ensure_enabled(state).await?;
-    authenticate(state, headers).await.map(|_| ())
+    authenticate(state, headers).await
 }
 
 async fn authorize_write(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
-    if authenticate_bearer(state, headers) {
-        return Ok(());
-    }
-    ensure_enabled(state).await?;
-    let session = authenticate(state, headers).await?;
+    let session = authorize_read(state, headers).await?;
     validate_same_origin(headers)?;
     let csrf = headers
         .get("x-openagent-csrf")

@@ -20,9 +20,6 @@ public application repository.
 - `rust/openagent-server`: standalone authenticated HTTP/JSON runtime binary for
   Python, JavaScript, Java, Go, and other non-Rust clients.
 - `typescript`: typed client plus Tauri and authenticated HTTP transports.
-- `dotnet/OpenAgent.Sdk`: private C# product client with the complete
-  bearer-authenticated HTTP/SSE transport and `openagent-server` lifecycle for
-  native Windows hosts.
 - `harness-typescript`: publishable, Tauri-free `@bang404/openagent-harness`
   client. It contains protocol DTOs, SSE parsing, and Node/Bun process lifecycle
   helpers, but no agent execution logic.
@@ -41,8 +38,6 @@ cd typescript
 bun install --frozen-lockfile
 bun test
 bun run check
-cd ..
-dotnet run --project dotnet/OpenAgent.Sdk.Tests/OpenAgent.Sdk.Tests.csproj
 ```
 
 The desktop host consumes `openagent-app` for product bootstrap and
@@ -60,26 +55,9 @@ contract.
 
 The desktop application embeds `openagent-runtime`, obtains the standard
 product configuration from `openagent-app`, and uses the typed Tauri transport.
-Its paired Remote Gateway keeps the existing cookie/CSRF authentication flow.
-A separately started server process accepts its process-scoped Bearer token on
-the public `/v1` Harness contract and, for trusted product clients such as the
-private C# SDK, on the complete `/api` product contract. Browser assets,
-pairing, and cookies remain disabled in headless mode.
-Native administration operations for memory, roles, skills, and configuration
-live under `/api/native/*`; they accept only that process credential and are
-never exposed to paired Remote Gateway browser sessions.
-The C# process wrapper also exposes persistence inspection and approval helpers
-for interactive native hosts. Inspection is read-only; approval applies the
-SDK-owned backup/reset plan before a Runtime is started.
-
-Normal `OpenAgentRuntimeProcess` startup selects the server's native-client
-mode. In that mode the standalone process starts channel supervision, restores
-scheduled hooks, connects configured MCP servers, and loads the bundled
-embedding model without making the C# host reproduce Runtime lifecycle logic.
-Packaged hosts put the model at
-`resources/models/all-MiniLM-L6-v2-q` beside `openagent-server`; development
-launchers can provide the same directory through
-`OPENAGENT_EMBEDDING_MODEL_DIR`.
+Its paired Remote Gateway keeps the existing cookie/CSRF
+authentication flow; the headless Bearer token exists only in a separately
+started server process.
 
 ## Standalone harness server
 
@@ -97,9 +75,7 @@ The first stdout line is a stable `ready` JSON object containing the ephemeral
 loopback endpoint, process ID, server version, and supported protocol range.
 The token is accepted only as `Authorization: Bearer ...`; it is never printed.
 The server rejects non-loopback listeners and workspaces not supplied at
-startup. Product hosts may pass `--shutdown-on-stdin-close` and keep the child
-standard-input pipe open so closing that pipe performs an orderly runtime and
-gateway shutdown.
+startup.
 
 Node and Bun callers normally let the package own the process:
 

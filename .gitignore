@@ -4,6 +4,4 @@
 /harness-typescript/node_modules/
 /harness-typescript/dist/
 /harness-typescript/*.tgz
-/dotnet/**/bin/
-/dotnet/**/obj/
 
