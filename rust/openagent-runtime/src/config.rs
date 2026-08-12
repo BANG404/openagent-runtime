@@ -539,8 +539,10 @@ pub struct Config {
     pub context_compaction_threshold: usize,
     #[serde(default)]
     pub context_compaction_prompt: String,
-    /// Use the flash model to turn the latest user message into a focused
-    /// semantic query before retrieving structured agent memory.
+    /// Automatically use the flash model to turn every latest user message
+    /// into a focused semantic query before retrieving structured agent
+    /// memory. Disabled by default so the chat agent can call
+    /// `search_agent_memory` only when the turn needs recalled context.
     #[serde(default = "default_memory_retrieval_enabled")]
     pub memory_retrieval_enabled: bool,
     #[serde(default)]
@@ -734,7 +736,7 @@ fn default_context_compaction_enabled() -> bool {
 }
 
 fn default_memory_retrieval_enabled() -> bool {
-    true
+    false
 }
 
 fn default_context_compaction_threshold() -> usize {
@@ -1238,6 +1240,18 @@ mod tests {
     #[test]
     fn context_compaction_defaults_to_two_hundred_thousand_tokens() {
         assert_eq!(Config::default().context_compaction_threshold, 200_000);
+    }
+
+    #[test]
+    fn automatic_memory_retrieval_defaults_off_and_preserves_opt_in() {
+        assert!(!Config::default().memory_retrieval_enabled);
+
+        let missing: Config = toml::from_str("").expect("empty config should use field defaults");
+        assert!(!missing.memory_retrieval_enabled);
+
+        let enabled: Config = toml::from_str("memory_retrieval_enabled = true")
+            .expect("explicit memory retrieval setting should deserialize");
+        assert!(enabled.memory_retrieval_enabled);
     }
 
     #[test]
