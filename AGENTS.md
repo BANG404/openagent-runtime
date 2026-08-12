@@ -62,7 +62,9 @@ touches the host application's transcript UI, read the host repository's
   transport, and standalone server lifecycle used by native Windows hosts. It
   mirrors the shared product operation surface and must not duplicate runtime
   state transitions or expose durable product records through the public
-  Harness package.
+  Harness package. Keep SSE consumption cancellation-aware and asynchronous
+  end to end; never probe `StreamReader.EndOfStream` or otherwise perform a
+  synchronous network read that can block a native UI synchronization context.
 - Native product administration routes live under `/api/native/*`, require the
   process-scoped Bearer credential, and must never authorize paired browser
   sessions. Keep configuration secrets and editable memory/role/skill state on

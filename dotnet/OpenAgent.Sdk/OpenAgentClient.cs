@@ -397,7 +397,7 @@ public sealed class OpenAgentClient : IDisposable
         var eventName = "";
         var data = new StringBuilder();
 
-        while (!reader.EndOfStream)
+        while (true)
         {
             var line = await reader.ReadLineAsync(cancellationToken);
             if (line is null)

@@ -16,6 +16,7 @@ internal sealed class ContractTests
         await SubmitInputAllocatesStableMessageIdsAndMapsModelBinding();
         await NativeAdministrationUsesPrivateProductRoutes();
         await ConversationSseProjectsDurableState();
+        await ConversationSseNeverBlocksTheCallingContextWithSynchronousReads();
         await ErrorsPreserveStatusAndServerMessage();
         await RuntimeProcessRejectsMissingWorkspaceBeforeSpawn();
         await RealServerInspectsPersistenceBeforeStartupWhenConfigured();
@@ -143,6 +144,25 @@ internal sealed class ContractTests
         Equal("final_completed", observed?.Phase, "SSE phase");
     }
 
+    private static async Task ConversationSseNeverBlocksTheCallingContextWithSynchronousReads()
+    {
+        const string sse =
+            "event: state\n" +
+            "data: {\"conv_id\":\"conversation-1\",\"phase\":\"idle\",\"messages\":[],\"interrupts\":[]}\n\n";
+        var stream = new AsyncOnlyStreamingContent(Encoding.UTF8.GetBytes(sse));
+        var handler = new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(stream),
+        });
+        using var client = new OpenAgentClient(new Uri("http://127.0.0.1:32123"), "token", handler);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var states = client.WatchConversationAsync("conversation-1", timeout.Token).GetAsyncEnumerator();
+
+        True(await states.MoveNextAsync(), "SSE async-only stream produced state");
+        Equal("idle", states.Current.Phase, "SSE async-only phase");
+        Equal(0, stream.SynchronousReadCount, "SSE synchronous reads");
+    }
+
     private static async Task ErrorsPreserveStatusAndServerMessage()
     {
         var handler = new FakeHandler(_ => Json(HttpStatusCode.Forbidden, """{"error":"workspace denied"}"""));
@@ -257,6 +277,49 @@ internal sealed class FakeHandler : HttpMessageHandler
             request.Headers.Authorization?.ToString()));
         return await handle(request);
     }
+}
+
+internal sealed class AsyncOnlyStreamingContent(byte[] initialContent) : Stream
+{
+    private int position;
+
+    public int SynchronousReadCount { get; private set; }
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => position;
+        set => throw new NotSupportedException();
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        SynchronousReadCount++;
+        throw new InvalidOperationException("The SSE transport must not perform synchronous reads.");
+    }
+
+    public override async ValueTask<int> ReadAsync(
+        Memory<byte> buffer,
+        CancellationToken cancellationToken = default)
+    {
+        if (position < initialContent.Length)
+        {
+            var count = Math.Min(buffer.Length, initialContent.Length - position);
+            initialContent.AsMemory(position, count).CopyTo(buffer);
+            position += count;
+            return count;
+        }
+
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return 0;
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
 
 internal sealed record RequestSnapshot(HttpMethod Method, Uri Uri, string? Authorization);
