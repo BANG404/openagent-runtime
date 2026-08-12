@@ -21,7 +21,13 @@ describe("HttpTransport", () => {
       if (url.endsWith("/files?query=read")) return json(["README.md"]);
       if (url.endsWith("/api/models")) return json([{ provider_id: "p1", provider_name: "Provider", model: "m1", is_default: true }]);
       if (url.endsWith("/api/commands")) return json([{ name: "goal", owner: "runtime", argument: "required_text", label_key: "slashCmdGoalLabel", description_key: "slashCmdGoalDesc" }]);
-      if (url.endsWith("/api/preferences")) return json({ theme: "dark", language: "zh" });
+      if (url.endsWith("/api/preferences")) return json({
+        theme: "dark",
+        language: "zh",
+        message_layout: "responsive_double",
+        message_double_column_min_width: 1440,
+        book_mode_font_size: 19,
+      });
       if (url.endsWith("/conversations") && url.includes("/workspaces/")) return json([]);
       if (url.endsWith("/api/attachments")) return json({ path: "C:/data/file.png", name: "file.png", kind: "image", mime_type: "image/png" });
       if (url.includes("/api/attachments/") && init.method === "POST") return new Response(null, { status: 204 });
@@ -61,7 +67,13 @@ describe("HttpTransport", () => {
       label_key: "slashCmdGoalLabel",
       description_key: "slashCmdGoalDesc",
     }]);
-    await expect(client.getRemotePreferences()).resolves.toEqual({ theme: "dark", language: "zh" });
+    await expect(client.getRemotePreferences()).resolves.toEqual({
+      theme: "dark",
+      language: "zh",
+      message_layout: "responsive_double",
+      message_double_column_min_width: 1440,
+      book_mode_font_size: 19,
+    });
     await expect(client.listRemoteConversations("workspace-1")).resolves.toEqual([]);
     await expect(client.createRemoteConversation("workspace-1", null)).resolves.toEqual({
       conv_id: "conversation-1",

@@ -158,6 +158,9 @@ struct WorkspaceFilesQuery {
 struct RemotePreferences {
     theme: String,
     language: String,
+    message_layout: String,
+    message_double_column_min_width: usize,
+    book_mode_font_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -1510,6 +1513,9 @@ async fn remote_preferences(
     Ok(Json(RemotePreferences {
         theme: config.theme.clone(),
         language: config.language.clone(),
+        message_layout: config.message_layout.clone(),
+        message_double_column_min_width: config.message_double_column_min_width,
+        book_mode_font_size: config.book_mode_font_size,
     }))
 }
 
@@ -3647,6 +3653,28 @@ mod tests {
         assert!(constant_time_eq(b"PAIR1234", b"PAIR1234"));
         assert!(!constant_time_eq(b"PAIR1234", b"PAIR1235"));
         assert!(!constant_time_eq(b"PAIR1234", b"PAIR123"));
+    }
+
+    #[test]
+    fn remote_preferences_include_transcript_reading_preferences() {
+        let preferences = RemotePreferences {
+            theme: "dark".into(),
+            language: "zh".into(),
+            message_layout: "responsive_double".into(),
+            message_double_column_min_width: 1440,
+            book_mode_font_size: 19,
+        };
+
+        assert_eq!(
+            serde_json::to_value(preferences).unwrap(),
+            serde_json::json!({
+                "theme": "dark",
+                "language": "zh",
+                "message_layout": "responsive_double",
+                "message_double_column_min_width": 1440,
+                "book_mode_font_size": 19,
+            })
+        );
     }
 
     #[test]

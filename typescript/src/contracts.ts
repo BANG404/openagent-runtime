@@ -76,6 +76,9 @@ export interface RemoteWorkspace {
 export interface RemotePreferences {
   theme: "system" | "light" | "dark";
   language: "zh" | "en";
+  message_layout?: "single" | "responsive_double";
+  message_double_column_min_width?: number;
+  book_mode_font_size?: number;
 }
 
 export interface RemoteInterrupt {

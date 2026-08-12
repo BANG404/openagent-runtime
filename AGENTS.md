@@ -84,6 +84,11 @@ touches the host application's transcript UI, read the host repository's
   and host frontend call sites together when an IPC contract changes.
 - Keep desktop-only operations behind the explicit local-capability bridge.
   Promote cross-frontend product operations to the typed operation map.
+- Keep the remote preference response and TypeScript contract aligned with the
+  shared transcript presentation settings used by paired browsers: theme,
+  language, message layout, responsive two-column threshold, and book-mode font
+  size. Additive client fields remain optional so a newer browser can retain
+  canonical defaults when connected to an older gateway.
 - Host-registered `ModelBackend` implementations must enter through the Rig
   completion-model adapter. They receive the canonical provider projection and
   tool definitions; never give a custom backend a parallel turn loop or let it
