@@ -80,6 +80,10 @@ touches the host application's transcript UI, read the host repository's
 - Resolve workspace file paths through the existing safe resolver.
 - Keep stable provider-prompt content first and byte-stable. Append volatile
   time, memory, workspace, and compaction context later.
+- Automatic per-turn memory retrieval is opt-in. Keep it disabled for fresh or
+  missing configuration while leaving `search_agent_memory` available so the
+  chat agent can retrieve long-term memory when the turn needs recalled
+  context. Preserve an explicit user opt-in.
 - Update Rust commands, command registration, TypeScript contracts/adapters,
   and host frontend call sites together when an IPC contract changes.
 - Keep desktop-only operations behind the explicit local-capability bridge.
