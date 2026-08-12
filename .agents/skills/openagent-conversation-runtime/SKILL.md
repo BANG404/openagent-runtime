@@ -255,7 +255,12 @@ state transition over reconciliation or reconstruction heuristics.
   weakening them. Match Codex's workspace-write profile by granting the
   `TEMP`/`TMP` special target whenever a managed policy has a writable root, so
   runtimes can initialize under the offline account before executing the
-  command. Network-enabled profiles use the non-elevated restricted-token path.
+  command. Keep global skill code read-only and executable; do not grant its
+  directory write access for tool runtime state. Redirect Playwright CLI daemon
+  state to the sandbox scratch root unless the caller explicitly selected a
+  directory, so global browser skills cannot require writes to the user's cache
+  or poison sessions used outside the sandbox. Network-enabled profiles use the
+  non-elevated restricted-token path.
   Restricted-network profiles must use Codex's elevated offline-account
   path, whose first launch provisions the account and installs persistent WFP
   filters after UAC consent. Product packaging must place the matching

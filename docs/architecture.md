@@ -204,6 +204,11 @@ desktop access.
   a kill-on-close Job Object. OpenAgent dispatches the hidden wrapper mode before
   initializing Tokio or Tauri. Policy shapes the Windows backend cannot
   represent faithfully fail before spawn instead of widening access. The
+  native backend keeps global skills read-only and executable. Playwright CLI
+  daemon state defaults to the sandbox scratch directory instead of the user's
+  cache, while an explicit caller override remains authoritative. This lets a
+  global browser skill create its runtime session files without making skill
+  source or unrelated user state writable. The
   independently enforced in-process file-tool boundary remains active for
   managed profiles and compiles the same canonical filesystem rules used by the
   terminal process sandbox. Embedding hosts cannot bypass that boundary by

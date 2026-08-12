@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
+const PLAYWRIGHT_DAEMON_SESSION_DIR: &str = "PWTEST_DAEMON_SESSION_DIR";
+
 #[cfg(target_os = "linux")]
 #[path = "native/linux.rs"]
 mod linux;
@@ -69,8 +71,9 @@ impl ProcessSandbox for NativeProcessSandbox {
 
     async fn prepare(
         &self,
-        request: ProcessSandboxRequest,
+        mut request: ProcessSandboxRequest,
     ) -> Result<Command, ProcessSandboxError> {
+        apply_managed_scratch_environment(&mut request.command);
         #[cfg(target_os = "linux")]
         {
             let snapshot = CommandSnapshot::capture(&request.command);
@@ -99,6 +102,24 @@ impl ProcessSandbox for NativeProcessSandbox {
             ))
         }
     }
+}
+
+fn apply_managed_scratch_environment(command: &mut Command) {
+    let explicitly_configured = command
+        .as_std()
+        .get_envs()
+        .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(PLAYWRIGHT_DAEMON_SESSION_DIR));
+    if explicitly_configured || std::env::var_os(PLAYWRIGHT_DAEMON_SESSION_DIR).is_some() {
+        return;
+    }
+
+    // playwright-cli otherwise stores its daemon files in the user cache
+    // directory. Managed sandboxes intentionally keep that directory
+    // read-only, while every native backend already grants its scratch root.
+    command.env(
+        PLAYWRIGHT_DAEMON_SESSION_DIR,
+        std::env::temp_dir().join("openagent-playwright-daemon"),
+    );
 }
 
 pub(super) struct CommandSnapshot {
@@ -223,5 +244,45 @@ mod windows_capability_tests {
         let capabilities = NativeProcessSandbox::new().capabilities();
         assert!(capabilities.managed_file_system);
         assert!(capabilities.restricted_network);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_managed_scratch_environment, PLAYWRIGHT_DAEMON_SESSION_DIR};
+    use std::path::PathBuf;
+    use tokio::process::Command;
+
+    #[test]
+    fn managed_commands_redirect_playwright_daemon_state_to_scratch() {
+        let mut command = Command::new("sandboxed-command");
+
+        apply_managed_scratch_environment(&mut command);
+
+        let configured = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == PLAYWRIGHT_DAEMON_SESSION_DIR)
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from);
+        assert_eq!(
+            configured,
+            Some(std::env::temp_dir().join("openagent-playwright-daemon"))
+        );
+    }
+
+    #[test]
+    fn managed_commands_preserve_explicit_playwright_daemon_state() {
+        let mut command = Command::new("sandboxed-command");
+        command.env(PLAYWRIGHT_DAEMON_SESSION_DIR, "explicit-daemon-root");
+
+        apply_managed_scratch_environment(&mut command);
+
+        let configured = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == PLAYWRIGHT_DAEMON_SESSION_DIR)
+            .and_then(|(_, value)| value);
+        assert_eq!(configured, Some(std::ffi::OsStr::new("explicit-daemon-root")));
     }
 }
