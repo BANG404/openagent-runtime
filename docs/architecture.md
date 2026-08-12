@@ -112,6 +112,11 @@ Before starting the Runtime, an interactive native host uses the server's
 maintenance mode to inspect the SDK-owned persistence transition plan. The host
 may apply that exact plan only after explicit user confirmation; the server
 performs the durable backup and affected-store reset before normal bootstrap.
+The C# lifecycle wrapper then selects native-client mode, making the server—not
+the UI—responsible for channel supervision, scheduled-hook restoration, MCP
+connections, and background embedding initialization. The model is resolved
+from `OPENAGENT_EMBEDDING_MODEL_DIR` during development or from the packaged
+`resources/models/all-MiniLM-L6-v2-q` directory beside the server.
 
 ## Runtime invariants
 

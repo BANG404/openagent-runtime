@@ -71,6 +71,12 @@ touches the host application's transcript UI, read the host repository's
   server maintenance mode before startup and may invoke the SDK-owned
   backup/reset transition only after explicit user approval. Do not duplicate
   version inspection or file operations in C#.
+- The C# process wrapper starts `openagent-server` in native-client mode. That
+  mode owns the product background services normally supplied by a desktop
+  host: channel supervision, scheduled-hook restoration, MCP connections, and
+  optional bundled embedding initialization. Packaged clients place the model
+  below `resources/models/all-MiniLM-L6-v2-q` beside the server, while
+  development hosts may set `OPENAGENT_EMBEDDING_MODEL_DIR`.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.

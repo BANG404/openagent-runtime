@@ -72,6 +72,15 @@ The C# process wrapper also exposes persistence inspection and approval helpers
 for interactive native hosts. Inspection is read-only; approval applies the
 SDK-owned backup/reset plan before a Runtime is started.
 
+Normal `OpenAgentRuntimeProcess` startup selects the server's native-client
+mode. In that mode the standalone process starts channel supervision, restores
+scheduled hooks, connects configured MCP servers, and loads the bundled
+embedding model without making the C# host reproduce Runtime lifecycle logic.
+Packaged hosts put the model at
+`resources/models/all-MiniLM-L6-v2-q` beside `openagent-server`; development
+launchers can provide the same directory through
+`OPENAGENT_EMBEDDING_MODEL_DIR`.
+
 ## Standalone harness server
 
 Build or run the language-neutral HTTP runtime without Tauri:

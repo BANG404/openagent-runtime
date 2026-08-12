@@ -94,6 +94,7 @@ public sealed class OpenAgentRuntimeProcess : IAsyncDisposable
         startInfo.ArgumentList.Add(tokenEnvironment);
         startInfo.ArgumentList.Add("--output");
         startInfo.ArgumentList.Add("json");
+        startInfo.ArgumentList.Add("--native-client");
         startInfo.ArgumentList.Add("--shutdown-on-stdin-close");
         startInfo.Environment[tokenEnvironment] = token;
         foreach (var pair in options.Environment)
