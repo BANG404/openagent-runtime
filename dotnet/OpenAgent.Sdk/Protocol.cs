@@ -300,3 +300,11 @@ public sealed record SkillMetadata
     public string Path { get; init; } = "";
     public string Scope { get; init; } = "global";
 }
+
+public sealed record PersistenceTransition
+{
+    public string DataDir { get; init; } = "";
+    public string BackupDir { get; init; } = "";
+    public bool ResetConfig { get; init; }
+    public bool ResetConversations { get; init; }
+}

@@ -34,6 +34,32 @@ public sealed class OpenAgentRuntimeProcess : IAsyncDisposable
     public Uri Endpoint { get; }
     public int ProcessId => process.Id;
 
+    public static async Task<PersistenceTransition?> InspectPersistenceAsync(
+        OpenAgentRuntimeOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await RunMaintenanceAsync(options, "--inspect-persistence", cancellationToken);
+        using var document = JsonDocument.Parse(response);
+        var transition = document.RootElement.GetProperty("transition");
+        return transition.ValueKind == JsonValueKind.Null
+            ? null
+            : transition.Deserialize<PersistenceTransition>(OpenAgentClient.JsonOptions)
+                ?? throw new OpenAgentException("openagent-server returned an empty persistence transition.");
+    }
+
+    public static async Task<string> ApplyPersistenceTransitionAsync(
+        OpenAgentRuntimeOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await RunMaintenanceAsync(
+            options,
+            "--approve-persistence-transition",
+            cancellationToken);
+        using var document = JsonDocument.Parse(response);
+        return document.RootElement.GetProperty("backup_dir").GetString()
+            ?? throw new OpenAgentException("openagent-server did not report the backup directory.");
+    }
+
     public static async Task<OpenAgentRuntimeProcess> StartAsync(
         OpenAgentRuntimeOptions options,
         CancellationToken cancellationToken = default)
@@ -176,6 +202,58 @@ public sealed class OpenAgentRuntimeProcess : IAsyncDisposable
     }
 
     public ValueTask DisposeAsync() => new(StopAsync());
+
+    private static async Task<string> RunMaintenanceAsync(
+        OpenAgentRuntimeOptions options,
+        string command,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = options.BinaryPath,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        startInfo.ArgumentList.Add(command);
+        startInfo.ArgumentList.Add("--output");
+        startInfo.ArgumentList.Add("json");
+        foreach (var pair in options.Environment)
+        {
+            startInfo.Environment[pair.Key] = pair.Value;
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        if (!process.Start())
+        {
+            throw new OpenAgentException("Failed to start openagent-server maintenance mode.");
+        }
+        using var startupTimeout = new CancellationTokenSource(options.StartupTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, startupTimeout.Token);
+        var outputTask = process.StandardOutput.ReadToEndAsync(linked.Token);
+        var errorTask = process.StandardError.ReadToEndAsync(linked.Token);
+        try
+        {
+            await process.WaitForExitAsync(linked.Token);
+            var output = (await outputTask).Trim();
+            var error = (await errorTask).Trim();
+            if (process.ExitCode != 0)
+            {
+                throw new OpenAgentException(
+                    error.Length > 0 ? error : $"openagent-server maintenance failed ({process.ExitCode}).");
+            }
+            return output.Length > 0
+                ? output
+                : throw new OpenAgentException("openagent-server maintenance returned no result.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            Kill(process);
+            throw new TimeoutException($"openagent-server maintenance exceeded {options.StartupTimeout}.");
+        }
+    }
 
     private static async Task<ReadyMessage> ReadReadyMessageAsync(
         Process process,

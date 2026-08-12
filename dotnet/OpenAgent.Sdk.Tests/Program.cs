@@ -18,7 +18,32 @@ internal sealed class ContractTests
         await ConversationSseProjectsDurableState();
         await ErrorsPreserveStatusAndServerMessage();
         await RuntimeProcessRejectsMissingWorkspaceBeforeSpawn();
+        await RealServerInspectsPersistenceBeforeStartupWhenConfigured();
         await RealServerSupportsTheProductApiWhenConfigured();
+    }
+
+    private static async Task RealServerInspectsPersistenceBeforeStartupWhenConfigured()
+    {
+        var binary = Environment.GetEnvironmentVariable("OPENAGENT_SDK_SERVER_BINARY");
+        if (string.IsNullOrWhiteSpace(binary))
+        {
+            return;
+        }
+        var applicationRoot = Path.Combine(Path.GetTempPath(), $"openagent-dotnet-persistence-{Guid.NewGuid()}");
+        Directory.CreateDirectory(applicationRoot);
+        try
+        {
+            var transition = await OpenAgentRuntimeProcess.InspectPersistenceAsync(new OpenAgentRuntimeOptions
+            {
+                BinaryPath = binary,
+                Environment = new Dictionary<string, string?> { ["OPENAGENT_HOME"] = applicationRoot },
+            });
+            Equal<PersistenceTransition?>(null, transition, "fresh persistence transition");
+        }
+        finally
+        {
+            Directory.Delete(applicationRoot, recursive: true);
+        }
     }
 
     private static async Task NativeAdministrationUsesPrivateProductRoutes()

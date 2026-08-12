@@ -68,6 +68,9 @@ pairing, and cookies remain disabled in headless mode.
 Native administration operations for memory, roles, skills, and configuration
 live under `/api/native/*`; they accept only that process credential and are
 never exposed to paired Remote Gateway browser sessions.
+The C# process wrapper also exposes persistence inspection and approval helpers
+for interactive native hosts. Inspection is read-only; approval applies the
+SDK-owned backup/reset plan before a Runtime is started.
 
 ## Standalone harness server
 

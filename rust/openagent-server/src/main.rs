@@ -50,6 +50,29 @@ fn main() -> Result<(), String> {
 }
 
 async fn run() -> Result<(), String> {
+    if has_argument("--inspect-persistence") {
+        let transition = openagent_app::pending_persistence_transition()
+            .map_err(|error| format!("Failed to inspect persisted data: {error:#}"))?
+            .map(|plan| {
+                json!({
+                    "data_dir": plan.data_dir,
+                    "backup_dir": plan.backup_dir,
+                    "reset_config": plan.reset_config,
+                    "reset_conversations": plan.reset_conversations,
+                })
+            });
+        println!("{}", json!({ "transition": transition }));
+        return Ok(());
+    }
+    if has_argument("--approve-persistence-transition") {
+        let plan = openagent_app::pending_persistence_transition()
+            .map_err(|error| format!("Failed to inspect persisted data: {error:#}"))?
+            .ok_or_else(|| "No persistence transition is pending".to_string())?;
+        let backup_dir = openagent_app::apply_persistence_transition(&plan)
+            .map_err(|error| format!("Failed to apply persistence transition: {error:#}"))?;
+        println!("{}", json!({ "backup_dir": backup_dir }));
+        return Ok(());
+    }
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);

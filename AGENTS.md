@@ -67,6 +67,10 @@ touches the host application's transcript UI, read the host repository's
   process-scoped Bearer credential, and must never authorize paired browser
   sessions. Keep configuration secrets and editable memory/role/skill state on
   this private host boundary.
+- Interactive native hosts must inspect persistence through the standalone
+  server maintenance mode before startup and may invoke the SDK-owned
+  backup/reset transition only after explicit user approval. Do not duplicate
+  version inspection or file operations in C#.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.

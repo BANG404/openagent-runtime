@@ -108,6 +108,10 @@ clients that own `openagent-server`. They require the process-scoped Bearer
 credential and never accept paired browser sessions, cookies, or CSRF tokens.
 This keeps memory files, editable skills, role mutation, and configuration
 (including provider secrets) unavailable to the Remote Gateway browser UI.
+Before starting the Runtime, an interactive native host uses the server's
+maintenance mode to inspect the SDK-owned persistence transition plan. The host
+may apply that exact plan only after explicit user confirmation; the server
+performs the durable backup and affected-store reset before normal bootstrap.
 
 ## Runtime invariants
 
