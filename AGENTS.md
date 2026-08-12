@@ -58,6 +58,11 @@ touches the host application's transcript UI, read the host repository's
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
+- `dotnet/` owns the private C# product client, bearer-authenticated HTTP/SSE
+  transport, and standalone server lifecycle used by native Windows hosts. It
+  mirrors the shared product operation surface and must not duplicate runtime
+  state transitions or expose durable product records through the public
+  Harness package.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
@@ -107,6 +112,7 @@ cd typescript && bun test
 cd typescript && bun run check
 cd harness-typescript && bun install --frozen-lockfile
 cd harness-typescript && bun run check && bun run check:openapi && bun test
+dotnet run --project dotnet/OpenAgent.Sdk.Tests/OpenAgent.Sdk.Tests.csproj
 ```
 
 The SDK workspace supplies the application package and dependencies:

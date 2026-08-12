@@ -144,6 +144,13 @@ struct SessionResponse {
 }
 
 #[derive(Serialize)]
+struct ProductCapabilities {
+    protocol_version: u32,
+    server_version: &'static str,
+    capabilities: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
 struct RemoteWorkspace {
     id: String,
     name: String,
@@ -581,6 +588,7 @@ fn gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/api/pair", post(pair))
         .route("/api/session", get(session))
+        .route("/api/capabilities", get(product_capabilities))
         .route("/api/workspaces", get(workspaces))
         .route("/api/workspaces/{workspace_id}/roles", get(roles))
         .route("/api/workspaces/{workspace_id}/files", get(workspace_files))
@@ -685,6 +693,26 @@ fn harness_router() -> Router<GatewayState> {
             "/v1/runs/{run_id}/interrupts/{interrupt_id}/response",
             post(respond_harness_interrupt),
         )
+}
+
+async fn product_capabilities(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<ProductCapabilities>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    Ok(Json(ProductCapabilities {
+        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
+        server_version: env!("CARGO_PKG_VERSION"),
+        capabilities: vec![
+            "conversations",
+            "streaming",
+            "interrupts",
+            "attachments",
+            "branches",
+            "file-changes",
+            "workspace-assets",
+        ],
+    }))
 }
 
 fn authorize_harness(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
@@ -3393,16 +3421,20 @@ async fn ensure_enabled(state: &GatewayState) -> Result<(), GatewayError> {
     }
 }
 
-async fn authorize_read(
-    state: &GatewayState,
-    headers: &HeaderMap,
-) -> Result<GatewaySession, GatewayError> {
+async fn authorize_read(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
+    if authenticate_bearer(state, headers) {
+        return Ok(());
+    }
     ensure_enabled(state).await?;
-    authenticate(state, headers).await
+    authenticate(state, headers).await.map(|_| ())
 }
 
 async fn authorize_write(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
-    let session = authorize_read(state, headers).await?;
+    if authenticate_bearer(state, headers) {
+        return Ok(());
+    }
+    ensure_enabled(state).await?;
+    let session = authenticate(state, headers).await?;
     validate_same_origin(headers)?;
     let csrf = headers
         .get("x-openagent-csrf")

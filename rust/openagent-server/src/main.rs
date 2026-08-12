@@ -6,6 +6,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 
 struct StandaloneHost;
 
@@ -33,6 +34,10 @@ fn argument_value(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn has_argument(name: &str) -> bool {
+    std::env::args_os().any(|argument| argument == name)
 }
 
 fn main() -> Result<(), String> {
@@ -99,10 +104,29 @@ async fn run() -> Result<(), String> {
         println!("Press Ctrl+C to stop.");
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|error| error.to_string())?;
+    if has_argument("--shutdown-on-stdin-close") {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result.map_err(|error| error.to_string())?,
+            result = wait_for_stdin_close() => result?,
+        }
+    } else {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     gateway.shutdown().await;
     tracing_setup::shutdown_tracing();
     Ok(())
+}
+
+async fn wait_for_stdin_close() -> Result<(), String> {
+    let mut stdin = tokio::io::stdin();
+    let mut byte = [0_u8; 1];
+    loop {
+        match stdin.read(&mut byte).await {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(error) => return Err(format!("Failed to monitor server stdin: {error}")),
+        }
+    }
 }

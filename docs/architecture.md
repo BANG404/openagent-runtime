@@ -15,6 +15,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
+| C# product SDK | `dotnet/OpenAgent.Sdk` | Maps the complete product contract to bearer-authenticated HTTP/SSE and owns a native host's standalone server lifecycle |
 | Public harness client | `harness-typescript` | Tauri-free, behavior-free client for the machine-authenticated `/v1` contract |
 
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
@@ -26,9 +27,11 @@ thin binary entry points. It consumes `rust/openagent-app` only for product
 bootstrap and `rust/openagent-runtime` for execution APIs, while backend
 implementation and history remain in this private repository.
 
-Non-Rust clients run `openagent-server` and use the same authenticated Remote
-Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
-equivalent HTTP client. Rust applications embed `openagent-runtime` directly,
+Non-Rust product clients run `openagent-server` and use the same authenticated
+Remote Gateway REST/SSE contract through the private C# SDK or an equivalent
+HTTP client. A headless product client authenticates every `/api` request with
+its process-scoped Bearer token; it never enables browser assets, cookies, or
+pairing. Rust applications embed `openagent-runtime` directly,
 construct it with `RuntimeBuilder`, and attach only the optional `RuntimeHost`
 capabilities they support. `RuntimeBuilder` has no environment, application-
 directory, default-installation, or transport startup side effects.
@@ -47,7 +50,8 @@ interrupts, retries, or terminal snapshot persistence. See
 [`rust-embedding.md`](rust-embedding.md) for the supported source-integration
 contract and current distribution limits.
 
-External harnesses use a narrower boundary. `openagent-server` binds an
+External harnesses use a narrower boundary on the same process.
+`openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
 sessions, runs, text-only run projections, interrupts, cancellation, and SSE.
 It never exposes the desktop local-capability bridge or durable runtime
@@ -134,6 +138,9 @@ desktop access.
   checkpoint changes.
 - HTTP authorization, CSRF, pairing, workspace allowlisting, request limits,
   and secure-cookie behavior belong to the HTTP adapter, not the runtime.
+  Headless product clients use the same process-scoped Bearer credential as the
+  `/v1` Harness surface and bypass browser-only cookie/CSRF checks; the listener
+  remains loopback-only and browser assets remain unavailable.
 - Desktop-only capabilities must stay behind the local-capability bridge. A
   product operation needed by another frontend should be promoted to a typed
   `OpenAgentOperationMap` entry instead of teaching HTTP about Tauri commands.
