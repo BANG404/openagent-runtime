@@ -63,6 +63,10 @@ touches the host application's transcript UI, read the host repository's
   mirrors the shared product operation surface and must not duplicate runtime
   state transitions or expose durable product records through the public
   Harness package.
+- Native product administration routes live under `/api/native/*`, require the
+  process-scoped Bearer credential, and must never authorize paired browser
+  sessions. Keep configuration secrets and editable memory/role/skill state on
+  this private host boundary.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.

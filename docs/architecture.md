@@ -87,6 +87,7 @@ The shared cross-transport surface currently covers:
 | Attachment upload, preview, digest-verified repair | Local attachment commands | Authenticated attachment resources |
 | File rollback, snippets, media, HTML, open path | Workspace commands | Conversation-scoped named capabilities and opaque asset grants |
 | Workspace, role, model, command, theme, language discovery | Local state | Read-only authenticated projections |
+| Memory, role, skill, and complete configuration administration | Typed commands | Process-Bearer-only native administration resources |
 | Browser-local links and downloads | OS opener/download commands | Browser UI capability; no controlled-PC side effect |
 | Provider secrets, updater, tray, Inspector, unrestricted OS access | Explicit local bridge | Intentionally unavailable |
 
@@ -101,6 +102,12 @@ system integration and development-only surfaces such as windows, updater
 actions, tray control, locale plugins, and Inspector commands.
 HTTP transports reject these calls instead of silently emulating privileged
 desktop access.
+
+The `/api/native/*` resources are a private product-host boundary for native
+clients that own `openagent-server`. They require the process-scoped Bearer
+credential and never accept paired browser sessions, cookies, or CSRF tokens.
+This keeps memory files, editable skills, role mutation, and configuration
+(including provider secrets) unavailable to the Remote Gateway browser UI.
 
 ## Runtime invariants
 

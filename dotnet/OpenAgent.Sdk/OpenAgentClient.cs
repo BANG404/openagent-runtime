@@ -71,6 +71,89 @@ public sealed class OpenAgentClient : IDisposable
     public Task<RemotePreferences> GetPreferencesAsync(CancellationToken cancellationToken = default) =>
         ReadAsync<RemotePreferences>("api/preferences", cancellationToken);
 
+    public Task<NativeMemoryView> GetMemoryAsync(
+        string scope,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync<NativeMemoryView>($"api/native/memory/{Escape(scope)}", cancellationToken);
+
+    public Task SaveMemoryAsync(
+        string scope,
+        string content,
+        CancellationToken cancellationToken = default) =>
+        WriteNoContentAsync(
+            HttpMethod.Put,
+            $"api/native/memory/{Escape(scope)}",
+            new { content },
+            cancellationToken);
+
+    public Task DeleteAgentMemoryAsync(string id, CancellationToken cancellationToken = default) =>
+        WriteNoContentAsync(
+            HttpMethod.Delete,
+            $"api/native/memory/entries/{Escape(id)}",
+            new { },
+            cancellationToken);
+
+    public Task<AgentRole> SaveRoleAsync(
+        string? id,
+        string scope,
+        string name,
+        string description,
+        CancellationToken cancellationToken = default) =>
+        WriteAsync<AgentRole>(HttpMethod.Post, "api/native/roles", new
+        {
+            id,
+            scope,
+            name,
+            description,
+        }, cancellationToken);
+
+    public Task DeleteRoleAsync(string id, CancellationToken cancellationToken = default) =>
+        WriteNoContentAsync(HttpMethod.Delete, $"api/native/roles/{Escape(id)}", new { }, cancellationToken);
+
+    public Task<IReadOnlyList<SkillMetadata>> ListSkillsAsync(CancellationToken cancellationToken = default) =>
+        ReadListAsync<SkillMetadata>("api/native/skills", cancellationToken);
+
+    public Task<SkillMetadata> CreateSkillAsync(
+        string scope,
+        string name,
+        string description,
+        CancellationToken cancellationToken = default) =>
+        WriteAsync<SkillMetadata>(HttpMethod.Post, "api/native/skills", new
+        {
+            scope,
+            name,
+            description,
+        }, cancellationToken);
+
+    public Task DeleteSkillAsync(string path, CancellationToken cancellationToken = default) =>
+        WriteNoContentAsync(HttpMethod.Delete, "api/native/skills", new { path }, cancellationToken);
+
+    public Task<string> GetSkillContentAsync(string path, CancellationToken cancellationToken = default) =>
+        ReadAsync<string>($"api/native/skills/content?path={Escape(path)}", cancellationToken);
+
+    public Task SaveSkillContentAsync(
+        string path,
+        string content,
+        CancellationToken cancellationToken = default) =>
+        WriteNoContentAsync(
+            HttpMethod.Put,
+            "api/native/skills/content",
+            new { path, content },
+            cancellationToken);
+
+    public Task<JsonElement> GetSettingsAsync(CancellationToken cancellationToken = default) =>
+        ReadAsync<JsonElement>("api/native/settings", cancellationToken);
+
+    public Task<JsonElement> SaveSettingsAsync(
+        JsonElement config,
+        JsonElement? baseConfig,
+        CancellationToken cancellationToken = default) =>
+        WriteAsync<JsonElement>(HttpMethod.Put, "api/native/settings", new
+        {
+            config,
+            base_config = baseConfig,
+        }, cancellationToken);
+
     public Task<IReadOnlyList<RemoteConversationMeta>> ListConversationsAsync(
         string workspaceId,
         CancellationToken cancellationToken = default) =>

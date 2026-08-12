@@ -270,3 +270,33 @@ public sealed record ConversationPatch
     public string? Title { get; init; }
     public bool? Pinned { get; init; }
 }
+
+public sealed record AgentMemoryEntry
+{
+    public string Id { get; init; } = "";
+    public string Scope { get; init; } = "";
+    public string Content { get; init; } = "";
+    public long CreatedAt { get; init; }
+    public long UpdatedAt { get; init; }
+    public long LastAccessedAt { get; init; }
+    public long LastConfirmedAt { get; init; }
+    public string Status { get; init; } = "active";
+    public string? SourceConvId { get; init; }
+    public string? SourceMessageId { get; init; }
+}
+
+public sealed record NativeMemoryView
+{
+    public string Content { get; init; } = "";
+    public IReadOnlyList<AgentMemoryEntry> AgentMemories { get; init; } = [];
+}
+
+public sealed record SkillMetadata
+{
+    public string Name { get; init; } = "";
+    public string Description { get; init; } = "";
+    public string? Category { get; init; }
+    public string DirName { get; init; } = "";
+    public string Path { get; init; } = "";
+    public string Scope { get; init; } = "global";
+}

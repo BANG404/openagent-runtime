@@ -14,10 +14,38 @@ internal sealed class ContractTests
     {
         await ConnectAndProductRequestsUseBearerAuthentication();
         await SubmitInputAllocatesStableMessageIdsAndMapsModelBinding();
+        await NativeAdministrationUsesPrivateProductRoutes();
         await ConversationSseProjectsDurableState();
         await ErrorsPreserveStatusAndServerMessage();
         await RuntimeProcessRejectsMissingWorkspaceBeforeSpawn();
         await RealServerSupportsTheProductApiWhenConfigured();
+    }
+
+    private static async Task NativeAdministrationUsesPrivateProductRoutes()
+    {
+        var handler = new FakeHandler(request => request.RequestUri?.AbsolutePath switch
+        {
+            "/api/native/memory/local" => Json(HttpStatusCode.OK, """
+                {"content":"workspace memory","agent_memories":[]}
+                """),
+            "/api/native/skills" => Json(HttpStatusCode.OK, """
+                [{"name":"review","description":"Review changes","dir_name":"review","path":"C:\\\\skills\\\\review","scope":"global"}]
+                """),
+            "/api/native/settings" => Json(HttpStatusCode.OK, """{"language":"en"}"""),
+            _ => Json(HttpStatusCode.NotFound, """{"error":"missing"}"""),
+        });
+        using var client = new OpenAgentClient(new Uri("http://127.0.0.1:32123"), "native-token", handler);
+
+        var memory = await client.GetMemoryAsync("local");
+        var skills = await client.ListSkillsAsync();
+        var settings = await client.GetSettingsAsync();
+
+        Equal("workspace memory", memory.Content, "native memory");
+        Equal("review", skills.Single().Name, "native skill");
+        Equal("en", settings.GetProperty("language").GetString(), "native settings");
+        True(
+            handler.Requests.All(request => request.Authorization == "Bearer native-token"),
+            "native bearer authentication");
     }
 
     private static async Task ConnectAndProductRequestsUseBearerAuthentication()
@@ -142,7 +170,13 @@ internal sealed class ContractTests
                 Environment = new Dictionary<string, string?> { ["OPENAGENT_HOME"] = applicationRoot },
             });
             var workspaces = await runtime.Client.ListWorkspacesAsync();
+            var memory = await runtime.Client.GetMemoryAsync("global");
+            var skills = await runtime.Client.ListSkillsAsync();
+            var settings = await runtime.Client.GetSettingsAsync();
             Equal(1, workspaces.Count, "real server workspace count");
+            True(memory.AgentMemories.Count >= 0, "real server native memory");
+            True(skills.Count >= 0, "real server native skills");
+            True(settings.ValueKind == JsonValueKind.Object, "real server native settings");
         }
         finally
         {

@@ -65,6 +65,9 @@ A separately started server process accepts its process-scoped Bearer token on
 the public `/v1` Harness contract and, for trusted product clients such as the
 private C# SDK, on the complete `/api` product contract. Browser assets,
 pairing, and cookies remain disabled in headless mode.
+Native administration operations for memory, roles, skills, and configuration
+live under `/api/native/*`; they accept only that process credential and are
+never exposed to paired Remote Gateway browser sessions.
 
 ## Standalone harness server
 
