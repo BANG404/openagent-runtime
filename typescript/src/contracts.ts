@@ -17,6 +17,12 @@ export interface ChatModelBinding {
   model: string;
 }
 
+export type UserMessageContext = {
+  type: "quote";
+  text: string;
+  sourceMessageId?: string | null;
+};
+
 export interface AgentCommandSpec {
   name: string;
   owner: "runtime" | "client";
@@ -31,6 +37,7 @@ export interface SubmitAgentInputRequest {
   parentCheckpointId?: string | null;
   branchId?: string | null;
   attachments?: string[];
+  contexts?: UserMessageContext[];
   modelBinding?: ChatModelBinding | null;
   userMessageId?: string | null;
   assistantMessageId?: string | null;
@@ -153,6 +160,7 @@ export interface ForkRemoteRunRequest {
   parentCheckpointId: string | null;
   forkedFromMessageId: string;
   attachments: Array<{ locator: string; name: string }>;
+  contexts?: UserMessageContext[];
   modelBinding?: ChatModelBinding | null;
   userMessageId: string;
   assistantMessageId: string;

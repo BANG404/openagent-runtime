@@ -104,6 +104,11 @@ state transition over reconciliation or reconstruction heuristics.
   Persist that item for deterministic retry and interrupt resume, omit it from
   product rendering, memory maintenance, and compaction transcripts, and map it
   to an explicitly untrusted user text block only at the provider boundary.
+- Keep user-selected assistant excerpts in typed `quote` items on the triggering
+  user message. Preserve their source message IDs for product rendering and
+  branching, project their text as explicitly untrusted reference data before
+  the user-authored request, and never flatten them into transcript display
+  text or provider-owned message metadata.
 - Treat a turn as a projection over the checkpoint stream, not a replacement
   for checkpoint recovery. Every checkpoint created by one user execution
   carries the same response-owned turn id and its current timing/status

@@ -87,6 +87,17 @@ pub struct ChatModelBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UserMessageContext {
+    Quote {
+        text: String,
+        #[serde(default)]
+        #[serde(rename = "sourceMessageId")]
+        source_message_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInputRequest {
     pub conv_id: String,
@@ -97,6 +108,8 @@ pub struct AgentInputRequest {
     pub branch_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub contexts: Vec<UserMessageContext>,
     #[serde(default)]
     pub model_binding: Option<ChatModelBinding>,
     #[serde(default)]
@@ -572,6 +585,10 @@ mod tests {
             parent_checkpoint_id: Some("checkpoint-1".to_string()),
             branch_id: Some("branch-1".to_string()),
             attachments: vec!["attachment.txt".to_string()],
+            contexts: vec![UserMessageContext::Quote {
+                text: "selected excerpt".to_string(),
+                source_message_id: Some("assistant-0".to_string()),
+            }],
             model_binding: Some(ChatModelBinding {
                 provider_id: "provider-1".to_string(),
                 model: "model-1".to_string(),
@@ -588,6 +605,11 @@ mod tests {
                 "parentCheckpointId": "checkpoint-1",
                 "branchId": "branch-1",
                 "attachments": ["attachment.txt"],
+                "contexts": [{
+                    "type": "quote",
+                    "text": "selected excerpt",
+                    "sourceMessageId": "assistant-0"
+                }],
                 "modelBinding": {
                     "providerId": "provider-1",
                     "model": "model-1"

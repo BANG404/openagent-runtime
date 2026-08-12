@@ -669,6 +669,7 @@ pub(super) async fn build_user_prompt(
     runtime: &crate::state::OpenAgentRuntime,
     text: &str,
     memory_entries: &[String],
+    contexts: &[UserMessageContext],
     attachment_paths: &[String],
     provider: &str,
     workspace: Option<&str>,
@@ -676,6 +677,19 @@ pub(super) async fn build_user_prompt(
 ) -> Result<BuiltUserPrompt, String> {
     if attachment_paths.len() > 8 {
         return Err("A maximum of 8 attachments is supported".to_string());
+    }
+    if contexts.len() > 8 {
+        return Err("A maximum of 8 quoted contexts is supported".to_string());
+    }
+    if contexts
+        .iter()
+        .map(|context| match context {
+            UserMessageContext::Quote { text, .. } => text.len(),
+        })
+        .sum::<usize>()
+        > 64 * 1024
+    {
+        return Err("Quoted context exceeds 64 KB".to_string());
     }
 
     let mut content = Vec::new();
@@ -687,6 +701,24 @@ pub(super) async fn build_user_prompt(
         durable_content.push(SerializableContent::Memory {
             entries: memory_entries.to_vec(),
         });
+    }
+    for context in contexts {
+        match context {
+            UserMessageContext::Quote {
+                text,
+                source_message_id,
+            } if !text.trim().is_empty() => {
+                content.push(crate::checkpoint::quoted_context_user_content(
+                    text,
+                    source_message_id.as_deref(),
+                ));
+                durable_content.push(SerializableContent::Quote {
+                    text: text.clone(),
+                    source_message_id: source_message_id.clone(),
+                });
+            }
+            UserMessageContext::Quote { .. } => {}
+        }
     }
     content.push(UserContent::Text(Text {
         text: text.to_string(),

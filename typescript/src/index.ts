@@ -20,6 +20,7 @@ export type {
   ResumeInterruptedChatRequest,
   SubmitAgentInputOutcome,
   SubmitAgentInputRequest,
+  UserMessageContext,
   SubmitInterruptResponseRequest,
   WorkspaceMediaSource,
   WorkspaceTextSnippet,

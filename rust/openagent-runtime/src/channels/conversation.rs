@@ -405,6 +405,7 @@ pub(super) async fn handle_channel_text(
             user_message_id: Uuid::new_v4().to_string(),
             assistant_message_id: assistant_message_id.clone(),
             attachments: Vec::new(),
+            contexts: Vec::new(),
             model_binding: link.model_binding.clone(),
             await_outcome: true,
         },

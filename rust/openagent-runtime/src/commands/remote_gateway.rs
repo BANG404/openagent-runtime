@@ -184,6 +184,8 @@ struct RunRequest {
     #[serde(default)]
     attachments: Vec<String>,
     #[serde(default)]
+    contexts: Vec<UserMessageContext>,
+    #[serde(default)]
     model_binding: Option<ChatModelBinding>,
 }
 
@@ -268,6 +270,8 @@ struct ForkRunRequest {
     forked_from_message_id: String,
     #[serde(default)]
     attachments: Vec<RemoteAttachmentInput>,
+    #[serde(default)]
+    contexts: Vec<UserMessageContext>,
     #[serde(default)]
     model_binding: Option<ChatModelBinding>,
     user_message_id: String,
@@ -881,6 +885,7 @@ async fn create_harness_run(
         user_message_id: user_message_id.clone(),
         assistant_message_id: assistant_message_id.clone(),
         attachments: request.attachments,
+        contexts: Vec::new(),
         model_binding: request.model,
     };
     if let Err(error) = submit_run(&state, session_id.clone(), run_request).await {
@@ -1916,6 +1921,7 @@ async fn submit_run(
             user_message_id: request.user_message_id,
             assistant_message_id: request.assistant_message_id,
             attachments: request.attachments,
+            contexts: request.contexts,
             model_binding: request.model_binding,
             await_outcome,
         },
@@ -1975,6 +1981,7 @@ async fn fork_run(
             branch_id,
             forked_from_message_id: request.forked_from_message_id,
             attachments: request.attachments,
+            contexts: request.contexts,
             model_binding: request.model_binding,
             user_message_id: request.user_message_id,
             assistant_message_id: request.assistant_message_id,
@@ -2566,6 +2573,7 @@ pub(crate) async fn handle_workspace_action(
             user_message_id,
             assistant_message_id,
             attachments,
+            contexts,
             model_binding,
             await_outcome,
         } => {
@@ -2592,6 +2600,7 @@ pub(crate) async fn handle_workspace_action(
                         parent_checkpoint_id,
                         branch_id: Some(branch_id),
                         attachments,
+                        contexts,
                         model_binding,
                         user_message_id: Some(user_message_id),
                         assistant_message_id: Some(assistant_message_id),
@@ -2614,6 +2623,7 @@ pub(crate) async fn handle_workspace_action(
                         parent_checkpoint_id,
                         branch_id: Some(branch_id),
                         attachments,
+                        contexts,
                         model_binding,
                         user_message_id: Some(user_message_id),
                         assistant_message_id: Some(assistant_message_id),
@@ -2723,6 +2733,7 @@ pub(crate) async fn handle_workspace_action(
             branch_id,
             forked_from_message_id,
             attachments,
+            contexts,
             model_binding,
             user_message_id,
             assistant_message_id,
@@ -2796,6 +2807,7 @@ pub(crate) async fn handle_workspace_action(
                         parent_checkpoint_id,
                         branch_id: Some(branch_id),
                         attachments: paths,
+                        contexts,
                         model_binding,
                         user_message_id: Some(user_message_id),
                         assistant_message_id: Some(assistant_message_id),

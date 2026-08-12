@@ -42,6 +42,7 @@ pub use events::{
 pub use openagent_protocol::{
     AgentInputRequest, ChatModelBinding, CommandSpec, CreateConversationRequest, InputError,
     ResolvedInput, ResumeInterruptRequest, SubmissionOutcome, SubmitInterruptResponseRequest,
+    UserMessageContext,
 };
 pub use rig::tool::server::{
     ToolServer as RuntimeToolRegistry, ToolServerHandle as RuntimeToolServer,

@@ -37,7 +37,7 @@ use crate::tools::{
 };
 use base64::Engine;
 use futures::StreamExt;
-pub use openagent_protocol::ChatModelBinding;
+pub use openagent_protocol::{ChatModelBinding, UserMessageContext};
 use rig::agent::MultiTurnStreamItem;
 use rig::completion::{Message, Prompt};
 use rig::message::ToolResultContent;

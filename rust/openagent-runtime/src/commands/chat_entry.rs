@@ -15,6 +15,7 @@ pub(super) async fn submit_agent_input_impl(
         parent_checkpoint_id,
         branch_id,
         attachments: attachment_paths,
+        contexts,
         model_binding,
         user_message_id,
         assistant_message_id,
@@ -30,6 +31,7 @@ pub(super) async fn submit_agent_input_impl(
             parent_checkpoint_id,
             branch_id,
             attachment_paths,
+            contexts,
             model_binding,
             user_message_id,
             assistant_message_id,
@@ -62,6 +64,7 @@ pub(super) async fn submit_agent_input_impl(
                     parent_checkpoint_id,
                     branch_id,
                     attachment_paths,
+                    contexts,
                     model_binding,
                     user_message_id,
                 )
@@ -93,6 +96,7 @@ async fn run_chat_input(
     parent_checkpoint_id: Option<String>,
     branch_id: Option<String>,
     attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
@@ -122,6 +126,7 @@ async fn run_chat_input(
         parent_checkpoint_id,
         branch_id,
         attachment_paths,
+        contexts,
         model_binding,
         BackendChatMessagePersistence {
             user_msg: Some(user_msg),
@@ -202,6 +207,7 @@ pub async fn create_context_compaction_diagnostic(
             prompt,
             None,
             None,
+            Vec::new(),
             Vec::new(),
             None,
             BackendChatMessagePersistence {

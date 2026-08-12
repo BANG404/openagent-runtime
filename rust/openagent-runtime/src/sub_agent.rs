@@ -564,6 +564,7 @@ impl Tool for DispatchRoleTool {
                 None,
                 Some(branch_id),
                 Vec::new(),
+                Vec::new(),
                 None,
                 BackendChatMessagePersistence {
                     user_msg: Some(user_message),

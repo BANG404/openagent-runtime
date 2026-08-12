@@ -62,6 +62,7 @@ pub(super) async fn start_goal_or_graph_loop(
     parent_checkpoint_id: Option<String>,
     branch_id: Option<String>,
     attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
 ) -> Result<(), String> {
@@ -82,6 +83,7 @@ pub(super) async fn start_goal_or_graph_loop(
             parent_checkpoint_id,
             branch_id,
             attachment_paths,
+            contexts,
             model_binding,
             user_message_id,
         )
@@ -96,6 +98,7 @@ pub(super) async fn start_goal_or_graph_loop(
             parent_checkpoint_id,
             branch_id,
             attachment_paths,
+            contexts,
             model_binding,
             user_message_id,
         )
@@ -112,6 +115,7 @@ pub(super) async fn run_goal_loop(
     parent_checkpoint_id: Option<String>,
     branch_id: Option<String>,
     attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
 ) -> Result<(), String> {
@@ -169,6 +173,7 @@ pub(super) async fn run_goal_loop(
             } else {
                 Vec::new()
             },
+            if first { contexts.clone() } else { Vec::new() },
             model_binding.clone(),
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
@@ -216,6 +221,7 @@ pub(super) async fn run_graph_loop(
     parent_checkpoint_id: Option<String>,
     branch_id: Option<String>,
     attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
 ) -> Result<(), String> {
@@ -273,6 +279,7 @@ pub(super) async fn run_graph_loop(
             } else {
                 Vec::new()
             },
+            if first { contexts.clone() } else { Vec::new() },
             model_binding.clone(),
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
@@ -542,6 +549,7 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             hidden_user_msg.content.clone(),
             parent_checkpoint_id.clone(),
             Some(branch_id.clone()),
+            Vec::new(),
             Vec::new(),
             model_binding.clone(),
             BackendChatMessagePersistence {

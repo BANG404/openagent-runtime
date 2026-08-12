@@ -106,6 +106,7 @@ async fn run() {
             parent_checkpoint_id: None,
             branch_id: None,
             attachments: Vec::new(),
+            contexts: Vec::new(),
             model_binding: None,
             user_message_id: None,
             assistant_message_id: None,

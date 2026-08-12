@@ -83,6 +83,7 @@ describe("HttpTransport", () => {
       convId: "conversation-1",
       text: "hello",
       attachments: ["C:/data/file.png"],
+      contexts: [{ type: "quote", text: "earlier answer", sourceMessageId: "assistant-0" }],
       modelBinding: { providerId: "p1", model: "m1" },
       userMessageId: "user-1",
       assistantMessageId: "assistant-1",
@@ -144,6 +145,7 @@ describe("HttpTransport", () => {
       parentCheckpointId: "checkpoint-0",
       forkedFromMessageId: "message-0",
       attachments: [{ locator: "sha256:abc", name: "file.png" }],
+      contexts: [{ type: "quote", text: "earlier answer", sourceMessageId: "assistant-0" }],
       modelBinding: { providerId: "p1", model: "m1" },
       userMessageId: "user-2",
       assistantMessageId: "assistant-2",
@@ -170,6 +172,7 @@ describe("HttpTransport", () => {
       user_message_id: "user-1",
       assistant_message_id: "assistant-1",
       attachments: ["C:/data/file.png"],
+      contexts: [{ type: "quote", text: "earlier answer", sourceMessageId: "assistant-0" }],
       model_binding: { providerId: "p1", model: "m1" },
     });
     const interruptCall = calls.find((call) => call.url.endsWith("/interrupts/interrupt-1"));
@@ -192,6 +195,7 @@ describe("HttpTransport", () => {
     expect(JSON.parse(forkCall.init.body)).toMatchObject({
       parent_checkpoint_id: "checkpoint-0",
       forked_from_message_id: "message-0",
+      contexts: [{ type: "quote", text: "earlier answer", sourceMessageId: "assistant-0" }],
       model_binding: { providerId: "p1", model: "m1" },
     });
     const pauseCall = calls.find((call) => call.url.endsWith("/stream/pause"));

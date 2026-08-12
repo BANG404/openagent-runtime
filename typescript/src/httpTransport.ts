@@ -110,6 +110,7 @@ export class HttpTransport implements OpenAgentTransport {
           parent_checkpoint_id: input.parentCheckpointId,
           forked_from_message_id: input.forkedFromMessageId,
           attachments: input.attachments,
+          contexts: input.contexts ?? [],
           model_binding: input.modelBinding
             ? { providerId: input.modelBinding.providerId, model: input.modelBinding.model }
             : null,
@@ -237,6 +238,7 @@ export class HttpTransport implements OpenAgentTransport {
           user_message_id: input.userMessageId,
           assistant_message_id: input.assistantMessageId,
           attachments: input.attachments ?? [],
+          contexts: input.contexts ?? [],
           model_binding: input.modelBinding
             ? { providerId: input.modelBinding.providerId, model: input.modelBinding.model }
             : null,
