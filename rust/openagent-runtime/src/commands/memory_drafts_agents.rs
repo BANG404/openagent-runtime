@@ -1653,8 +1653,25 @@ where
                     return Ok(response);
                 }
                 Err(error) => {
+                    let will_retry = attempt_number < total_attempts;
+                    tracing::warn!(
+                        target: "openagent::app",
+                        task_kind = %structured_task_kind(tool_name),
+                        tool_name,
+                        model = %agent.model,
+                        attempt = attempt_number,
+                        total_attempts,
+                        error_kind = structured_tool_failure_kind(&error),
+                        will_retry,
+                        retry_delay_ms = if will_retry {
+                            retry_delay.as_millis() as u64
+                        } else {
+                            0
+                        },
+                        "flash structured output attempt failed"
+                    );
                     last_error = Some(error);
-                    if attempt_number < total_attempts && !retry_delay.is_zero() {
+                    if will_retry && !retry_delay.is_zero() {
                         tokio::time::sleep(retry_delay).await;
                     }
                 }
@@ -1673,6 +1690,20 @@ where
     )
     .await;
     Err(error)
+}
+
+fn structured_tool_failure_kind(error: &str) -> &'static str {
+    if error.starts_with("model ended without a valid") {
+        "missing_tool_call"
+    } else if error.starts_with("model failed to produce a valid") {
+        "tool_call_generation_failed"
+    } else if error.starts_with("failed to parse captured structured tool output") {
+        "invalid_tool_arguments"
+    } else if error == "no flash retry model is available" {
+        "no_model_available"
+    } else {
+        "request_failed"
+    }
 }
 
 pub(super) async fn run_flash_agents(
@@ -1716,7 +1747,7 @@ pub(super) async fn run_flash_agents(
             conversation_id = conv_id.unwrap_or("latest"),
             "agent triggered"
         );
-        run_hook_flash_agent(config, history, workspace, runtime_handle).await;
+        run_hook_flash_agent(config, history, workspace, runtime_handle, conv_id).await;
     }
 }
 
@@ -1729,8 +1760,11 @@ pub(super) async fn schedule_flash_agents(
     conv_id: Option<String>,
     trigger: &'static str,
 ) {
-    {
+    let enqueue_started = std::time::Instant::now();
+    let log_conv_id = conv_id.clone();
+    let replaced_pending = {
         let mut pending = state.pending_flash_agent_run.lock().await;
+        let replaced_pending = pending.is_some();
         *pending = Some(PendingFlashAgentRun {
             config,
             history,
@@ -1738,14 +1772,27 @@ pub(super) async fn schedule_flash_agents(
             skip_hook_agent,
             conv_id,
             trigger,
+            queued_at: std::time::Instant::now(),
         });
-    }
+        replaced_pending
+    };
+    let queue_lock_wait_ms = enqueue_started.elapsed().as_millis() as u64;
 
-    if state
+    let worker_started = state
         .is_memory_syncing
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+        .is_ok();
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        conversation_id = log_conv_id.as_deref().unwrap_or("latest"),
+        trigger,
+        queue_lock_wait_ms,
+        replaced_pending,
+        worker_started,
+        "flash agent batch queued"
+    );
+    if !worker_started {
         return;
     }
 
@@ -1758,8 +1805,24 @@ pub(super) async fn schedule_flash_agents(
 
     tokio::spawn(async move {
         loop {
-            while let Some(request) = { pending.lock().await.take() } {
+            // Rust 2021 extends a `while let` condition temporary through the
+            // loop body. Keep dequeue in a separate async call so Flash model
+            // work can never retain the pending-slot mutex.
+            while let Some(request) = take_pending_flash_agent_run(&pending).await {
+                let queue_wait_ms = request.queued_at.elapsed().as_millis() as u64;
+                let run_started = std::time::Instant::now();
+                let memory_lock_started = std::time::Instant::now();
                 let _guard = lock.write().await;
+                let memory_lock_wait_ms = memory_lock_started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    target: "openagent::app",
+                    parent: None,
+                    conversation_id = request.conv_id.as_deref().unwrap_or("latest"),
+                    trigger = request.trigger,
+                    queue_wait_ms,
+                    memory_lock_wait_ms,
+                    "flash agent batch started"
+                );
                 let run = || {
                     run_flash_agents(
                         &request.config,
@@ -1782,6 +1845,14 @@ pub(super) async fn schedule_flash_agents(
                 } else {
                     run().await;
                 }
+                tracing::info!(
+                    target: "openagent::app",
+                    parent: None,
+                    conversation_id = request.conv_id.as_deref().unwrap_or("latest"),
+                    trigger = request.trigger,
+                    run_duration_ms = run_started.elapsed().as_millis() as u64,
+                    "flash agent batch finished"
+                );
             }
 
             syncing.store(false, Ordering::SeqCst);
@@ -1798,6 +1869,49 @@ pub(super) async fn schedule_flash_agents(
             }
         }
     });
+}
+
+async fn take_pending_flash_agent_run<T>(pending: &tokio::sync::Mutex<Option<T>>) -> Option<T> {
+    let mut pending = pending.lock().await;
+    pending.take()
+}
+
+#[cfg(test)]
+mod flash_scheduler_tests {
+    use super::{structured_tool_failure_kind, take_pending_flash_agent_run};
+
+    #[tokio::test]
+    async fn dequeue_releases_pending_slot_before_flash_work_starts() {
+        let pending = tokio::sync::Mutex::new(Some("request"));
+
+        let request = take_pending_flash_agent_run(&pending).await;
+
+        assert_eq!(request, Some("request"));
+        assert!(
+            pending.try_lock().is_ok(),
+            "Flash execution must not retain the pending-slot mutex"
+        );
+    }
+
+    #[test]
+    fn structured_failure_logs_use_stable_categories() {
+        assert_eq!(
+            structured_tool_failure_kind(
+                "model ended without a valid submit_hook_flash_response tool call; final response: {}"
+            ),
+            "missing_tool_call"
+        );
+        assert_eq!(
+            structured_tool_failure_kind(
+                "failed to parse captured structured tool output: missing field"
+            ),
+            "invalid_tool_arguments"
+        );
+        assert_eq!(
+            structured_tool_failure_kind("provider connection closed"),
+            "request_failed"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2416,7 +2530,8 @@ pub(super) async fn run_title_flash_agent(
         Err(error) => {
             tracing::warn!(
                 conversation_id = conv_id,
-                error = %error,
+                task_kind = "title",
+                error_kind = structured_tool_failure_kind(&error),
                 "title agent request failed"
             );
             emit_flash_task_failed(&runtime_handle, "title", Some(conv_id), error);
@@ -2737,7 +2852,12 @@ pub(super) async fn run_memory_flash_agent(
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(error = %error, "memory flash agent request failed");
+        tracing::warn!(
+            task_kind = "memory",
+            conversation_id = conv_id.unwrap_or("latest"),
+            error_kind = structured_tool_failure_kind(&error),
+            "memory flash agent request failed"
+        );
         emit_flash_task_failed(&runtime_handle, "memory", conv_id, error);
     }
 }
@@ -2745,6 +2865,7 @@ pub(super) async fn run_memory_flash_agent(
 #[tracing::instrument(skip_all, fields(
     gen_ai.operation.name = "hook_flash_agent",
     workspace = workspace.unwrap_or("global"),
+    conversation_id = conv_id.unwrap_or("latest"),
     gen_ai.request.model = tracing::field::Empty,
     gen_ai.system = tracing::field::Empty,
     gen_ai.tools = "",
@@ -2756,6 +2877,7 @@ pub(super) async fn run_hook_flash_agent(
     history: &[Message],
     workspace: Option<&str>,
     runtime_handle: crate::state::SharedRuntimeHandle,
+    conv_id: Option<&str>,
 ) {
     if history.is_empty() {
         return;
@@ -2815,8 +2937,13 @@ pub(super) async fn run_hook_flash_agent(
     }
     .await;
     if let Err(error) = result {
-        tracing::warn!(error = %error, "hook flash agent request failed");
-        emit_flash_task_failed(&runtime_handle, "hook", None, error);
+        tracing::warn!(
+            task_kind = "hook",
+            conversation_id = conv_id.unwrap_or("latest"),
+            error_kind = structured_tool_failure_kind(&error),
+            "hook flash agent request failed"
+        );
+        emit_flash_task_failed(&runtime_handle, "hook", conv_id, error);
     }
 }
 

@@ -1143,6 +1143,43 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .await
         .insert(conv_id.clone(), checkpoint_data.clone());
 
+    let terminal_event_name = if was_cancelled {
+        "chat-cancelled"
+    } else if interrupt.is_some() {
+        "chat-interrupted"
+    } else {
+        "chat-done"
+    };
+    let terminal_status = if was_cancelled {
+        "cancelled"
+    } else if interrupt.is_some() {
+        "interrupted"
+    } else if stream_error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    };
+    let terminal_turn_id = terminal_turn
+        .as_ref()
+        .map(|turn| turn.id.as_str())
+        .unwrap_or("");
+    let terminal_duration_ms = terminal_turn
+        .as_ref()
+        .and_then(|turn| turn.duration_ms)
+        .unwrap_or(-1);
+    let terminal_ready_at = std::time::Instant::now();
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        conversation_id = %conv_id,
+        checkpoint_id = %emitted_checkpoint_id,
+        turn_id = terminal_turn_id,
+        status = terminal_status,
+        terminal_event = terminal_event_name,
+        duration_ms = terminal_duration_ms,
+        "chat terminal state ready"
+    );
+
     if run_profile.schedule_flash_agents
         && !was_cancelled
         && interrupt.is_none()
@@ -1172,35 +1209,54 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // Release the per-conversation guard first so an event handler can submit
     // that follow-up immediately without colliding with this completed run.
     emit_after_run_guard_released(_run_guard, || {
-        if was_cancelled {
+        let emit_result = if was_cancelled {
             state
                 .events
                 .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
-                .ok();
         } else if let Some(ref intr) = interrupt {
-            state
-                .events
-                .emit(
-                    "chat-interrupted",
-                    serde_json::json!({
-                        "conv_id": conv_id,
-                        "request_id": intr.request.request_id,
-                        "kind": "ask_user"
-                    }),
-                )
-                .ok();
+            state.events.emit(
+                "chat-interrupted",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "request_id": intr.request.request_id,
+                    "kind": "ask_user"
+                }),
+            )
         } else {
-            state
-                .events
-                .emit(
-                    "chat-done",
-                    serde_json::json!({
-                        "conv_id": conv_id,
-                        "asst_msg_id": backend_asst_msg_id,
-                        "error": stream_error
-                    }),
-                )
-                .ok();
+            state.events.emit(
+                "chat-done",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "asst_msg_id": backend_asst_msg_id,
+                    "error": stream_error
+                }),
+            )
+        };
+        let handoff_delay_ms = terminal_ready_at.elapsed().as_millis() as u64;
+        match emit_result {
+            Ok(()) => tracing::info!(
+                target: "openagent::app",
+                parent: None,
+                conversation_id = %conv_id,
+                checkpoint_id = %emitted_checkpoint_id,
+                turn_id = terminal_turn_id,
+                status = terminal_status,
+                terminal_event = terminal_event_name,
+                handoff_delay_ms,
+                "chat terminal event emitted"
+            ),
+            Err(error) => tracing::warn!(
+                target: "openagent::app",
+                parent: None,
+                conversation_id = %conv_id,
+                checkpoint_id = %emitted_checkpoint_id,
+                turn_id = terminal_turn_id,
+                status = terminal_status,
+                terminal_event = terminal_event_name,
+                handoff_delay_ms,
+                error = %error,
+                "chat terminal event emission failed"
+            ),
         }
     });
 

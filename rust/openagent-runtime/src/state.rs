@@ -190,6 +190,7 @@ pub struct PendingFlashAgentRun {
     pub skip_hook_agent: bool,
     pub conv_id: Option<String>,
     pub trigger: &'static str,
+    pub queued_at: std::time::Instant,
 }
 
 #[derive(Clone, Default)]
