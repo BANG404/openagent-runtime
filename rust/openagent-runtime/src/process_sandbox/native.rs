@@ -105,10 +105,10 @@ impl ProcessSandbox for NativeProcessSandbox {
 }
 
 fn apply_managed_scratch_environment(command: &mut Command) {
-    let explicitly_configured = command
-        .as_std()
-        .get_envs()
-        .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(PLAYWRIGHT_DAEMON_SESSION_DIR));
+    let explicitly_configured = command.as_std().get_envs().any(|(key, _)| {
+        key.to_string_lossy()
+            .eq_ignore_ascii_case(PLAYWRIGHT_DAEMON_SESSION_DIR)
+    });
     if explicitly_configured || std::env::var_os(PLAYWRIGHT_DAEMON_SESSION_DIR).is_some() {
         return;
     }
@@ -283,6 +283,9 @@ mod tests {
             .get_envs()
             .find(|(key, _)| key.to_string_lossy() == PLAYWRIGHT_DAEMON_SESSION_DIR)
             .and_then(|(_, value)| value);
-        assert_eq!(configured, Some(std::ffi::OsStr::new("explicit-daemon-root")));
+        assert_eq!(
+            configured,
+            Some(std::ffi::OsStr::new("explicit-daemon-root"))
+        );
     }
 }
