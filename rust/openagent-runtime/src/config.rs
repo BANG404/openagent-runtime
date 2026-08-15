@@ -367,9 +367,9 @@ pub struct FlashAgentsConfig {
     /// Assigns and persists compact discovery categories for skills that do not declare one.
     #[serde(default)]
     pub skill_category: FlashAgentConfig,
-    /// Generates the personalized empty new-conversation greeting after memory changes.
+    /// Generates actionable follow-up suggestions after completed turns and title updates.
     #[serde(default)]
-    pub new_conversation_summary: FlashAgentConfig,
+    pub suggestions: FlashAgentConfig,
     #[serde(default)]
     pub hook: FlashAgentConfig,
     #[serde(default)]
@@ -1252,6 +1252,24 @@ mod tests {
         let enabled: Config = toml::from_str("memory_retrieval_enabled = true")
             .expect("explicit memory retrieval setting should deserialize");
         assert!(enabled.memory_retrieval_enabled);
+    }
+
+    #[test]
+    fn suggestions_replace_the_legacy_personalized_greeting_setting() {
+        let config: Config = toml::from_str(
+            r#"
+[flash_agents.new_conversation_summary]
+enabled = false
+prompt = "legacy"
+"#,
+        )
+        .expect("legacy Flash config should remain readable");
+
+        assert!(config.flash_agents.suggestions.enabled);
+        assert!(config.flash_agents.suggestions.prompt.is_empty());
+        let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
+        assert!(!serialized.contains("new_conversation_summary"));
+        assert!(serialized.contains("[flash_agents.suggestions]"));
     }
 
     #[test]

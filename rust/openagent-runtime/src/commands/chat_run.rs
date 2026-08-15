@@ -1190,6 +1190,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let cfg = config.clone();
         let ws = workspace.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_data.messages);
+        let suggestions_history = history_snap.clone();
         let flash_conv_id = conv_id.clone();
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
 
@@ -1203,6 +1204,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             run_kind,
         )
         .await;
+        if let Some(assistant_message_id) = backend_asst_msg_id.clone() {
+            schedule_follow_up_suggestions_flash_agent(
+                config.clone(),
+                suggestions_history,
+                conv_id.clone(),
+                assistant_message_id,
+                state.runtime_handle.clone(),
+            );
+        }
     }
 
     // Terminal events are the client's handoff signal for a queued follow-up.

@@ -12,9 +12,11 @@ use crate::config::{
     McpServerConfig, ProviderConfig, ReasoningEffort, RecentWorkspace,
 };
 use crate::context::{
-    build_hook_agent_preamble, build_hook_agent_task, build_memory_agent_preamble,
-    build_memory_agent_task, build_memory_search_query_preamble, build_memory_search_query_task,
-    build_system_prompt, build_title_agent_preamble, build_title_agent_task, get_git_branch,
+    build_follow_up_suggestions_task, build_hook_agent_preamble, build_hook_agent_task,
+    build_memory_agent_preamble, build_memory_agent_task, build_memory_search_query_preamble,
+    build_memory_search_query_task, build_new_conversation_suggestions_task,
+    build_suggestions_agent_preamble, build_system_prompt, build_title_agent_preamble,
+    build_title_agent_task, get_git_branch,
 };
 use crate::context_compaction::{
     build_compacted_history, build_summary_task, parse_summary_response, plan_compaction,

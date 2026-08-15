@@ -710,6 +710,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         let cfg = config.clone();
         let ws = workspace.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_payload.messages);
+        let suggestions_history = history_snap.clone();
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
 
         schedule_flash_agents(
@@ -722,6 +723,13 @@ pub(super) async fn resume_interrupted_chat_impl(
             "interrupt_resumed",
         )
         .await;
+        schedule_follow_up_suggestions_flash_agent(
+            config.clone(),
+            suggestions_history,
+            conv_id.clone(),
+            assistant_message_id.clone(),
+            state.runtime_handle.clone(),
+        );
     }
 
     // A terminal event permits clients to dispatch their next queued turn.

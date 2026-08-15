@@ -593,6 +593,87 @@ pub fn build_title_agent_task(conversation: &[Message], language: &str) -> Strin
     }
 }
 
+pub fn build_suggestions_agent_preamble(language: &str) -> &'static str {
+    if language == "en" {
+        "You generate exactly three concise, actionable messages that a user can send next. Each suggestion must be ready to submit as the user's own request. Do not answer the conversation, add commentary, or use markdown. Call the tool exactly once."
+    } else {
+        "你负责生成恰好三条简洁、可执行、可由用户直接发送的下一步消息。每条建议都必须能直接作为用户请求提交。不要回答对话、添加解释或使用 Markdown。请恰好调用一次工具。"
+    }
+}
+
+pub fn build_follow_up_suggestions_task(conversation: &[Message], language: &str) -> String {
+    let is_en = language == "en";
+    const MAX_TRANSCRIPT_CHARS: usize = 10_000;
+    const MAX_MESSAGE_CHARS: usize = 2_000;
+    let mut transcript = String::new();
+    for message in conversation.iter().rev() {
+        let mut entry = String::new();
+        match message {
+            Message::User { content } => {
+                for item in content.iter() {
+                    if let UserContent::Text(text) = item {
+                        entry.push_str(&format!(
+                            "[{}]: {}\n\n",
+                            if is_en { "User" } else { "用户" },
+                            truncate_chars(&text.text, MAX_MESSAGE_CHARS)
+                        ));
+                    }
+                }
+            }
+            Message::Assistant { content, .. } => {
+                for item in content.iter() {
+                    if let AssistantContent::Text(text) = item {
+                        entry.push_str(&format!(
+                            "[{}]: {}\n\n",
+                            if is_en { "Agent" } else { "Agent" },
+                            truncate_chars(&text.text, MAX_MESSAGE_CHARS)
+                        ));
+                    }
+                }
+            }
+            Message::System { .. } => {}
+        }
+        if entry.is_empty() {
+            continue;
+        }
+        let remaining = MAX_TRANSCRIPT_CHARS.saturating_sub(transcript.chars().count());
+        if remaining == 0 {
+            break;
+        }
+        let entry = truncate_chars(&entry, remaining);
+        transcript = format!("{entry}{transcript}");
+    }
+
+    if is_en {
+        format!(
+            "Based on the completed conversation turn below, propose exactly three distinct follow-up requests the user is likely to make next. Keep each suggestion to one line and at most 120 characters. Prefer concrete continuations, comparisons, checks, or next actions grounded in the conversation; do not repeat the Agent's answer or invent unrelated work. Submit the three strings in order through the tool.\n\nConversation:\n\n{transcript}"
+        )
+    } else {
+        format!(
+            "根据下面刚完成的对话，生成恰好三条用户最可能继续发送的不同请求。每条一行且不超过 60 个汉字，优先给出与当前内容直接相关的继续执行、对比、检查或下一步操作；不要复述 Agent 的回答，也不要编造无关任务。请按顺序通过工具提交三个字符串。\n\n对话：\n\n{transcript}"
+        )
+    }
+}
+
+pub fn build_new_conversation_suggestions_task(titles: &[String], language: &str) -> String {
+    let titles = titles
+        .iter()
+        .take(5)
+        .enumerate()
+        .map(|(index, title)| format!("{}. {}", index + 1, title))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if language == "en" {
+        format!(
+            "Use these five-or-fewer most recently updated conversation titles to propose exactly three useful requests for a new conversation. The suggestions should reflect likely ongoing interests without merely repeating a title. Keep each one line, actionable, diverse, and at most 120 characters. Submit the three strings through the tool.\n\nRecent titles:\n{titles}"
+        )
+    } else {
+        format!(
+            "根据以下最近更新的五个以内对话标题，为新对话生成恰好三条有用的请求。建议应体现用户近期可能继续关注的方向，但不要只是复述标题。每条一行、可直接执行、彼此不同且不超过 60 个汉字。请通过工具提交三个字符串。\n\n最近对话标题：\n{titles}"
+        )
+    }
+}
+
 fn truncate_chars(text: &str, limit: usize) -> String {
     let mut value: String = text.chars().take(limit).collect();
     if text.chars().count() > limit {
@@ -769,6 +850,32 @@ mod title_tests {
         let task = build_title_agent_task(&[Message::Assistant { id: None, content }], "en");
         assert!(!task.contains("Implemented the scheduler"));
         assert!(!task.contains("edit_file"));
+    }
+
+    #[test]
+    fn suggestion_tasks_are_bounded_and_include_the_relevant_context() {
+        let long = "a".repeat(12_000);
+        let messages = vec![
+            Message::User {
+                content: OneOrMany::one(UserContent::Text(Text::new("compare the two plans"))),
+            },
+            Message::Assistant {
+                id: Some("assistant-1".into()),
+                content: OneOrMany::one(AssistantContent::Text(Text::new(long))),
+            },
+        ];
+
+        let follow_up = build_follow_up_suggestions_task(&messages, "en");
+        assert!(follow_up.contains("compare the two plans"));
+        assert!(follow_up.chars().count() < 11_000);
+
+        let titles = (0..8)
+            .map(|index| format!("Topic {index}"))
+            .collect::<Vec<_>>();
+        let new_conversation = build_new_conversation_suggestions_task(&titles, "en");
+        assert!(new_conversation.contains("Topic 0"));
+        assert!(new_conversation.contains("Topic 4"));
+        assert!(!new_conversation.contains("Topic 5"));
     }
 }
 

@@ -50,12 +50,16 @@ state transition over reconciliation or reconstruction heuristics.
   canonical in-memory snapshot is current and the per-conversation run guard is
   released. Clients use terminal events to dispatch queued follow-up turns, so
   observing one must mean that the next ordinary run can acquire the guard.
-- Treat Flash memory and hook agents as background work. Scheduling may update
-  the single pending/coalescing slot before a terminal event, but the slot mutex
-  must be released in an explicit scope before awaiting a memory lock, model
-  request, retry delay, or any other Flash execution. A completed chat turn
-  must never wait for an earlier Flash batch to finish before emitting its
-  terminal event.
+- Treat Flash memory, hook, and suggestion agents as background work. Memory and
+  hook scheduling may update the single pending/coalescing slot before a terminal
+  event, but the slot mutex must be released in an explicit scope before awaiting
+  a memory lock, model request, retry delay, or any other Flash execution. A
+  completed chat turn must never wait for an earlier Flash batch or a suggestion
+  request before emitting its terminal event. Generate turn suggestions in a
+  separately scoped task keyed to the completed assistant message, so coalescing
+  memory maintenance cannot drop them. After a committed title update, derive the
+  new-conversation suggestions from at most the five most recently updated
+  top-level titles in that workspace.
 - Keep local lifecycle logs sufficient to diagnose terminal handoff latency
   without inspecting model content: correlate conversation, checkpoint, turn,
   terminal status/event, Flash trigger, queue-lock wait, queue wait, memory-lock

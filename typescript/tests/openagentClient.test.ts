@@ -51,6 +51,8 @@ function chatHandlers(overrides = {}) {
     onRetry() {},
     onCompactionProgress() {},
     onDone() {},
+    onFollowUpSuggestions() {},
+    onNewConversationSuggestions() {},
     onInterrupted() {},
     onCancelled() {},
     ...overrides,
@@ -158,12 +160,16 @@ describe("OpenAgentClient", () => {
     const retries = [];
     const memoryStages = [];
     const starts = [];
+    const followUps = [];
+    const newConversationSuggestions = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
       onRunStarted: (event) => starts.push(event),
       onChunk: (...args) => chunks.push(args),
       onMemoryRetrieval: (...args) => memoryStages.push(args),
       onRetry: (...args) => retries.push(args),
+      onFollowUpSuggestions: (...args) => followUps.push(args),
+      onNewConversationSuggestions: (...args) => newConversationSuggestions.push(args),
     }));
 
     const started = {
@@ -193,6 +199,15 @@ describe("OpenAgentClient", () => {
       error: "retrying",
       restored_checkpoint: true,
     });
+    transport.emit("chat.follow_up_suggestions", {
+      conv_id: "conversation-1",
+      asst_msg_id: "assistant-1",
+      suggestions: ["one", "two", "three"],
+    });
+    transport.emit("conversation.new_suggestions", {
+      workspace: "/workspace",
+      suggestions: ["alpha", "beta", "gamma"],
+    });
 
     expect(starts).toEqual([started]);
     expect(chunks).toEqual([["conversation-1", "hello"]]);
@@ -200,8 +215,14 @@ describe("OpenAgentClient", () => {
     expect(retries).toEqual([
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
+    expect(followUps).toEqual([
+      ["conversation-1", "assistant-1", ["one", "two", "three"]],
+    ]);
+    expect(newConversationSuggestions).toEqual([
+      ["/workspace", ["alpha", "beta", "gamma"]],
+    ]);
 
     unsubscribe();
-    expect(transport.unsubscribed).toHaveLength(14);
+    expect(transport.unsubscribed).toHaveLength(16);
   });
 });

@@ -241,6 +241,16 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.done", ({ conv_id, asst_msg_id, error }) =>
         handlers.onDone(conv_id, asst_msg_id, error),
       ),
+      this.transport.subscribe(
+        "chat.follow_up_suggestions",
+        ({ conv_id, asst_msg_id, suggestions }) =>
+          handlers.onFollowUpSuggestions(conv_id, asst_msg_id, suggestions),
+      ),
+      this.transport.subscribe(
+        "conversation.new_suggestions",
+        ({ workspace, suggestions }) =>
+          handlers.onNewConversationSuggestions(workspace, suggestions),
+      ),
       this.transport.subscribe("chat.interrupted", ({ conv_id, request_id }) =>
         handlers.onInterrupted(conv_id, request_id),
       ),

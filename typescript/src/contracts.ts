@@ -360,6 +360,15 @@ export interface OpenAgentEventMap {
     asst_msg_id?: string;
     error?: string | null;
   };
+  "chat.follow_up_suggestions": {
+    conv_id: string;
+    asst_msg_id: string;
+    suggestions: string[];
+  };
+  "conversation.new_suggestions": {
+    workspace: string;
+    suggestions: string[];
+  };
   "chat.interrupted": { conv_id: string; request_id: string };
   "chat.cancelled": { conv_id: string };
 }
@@ -407,6 +416,12 @@ export interface ChatEventHandlers {
     error?: string | null,
   ) => void;
   onDone: (convId: string, assistantMessageId?: string, error?: string | null) => void;
+  onFollowUpSuggestions: (
+    convId: string,
+    assistantMessageId: string,
+    suggestions: string[],
+  ) => void;
+  onNewConversationSuggestions: (workspace: string, suggestions: string[]) => void;
   onInterrupted: (convId: string, requestId: string) => void;
   onCancelled: (convId: string) => void;
 }

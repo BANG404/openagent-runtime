@@ -101,7 +101,7 @@ touches the host application's transcript UI, read the host repository's
   names are not unique host registration keys. Keep built-in provider fallback
   behavior when no backend is registered.
 - Tokio task-local model registries do not propagate through `tokio::spawn`.
-  Any background title, memory, hook, skill, approval, or compaction task that
+  Any background title, suggestion, memory, hook, skill, approval, or compaction task that
   can invoke a model must explicitly re-enter `scope_model_backends` with the
   owning runtime's registry.
 

@@ -982,9 +982,9 @@ struct MemoryFlashResponse {
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
-struct NewConversationSummaryResponse {
-    /// One warm, conversational greeting for the empty new-conversation page.
-    summary: String,
+struct SuggestionsResponse {
+    /// Exactly three concise messages that the user can submit next.
+    suggestions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1046,11 +1046,11 @@ crate::structured_output::structured_capture_tool!(
     validate_title_response
 );
 crate::structured_output::structured_capture_tool!(
-    SubmitNewConversationSummaryTool,
-    "submit_new_conversation_summary",
-    NewConversationSummaryResponse,
-    "Submit the structured new-conversation summary exactly once.",
-    validate_new_conversation_summary
+    SubmitSuggestionsResponseTool,
+    "submit_suggestions_response",
+    SuggestionsResponse,
+    "Submit exactly three actionable user-message suggestions.",
+    validate_suggestions_response
 );
 crate::structured_output::structured_capture_tool!(
     SubmitMemorySearchQueryTool,
@@ -1201,40 +1201,53 @@ fn validate_memory_flash_response(response: &MemoryFlashResponse) -> Result<(), 
     Ok(())
 }
 
-fn validate_new_conversation_summary(
-    response: &NewConversationSummaryResponse,
-) -> Result<(), String> {
-    let summary = response.summary.trim();
-    if summary.is_empty() || summary.chars().count() > 90 {
-        return Err("new conversation greeting must be 1 to 90 characters".to_string());
+fn validate_suggestions_response(response: &SuggestionsResponse) -> Result<(), String> {
+    if response.suggestions.len() != 3 {
+        return Err("suggestions must contain exactly three items".to_string());
     }
-    if summary.contains('\n') || summary.contains('\r') {
-        return Err("new conversation greeting must be a single line".to_string());
+    let mut unique = std::collections::HashSet::new();
+    for suggestion in &response.suggestions {
+        let suggestion = suggestion.trim();
+        if suggestion.is_empty() || suggestion.chars().count() > 120 {
+            return Err("each suggestion must contain 1 to 120 characters".to_string());
+        }
+        if suggestion.contains(['\n', '\r']) {
+            return Err("each suggestion must be a single line".to_string());
+        }
+        if !unique.insert(suggestion.to_lowercase()) {
+            return Err("suggestions must be distinct".to_string());
+        }
     }
     Ok(())
 }
 
+fn normalized_suggestions(response: SuggestionsResponse) -> Vec<String> {
+    response
+        .suggestions
+        .into_iter()
+        .map(|suggestion| suggestion.trim().to_string())
+        .collect()
+}
+
 #[cfg(test)]
 #[test]
-fn validates_new_conversation_greeting_length_and_shape() {
-    assert!(
-        validate_new_conversation_summary(&NewConversationSummaryResponse {
-            summary: "还记得我们在打磨 OpenAgent。今天想从哪里接着来？".to_string(),
-        })
-        .is_ok()
-    );
-    assert!(
-        validate_new_conversation_summary(&NewConversationSummaryResponse {
-            summary: "第一句\n第二句".to_string(),
-        })
-        .is_err()
-    );
-    assert!(
-        validate_new_conversation_summary(&NewConversationSummaryResponse {
-            summary: "a".repeat(91),
-        })
-        .is_err()
-    );
+fn validates_suggestion_count_shape_and_uniqueness() {
+    assert!(validate_suggestions_response(&SuggestionsResponse {
+        suggestions: vec![
+            "继续实现这个方案".to_string(),
+            "对比另一种实现".to_string(),
+            "检查潜在风险".to_string(),
+        ],
+    })
+    .is_ok());
+    assert!(validate_suggestions_response(&SuggestionsResponse {
+        suggestions: vec!["one".to_string(), "two".to_string()],
+    })
+    .is_err());
+    assert!(validate_suggestions_response(&SuggestionsResponse {
+        suggestions: vec!["same".to_string(), "Same".to_string(), "third".to_string(),],
+    })
+    .is_err());
 }
 
 fn validate_hook_flash_response(response: &HookFlashResponse) -> Result<(), String> {
@@ -2050,121 +2063,153 @@ async fn delete_memory_flash_entries(db_path: PathBuf, ids: Vec<String>) -> bool
     changed
 }
 
-async fn refresh_new_conversation_summary(
+async fn request_suggestions(config: &Config, task: String) -> Result<Vec<String>, String> {
+    let effective = effective_flash_agent_config(config)?;
+    if !crate::model::model_credentials_available(&effective) {
+        return Err("suggestions flash model credentials are unavailable".to_string());
+    }
+    let task = append_user_flash_prompt(task, &config.flash_agents.suggestions, &config.language);
+    let response = request_flash_structured_tool_output::<SuggestionsResponse, _>(
+        config,
+        &effective,
+        build_suggestions_agent_preamble(&config.language),
+        &task,
+        SubmitSuggestionsResponseTool,
+        SubmitSuggestionsResponseTool::NAME,
+        validate_suggestions_response,
+    )
+    .await?;
+    Ok(normalized_suggestions(response))
+}
+
+async fn run_follow_up_suggestions_flash_agent(
     config: &Config,
-    db_path: PathBuf,
-    workspace: Option<&str>,
+    history: &[Message],
+    conv_id: &str,
+    assistant_message_id: &str,
     runtime_handle: crate::state::SharedRuntimeHandle,
 ) {
-    if !config.flash_agents.new_conversation_summary.enabled {
-        return;
-    }
-    let Ok(effective) = effective_flash_agent_config(config) else {
-        return;
-    };
-    let memory = ConversationMemory::from_path(db_path);
-    let mut memories = if let Some(workspace) = workspace.filter(|value| !value.trim().is_empty()) {
-        memory
-            .get_agent_memories(workspace, None, 50)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    memories.extend(
-        memory
-            .get_agent_memories("global", None, 50)
-            .await
-            .unwrap_or_default(),
-    );
-    memories.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let mut seen_memory_content = std::collections::HashSet::new();
-    memories.retain(|entry| seen_memory_content.insert(entry.content.trim().to_string()));
-    let memories = memories.into_iter().take(100).collect::<Vec<_>>();
-    if memories.is_empty() {
-        if let Some(runtime) = runtime_handle.get() {
-            runtime
-                .state()
-                .events
-                .emit(
-                    "memory-homepage-reminder-updated",
-                    serde_json::json!({ "workspace": workspace.unwrap_or(""), "reminder": "" }),
-                )
-                .ok();
-        }
+    if !config.flash_agents.suggestions.enabled || history.is_empty() {
         return;
     }
     tracing::info!(
         target: "openagent::app",
         parent: None,
-        agent = "new_conversation_summary_agent",
-        trigger = "memory_updated",
+        agent = "suggestions_flash_agent",
+        trigger = "turn_completed",
+        conversation_id = conv_id,
         "agent triggered"
     );
-    let memory_list = memories
-        .iter()
-        .map(|entry| format!("- [{}] {}", entry.scope, entry.content))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let task = append_user_flash_prompt(
-        if config.language == "en" {
-            format!(
-                "Write one warm, human opening line for an empty new-conversation page. \
-It should sound like a familiar collaborator greeting the user, not like a profile, memory \
-summary, status report, or recommendation list. When it feels natural, weave in one gentle, \
-low-sensitivity memory cue—such as the user's working style, communication preference, or a \
-current workspace focus—so the greeting feels recognizably meant for them. Phrase it with \
-warmth and ease, never as surveillance or a claim that you know the user completely; using no \
-specific fact is also fine. Invite the user to begin naturally. Use one sentence, one line, and \
-no more than 90 characters. Do not enumerate identities, projects, routines, preferences, or \
-interests, and never expose private or sensitive details. Do not mention memory, dates, times, \
-recency, or generation time.\n\n## Private context (never summarize or list)\n{memory_list}"
-            )
-        } else {
-            format!(
-                "请为新建对话的空白页写一句有人情味的开场白，像熟悉用户的搭档自然打招呼，\
-不要写成用户画像、记忆摘要、状态汇报或推荐清单。合适时可自然揉进一个低敏的记忆特征，\
-例如用户习惯的协作方式、表达偏好或当前工作区关注点，让这句话明显是为对方而写；语气要亲切\
-松弛，不要显得在监视用户或自称完全了解用户，也可以不引用具体事实。自然邀请用户开始即可。\
-只写一句、单行、不超过 36 个汉字。不要罗列身份、项目、日常安排、偏好或兴趣，不得暴露私密\
-或敏感细节；不要提及“记忆”以及日期、时间、新近程度或生成时间。\
-\n\n## 私有参考（禁止总结或罗列）\n{memory_list}"
-            )
-        },
-        &config.flash_agents.new_conversation_summary,
-        &config.language,
-    );
-    let preamble = if config.language == "en" {
-        "You write a single warm, personal greeting for a familiar collaborator. Supplied memory may inspire one subtle, low-sensitivity personal cue, but is private context and never content to summarize or expose. Call the tool exactly once.".to_string()
-    } else {
-        "你为熟悉的搭档写一句温暖、亲切且有一点个人感的开场白。所提供的记忆可启发一个低敏、含蓄的个人特征，但只是私有参考，绝不能被总结或暴露。请恰好调用一次工具。"
-            .to_string()
-    };
-    let Ok(response) = request_flash_structured_tool_output::<NewConversationSummaryResponse, _>(
+    let suggestions = match request_suggestions(
         config,
-        &effective,
-        &preamble,
-        &task,
-        SubmitNewConversationSummaryTool,
-        SubmitNewConversationSummaryTool::NAME,
-        validate_new_conversation_summary,
+        build_follow_up_suggestions_task(history, &config.language),
     )
     .await
-    else {
-        return;
+    {
+        Ok(suggestions) => suggestions,
+        Err(error) => {
+            tracing::warn!(
+                conversation_id = conv_id,
+                task_kind = "suggestions",
+                error_kind = structured_tool_failure_kind(&error),
+                "suggestions agent request failed"
+            );
+            emit_flash_task_failed(&runtime_handle, "suggestions", Some(conv_id), error);
+            return;
+        }
     };
     if let Some(runtime) = runtime_handle.get() {
         runtime
             .state()
             .events
             .emit(
-                "memory-homepage-reminder-updated",
+                "chat-follow-up-suggestions",
                 serde_json::json!({
-                    "workspace": workspace.unwrap_or(""),
-                    "reminder": response.summary.trim(),
+                    "conv_id": conv_id,
+                    "asst_msg_id": assistant_message_id,
+                    "suggestions": suggestions,
                 }),
             )
             .ok();
+    }
+}
+
+async fn run_new_conversation_suggestions_flash_agent(
+    config: &Config,
+    recent_titles: &[String],
+    workspace: &str,
+    runtime_handle: crate::state::SharedRuntimeHandle,
+) {
+    if !config.flash_agents.suggestions.enabled || recent_titles.is_empty() {
+        return;
+    }
+    tracing::info!(
+        target: "openagent::app",
+        parent: None,
+        agent = "suggestions_flash_agent",
+        trigger = "title_updated",
+        workspace,
+        "agent triggered"
+    );
+    let suggestions = match request_suggestions(
+        config,
+        build_new_conversation_suggestions_task(recent_titles, &config.language),
+    )
+    .await
+    {
+        Ok(suggestions) => suggestions,
+        Err(error) => {
+            tracing::warn!(
+                task_kind = "suggestions",
+                error_kind = structured_tool_failure_kind(&error),
+                "new-conversation suggestions request failed"
+            );
+            emit_flash_task_failed(&runtime_handle, "suggestions", None, error);
+            return;
+        }
+    };
+    if let Some(runtime) = runtime_handle.get() {
+        runtime
+            .state()
+            .events
+            .emit(
+                "new-conversation-suggestions-updated",
+                serde_json::json!({
+                    "workspace": workspace,
+                    "suggestions": suggestions,
+                }),
+            )
+            .ok();
+    }
+}
+
+pub(super) fn schedule_follow_up_suggestions_flash_agent(
+    config: Config,
+    history: Vec<Message>,
+    conv_id: String,
+    assistant_message_id: String,
+    runtime_handle: crate::state::SharedRuntimeHandle,
+) {
+    let model_backends = runtime_handle
+        .get()
+        .map(|runtime| runtime.state().model_backends.clone());
+    let task = async move {
+        run_follow_up_suggestions_flash_agent(
+            &config,
+            &history,
+            &conv_id,
+            &assistant_message_id,
+            runtime_handle,
+        )
+        .await;
+    };
+    match model_backends {
+        Some(model_backends) => {
+            tokio::spawn(crate::model::scope_model_backends(model_backends, task));
+        }
+        None => {
+            tokio::spawn(task);
+        }
     }
 }
 
@@ -2576,9 +2621,54 @@ pub(super) async fn run_title_flash_agent(
             .events
             .emit(
                 "conversation-title-updated",
-                serde_json::json!({ "conv_id": conv_id, "title": title }),
+                serde_json::json!({ "conv_id": conv_id, "title": &title }),
             )
             .ok();
+    }
+
+    let recent = {
+        let memory = conversation_memory.lock().await;
+        if let Some(memory) = memory.as_ref() {
+            let workspace = memory
+                .get_conversation(conv_id.to_string())
+                .await
+                .ok()
+                .flatten()
+                .map(|conversation| conversation.workspace)
+                .unwrap_or_default();
+            let mut conversations = memory
+                .get_conversations(Some(workspace.clone()))
+                .await
+                .unwrap_or_default();
+            conversations.sort_by(|left, right| {
+                right
+                    .updated_at
+                    .cmp(&left.updated_at)
+                    .then_with(|| right.id.cmp(&left.id))
+            });
+            let mut seen = std::collections::HashSet::new();
+            let titles = conversations
+                .into_iter()
+                .filter(|conversation| conversation.parent_conv_id.is_none())
+                .filter_map(|conversation| {
+                    let title = conversation.title.trim().to_string();
+                    (!title.is_empty() && seen.insert(title.to_lowercase())).then_some(title)
+                })
+                .take(5)
+                .collect::<Vec<_>>();
+            Some((workspace, titles))
+        } else {
+            None
+        }
+    };
+    if let Some((workspace, recent_titles)) = recent {
+        run_new_conversation_suggestions_flash_agent(
+            config,
+            &recent_titles,
+            &workspace,
+            runtime_handle,
+        )
+        .await;
     }
 }
 
@@ -2809,12 +2899,12 @@ pub(super) async fn run_memory_flash_agent(
             .await?;
             let raw = serde_json::to_string(&response).unwrap_or_default();
             tracing::Span::current().record("gen_ai.completion", raw.as_str());
-            let deleted = if !response.delete_memory_ids.is_empty() {
+            let _deleted = if !response.delete_memory_ids.is_empty() {
                 delete_memory_flash_entries(dbp.clone(), response.delete_memory_ids).await
             } else {
                 false
             };
-            let saved = persist_memory_flash_entries(
+            let _saved = persist_memory_flash_entries(
                 dbp.clone(),
                 workspace,
                 embedding_model.clone(),
@@ -2838,15 +2928,6 @@ pub(super) async fn run_memory_flash_agent(
                 },
             )
             .await;
-            if saved || deleted {
-                refresh_new_conversation_summary(
-                    config,
-                    dbp.clone(),
-                    workspace,
-                    runtime_handle.clone(),
-                )
-                .await;
-            }
         }
         Ok(())
     }
@@ -3138,6 +3219,17 @@ mod structured_output_env_tests {
                 return Err("hook task returned an empty hook message".to_string());
             }
         }
+
+        let suggestions: SuggestionsResponse = request_structured_output(
+            &config,
+            build_suggestions_agent_preamble("en"),
+            &build_follow_up_suggestions_task(&title_history, "en"),
+            SubmitSuggestionsResponseTool,
+            SubmitSuggestionsResponseTool::NAME,
+            validate_suggestions_response,
+        )
+        .await?;
+        validate_suggestions_response(&suggestions)?;
 
         let summary: CompactionSummaryResponse = request_structured_output(
             &config,

@@ -31,6 +31,8 @@ const eventNames = {
   "chat.retry": "chat-retry",
   "chat.compaction_progress": "context-compaction-progress",
   "chat.done": "chat-done",
+  "chat.follow_up_suggestions": "chat-follow-up-suggestions",
+  "conversation.new_suggestions": "new-conversation-suggestions-updated",
   "chat.interrupted": "chat-interrupted",
   "chat.cancelled": "chat-cancelled",
 } as const satisfies Partial<Record<OpenAgentEvent, string>>;
