@@ -207,23 +207,11 @@ pub fn checkpoint_turn_metadata(
     now_ms: i64,
 ) -> Option<CheckpointTurnMetadata> {
     let response_message_id = response_message_id?;
-    let (input_index, input) = messages.iter().enumerate().rev().find(|(_, message)| {
-        message.role == "user"
-            && message.timestamp > 0
-            && message
-                .content
-                .iter()
-                .any(|content| matches!(content, SerializableContent::Text { .. }))
-            && !message.tags.iter().any(|tag| {
-                matches!(
-                    tag,
-                    AgentMessageTag::ContextCompaction
-                        | AgentMessageTag::GoalContinuation
-                        | AgentMessageTag::GraphContinuation
-                        | AgentMessageTag::GraphNodeContinuation
-                )
-            })
-    })?;
+    let (input_index, input) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| is_user_authored_text_message(message))?;
     let first_token_at = messages
         .iter()
         .skip(input_index + 1)
@@ -247,6 +235,40 @@ pub fn checkpoint_turn_metadata(
         completed_at,
         duration_ms: completed_at.map(|completed| completed.saturating_sub(input.timestamp)),
     })
+}
+
+fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
+    message.role == "user"
+        && message.timestamp > 0
+        && message
+            .content
+            .iter()
+            .any(|content| matches!(content, SerializableContent::Text { .. }))
+        && !message.tags.iter().any(|tag| {
+            matches!(
+                tag,
+                AgentMessageTag::ContextCompaction
+                    | AgentMessageTag::GoalContinuation
+                    | AgentMessageTag::GraphContinuation
+                    | AgentMessageTag::GraphNodeContinuation
+            )
+        })
+}
+
+/// Return only the text authored by the user in the durable selected-branch
+/// snapshot. Protocol user-role records and internal continuation prompts are
+/// intentionally excluded.
+pub fn checkpoint_user_authored_texts(messages: &[CheckpointMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|message| is_user_authored_text_message(message))
+        .flat_map(|message| {
+            message.content.iter().filter_map(|content| match content {
+                SerializableContent::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// The payload stored in checkpoints.checkpoint (JSON-serialized).
@@ -1944,6 +1966,41 @@ mod checkpoint_message_tests {
         assert_eq!(
             checkpoint_message_display_text(&checkpoint),
             "Explain this claim"
+        );
+    }
+
+    #[test]
+    fn user_authored_texts_exclude_protocol_and_internal_user_records() {
+        let authored = CheckpointMessage::from_chat_record(&ChatMessageRecord {
+            id: "user-1".into(),
+            conv_id: "conversation".into(),
+            checkpoint_id: None,
+            role: "user".into(),
+            content: "compare the plans".into(),
+            items: None,
+            aborted: false,
+            timestamp: 100,
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+        });
+        let protocol = CheckpointMessage::from_provider(SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "tool protocol payload".into(),
+            }],
+            tag: None,
+        });
+        let mut continuation = authored.clone();
+        continuation.id = "continuation".into();
+        continuation.content = vec![SerializableContent::Text {
+            text: "internal continuation".into(),
+        }];
+        continuation.tags = vec![AgentMessageTag::GoalContinuation];
+
+        assert_eq!(
+            checkpoint_user_authored_texts(&[authored, protocol, continuation]),
+            vec!["compare the plans"]
         );
     }
 

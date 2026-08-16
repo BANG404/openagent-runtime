@@ -55,9 +55,12 @@ state transition over reconciliation or reconstruction heuristics.
   event, but the slot mutex must be released in an explicit scope before awaiting
   a memory lock, model request, retry delay, or any other Flash execution. A
   completed chat turn must never wait for an earlier Flash batch or a suggestion
-  request before emitting its terminal event. Generate turn suggestions in a
-  separately scoped task keyed to the completed assistant message, so coalescing
-  memory maintenance cannot drop them. After a committed title update, derive the
+  request before emitting its terminal event. Start turn suggestions in a
+  separately scoped task as soon as a user-authored message is submitted, key the
+  result to that turn's preallocated assistant message, and build its context only
+  from all user-authored text on the selected branch plus the new message. Never
+  include Agent output, protocol user-role records, or internal continuation
+  prompts. After a committed title update, derive the
   new-conversation suggestions from at most the five most recently updated
   top-level titles in that workspace.
 - Keep local lifecycle logs sufficient to diagnose terminal handoff latency

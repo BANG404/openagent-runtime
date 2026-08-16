@@ -307,6 +307,25 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
         .unwrap_or_default();
     let mut stored_history = messages_from_serializable(&stored_messages);
+    if run_profile.schedule_flash_agents && backend_persistence.user_msg.is_some() {
+        if let Some(assistant_message_id) = backend_persistence.assistant_msg_id.clone() {
+            let mut user_messages = state
+                .conversation_snapshots
+                .lock()
+                .await
+                .get(&conv_id)
+                .map(|snapshot| checkpoint_user_authored_texts(&snapshot.messages))
+                .unwrap_or_default();
+            user_messages.push(text.clone());
+            schedule_follow_up_suggestions_flash_agent(
+                config.clone(),
+                user_messages,
+                conv_id.clone(),
+                assistant_message_id,
+                state.runtime_handle.clone(),
+            );
+        }
+    }
     // A user may continue an interrupted conversation without answering its
     // approval form. Resolve every outstanding tool call explicitly before the
     // next provider request; otherwise OpenAI/Anthropic reject the dangling
@@ -1190,7 +1209,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let cfg = config.clone();
         let ws = workspace.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_data.messages);
-        let suggestions_history = history_snap.clone();
         let flash_conv_id = conv_id.clone();
         let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
 
@@ -1204,15 +1222,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             run_kind,
         )
         .await;
-        if let Some(assistant_message_id) = backend_asst_msg_id.clone() {
-            schedule_follow_up_suggestions_flash_agent(
-                config.clone(),
-                suggestions_history,
-                conv_id.clone(),
-                assistant_message_id,
-                state.runtime_handle.clone(),
-            );
-        }
     }
 
     // Terminal events are the client's handoff signal for a queued follow-up.

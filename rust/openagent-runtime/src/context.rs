@@ -601,56 +601,29 @@ pub fn build_suggestions_agent_preamble(language: &str) -> &'static str {
     }
 }
 
-pub fn build_follow_up_suggestions_task(conversation: &[Message], language: &str) -> String {
+pub fn build_follow_up_suggestions_task(user_messages: &[String], language: &str) -> String {
     let is_en = language == "en";
-    const MAX_TRANSCRIPT_CHARS: usize = 10_000;
     const MAX_MESSAGE_CHARS: usize = 2_000;
-    let mut transcript = String::new();
-    for message in conversation.iter().rev() {
-        let mut entry = String::new();
-        match message {
-            Message::User { content } => {
-                for item in content.iter() {
-                    if let UserContent::Text(text) = item {
-                        entry.push_str(&format!(
-                            "[{}]: {}\n\n",
-                            if is_en { "User" } else { "用户" },
-                            truncate_chars(&text.text, MAX_MESSAGE_CHARS)
-                        ));
-                    }
-                }
-            }
-            Message::Assistant { content, .. } => {
-                for item in content.iter() {
-                    if let AssistantContent::Text(text) = item {
-                        entry.push_str(&format!(
-                            "[{}]: {}\n\n",
-                            if is_en { "Agent" } else { "Agent" },
-                            truncate_chars(&text.text, MAX_MESSAGE_CHARS)
-                        ));
-                    }
-                }
-            }
-            Message::System { .. } => {}
-        }
-        if entry.is_empty() {
-            continue;
-        }
-        let remaining = MAX_TRANSCRIPT_CHARS.saturating_sub(transcript.chars().count());
-        if remaining == 0 {
-            break;
-        }
-        let entry = truncate_chars(&entry, remaining);
-        transcript = format!("{entry}{transcript}");
-    }
+    let transcript = user_messages
+        .iter()
+        .filter(|message| !message.trim().is_empty())
+        .map(|message| {
+            format!(
+                "[{}]: {}",
+                if is_en { "User" } else { "用户" },
+                truncate_chars(message, MAX_MESSAGE_CHARS)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     if is_en {
         format!(
-            "Based on the completed conversation turn below, propose exactly three distinct follow-up requests the user is likely to make next. Keep each suggestion to one line and at most 120 characters. Prefer concrete continuations, comparisons, checks, or next actions grounded in the conversation; do not repeat the Agent's answer or invent unrelated work. Submit the three strings in order through the tool.\n\nConversation:\n\n{transcript}"
+            "Based only on the complete user-authored message history from the selected conversation branch below, propose exactly three distinct requests the user is likely to send next. No Agent output is included; do not assume or refer to one. Keep each suggestion to one line and at most 120 characters. Prefer concrete continuations, comparisons, checks, or next actions grounded in the user's requests, and do not invent unrelated work. Submit the three strings in order through the tool.\n\nUser messages:\n\n{transcript}"
         )
     } else {
         format!(
-            "根据下面刚完成的对话，生成恰好三条用户最可能继续发送的不同请求。每条一行且不超过 60 个汉字，优先给出与当前内容直接相关的继续执行、对比、检查或下一步操作；不要复述 Agent 的回答，也不要编造无关任务。请按顺序通过工具提交三个字符串。\n\n对话：\n\n{transcript}"
+            "仅根据下面选中对话分支中完整的用户原创消息历史，生成恰好三条用户最可能继续发送的不同请求。输入不包含 Agent 输出，请不要假设或引用 Agent 的回答。每条一行且不超过 60 个汉字，优先给出与用户请求直接相关的继续执行、对比、检查或下一步操作，不要编造无关任务。请按顺序通过工具提交三个字符串。\n\n用户消息：\n\n{transcript}"
         )
     }
 }
@@ -856,18 +829,16 @@ mod title_tests {
     fn suggestion_tasks_are_bounded_and_include_the_relevant_context() {
         let long = "a".repeat(12_000);
         let messages = vec![
-            Message::User {
-                content: OneOrMany::one(UserContent::Text(Text::new("compare the two plans"))),
-            },
-            Message::Assistant {
-                id: Some("assistant-1".into()),
-                content: OneOrMany::one(AssistantContent::Text(Text::new(long))),
-            },
+            "remember the first constraint".to_string(),
+            "compare the two plans".to_string(),
+            long,
         ];
 
         let follow_up = build_follow_up_suggestions_task(&messages, "en");
+        assert!(follow_up.contains("remember the first constraint"));
         assert!(follow_up.contains("compare the two plans"));
         assert!(follow_up.chars().count() < 11_000);
+        assert!(follow_up.contains("No Agent output is included"));
 
         let titles = (0..8)
             .map(|index| format!("Topic {index}"))

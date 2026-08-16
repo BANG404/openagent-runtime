@@ -2084,25 +2084,25 @@ async fn request_suggestions(config: &Config, task: String) -> Result<Vec<String
 
 async fn run_follow_up_suggestions_flash_agent(
     config: &Config,
-    history: &[Message],
+    user_messages: &[String],
     conv_id: &str,
     assistant_message_id: &str,
     runtime_handle: crate::state::SharedRuntimeHandle,
 ) {
-    if !config.flash_agents.suggestions.enabled || history.is_empty() {
+    if !config.flash_agents.suggestions.enabled || user_messages.is_empty() {
         return;
     }
     tracing::info!(
         target: "openagent::app",
         parent: None,
         agent = "suggestions_flash_agent",
-        trigger = "turn_completed",
+        trigger = "user_message_submitted",
         conversation_id = conv_id,
         "agent triggered"
     );
     let suggestions = match request_suggestions(
         config,
-        build_follow_up_suggestions_task(history, &config.language),
+        build_follow_up_suggestions_task(user_messages, &config.language),
     )
     .await
     {
@@ -2185,7 +2185,7 @@ async fn run_new_conversation_suggestions_flash_agent(
 
 pub(super) fn schedule_follow_up_suggestions_flash_agent(
     config: Config,
-    history: Vec<Message>,
+    user_messages: Vec<String>,
     conv_id: String,
     assistant_message_id: String,
     runtime_handle: crate::state::SharedRuntimeHandle,
@@ -2196,7 +2196,7 @@ pub(super) fn schedule_follow_up_suggestions_flash_agent(
     let task = async move {
         run_follow_up_suggestions_flash_agent(
             &config,
-            &history,
+            &user_messages,
             &conv_id,
             &assistant_message_id,
             runtime_handle,
@@ -3223,7 +3223,10 @@ mod structured_output_env_tests {
         let suggestions: SuggestionsResponse = request_structured_output(
             &config,
             build_suggestions_agent_preamble("en"),
-            &build_follow_up_suggestions_task(&title_history, "en"),
+            &build_follow_up_suggestions_task(
+                &["Please add a recurring background task feature.".to_string()],
+                "en",
+            ),
             SubmitSuggestionsResponseTool,
             SubmitSuggestionsResponseTool::NAME,
             validate_suggestions_response,
