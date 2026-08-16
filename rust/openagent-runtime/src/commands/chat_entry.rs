@@ -67,6 +67,7 @@ pub(super) async fn submit_agent_input_impl(
                     contexts,
                     model_binding,
                     user_message_id,
+                    assistant_message_id,
                 )
                 .await
                 .map(|_| SubmissionOutcome::RunCompleted)

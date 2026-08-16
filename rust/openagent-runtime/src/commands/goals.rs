@@ -65,6 +65,7 @@ pub(super) async fn start_goal_or_graph_loop(
     contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
 ) -> Result<(), String> {
     let initial_flow = if kind == "graph" {
         FlowState::Graph(GraphState::new(objective.clone()))
@@ -86,6 +87,7 @@ pub(super) async fn start_goal_or_graph_loop(
             contexts,
             model_binding,
             user_message_id,
+            assistant_message_id,
         )
         .await
     } else {
@@ -101,6 +103,7 @@ pub(super) async fn start_goal_or_graph_loop(
             contexts,
             model_binding,
             user_message_id,
+            assistant_message_id,
         )
         .await
     }
@@ -118,6 +121,7 @@ pub(super) async fn run_goal_loop(
     contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
 ) -> Result<(), String> {
     let mut conv_id = conv_id;
     let mut prompt = user_text.unwrap_or_else(|| format!("/goal {objective}"));
@@ -127,7 +131,8 @@ pub(super) async fn run_goal_loop(
 
     for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
         goal.iteration = iteration;
-        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let assistant_msg_id =
+            flow_iteration_assistant_message_id(first, assistant_message_id.as_deref());
         let user_msg_id = if first {
             user_message_id
                 .clone()
@@ -177,7 +182,7 @@ pub(super) async fn run_goal_loop(
             model_binding.clone(),
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
-                assistant_msg_id: if first { None } else { Some(assistant_msg_id) },
+                assistant_msg_id: Some(assistant_msg_id),
                 persist_assistant: !first,
             },
             Some(user_msg_id),
@@ -224,6 +229,7 @@ pub(super) async fn run_graph_loop(
     contexts: Vec<UserMessageContext>,
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
 ) -> Result<(), String> {
     let mut conv_id = conv_id;
     let mut prompt = user_text.unwrap_or_else(|| format!("/graph {objective}"));
@@ -233,7 +239,8 @@ pub(super) async fn run_graph_loop(
 
     for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
         graph.iteration = iteration;
-        let assistant_msg_id = uuid::Uuid::new_v4().to_string();
+        let assistant_msg_id =
+            flow_iteration_assistant_message_id(first, assistant_message_id.as_deref());
         let user_msg_id = if first {
             user_message_id
                 .clone()
@@ -283,7 +290,7 @@ pub(super) async fn run_graph_loop(
             model_binding.clone(),
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
-                assistant_msg_id: if first { None } else { Some(assistant_msg_id) },
+                assistant_msg_id: Some(assistant_msg_id),
                 persist_assistant: !first,
             },
             Some(user_msg_id),
@@ -684,6 +691,18 @@ fn graph_tool_result(
     .to_string()
 }
 
+fn flow_iteration_assistant_message_id(
+    first: bool,
+    initial_assistant_message_id: Option<&str>,
+) -> String {
+    if first {
+        if let Some(message_id) = initial_assistant_message_id {
+            return message_id.to_string();
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
 pub(super) async fn latest_checkpoint_id(state: &AppState, conv_id: &str) -> Option<String> {
     let memory = state.conversation_memory.lock().await;
     let memory = memory.as_ref()?;
@@ -725,6 +744,20 @@ mod tests {
         assert_eq!(
             payload["flow"]["state"]["todos"][0]["status"],
             "in_progress"
+        );
+    }
+
+    #[test]
+    fn flow_bootstrap_reuses_the_preallocated_assistant_message_id() {
+        let preallocated = "assistant-bootstrap";
+
+        assert_eq!(
+            flow_iteration_assistant_message_id(true, Some(preallocated)),
+            preallocated
+        );
+        assert_ne!(
+            flow_iteration_assistant_message_id(false, Some(preallocated)),
+            preallocated
         );
     }
 }

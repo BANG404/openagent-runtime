@@ -60,9 +60,11 @@ state transition over reconciliation or reconstruction heuristics.
   result to that turn's preallocated assistant message, and build its context only
   from all user-authored text on the selected branch plus the new message. Never
   include Agent output, protocol user-role records, or internal continuation
-  prompts. After a committed title update, derive the
-  new-conversation suggestions from at most the five most recently updated
-  top-level titles in that workspace.
+  prompts. Goal and Graph bootstraps must carry the request's preallocated
+  assistant message ID into the same scheduling and Turn-metadata path even when
+  their final assistant fallback record is not persisted. After a committed
+  title update, derive the new-conversation suggestions from at most the five
+  most recently updated top-level titles in that workspace.
 - Keep local lifecycle logs sufficient to diagnose terminal handoff latency
   without inspecting model content: correlate conversation, checkpoint, turn,
   terminal status/event, Flash trigger, queue-lock wait, queue wait, memory-lock

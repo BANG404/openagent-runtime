@@ -32,6 +32,9 @@ service or event-derived state machine.
 - Route `/goal` and `/graph` through `submit_agent_input`.
 - Keep the original prefixed user text in checkpoints. Replace only its textual
   content with the host-built Goal/Graph instruction at provider projection.
+- Reuse the submitted turn's preallocated assistant message ID for the initial
+  Goal/Graph bootstrap so Turn metadata, live streaming, and follow-up
+  suggestions share one stable response identity.
 - Continue an unfinished Goal with a new tagged, agent-visible user control
   message that is durable but hidden from transcript rendering.
 - Every hidden continuation round emits `goal-loop-iteration-started` with its
