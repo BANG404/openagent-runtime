@@ -58,6 +58,7 @@ pub(crate) struct PromptCheckpointWriter {
     conv_id: String,
     branch_id: Option<String>,
     assistant_message_id: Option<String>,
+    turn_response_message_id: Option<String>,
     provider_roles: Arc<Vec<ProviderRoleReference>>,
     state: Arc<Mutex<PromptCheckpointState>>,
     /// Stream items and compaction run on separate async paths. Serialize
@@ -105,6 +106,7 @@ impl PromptCheckpointWriter {
             conv_id,
             branch_id: None,
             assistant_message_id: None,
+            turn_response_message_id: None,
             provider_roles: Arc::new(Vec::new()),
             state: Arc::new(Mutex::new(PromptCheckpointState {
                 parent_checkpoint_id,
@@ -125,6 +127,14 @@ impl PromptCheckpointWriter {
         assistant_message_id: Option<String>,
     ) -> Self {
         self.assistant_message_id = assistant_message_id;
+        self
+    }
+
+    pub(crate) fn with_turn_response_message_id(
+        mut self,
+        turn_response_message_id: Option<String>,
+    ) -> Self {
+        self.turn_response_message_id = turn_response_message_id;
         self
     }
 
@@ -463,7 +473,9 @@ impl PromptCheckpointWriter {
             tools_used: Vec::new(),
             turn: checkpoint_turn_metadata(
                 &snapshot.messages,
-                self.assistant_message_id.as_deref(),
+                self.turn_response_message_id
+                    .as_deref()
+                    .or(self.assistant_message_id.as_deref()),
                 CheckpointPhase::BeforeCompletion,
                 Self::now_ms(),
             ),
@@ -735,7 +747,9 @@ impl PromptCheckpointWriter {
             tools_used,
             turn: checkpoint_turn_metadata(
                 &data.messages,
-                self.assistant_message_id.as_deref(),
+                self.turn_response_message_id
+                    .as_deref()
+                    .or(self.assistant_message_id.as_deref()),
                 phase,
                 completed_at,
             ),

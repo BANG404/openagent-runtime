@@ -2,6 +2,15 @@ use super::*;
 use crate::checkpoint::normalize_message_metadata_for_provider;
 use openagent_protocol::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
+fn resumed_turn_response_message_id(metadata: &str, fallback: &str) -> String {
+    serde_json::from_str::<CheckpointMetadataFields>(metadata)
+        .ok()
+        .and_then(|fields| fields.turn)
+        .map(|turn| turn.response_message_id)
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 pub(super) async fn submit_interrupt_response_impl(
     state: &AppState,
     request: SubmitInterruptResponseRequest,
@@ -110,6 +119,8 @@ pub(super) async fn resume_interrupted_chat_impl(
     if checkpoint_data.phase != Some(CheckpointPhase::Interrupted) {
         return Err("Selected branch checkpoint is not interrupted".to_string());
     }
+    let turn_response_message_id =
+        resumed_turn_response_message_id(&parent_checkpoint_id.metadata, &assistant_message_id);
 
     let history = messages_from_checkpoint(&checkpoint_data.messages);
     let pending_calls = unresolved_tool_calls(&history);
@@ -226,7 +237,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             step,
             turn: checkpoint_turn_metadata(
                 &checkpoint_payload.messages,
-                Some(&assistant_message_id),
+                Some(&turn_response_message_id),
                 CheckpointPhase::Interrupted,
                 now_millis(),
             ),
@@ -388,7 +399,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         step: approval_step,
         turn: checkpoint_turn_metadata(
             &approval_checkpoint_payload.messages,
-            Some(&assistant_message_id),
+            Some(&turn_response_message_id),
             CheckpointPhase::BeforeCompletion,
             now_millis(),
         ),
@@ -491,6 +502,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     )
     .with_branch_id(branch_id.clone())
     .with_assistant_message_id(Some(assistant_message_id.clone()))
+    .with_turn_response_message_id(Some(turn_response_message_id))
     .with_provider_roles(provider_roles.clone());
     prompt_checkpoint_writer.adopt_existing_snapshot().await;
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
@@ -760,4 +772,40 @@ pub(super) async fn resume_interrupted_chat_impl(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_resume_keeps_the_persisted_logical_turn_response_id() {
+        let metadata = serde_json::to_string(&CheckpointMetadataFields {
+            turn: Some(crate::checkpoint::CheckpointTurnMetadata {
+                id: "original-turn".into(),
+                input_message_id: "user-message".into(),
+                response_message_id: "original-response".into(),
+                status: crate::checkpoint::CheckpointTurnStatus::Interrupted,
+                started_at: 1,
+                first_token_at: Some(2),
+                completed_at: None,
+                duration_ms: None,
+            }),
+            ..Default::default()
+        })
+        .expect("metadata");
+
+        assert_eq!(
+            resumed_turn_response_message_id(&metadata, "new-stream-message"),
+            "original-response"
+        );
+    }
+
+    #[test]
+    fn legacy_interrupt_without_turn_metadata_uses_the_requested_message_id() {
+        assert_eq!(
+            resumed_turn_response_message_id("{}", "new-stream-message"),
+            "new-stream-message"
+        );
+    }
 }
