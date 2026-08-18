@@ -172,6 +172,7 @@ output directory is reused:
 | `report.json` | Schema-versioned result rows, route decisions, checks, latency, status, and suite aggregates. |
 | `report.md` | Review summary including effective models, all routing decisions, and failed or partial cases. |
 | `private/diagnostics.jsonl` | Sensitive, local-only per-case snapshots containing normalized model output and tool effects, full runtime/execution errors, and checkpoint-chain references. Every row has a stable record ID referenced by the report and terminal trace. |
+| `private/cases/<diagnostic-record-id>.json` | Individually addressable copies of the sensitive per-case snapshots. The case index and failed/partial entries in `report.md` link directly to these local files so an operator can inspect one result without searching the JSONL journal. |
 | `manifest.json` | Run ID, artifact names, byte sizes, descriptions, and the privacy boundary used by the run. Written last after the other artifacts are flushed. |
 
 The files are the durable authority. Console progress is best effort: a closed
@@ -216,10 +217,15 @@ links, phase, step, and timestamp metadata; they do not copy checkpoint message
 contents.
 
 The stable join is:
-`report.results[].diagnostic_record_id` -> terminal trace
-`fields.diagnostic_record_id` -> private diagnostic `record_id` ->
-`snapshot.output.lifecycle.checkpoint_refs`. This mirrors the runtime's
-checkpoint chain while keeping shareable and sensitive data in separate files.
+`report.results[].diagnostic_record_id` -> `report.md` case index ->
+`private/cases/<diagnostic-record-id>.json` or the matching
+`private/diagnostics.jsonl` record -> terminal trace
+`fields.diagnostic_record_id` ->
+`snapshot.output.lifecycle.checkpoint_refs`. Failed and partial report entries
+also list each failed deterministic check. This mirrors the runtime's checkpoint
+chain while keeping shareable summaries and sensitive diagnostic content in
+separate files. The linked `private/` files contain model output and tool
+effects; never publish or commit them with the shareable report.
 
 ## Commands
 

@@ -1087,6 +1087,11 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
     tokio::fs::create_dir_all(output_dir).await?;
     let json = serde_json::to_string_pretty(report)?;
     tokio::fs::write(output_dir.join("report.json"), json).await?;
+    tokio::fs::write(output_dir.join("report.md"), render_markdown_report(report)).await?;
+    Ok(())
+}
+
+fn render_markdown_report(report: &BenchmarkReport) -> String {
     let mut markdown = format!(
         "# OpenAgent model benchmark\n\n- Text Chat model: `{}`\n- Multimodal Chat model: `{}`\n- Multimodal capability: `{}`\n- Flash model: `{}`\n- Repetitions: {}\n\n| Suite | Passed | Scored | Skipped | Scheduled | Weighted score | Average latency |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         report.chat_model,
@@ -1108,6 +1113,25 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
             summary.scheduled_runs,
             weighted_score,
             summary.average_latency_ms
+        ));
+    }
+    markdown.push_str(
+        "\n## Case diagnostic index\n\nEach diagnostic link opens a sensitive local JSON snapshot containing normalized model output, tool effects, deterministic check results, runtime errors, and checkpoint references. Keep files under `private/` local; do not publish or commit them. Use `trace.jsonl` for the metadata-only execution trajectory.\n\n| Case | Run | Status | Score | Latency | Diagnostic | Trace |\n| --- | ---: | --- | ---: | ---: | --- | --- |\n",
+    );
+    for result in &report.results {
+        let score = result
+            .score
+            .map(|score| format!("{:.2}%", score * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        markdown.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} ms | [open JSON](private/cases/{}.json) (`{}`) | [trace](trace.jsonl) |\n",
+            result.case_id,
+            result.run,
+            result.status,
+            score,
+            result.latency_ms,
+            result.diagnostic_record_id,
+            result.diagnostic_record_id,
         ));
     }
     markdown.push_str("\n## Routing decisions\n\n| Case | Run | Track | Required modality | Selection | Model | Reason |\n| --- | ---: | --- | --- | --- | --- | --- |\n");
@@ -1134,7 +1158,7 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
             .map(|score| format!("{:.2}%", score * 100.0))
             .unwrap_or_else(|| "n/a".to_string());
         markdown.push_str(&format!(
-            "- `{}` run {}: status={}, score={}{}{}\n",
+            "- `{}` run {}: status={}, score={}{}{}; [diagnostic JSON](private/cases/{}.json) (`{}`)\n",
             result.case_id,
             result.run,
             result.status,
@@ -1148,14 +1172,18 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
                 .skip_reason
                 .as_deref()
                 .map(|reason| format!(", reason={reason}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            result.diagnostic_record_id,
+            result.diagnostic_record_id,
         ));
+        for check in result.checks.iter().filter(|check| !check.passed) {
+            markdown.push_str(&format!("  - Failed `{}`: {}\n", check.check, check.detail));
+        }
     }
     if failures == 0 {
         markdown.push_str("- None\n");
     }
-    tokio::fs::write(output_dir.join("report.md"), markdown).await?;
-    Ok(())
+    markdown
 }
 
 fn binding_label(binding: &DefaultModelBinding) -> String {
@@ -1432,6 +1460,55 @@ mod tests {
         assert_eq!(summary.scored_runs, 1);
         assert_eq!(summary.skipped_runs, 1);
         assert_eq!(summary.weighted_score, Some(0.0));
+    }
+
+    #[test]
+    fn markdown_report_links_every_case_diagnostic_and_explains_failed_checks() {
+        let diagnostic_record_id = "54be6327-54a8-43ec-8ef7-460dbf2f5571";
+        let result = CaseResult {
+            case_id: "chat-partial-001".into(),
+            suite: "chat_partial".into(),
+            locale: "en".into(),
+            run: 2,
+            model: "provider:model".into(),
+            route: RouteDecision {
+                track: "chat".into(),
+                required_modality: RequiredModality::Text,
+                selection_source: "chat_binding".into(),
+                reason: "text_only_chat_case".into(),
+                model: "provider:model".into(),
+            },
+            status: "completed".into(),
+            latency_ms: 1234,
+            score: Some(0.5),
+            risk_weight: 1.0,
+            checks: vec![CheckResult {
+                check: "json_equals".into(),
+                passed: false,
+                detail: "compared expected value".into(),
+            }],
+            error: None,
+            skip_reason: None,
+            diagnostic_record_id: diagnostic_record_id.into(),
+        };
+        let report = BenchmarkReport {
+            schema_version: 4,
+            generated_at_unix_ms: 0,
+            chat_model: "provider:model".into(),
+            multimodal_chat_model: "provider:model".into(),
+            flash_model: "provider:model".into(),
+            repetitions: 2,
+            multimodal_capability: MultimodalCapabilitySummary::new("provider:model".into()),
+            suites: summarize(std::slice::from_ref(&result)),
+            results: vec![result],
+        };
+
+        let markdown = render_markdown_report(&report);
+        let diagnostic_link = format!("private/cases/{diagnostic_record_id}.json");
+        assert!(markdown.contains("## Case diagnostic index"));
+        assert!(markdown.contains(&diagnostic_link));
+        assert!(markdown.contains("Failed `json_equals`: compared expected value"));
+        assert!(markdown.contains("do not publish or commit"));
     }
 
     #[test]

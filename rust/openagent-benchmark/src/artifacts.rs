@@ -9,8 +9,9 @@ use tokio::io::AsyncWriteExt;
 
 const TRACE_SCHEMA_VERSION: u32 = 1;
 const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
-const MANIFEST_SCHEMA_VERSION: u32 = 2;
+const MANIFEST_SCHEMA_VERSION: u32 = 3;
 const SENSITIVE_DIAGNOSTICS_PATH: &str = "private/diagnostics.jsonl";
+const SENSITIVE_CASES_PATH: &str = "private/cases";
 
 pub(crate) struct RunJournal {
     run_id: String,
@@ -19,6 +20,7 @@ pub(crate) struct RunJournal {
     progress: File,
     trace: File,
     diagnostics: File,
+    diagnostic_cases_dir: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -88,6 +90,19 @@ impl RunJournal {
         tokio::fs::create_dir_all(&private_dir)
             .await
             .with_context(|| format!("failed to create {}", private_dir.display()))?;
+        let diagnostic_cases_dir = output_dir.join(SENSITIVE_CASES_PATH);
+        match tokio::fs::remove_dir_all(&diagnostic_cases_dir).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to remove stale {}", diagnostic_cases_dir.display())
+                })
+            }
+        }
+        tokio::fs::create_dir_all(&diagnostic_cases_dir)
+            .await
+            .with_context(|| format!("failed to create {}", diagnostic_cases_dir.display()))?;
         let progress_path = output_dir.join("progress.log");
         let trace_path = output_dir.join("trace.jsonl");
         let diagnostics_path = output_dir.join(SENSITIVE_DIAGNOSTICS_PATH);
@@ -107,6 +122,7 @@ impl RunJournal {
             progress,
             trace,
             diagnostics,
+            diagnostic_cases_dir,
         })
     }
 
@@ -171,10 +187,14 @@ impl RunJournal {
             repetition,
             snapshot,
         };
-        let mut encoded = serde_json::to_vec(&record)?;
-        encoded.push(b'\n');
+        let encoded = serde_json::to_vec(&record)?;
         self.diagnostics.write_all(&encoded).await?;
+        self.diagnostics.write_all(b"\n").await?;
         self.diagnostics.flush().await?;
+        let case_path = self.diagnostic_cases_dir.join(format!("{record_id}.json"));
+        tokio::fs::write(&case_path, serde_json::to_vec_pretty(&record)?)
+            .await
+            .with_context(|| format!("failed to write {}", case_path.display()))?;
         Ok(record_id)
     }
 
@@ -222,6 +242,12 @@ pub(crate) async fn write_manifest(output_dir: &Path, run_id: &str) -> Result<Pa
             "Sensitive per-case snapshots with model output, tool effects, and complete runtime errors; keep local.",
             true,
         ),
+        (
+            "private_case_files",
+            SENSITIVE_CASES_PATH,
+            "Sensitive individually addressable per-case diagnostic JSON files linked from report.md; keep local.",
+            true,
+        ),
     ];
     let mut entries = Vec::new();
     for (kind, name, description, sensitive) in artifacts {
@@ -229,10 +255,20 @@ pub(crate) async fn write_manifest(output_dir: &Path, run_id: &str) -> Result<Pa
         let metadata = tokio::fs::metadata(&path)
             .await
             .with_context(|| format!("failed to inspect {}", path.display()))?;
+        let bytes = if metadata.is_dir() {
+            let mut total = 0;
+            let mut entries = tokio::fs::read_dir(&path).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                total += entry.metadata().await?.len();
+            }
+            total
+        } else {
+            metadata.len()
+        };
         entries.push(ArtifactEntry {
             kind,
             path: name.to_string(),
-            bytes: metadata.len(),
+            bytes,
             description,
             sensitive,
         });
@@ -321,8 +357,21 @@ mod tests {
         assert!(progress.contains("case 1 started"));
         assert!(diagnostics.contains(&diagnostic_id));
         assert!(diagnostics.contains("raw model response"));
+        let case_diagnostic = tokio::fs::read_to_string(
+            output
+                .path()
+                .join(SENSITIVE_CASES_PATH)
+                .join(format!("{diagnostic_id}.json")),
+        )
+        .await
+        .unwrap();
+        assert!(case_diagnostic.contains(&diagnostic_id));
+        assert!(case_diagnostic.contains("raw model response"));
         assert_eq!(manifest_json["run_id"], run_id);
-        assert_eq!(manifest_json["artifacts"].as_array().unwrap().len(), 5);
+        assert_eq!(manifest_json["schema_version"], MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest_json["artifacts"].as_array().unwrap().len(), 6);
         assert_eq!(manifest_json["artifacts"][4]["sensitive"], true);
+        assert_eq!(manifest_json["artifacts"][5]["path"], SENSITIVE_CASES_PATH);
+        assert_eq!(manifest_json["artifacts"][5]["sensitive"], true);
     }
 }
