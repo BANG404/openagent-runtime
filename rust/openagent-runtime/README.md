@@ -47,6 +47,15 @@ runs; restoring renderable checkpoints; and resuming interrupts. Module-level
 commands and `AppState` exist for the first-party adapters and are not the
 embedding boundary.
 
+Chat request traces always use the `ConversationMemory` store injected by the
+builder; an isolated runtime must never reopen the product-default
+`~/.openagent/messages.db`. Cancellation is registered immediately after the
+per-conversation run guard is acquired so preflight work cannot lose an early
+cancel request. Manual approval cards must resume the exact pending tool call:
+streaming providers may expose the durable `tool_call.id` separately from the
+optional provider `call_id`, so the runtime correlates streaming deltas and the
+current checkpoint before emitting the approval request ID.
+
 Embedding hosts can supply a completion implementation with
 `RuntimeBuilder::model_backend`, replace the ordinary and recall tool
 registries with `tool_servers`, share mutable workspace ownership with
@@ -88,4 +97,9 @@ Run standalone SDK checks from the repository root:
 ```powershell
 cargo fmt --workspace -- --check
 cargo test --workspace
+bun scripts/test-agent-runtime-model.mjs --base origin/main
 ```
+
+The real-model command runs only when `rust/openagent-runtime/` changed and
+requires `OPENAGENT_TEST_MODEL` plus local provider credentials. It otherwise
+prints an explicit skip without making a provider request.

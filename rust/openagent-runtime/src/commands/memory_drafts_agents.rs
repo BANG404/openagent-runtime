@@ -3310,13 +3310,13 @@ pub(super) async fn run_hook_flash_agent(
 }
 
 #[cfg(test)]
-mod structured_output_env_tests {
+mod local_test_model_tests {
     use super::*;
     use crate::context_compaction::{build_summary_task, CompactionSummaryResponse};
     use serde::de::DeserializeOwned;
     use std::path::Path;
 
-    struct StructuredOutputTestConfig {
+    struct LocalTestModelConfig {
         provider: String,
         model: String,
         api_key: String,
@@ -3337,58 +3337,39 @@ mod structured_output_env_tests {
             .filter(|value| !value.is_empty())
     }
 
-    fn structured_output_test_config() -> Result<Option<StructuredOutputTestConfig>, String> {
+    fn local_test_model_config() -> Result<LocalTestModelConfig, String> {
         load_dotenv_for_tests();
-        if env_var(&[
-            "OPENAGENT_STRUCTURED_OUTPUT_TESTS",
-            "OPENAGENT_TEST_STRUCTURED_OUTPUT",
-        ])
-        .as_deref()
-            != Some("1")
-        {
-            eprintln!(
-                "skipping structured output integration test; set OPENAGENT_STRUCTURED_OUTPUT_TESTS=1"
-            );
-            return Ok(None);
-        }
-
-        let provider = env_var(&[
-            "OPENAGENT_STRUCTURED_OUTPUT_PROVIDER",
-            "OPENAGENT_TEST_PROVIDER",
-        ])
-        .unwrap_or_else(|| "openai".to_string())
-        .to_ascii_lowercase();
-        let model = env_var(&["OPENAGENT_STRUCTURED_OUTPUT_MODEL", "OPENAGENT_TEST_MODEL"])
-            .ok_or_else(|| {
-                "OPENAGENT_STRUCTURED_OUTPUT_MODEL or OPENAGENT_TEST_MODEL must be set".to_string()
-            })?;
+        let provider = env_var(&["OPENAGENT_TEST_PROVIDER"])
+            .unwrap_or_else(|| "openai".to_string())
+            .to_ascii_lowercase();
+        let model = env_var(&["OPENAGENT_TEST_MODEL"])
+            .ok_or_else(|| "OPENAGENT_TEST_MODEL must be set".to_string())?;
         let api_key = match provider.as_str() {
-            "openai" => env_var(&["OPENAGENT_STRUCTURED_OUTPUT_API_KEY", "OPENAI_API_KEY"]),
-            "anthropic" => env_var(&["OPENAGENT_STRUCTURED_OUTPUT_API_KEY", "ANTHROPIC_API_KEY"]),
-            other => return Err(format!("unsupported structured output provider: {other}")),
+            "openai" => env_var(&["OPENAGENT_TEST_API_KEY", "OPENAI_API_KEY"]),
+            "anthropic" => env_var(&["OPENAGENT_TEST_API_KEY", "ANTHROPIC_API_KEY"]),
+            other => return Err(format!("unsupported test model provider: {other}")),
         }
         .ok_or_else(|| {
-            "OPENAGENT_STRUCTURED_OUTPUT_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY must be set"
-                .to_string()
+            "OPENAGENT_TEST_API_KEY, OPENAI_API_KEY, or ANTHROPIC_API_KEY must be set".to_string()
         })?;
         let base_url = env_var(&[
-            "OPENAGENT_STRUCTURED_OUTPUT_BASE_URL",
+            "OPENAGENT_TEST_BASE_URL",
             "OPENAI_BASE_URL",
             "OPENAI_API_BASE_URL",
             "OPENAI_API_BASE",
         ])
         .unwrap_or_default();
 
-        Ok(Some(StructuredOutputTestConfig {
+        Ok(LocalTestModelConfig {
             provider,
             model,
             api_key,
             base_url,
-        }))
+        })
     }
 
     async fn request_structured_output<T, ToolT>(
-        config: &StructuredOutputTestConfig,
+        config: &LocalTestModelConfig,
         preamble: &str,
         prompt: &str,
         tool: ToolT,
@@ -3431,10 +3412,9 @@ mod structured_output_env_tests {
     }
 
     #[tokio::test]
-    async fn env_configured_provider_supports_all_structured_output_tasks() -> Result<(), String> {
-        let Some(config) = structured_output_test_config()? else {
-            return Ok(());
-        };
+    #[ignore = "requires OPENAGENT_TEST_MODEL and provider credentials"]
+    async fn local_test_model_supports_all_flash_structured_output_tasks() -> Result<(), String> {
+        let config = local_test_model_config()?;
 
         let title_history = vec![
             user("Please add a recurring background task feature."),

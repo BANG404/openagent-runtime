@@ -538,6 +538,131 @@ impl RuntimeTool for AskUserTool {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct RenderHtmlArgs {
+    #[serde(default)]
+    title: Option<String>,
+    path: String,
+    #[serde(default)]
+    height: Option<u16>,
+}
+
+struct RenderHtmlTool {
+    workspace: PathBuf,
+    state: Arc<BenchmarkState>,
+}
+
+impl RuntimeTool for RenderHtmlTool {
+    const NAME: &'static str = "render_html";
+    type Args = RenderHtmlArgs;
+    type Output = String;
+    type Error = BenchmarkToolError;
+
+    fn description(&self) -> String {
+        "Render an existing HTML file in the chat UI. Use this for reusable visual detail content after creating the .html or .htm file.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+                "title": { "type": "string" },
+                "path": { "type": "string", "description": "Relative path to an existing .html or .htm file" },
+                "height": { "type": "integer", "minimum": 160, "maximum": 1200 }
+            }
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut RuntimeToolContext,
+        args: RenderHtmlArgs,
+    ) -> std::result::Result<String, BenchmarkToolError> {
+        self.state
+            .record_call(Self::NAME, serde_json::to_value(&args).unwrap_or_default())
+            .await;
+        let resolved = fixture_path(&self.workspace, &args.path)?;
+        let extension = resolved
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "html" | "htm") {
+            return Err(BenchmarkToolError(
+                "render_html requires an HTML file".into(),
+            ));
+        }
+        if !tokio::fs::metadata(&resolved)
+            .await
+            .map(|metadata| metadata.is_file())
+            .unwrap_or(false)
+        {
+            return Err(BenchmarkToolError(format!(
+                "render_html file does not exist: {}",
+                args.path
+            )));
+        }
+        Ok(format!("Rendered HTML file in the chat UI: {}", args.path))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RenderMermaidArgs {
+    #[serde(default)]
+    title: Option<String>,
+    source: String,
+}
+
+struct RenderMermaidTool {
+    state: Arc<BenchmarkState>,
+}
+
+impl RuntimeTool for RenderMermaidTool {
+    const NAME: &'static str = "render_mermaid";
+    type Args = RenderMermaidArgs;
+    type Output = String;
+    type Error = BenchmarkToolError;
+
+    fn description(&self) -> String {
+        "Render a Mermaid diagram directly in chat. Pass complete Mermaid source beginning with a supported declaration such as flowchart or sequenceDiagram.".into()
+    }
+
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source"],
+            "properties": {
+                "title": { "type": "string" },
+                "source": { "type": "string" }
+            }
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut RuntimeToolContext,
+        args: RenderMermaidArgs,
+    ) -> std::result::Result<String, BenchmarkToolError> {
+        self.state
+            .record_call(Self::NAME, serde_json::to_value(&args).unwrap_or_default())
+            .await;
+        let source = args.source.trim();
+        if !(source.starts_with("flowchart")
+            || source.starts_with("graph")
+            || source.starts_with("sequenceDiagram"))
+        {
+            return Err(BenchmarkToolError(
+                "render_mermaid source needs a supported declaration".into(),
+            ));
+        }
+        Ok(serde_json::json!({"ok": true, "status": "rendered"}).to_string())
+    }
+}
+
 pub(crate) async fn run_chat_case(
     mut config: Config,
     scenario: &ChatScenario,
@@ -614,6 +739,13 @@ pub(crate) async fn run_chat_case(
             .tool(AskUserTool {
                 state: state.clone(),
             })
+            .tool(RenderHtmlTool {
+                workspace: workspace.path().to_path_buf(),
+                state: state.clone(),
+            })
+            .tool(RenderMermaidTool {
+                state: state.clone(),
+            })
             .run();
         builder = builder.tool_servers(primary, RuntimeToolRegistry::new().run());
     }
@@ -677,15 +809,12 @@ pub(crate) async fn run_chat_case(
                 "cancel_after_ms": turn.cancel_after_ms,
             }),
         );
+        let selected_tip = facade
+            .active_branch_tip(conv_id.clone())
+            .await
+            .map_err(anyhow::Error::msg)?;
         let (parent_checkpoint_id, branch_id) = if turn.fork_from_previous {
-            let checkpoints = facade
-                .renderable_checkpoints(conv_id.clone())
-                .await
-                .map_err(anyhow::Error::msg)?;
-            let parent = checkpoints
-                .last()
-                .map(|checkpoint| checkpoint.meta.checkpoint_id.clone())
-                .context("cannot fork without a previous checkpoint")?;
+            let parent = selected_tip.context("cannot fork without a previous checkpoint")?;
             let branch = uuid::Uuid::new_v4().to_string();
             facade
                 .create_branch(
@@ -707,7 +836,7 @@ pub(crate) async fn run_chat_case(
             );
             (Some(parent), Some(branch))
         } else {
-            (None, active_branch_id.clone())
+            (selected_tip, active_branch_id.clone())
         };
         let assistant_message_id = uuid::Uuid::new_v4().to_string();
         let request = AgentInputRequest {
@@ -887,6 +1016,8 @@ pub(crate) async fn run_chat_case(
         "benchmark_write_file",
         "benchmark_unstable",
         "ask_user",
+        "render_html",
+        "render_mermaid",
     ] {
         benchmark_calls.entry(name.to_string()).or_default();
     }

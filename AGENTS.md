@@ -62,9 +62,12 @@ touches the host application's transcript UI, read the host repository's
   execution. Benchmark runs use isolated state, and committed fixtures and
   reports must not contain provider secrets, raw prompts, or raw completions.
   Keep `fixtures/chat-regression.jsonl` and its coverage-guard test aligned with
-  the complete Chat matrix in `docs/model-benchmarks.md`; lifecycle cases must
-  grade durable checkpoints, branches, interrupts, child conversations, or
-  workspace state rather than trusting a prose claim of success.
+  the complete Chat matrix in `docs/model-benchmarks.md`. The benchmark grades
+  model capability only: instruction following, tool choice and arguments,
+  stateful tool effects, context use, multimodal input, and autonomous-mode
+  tool selection. Runtime lifecycle invariants such as approval allow/deny,
+  cancellation, checkpoint persistence, branch ownership, and compaction
+  belong to `openagent-runtime` software tests and must not affect model scores.
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
@@ -134,7 +137,14 @@ The SDK workspace supplies the application package and dependencies:
 cargo fmt --workspace -- --check
 cargo test --workspace
 cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl --cases rust/openagent-benchmark/fixtures/chat-regression.jsonl
+bun scripts/test-agent-runtime-model.mjs --base origin/main
 ```
+
+The last command checks the Git diff and runs ignored real-provider tests only
+when a path under `rust/openagent-runtime/` changed. Configure the local test
+model with `OPENAGENT_TEST_MODEL`, optional `OPENAGENT_TEST_PROVIDER`, and
+`OPENAGENT_TEST_API_KEY` / `OPENAGENT_TEST_BASE_URL`. Changes outside the agent
+runtime print an explicit skip and consume no model resources.
 
 For changes to the Tauri adapter, also run the authenticated host checkout:
 

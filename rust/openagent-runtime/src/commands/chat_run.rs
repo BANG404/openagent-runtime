@@ -47,6 +47,7 @@ async fn wait_for_chat_retry(
 /// are resumable state snapshots and may be compacted; this record is the exact
 /// application-owned context handed to a particular provider attempt.
 pub(super) async fn persist_chat_request_trace(
+    state: &AppState,
     conv_id: &str,
     session_id: &str,
     checkpoint_id: &str,
@@ -73,16 +74,26 @@ pub(super) async fn persist_chat_request_trace(
         usage: None,
         created_at,
     };
-    if let Err(error) = ConversationMemory::from_path(config::config_dir().join("messages.db"))
-        .save_task_trace(trace)
+    let trace_store = state
+        .conversation_memory
+        .lock()
         .await
-    {
-        tracing::warn!(error = %error, "failed to persist chat request trace");
+        .as_ref()
+        .map(|memory| ConversationMemory {
+            db_path: memory.db_path.clone(),
+        });
+    if let Some(trace_store) = trace_store {
+        if let Err(error) = trace_store.save_task_trace(trace).await {
+            tracing::warn!(error = %error, "failed to persist chat request trace");
+        }
+    } else {
+        tracing::warn!("chat request trace skipped because conversation storage is unavailable");
     }
     trace_id
 }
 
 pub(super) async fn persist_chat_request_result(
+    state: &AppState,
     trace_id: String,
     completion: &str,
     was_cancelled: bool,
@@ -102,8 +113,16 @@ pub(super) async fn persist_chat_request_result(
     let usage = usage
         .has_values()
         .then(|| crate::checkpoint::TaskTokenUsage::from(usage));
-    if let Err(update_error) =
-        ConversationMemory::from_path(config::config_dir().join("messages.db"))
+    let trace_store = state
+        .conversation_memory
+        .lock()
+        .await
+        .as_ref()
+        .map(|memory| ConversationMemory {
+            db_path: memory.db_path.clone(),
+        });
+    if let Some(trace_store) = trace_store {
+        if let Err(update_error) = trace_store
             .update_task_trace_result(
                 trace_id,
                 (!completion.is_empty()).then(|| completion.to_string()),
@@ -112,8 +131,13 @@ pub(super) async fn persist_chat_request_result(
                 usage,
             )
             .await
-    {
-        tracing::warn!(error = %update_error, "failed to update chat request trace");
+        {
+            tracing::warn!(error = %update_error, "failed to update chat request trace");
+        }
+    } else {
+        tracing::warn!(
+            "chat request trace result skipped because conversation storage is unavailable"
+        );
     }
 }
 
@@ -188,6 +212,27 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .try_acquire(&conv_id)
         .await
         .map_err(|_| "A chat run is already active for this conversation".to_string())?;
+    // Register this turn's cancellation immediately after acquiring its run
+    // guard. Stop can arrive as soon as submit_agent_input is dispatched; no
+    // configuration, role, storage, or provider preflight may open a race in
+    // which that request observes no cancellation handle.
+    let cancel_flag = {
+        let mut flags = state.cancel_flags.lock().await;
+        let flag = if let Some(cancellation) = run_profile.cancellation.as_ref() {
+            flags.insert(conv_id.clone(), cancellation.clone());
+            cancellation
+        } else {
+            let flag = flags
+                .entry(conv_id.clone())
+                .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()));
+            flag.reset();
+            flag
+        };
+        if run_profile.cancel_on_start {
+            flag.cancel();
+        }
+        flag.clone()
+    };
     let (config, workspace) = {
         let c = state.config.lock().await.clone();
         let w = state.current_workspace.lock().await.clone();
@@ -228,28 +273,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     if !crate::model::model_credentials_available(&chat_agent) {
         return Err(t(runtime.as_ref(), "api_key_not_configured"));
     }
-
-    // Register this turn's cancellation before restoration, memory recall, and
-    // pre-flight compaction. The frontend can expose Stop as soon as it invokes
-    // this command, so every long-running preparation phase must share the same
-    // turn-scoped signal.
-    let cancel_flag = {
-        let mut flags = state.cancel_flags.lock().await;
-        let flag = if let Some(cancellation) = run_profile.cancellation.as_ref() {
-            flags.insert(conv_id.clone(), cancellation.clone());
-            cancellation
-        } else {
-            let flag = flags
-                .entry(conv_id.clone())
-                .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()));
-            flag.reset();
-            flag
-        };
-        if run_profile.cancel_on_start {
-            flag.cancel();
-        }
-        flag.clone()
-    };
 
     // The explicitly selected parent checkpoint is the sole source of agent
     // context. The in-memory map is only a cache: retaining it across a branch
@@ -854,6 +877,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             // Persist before the provider call so Inspector shows the exact
             // live request even while the agent is still streaming.
             let request_trace_id = persist_chat_request_trace(
+                state,
                 &conv_id,
                 &sid,
                 &checkpoint_id,
@@ -928,6 +952,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             interrupt = attempt_result.5;
             _stream_items = attempt_result.6;
             persist_chat_request_result(
+                state,
                 request_trace_id,
                 &full_response,
                 was_cancelled,

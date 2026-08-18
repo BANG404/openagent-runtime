@@ -1,16 +1,19 @@
-use openagent_runtime::config::{Config, DefaultModelBinding, ProviderConfig};
+use openagent_runtime::checkpoint::CheckpointPhase;
+use openagent_runtime::config::{ApprovalMode, Config, DefaultModelBinding, ProviderConfig};
+use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::model::{
     model_backend, ModelAssistantContent, ModelBackend, ModelCompletionResponse, ModelContent,
     ModelError, ModelRequest, ModelResponse, ModelStreamChoice, ModelStreamResponse, ModelToolCall,
 };
 use openagent_runtime::{
-    AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, RuntimeTool,
-    RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome,
+    AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, ResumeInterruptRequest,
+    RuntimeTool, RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
 struct HostModel {
@@ -320,5 +323,223 @@ async fn host_backend_runs_through_the_canonical_agent_loop() {
             .expect("durable checkpoints")
             .len(),
         1
+    );
+    let traces = ConversationMemory::try_new(storage_root.path().to_path_buf())
+        .expect("isolated trace store")
+        .get_task_traces()
+        .await
+        .expect("isolated task traces");
+    assert!(traces.iter().any(|trace| {
+        trace.conv_id.as_deref() == Some("embedded-backend")
+            && trace.task_kind == "chat_request"
+            && trace.status == "completed"
+    }));
+}
+
+async fn run_manual_approval(approved: bool) -> (usize, Vec<CheckpointPhase>) {
+    let backend = HostModel::default();
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let primary_tools = RuntimeToolRegistry::new()
+        .tool(HostEchoTool {
+            calls: tool_calls.clone(),
+        })
+        .run();
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let mut config = embedded_config();
+    config.approval_mode = ApprovalMode::Manual;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(primary_tools, RuntimeToolRegistry::new().run())
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let mut events = runtime.subscribe();
+    let facade = runtime.facade();
+    let conv_id = format!("manual-approval-{approved}");
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: conv_id.clone(),
+            title: "Manual approval".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+
+    let outcome = facade
+        .submit_agent_input(AgentInputRequest {
+            conv_id: conv_id.clone(),
+            text: "echo hello".to_string(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: Some("approval-user".to_string()),
+            assistant_message_id: Some("approval-assistant".to_string()),
+        })
+        .await
+        .expect("initial approval turn");
+    assert_eq!(outcome, SubmissionOutcome::RunCompleted);
+
+    let interrupt_id = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("approval interrupt timeout")
+            .expect("approval runtime event");
+        if event.name == "chat-interrupted" {
+            break event
+                .payload
+                .get("request_id")
+                .and_then(|value| value.as_str())
+                .expect("interrupt request id")
+                .to_string();
+        }
+    };
+    facade
+        .resume_interrupt(ResumeInterruptRequest {
+            conv_id: conv_id.clone(),
+            interrupt_id,
+            response: serde_json::json!({"values": {"approved": approved}}).to_string(),
+            branch_id: None,
+            assistant_message_id: "approval-resumed-assistant".to_string(),
+            model_binding: None,
+        })
+        .await
+        .expect("approval resume");
+
+    let checkpoints = facade
+        .renderable_checkpoints(conv_id)
+        .await
+        .expect("approval checkpoints");
+    let phases = checkpoints
+        .iter()
+        .filter_map(|checkpoint| checkpoint.data.phase.clone())
+        .collect();
+    (tool_calls.load(Ordering::SeqCst), phases)
+}
+
+#[tokio::test]
+async fn manual_approval_allow_executes_the_tool_once() {
+    let (tool_calls, phases) = run_manual_approval(true).await;
+    assert_eq!(tool_calls, 1);
+    assert!(phases.contains(&CheckpointPhase::FinalCompleted));
+}
+
+#[tokio::test]
+async fn manual_approval_deny_never_executes_the_tool() {
+    let (tool_calls, phases) = run_manual_approval(false).await;
+    assert_eq!(tool_calls, 0);
+    assert!(phases.contains(&CheckpointPhase::FinalCompleted));
+}
+
+#[derive(Clone)]
+struct PendingModel {
+    streaming: Arc<Notify>,
+}
+
+#[model_backend]
+impl ModelBackend for PendingModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        unreachable!("cancellation test uses streaming")
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        self.streaming.notify_one();
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::pending(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_an_active_model_stream() {
+    let streaming = Arc::new(Notify::new());
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let runtime = OpenAgentRuntime::builder(embedded_config())
+        .model_backend(
+            "host-provider",
+            PendingModel {
+                streaming: streaming.clone(),
+            },
+        )
+        .tool_servers(
+            RuntimeToolRegistry::new().run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let facade = runtime.facade();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "cancellation".to_string(),
+            title: "Cancellation".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+    let run = tokio::spawn({
+        let facade = runtime.facade();
+        async move {
+            facade
+                .submit_agent_input(AgentInputRequest {
+                    conv_id: "cancellation".to_string(),
+                    text: "keep streaming".to_string(),
+                    parent_checkpoint_id: None,
+                    branch_id: None,
+                    attachments: Vec::new(),
+                    contexts: Vec::new(),
+                    model_binding: None,
+                    user_message_id: None,
+                    assistant_message_id: None,
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), streaming.notified())
+        .await
+        .expect("model stream start");
+    facade
+        .cancel_conversation("cancellation".to_string())
+        .await
+        .expect("cancel request");
+    tokio::time::timeout(std::time::Duration::from_secs(1), run)
+        .await
+        .expect("cancelled run timeout")
+        .expect("cancelled run join")
+        .expect("cancelled run result");
+    let checkpoints = facade
+        .renderable_checkpoints("cancellation".to_string())
+        .await
+        .expect("cancel checkpoints");
+    assert_eq!(
+        checkpoints
+            .last()
+            .and_then(|checkpoint| checkpoint.data.phase.clone()),
+        Some(CheckpointPhase::FinalCancelled)
     );
 }

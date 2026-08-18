@@ -12,9 +12,9 @@ use crate::tools::AskUserInterruptEnvelope;
 use crate::RuntimeEventEmitter;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, ObservationAction, StepEventKind,
-    TextDelta, ToolCall, ToolCallAction,
+    TextDelta, ToolCall, ToolCallAction, ToolCallDelta,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -46,6 +46,8 @@ pub(crate) struct ChatLifecycleHook {
     /// Development-only diagnostic: compact exactly once when the agent is
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
+    streamed_tool_call_ids: Arc<Mutex<HashMap<String, String>>>,
+    approval_tool_call_ids_claimed: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Persists an application-owned recovery snapshot before every distinct Rig
@@ -893,6 +895,8 @@ impl ChatLifecycleHook {
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
                 force_compaction_after_tool_result,
             )),
+            streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
+            approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -923,6 +927,18 @@ impl ChatLifecycleHook {
 }
 
 impl AgentHook for ChatLifecycleHook {
+    async fn on_tool_call_delta(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: ToolCallDelta<'_>,
+    ) -> ObservationAction {
+        self.streamed_tool_call_ids.lock().await.insert(
+            event.internal_call_id.to_string(),
+            event.tool_call_id.to_string(),
+        );
+        ObservationAction::continue_run()
+    }
+
     async fn on_text_delta(
         &self,
         _ctx: &rig::agent::HookContext,
@@ -957,10 +973,58 @@ impl AgentHook for ChatLifecycleHook {
                 format!("Tool call denied because the tool approval task is disabled: {reason}"),
             ),
             Some(crate::tool_approval::ApprovalDecision::Require(reason)) => {
+                let streamed_tool_call_id = self
+                    .streamed_tool_call_ids
+                    .lock()
+                    .await
+                    .get(event.internal_call_id)
+                    .cloned();
+                let claimed = self.approval_tool_call_ids_claimed.lock().await.clone();
+                let snapshot_tool_call_id = if streamed_tool_call_id.is_none() {
+                    if let Some(writer) = self.checkpoint_writer.as_ref() {
+                        let expected_args =
+                            serde_json::from_str::<serde_json::Value>(event.args).ok();
+                        writer
+                            .live_history()
+                            .await
+                            .iter()
+                            .rev()
+                            .find_map(|message| {
+                                let rig::completion::Message::Assistant { content, .. } = message
+                                else {
+                                    return None;
+                                };
+                                content.iter().find_map(|item| {
+                                    let rig::message::AssistantContent::ToolCall(call) = item
+                                    else {
+                                        return None;
+                                    };
+                                    (call.function.name == event.tool_name
+                                        && expected_args.as_ref() == Some(&call.function.arguments))
+                                    .then_some(call.id.clone())
+                                    .filter(|id| !claimed.contains(id))
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let durable_tool_call_id = streamed_tool_call_id
+                    .as_deref()
+                    .or(snapshot_tool_call_id.as_deref())
+                    .or(event.tool_call_id);
+                if let Some(id) = durable_tool_call_id {
+                    self.approval_tool_call_ids_claimed
+                        .lock()
+                        .await
+                        .insert(id.to_string());
+                }
                 crate::tool_approval::approval_interrupt(
                     &self.runtime_handle,
                     event.tool_name,
-                    event.tool_call_id,
+                    durable_tool_call_id,
                     event.args,
                     &reason,
                 )

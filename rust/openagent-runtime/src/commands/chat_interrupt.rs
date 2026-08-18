@@ -124,9 +124,9 @@ pub(super) async fn resume_interrupted_chat_impl(
 
     let history = messages_from_checkpoint(&checkpoint_data.messages);
     let pending_calls = unresolved_tool_calls(&history);
-    // Persisted approval UI uses the tool call id as its request id. Never let
-    // a stale/double-clicked approval fall through to a different pending call.
-    // Only ask_user uses a generated request id and needs the legacy fallback.
+    // Persisted approval UI uses the exact durable tool-call id as its request
+    // id. Never let a stale or double-clicked approval fall through to another
+    // pending call. Only ask_user uses a generated id and its guarded fallback.
     let tool_call = pending_interrupt_call(&pending_calls, &interrupt_id).ok_or_else(|| {
         format!("Interrupted checkpoint has no pending tool call for request {interrupt_id}")
     })?;
@@ -543,6 +543,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     }))
     .unwrap_or_else(|_| response.clone());
     let request_trace_id = persist_chat_request_trace(
+        state,
         &conv_id,
         &sid,
         &checkpoint_id,
@@ -612,6 +613,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
     persist_chat_request_result(
+        state,
         request_trace_id,
         &full_response,
         was_cancelled,

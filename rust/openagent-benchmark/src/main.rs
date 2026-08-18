@@ -896,11 +896,11 @@ mod tests {
             "chat_ask_user",
             "chat_approval_security",
             "chat_tool_recovery",
-            "chat_context_compaction",
             "chat_memory_policy",
             "chat_attachments",
             "chat_quoted_context",
-            "chat_conversation_lifecycle",
+            "chat_multi_turn",
+            "chat_render_tools",
             "chat_goal_mode",
             "chat_graph_mode",
         ] {

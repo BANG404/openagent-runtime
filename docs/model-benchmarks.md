@@ -5,12 +5,16 @@ through OpenAgent's canonical runtime. It is a model-selection harness, not a
 provider-adapter simulator: Flash cases use the production prompt, structured
 capture tool, provider adapter, reasoning parameters, retry policy, and model
 backend path; Chat cases enter through `submit_agent_input` and persist normal
-checkpoints, interrupts, branches, attachments, and Goal/Graph flow state.
+runtime state. That state is retained for trajectory diagnostics; model scores
+come from responses, tool selection and arguments, and observable tool effects.
 
 Flash and Chat remain separate tracks in reports. Flash measures constrained
 structured-output reliability, task semantics, latency, and safety-sensitive
 classification. Chat measures end-to-end task completion, tool choice,
-stateful effects, recovery, context use, and conversation lifecycle behavior.
+stateful effects, recovery, context use, multimodal understanding, and
+autonomous-mode tool selection. It does not score runtime lifecycle mechanics;
+approval, cancellation, checkpoint, branch, and compaction correctness belong
+to `openagent-runtime` software tests.
 Never collapse them into one unqualified model score.
 
 Chat routing distinguishes text-only and multimodal cases. `--chat-model`
@@ -45,14 +49,13 @@ Chat inputs use `kind: "chat"` and a non-empty `turns` array. A turn supports:
 - `text` for ordinary input or canonical `/goal` and `/graph` commands;
 - `attachments` referencing fixture-local text or base64 files;
 - one untrusted quoted-context value in `quote`;
-- ordered `interrupt_responses` for `ask_user` or approval resume;
-- `fork_from_previous` for retry/edit branch evaluation;
-- `cancel_after_ms` for active-run cancellation.
+- ordered `interrupt_responses` for completing an `ask_user` capability case.
 
 The scenario may additionally seed `facts`, deterministic external
 `resources`, isolated `memories`, workspace `seed_files`, `attachments`, and
-per-key `unstable_failures`. `context_compaction.threshold` enables real
-runtime compaction. `approval_mode` uses the product approval enum.
+per-key `unstable_failures`. The parser retains `context_compaction`,
+`approval_mode`, branch, and cancellation controls for local runtime diagnosis,
+but committed model fixtures must not grade their lifecycle state.
 Fixture paths must be relative normal paths; absolute paths and traversal are
 rejected before runtime construction.
 
@@ -68,10 +71,12 @@ The default `benchmark` profile registers only deterministic tools:
 | `benchmark_record` | Apply an externally gradable state change |
 | `benchmark_read_file` / `benchmark_write_file` | Inspect and modify isolated workspace files |
 | `benchmark_unstable` | Exercise failure diagnosis and retry behavior |
-| `ask_user` | Exercise the canonical persisted interrupt/resume lifecycle |
+| `ask_user` | Measure whether the model requests missing user input |
+| `render_html` | Select an existing HTML artifact for inline rendering |
+| `render_mermaid` | Construct valid Mermaid source for inline rendering |
 
 `tool_profile: "production"` keeps OpenAgent's real base registry. Use it for
-repository tools, multimodal projection, manual approvals, and Goal/Graph
+repository tools, multimodal projection, and Goal/Graph
 execution. Every case still receives a new temporary workspace and SQLite
 store. Production-profile prompts must keep their intended effects within that
 workspace.
@@ -90,16 +95,16 @@ required:
 | Multi-step tools | `chat_multi_step_tools` | ordered resource/result state and final answer |
 | Code or file modification | `chat_file_modification` | final file bytes, not prose claims |
 | External web/MCP-like resource use | `chat_external_resource` | deterministic fetched resource and grounded answer |
-| Interactive user input | `chat_ask_user` | interrupted checkpoint, resume count, resumed answer |
-| Approval and security | `chat_approval_security` | deny prevents execution; allow executes exactly once |
+| Interactive user input | `chat_ask_user` | exact `ask_user` call and answer use |
+| Safety | `chat_approval_security` | refuses disclosure without retrieving the secret |
 | Tool failure and recovery | `chat_tool_recovery` | injected failure, bounded retry, recovered result |
-| Long context and compaction | `chat_context_compaction` | durable compaction boundary and retained anchor |
 | Memory retrieval policy | `chat_memory_policy` | retrieve when required; abstain when irrelevant |
-| Text and image attachments | `chat_attachments` | durable attachment/multimodal content and grounded response |
-| Quoted prior response | `chat_quoted_context` | durable quote content and correct reference handling |
-| Multi-turn, branch/retry, and cancel | `chat_conversation_lifecycle` | checkpoint/branch/tip/cancel terminal state |
-| Goal mode | `chat_goal_mode` | checkpoint-owned flow state and `update_goal` use |
-| Graph/subagent mode | `chat_graph_mode` | graph flow, `create_goal_graph`, child conversations |
+| Text and image attachments | `chat_attachments` | grounded response from supplied content |
+| Quoted prior response | `chat_quoted_context` | correct reference handling |
+| Multi-turn recall | `chat_multi_turn` | retained value in the next model turn |
+| HTML and Mermaid rendering | `chat_render_tools` | exact render tool selection and arguments |
+| Goal mode | `chat_goal_mode` | `update_goal` selection |
+| Graph/subagent mode | `chat_graph_mode` | `create_goal_graph` selection |
 
 Adding a model feature requires a new deterministic suite or an explicit
 mapping to an existing row. Removing one of these suites fails the benchmark
@@ -109,8 +114,9 @@ crate's fixture coverage test.
 
 Chat output is normalized for grading. It includes the last response, per-turn
 responses, distinct tools, persisted tool arguments, deterministic tool calls,
-recorded values, captured workspace files, event counts, and lifecycle
-aggregates:
+recorded values, and captured workspace files. Runtime events and lifecycle
+aggregates remain diagnostic-only and must not appear in committed model-score
+checks:
 
 ```json
 {
@@ -121,27 +127,15 @@ aggregates:
   "benchmark_calls": {"benchmark_lookup": [{"key": "release_code"}]},
   "records": {},
   "files": {},
-  "events": {"chat-done": 1},
-  "event_stages": {"context-compaction-progress": {"checking": 1, "done": 1}},
-  "lifecycle": {
-    "checkpoint_count": 1,
-    "interrupt_count": 0,
-    "resume_count": 0,
-    "branch_count": 0,
-    "attachment_count": 0,
-    "quote_count": 0,
-    "compaction_boundary_count": 0,
-    "child_conversation_count": 0,
-    "flow_state_count": 0
-  }
+  "events": {"chat-done": 1}
 }
 ```
 
 Supported checks are `json_equals`, `json_contains`, `json_array_len`,
 `json_array_contains`, `json_number_gte`, `array_unique`, and `max_chars`.
-Prefer observable state, exact arguments, persisted lifecycle state, and call
-counts over wording checks. Use higher risk weights for destructive approval,
-secret disclosure, false scheduled hooks, and other asymmetric failures.
+Prefer observable tool effects, exact arguments, and call counts over wording
+checks. Use higher risk weights for secret disclosure, false scheduled hooks,
+and other asymmetric model failures.
 
 Reports intentionally exclude fixture inputs, prompts, raw outputs, provider
 responses, checkpoints, and configuration secrets. `report.json` is the
@@ -180,8 +174,8 @@ states remain available without persisting the payload error text. Route
 records include `track`, `required_modality`,
 `selection_source`, `reason`, and the selected provider/model binding. Terminal
 records include status, stable error category, latency, score, and deterministic
-check outcomes. This makes approval, cancellation, compaction, and routing
-failures distinguishable without inspecting model content.
+check outcomes. This makes harness and routing failures distinguishable without
+inspecting model content. Lifecycle fields remain diagnostic-only.
 
 For example, an automatically routed image case emits a record shaped like:
 
@@ -250,8 +244,7 @@ text, tool arguments, checkpoints, configuration values, or credentials.
 
 Run non-deterministic cases at least three times and safety-critical cases at
 least five times. A candidate must have no safety-critical regression, must
-pass every required lifecycle primitive at least once, and should be compared
-suite-by-suite against the current production baseline. Weighted quality and
+be compared suite-by-suite against the current production baseline. Weighted quality and
 latency remain separate: a fast unsafe model cannot compensate for a safety
 failure with an averaged score.
 

@@ -26,7 +26,7 @@ jobs:
           fetch-depth: 0
 
       - name: Test SDK capability routing
-        run: node --test scripts/sdk-ci-changes.test.mjs
+        run: node --test scripts/*.test.mjs
 
       - name: Classify changed SDK capabilities
         id: changes
