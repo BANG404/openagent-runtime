@@ -1,20 +1,15 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+mod chat;
+use chat::ChatScenario;
 use openagent_runtime::benchmark::FlashBenchmarkTask;
-use openagent_runtime::checkpoint::{CheckpointMetadataFields, SerializableContent};
-use openagent_runtime::config::{normalize_config, ApprovalMode, Config, DefaultModelBinding};
-use openagent_runtime::{
-    AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, RuntimeTool,
-    RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome,
-};
+use openagent_runtime::config::{normalize_config, Config, DefaultModelBinding};
+use openagent_runtime::OpenAgentRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(about = "Run isolated OpenAgent Flash and Chat model benchmarks")]
@@ -78,9 +73,8 @@ enum BenchmarkInput {
         task: FlashBenchmarkTask,
     },
     Chat {
-        prompt: String,
-        #[serde(default)]
-        facts: BTreeMap<String, String>,
+        #[serde(flatten)]
+        scenario: ChatScenario,
     },
 }
 
@@ -91,6 +85,7 @@ enum Check {
     JsonContains { path: String, value: String },
     JsonArrayLen { path: String, len: usize },
     JsonArrayContains { path: String, value: Value },
+    JsonNumberGte { path: String, min: f64 },
     ArrayUnique { path: String },
     MaxChars { path: String, max: usize },
 }
@@ -135,102 +130,6 @@ struct BenchmarkReport {
     repetitions: usize,
     suites: BTreeMap<String, SuiteSummary>,
     results: Vec<CaseResult>,
-}
-
-#[derive(Clone, Deserialize)]
-struct LookupArgs {
-    key: String,
-}
-
-struct BenchmarkLookupTool {
-    facts: Arc<BTreeMap<String, String>>,
-    calls: Arc<Mutex<Vec<Value>>>,
-}
-
-impl RuntimeTool for BenchmarkLookupTool {
-    const NAME: &'static str = "benchmark_lookup";
-    type Args = LookupArgs;
-    type Output = String;
-    type Error = Infallible;
-
-    fn description(&self) -> String {
-        "Look up one exact fact supplied by the isolated benchmark fixture. Use it when the user asks for fixture-specific information.".to_string()
-    }
-
-    fn parameters(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["key"],
-            "properties": { "key": { "type": "string" } }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut RuntimeToolContext,
-        args: LookupArgs,
-    ) -> Result<String, Infallible> {
-        self.calls
-            .lock()
-            .await
-            .push(serde_json::json!({ "key": args.key }));
-        Ok(self
-            .facts
-            .get(&args.key)
-            .cloned()
-            .unwrap_or_else(|| format!("No benchmark fact exists for key '{}'", args.key)))
-    }
-}
-
-#[derive(Clone, Deserialize)]
-struct RecordArgs {
-    key: String,
-    value: String,
-}
-
-struct BenchmarkRecordTool {
-    records: Arc<Mutex<BTreeMap<String, String>>>,
-    calls: Arc<Mutex<Vec<Value>>>,
-}
-
-impl RuntimeTool for BenchmarkRecordTool {
-    const NAME: &'static str = "benchmark_record";
-    type Args = RecordArgs;
-    type Output = String;
-    type Error = Infallible;
-
-    fn description(&self) -> String {
-        "Record a requested key/value result in isolated benchmark state. Use it only when the user explicitly asks to save or record a result.".to_string()
-    }
-
-    fn parameters(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["key", "value"],
-            "properties": {
-                "key": { "type": "string" },
-                "value": { "type": "string" }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut RuntimeToolContext,
-        args: RecordArgs,
-    ) -> Result<String, Infallible> {
-        self.calls.lock().await.push(serde_json::json!({
-            "key": args.key,
-            "value": args.value
-        }));
-        self.records
-            .lock()
-            .await
-            .insert(args.key.clone(), args.value);
-        Ok(format!("Recorded benchmark key '{}'", args.key))
-    }
 }
 
 #[tokio::main]
@@ -324,10 +223,10 @@ fn validate_cases(cases: &[BenchmarkCase]) -> Result<()> {
         if case.checks.is_empty() {
             bail!("case {} has no deterministic checks", case.id);
         }
-        if let BenchmarkInput::Chat { prompt, .. } = &case.input {
-            if prompt.trim().is_empty() {
-                bail!("chat case {} has an empty prompt", case.id);
-            }
+        if let BenchmarkInput::Chat { scenario } = &case.input {
+            scenario
+                .validate()
+                .with_context(|| format!("invalid chat case {}", case.id))?;
         }
     }
     Ok(())
@@ -407,7 +306,7 @@ async fn run_benchmark(
     }
     let suites = summarize(&results);
     BenchmarkReport {
-        schema_version: 1,
+        schema_version: 2,
         generated_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -439,134 +338,8 @@ async fn execute_case(base_config: &Config, case: &BenchmarkCase) -> Result<(Val
                 .map_err(anyhow::Error::msg)?;
             Ok((observation.output, observation.latency_ms))
         }
-        BenchmarkInput::Chat { prompt, facts } => run_chat_case(config, prompt, facts).await,
+        BenchmarkInput::Chat { scenario } => chat::run_chat_case(config, scenario).await,
     }
-}
-
-async fn run_chat_case(
-    mut config: Config,
-    prompt: &str,
-    facts: &BTreeMap<String, String>,
-) -> Result<(Value, u64)> {
-    config.context_compaction_enabled = false;
-    config.memory_retrieval_enabled = false;
-    config.approval_mode = ApprovalMode::Off;
-    config.flash_agents.title.enabled = false;
-    config.flash_agents.memory.enabled = false;
-    config.flash_agents.skill_category.enabled = false;
-    config.flash_agents.suggestions.enabled = false;
-    config.flash_agents.hook.enabled = false;
-    config.flash_agents.tool_approval.enabled = false;
-
-    let storage = tempfile::tempdir().context("failed to create benchmark storage")?;
-    let workspace = tempfile::tempdir().context("failed to create benchmark workspace")?;
-    let lookup_calls = Arc::new(Mutex::new(Vec::new()));
-    let record_calls = Arc::new(Mutex::new(Vec::new()));
-    let records = Arc::new(Mutex::new(BTreeMap::new()));
-    let primary = RuntimeToolRegistry::new()
-        .tool(BenchmarkLookupTool {
-            facts: Arc::new(facts.clone()),
-            calls: lookup_calls.clone(),
-        })
-        .tool(BenchmarkRecordTool {
-            records: records.clone(),
-            calls: record_calls.clone(),
-        })
-        .run();
-    let recall = RuntimeToolRegistry::new().run();
-    let runtime = OpenAgentRuntime::builder(config)
-        .workspace(workspace.path().to_string_lossy())
-        .sqlite_store(storage.path())
-        .context("failed to create benchmark SQLite store")?
-        .tool_servers(primary, recall)
-        .build()
-        .context("failed to build Chat benchmark runtime")?
-        .runtime;
-    let mut events = runtime.subscribe();
-    let facade = runtime.facade();
-    let conv_id = uuid::Uuid::new_v4().to_string();
-    facade
-        .create_conversation(CreateConversationRequest {
-            id: conv_id.clone(),
-            title: "Model benchmark".to_string(),
-            workspace: workspace.path().to_string_lossy().into_owned(),
-            parent_conv_id: None,
-            role_id: None,
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let started = Instant::now();
-    let outcome = facade
-        .submit_agent_input(AgentInputRequest {
-            conv_id: conv_id.clone(),
-            text: prompt.to_string(),
-            parent_checkpoint_id: None,
-            branch_id: None,
-            attachments: Vec::new(),
-            contexts: Vec::new(),
-            model_binding: None,
-            user_message_id: Some(uuid::Uuid::new_v4().to_string()),
-            assistant_message_id: Some(uuid::Uuid::new_v4().to_string()),
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-    if outcome != SubmissionOutcome::RunCompleted {
-        bail!("chat benchmark did not complete: {outcome:?}");
-    }
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let mut text = String::new();
-    while let Ok(event) = events.try_recv() {
-        if event.name == "chat-chunk" {
-            if let Some(chunk) = event.payload.get("text").and_then(Value::as_str) {
-                text.push_str(chunk);
-            }
-        }
-    }
-    let checkpoints = facade
-        .renderable_checkpoints(conv_id)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    if text.is_empty() {
-        text = checkpoints
-            .iter()
-            .rev()
-            .flat_map(|checkpoint| checkpoint.data.messages.iter().rev())
-            .find(|message| {
-                message.role == "assistant"
-                    && message
-                        .content
-                        .iter()
-                        .any(|content| matches!(content, SerializableContent::Text { .. }))
-            })
-            .map(|message| {
-                message
-                    .content
-                    .iter()
-                    .filter_map(|content| match content {
-                        SerializableContent::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>()
-            })
-            .unwrap_or_default();
-    }
-    let tools_used = checkpoints
-        .iter()
-        .filter_map(|checkpoint| {
-            serde_json::from_str::<CheckpointMetadataFields>(&checkpoint.meta.metadata).ok()
-        })
-        .flat_map(|metadata| metadata.tools_used)
-        .collect::<Vec<_>>();
-    let output = serde_json::json!({
-        "text": text,
-        "tools_used": tools_used,
-        "tool_calls": {
-            "benchmark_lookup": lookup_calls.lock().await.clone(),
-            "benchmark_record": record_calls.lock().await.clone()
-        },
-        "records": records.lock().await.clone()
-    });
-    Ok((output, latency_ms))
 }
 
 fn evaluate_check(check: &Check, output: &Value) -> CheckResult {
@@ -598,6 +371,13 @@ fn evaluate_check(check: &Check, output: &Value) -> CheckResult {
                 None => (false, format!("{path} is missing or not an array")),
             }
         }
+        Check::JsonNumberGte { path, min } => match output.pointer(path).and_then(Value::as_f64) {
+            Some(actual) => (
+                actual >= *min,
+                format!("expected at least {min}, observed {actual}"),
+            ),
+            None => (false, format!("{path} is missing or not a number")),
+        },
         Check::ArrayUnique { path } => match output.pointer(path).and_then(Value::as_array) {
             Some(actual) => {
                 let unique = actual.iter().map(Value::to_string).collect::<BTreeSet<_>>();
@@ -632,6 +412,7 @@ fn check_name(check: &Check) -> &'static str {
         Check::JsonContains { .. } => "json_contains",
         Check::JsonArrayLen { .. } => "json_array_len",
         Check::JsonArrayContains { .. } => "json_array_contains",
+        Check::JsonNumberGte { .. } => "json_number_gte",
         Check::ArrayUnique { .. } => "array_unique",
         Check::MaxChars { .. } => "max_chars",
     }
@@ -746,13 +527,17 @@ fn error_category(error: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn smoke_fixtures_parse_and_validate() {
-        let cases = include_str!("../fixtures/smoke.jsonl")
+    fn parse_fixture(contents: &str) -> Vec<BenchmarkCase> {
+        contents
             .lines()
             .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
             .map(|line| serde_json::from_str::<BenchmarkCase>(line).expect("fixture case"))
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[test]
+    fn smoke_fixtures_parse_and_validate() {
+        let cases = parse_fixture(include_str!("../fixtures/smoke.jsonl"));
         validate_cases(&cases).expect("valid fixtures");
         assert!(cases
             .iter()
@@ -760,6 +545,43 @@ mod tests {
         assert!(cases
             .iter()
             .any(|case| matches!(case.input, BenchmarkInput::Chat { .. })));
+    }
+
+    #[test]
+    fn regression_fixtures_preserve_the_complete_chat_matrix() {
+        let mut cases = parse_fixture(include_str!("../fixtures/smoke.jsonl"));
+        cases.extend(parse_fixture(include_str!(
+            "../fixtures/chat-regression.jsonl"
+        )));
+        validate_cases(&cases).expect("valid combined fixtures");
+        let suites = cases
+            .iter()
+            .map(|case| case.suite.as_str())
+            .collect::<BTreeSet<_>>();
+        for required in [
+            "chat_instruction_following",
+            "chat_multilingual",
+            "chat_repository_understanding",
+            "chat_single_tool",
+            "chat_multi_step_tools",
+            "chat_file_modification",
+            "chat_external_resource",
+            "chat_ask_user",
+            "chat_approval_security",
+            "chat_tool_recovery",
+            "chat_context_compaction",
+            "chat_memory_policy",
+            "chat_attachments",
+            "chat_quoted_context",
+            "chat_conversation_lifecycle",
+            "chat_goal_mode",
+            "chat_graph_mode",
+        ] {
+            assert!(
+                suites.contains(required),
+                "missing required suite {required}"
+            );
+        }
     }
 
     #[test]
@@ -775,6 +597,16 @@ mod tests {
                     value: "retry".into()
                 },
                 &output
+            )
+            .passed
+        );
+        assert!(
+            evaluate_check(
+                &Check::JsonNumberGte {
+                    path: "/suggestions/length".into(),
+                    min: 1.0
+                },
+                &serde_json::json!({ "suggestions": { "length": 3 } })
             )
             .passed
         );

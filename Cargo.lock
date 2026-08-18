@@ -6557,6 +6557,7 @@ name = "openagent-benchmark"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "openagent-runtime",
  "serde",

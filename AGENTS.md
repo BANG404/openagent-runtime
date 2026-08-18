@@ -61,6 +61,10 @@ touches the host application's transcript UI, read the host repository's
   through `submit_agent_input`; never duplicate provider adapters or agent
   execution. Benchmark runs use isolated state, and committed fixtures and
   reports must not contain provider secrets, raw prompts, or raw completions.
+  Keep `fixtures/chat-regression.jsonl` and its coverage-guard test aligned with
+  the complete Chat matrix in `docs/model-benchmarks.md`; lifecycle cases must
+  grade durable checkpoints, branches, interrupts, child conversations, or
+  workspace state rather than trusting a prose claim of success.
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
@@ -129,7 +133,7 @@ The SDK workspace supplies the application package and dependencies:
 ```bash
 cargo fmt --workspace -- --check
 cargo test --workspace
-cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl
+cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl --cases rust/openagent-benchmark/fixtures/chat-regression.jsonl
 ```
 
 For changes to the Tauri adapter, also run the authenticated host checkout:
