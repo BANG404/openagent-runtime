@@ -1,0 +1,22 @@
+[package]
+name = "openagent-benchmark"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Private OpenAgent model benchmark runner"
+publish = false
+
+[[bin]]
+name = "openagent-benchmark"
+path = "src/main.rs"
+
+[dependencies]
+openagent-runtime = { path = "../openagent-runtime" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }

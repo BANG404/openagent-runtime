@@ -6553,6 +6553,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "openagent-benchmark"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "openagent-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "openagent-protocol"
 version = "0.1.1"
 dependencies = [

@@ -3,6 +3,7 @@ members = [
     "rust/openagent-protocol",
     "rust/openagent-runtime",
     "rust/openagent-app",
+    "rust/openagent-benchmark",
     "rust/openagent-server",
 ]
 resolver = "2"

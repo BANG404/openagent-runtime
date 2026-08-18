@@ -55,6 +55,12 @@ touches the host application's transcript UI, read the host repository's
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
   and runtime.
+- `rust/openagent-benchmark/` owns the private, offline-first model benchmark
+  CLI, JSONL fixture contract, deterministic graders, and aggregate reports. It
+  must exercise Flash tasks through the runtime benchmark facade and Chat
+  through `submit_agent_input`; never duplicate provider adapters or agent
+  execution. Benchmark runs use isolated state, and committed fixtures and
+  reports must not contain provider secrets, raw prompts, or raw completions.
 - `typescript/` owns the typed client plus Tauri and authenticated HTTP
   transports. Product frontends call this client instead of selecting native
   commands, HTTP routes, or event sources themselves.
@@ -123,6 +129,7 @@ The SDK workspace supplies the application package and dependencies:
 ```bash
 cargo fmt --workspace -- --check
 cargo test --workspace
+cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl
 ```
 
 For changes to the Tauri adapter, also run the authenticated host checkout:

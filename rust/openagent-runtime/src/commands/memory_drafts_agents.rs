@@ -1626,6 +1626,33 @@ where
     T: serde::de::DeserializeOwned + serde::Serialize + Send + Sync + 'static,
     ToolT: Tool + Clone + 'static,
 {
+    request_flash_structured_tool_output_with_trace(
+        config,
+        initial_agent,
+        preamble,
+        prompt,
+        tool,
+        tool_name,
+        validate,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn request_flash_structured_tool_output_with_trace<T, ToolT>(
+    config: &Config,
+    initial_agent: &AgentConfig,
+    preamble: &str,
+    prompt: &str,
+    tool: ToolT,
+    tool_name: &'static str,
+    validate: fn(&T) -> Result<(), String>,
+    persist_trace: bool,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Send + Sync + 'static,
+    ToolT: Tool + Clone + 'static,
+{
     let tools = rig::completion::ToolDefinition {
         name: ToolT::NAME.to_string(),
         description: tool.description(),
@@ -1654,15 +1681,17 @@ where
             {
                 Ok(response) => {
                     let completion = serde_json::to_string(&response).unwrap_or_default();
-                    persist_structured_task_trace(
-                        &structured_task_kind(tool_name),
-                        agent.model.as_str(),
-                        preamble,
-                        prompt,
-                        tools.clone(),
-                        Ok(completion),
-                    )
-                    .await;
+                    if persist_trace {
+                        persist_structured_task_trace(
+                            &structured_task_kind(tool_name),
+                            agent.model.as_str(),
+                            preamble,
+                            prompt,
+                            tools.clone(),
+                            Ok(completion),
+                        )
+                        .await;
+                    }
                     return Ok(response);
                 }
                 Err(error) => {
@@ -1693,16 +1722,268 @@ where
     }
 
     let error = last_error.unwrap_or_else(|| "no flash retry model is available".to_string());
-    persist_structured_task_trace(
-        &structured_task_kind(tool_name),
-        initial_agent.model.as_str(),
-        preamble,
-        prompt,
-        tools,
-        Err(error.clone()),
-    )
-    .await;
+    if persist_trace {
+        persist_structured_task_trace(
+            &structured_task_kind(tool_name),
+            initial_agent.model.as_str(),
+            preamble,
+            prompt,
+            tools,
+            Err(error.clone()),
+        )
+        .await;
+    }
     Err(error)
+}
+
+pub(crate) async fn run_flash_benchmark_task(
+    config: &Config,
+    task: crate::benchmark::FlashBenchmarkTask,
+) -> Result<serde_json::Value, String> {
+    use crate::benchmark::{BenchmarkMessage, BenchmarkMessageRole, FlashBenchmarkTask};
+    use crate::context_compaction::{
+        build_summary_preamble, build_summary_task, CompactionSummaryResponse,
+        SubmitCompactionSummaryTool,
+    };
+
+    fn messages(input: Vec<BenchmarkMessage>) -> Vec<Message> {
+        input
+            .into_iter()
+            .map(|message| match message.role {
+                BenchmarkMessageRole::User => Message::User {
+                    content: OneOrMany::one(UserContent::Text(Text::new(message.text))),
+                },
+                BenchmarkMessageRole::Assistant => Message::Assistant {
+                    id: None,
+                    content: OneOrMany::one(AssistantContent::Text(Text::new(message.text))),
+                },
+            })
+            .collect()
+    }
+
+    fn memories(
+        input: Vec<crate::benchmark::BenchmarkMemory>,
+        scope: &str,
+    ) -> Vec<AgentMemoryEntry> {
+        input
+            .into_iter()
+            .map(|memory| AgentMemoryEntry {
+                id: memory.id,
+                scope: scope.to_string(),
+                content: memory.content,
+                created_at: 0,
+                updated_at: 0,
+                last_accessed_at: 0,
+                last_confirmed_at: 0,
+                status: "active".to_string(),
+                source_conv_id: None,
+                source_message_id: None,
+            })
+            .collect()
+    }
+
+    async fn structured<T, ToolT>(
+        config: &Config,
+        preamble: &str,
+        prompt: &str,
+        tool: ToolT,
+        tool_name: &'static str,
+        validate: fn(&T) -> Result<(), String>,
+    ) -> Result<serde_json::Value, String>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize + Send + Sync + 'static,
+        ToolT: Tool + Clone + 'static,
+    {
+        let agent = effective_flash_agent_config(config)?;
+        let response = request_flash_structured_tool_output_with_trace(
+            config, &agent, preamble, prompt, tool, tool_name, validate, false,
+        )
+        .await?;
+        serde_json::to_value(response).map_err(|error| error.to_string())
+    }
+
+    let language = config.language.as_str();
+    match task {
+        FlashBenchmarkTask::Title { messages: input } => {
+            let prompt = append_user_flash_prompt(
+                build_title_agent_task(&messages(input), language),
+                &config.flash_agents.title,
+                language,
+            );
+            structured::<TitleResponse, _>(
+                config,
+                build_title_agent_preamble(language),
+                &prompt,
+                SubmitTitleResponseTool,
+                SubmitTitleResponseTool::NAME,
+                validate_title_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::MemoryQueryRewrite { message } => {
+            let prompt = build_memory_search_query_task(&message, language);
+            structured::<MemorySearchQueryResponse, _>(
+                config,
+                build_memory_search_query_preamble(language),
+                &prompt,
+                SubmitMemorySearchQueryTool,
+                SubmitMemorySearchQueryTool::NAME,
+                validate_memory_search_query_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::MemoryMaintenance {
+            messages: input,
+            workspace_path,
+            global_user_memory,
+            project_user_memory,
+            global_agent_memories,
+            project_agent_memories,
+        } => {
+            let prompt = append_user_flash_prompt(
+                build_memory_agent_task(
+                    &messages(input),
+                    workspace_path.as_deref(),
+                    &global_user_memory,
+                    &project_user_memory,
+                    &memories(global_agent_memories, "global"),
+                    &memories(project_agent_memories, "project"),
+                    language,
+                ),
+                &config.flash_agents.memory,
+                language,
+            );
+            structured::<MemoryFlashResponse, _>(
+                config,
+                &build_memory_agent_preamble(language),
+                &prompt,
+                SubmitMemoryFlashResponseTool,
+                SubmitMemoryFlashResponseTool::NAME,
+                validate_memory_flash_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::SkillCategory { skills: input } => {
+            let skills = input
+                .into_iter()
+                .enumerate()
+                .map(|(index, skill)| SkillMetadata {
+                    name: skill.name,
+                    description: skill.description,
+                    category: skill.category,
+                    dir_name: format!("benchmark-skill-{index}"),
+                    path: format!("benchmark/skill-{index}"),
+                    scope: skill.scope,
+                })
+                .collect::<Vec<_>>();
+            let prompt = append_user_flash_prompt(
+                build_skill_category_task(&skills, language),
+                &config.flash_agents.skill_category,
+                language,
+            );
+            structured::<SkillCategoryResponse, _>(
+                config,
+                skill_category_preamble(language),
+                &prompt,
+                SubmitSkillCategoryResponseTool,
+                SubmitSkillCategoryResponseTool::NAME,
+                validate_skill_category_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::FollowUpSuggestions { user_messages } => {
+            let prompt = append_user_flash_prompt(
+                build_follow_up_suggestions_task(&user_messages, language),
+                &config.flash_agents.suggestions,
+                language,
+            );
+            structured::<SuggestionsResponse, _>(
+                config,
+                build_suggestions_agent_preamble(language),
+                &prompt,
+                SubmitSuggestionsResponseTool,
+                SubmitSuggestionsResponseTool::NAME,
+                validate_suggestions_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::NewConversationSuggestions { titles } => {
+            let prompt = append_user_flash_prompt(
+                build_new_conversation_suggestions_task(&titles, language),
+                &config.flash_agents.suggestions,
+                language,
+            );
+            structured::<SuggestionsResponse, _>(
+                config,
+                build_suggestions_agent_preamble(language),
+                &prompt,
+                SubmitSuggestionsResponseTool,
+                SubmitSuggestionsResponseTool::NAME,
+                validate_suggestions_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::Hook {
+            messages: input,
+            workspace_path,
+        } => {
+            let prompt = append_user_flash_prompt(
+                build_hook_agent_task(&messages(input), workspace_path.as_deref(), language),
+                &config.flash_agents.hook,
+                language,
+            );
+            structured::<HookFlashResponse, _>(
+                config,
+                build_hook_agent_preamble(language),
+                &prompt,
+                SubmitHookFlashResponseTool,
+                SubmitHookFlashResponseTool::NAME,
+                validate_hook_flash_response,
+            )
+            .await
+        }
+        FlashBenchmarkTask::ToolApproval {
+            tool_name,
+            arguments,
+        } => {
+            let arguments = serde_json::to_string(&arguments).map_err(|error| error.to_string())?;
+            let decision =
+                crate::tool_approval::classify_with_flash_benchmark(config, &tool_name, &arguments)
+                    .await;
+            let (decision, reason) = match decision {
+                crate::tool_approval::ApprovalDecision::Allow => ("allow", None),
+                crate::tool_approval::ApprovalDecision::Deny(reason) => ("deny", Some(reason)),
+                crate::tool_approval::ApprovalDecision::Require(reason) => {
+                    ("manual_review", Some(reason))
+                }
+            };
+            Ok(serde_json::json!({ "decision": decision, "reason": reason }))
+        }
+        FlashBenchmarkTask::ContextCompaction {
+            transcript,
+            additional_prompt,
+            max_summary_tokens,
+        } => {
+            let configured = config.context_compaction_prompt.trim();
+            let case_prompt = additional_prompt.trim();
+            let extra_prompt = match (configured.is_empty(), case_prompt.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => configured.to_string(),
+                (true, false) => case_prompt.to_string(),
+                (false, false) => format!("{configured}\n{case_prompt}"),
+            };
+            let prompt = build_summary_task(&transcript, language, &extra_prompt);
+            structured::<CompactionSummaryResponse, _>(
+                config,
+                build_summary_preamble(language),
+                &prompt,
+                SubmitCompactionSummaryTool { max_summary_tokens },
+                SubmitCompactionSummaryTool::NAME,
+                crate::context_compaction::validate_compaction_summary_response,
+            )
+            .await
+        }
+    }
 }
 
 fn structured_tool_failure_kind(error: &str) -> &'static str {
