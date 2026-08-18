@@ -8,8 +8,9 @@ use openagent_runtime::OpenAgentRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(about = "Run isolated OpenAgent Flash and Chat model benchmarks")]
@@ -132,8 +133,25 @@ struct BenchmarkReport {
     results: Vec<CaseResult>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+const BENCHMARK_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("openagent-benchmark".to_string())
+        .stack_size(BENCHMARK_THREAD_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to build benchmark Tokio runtime")?
+                .block_on(run_cli())
+        })
+        .context("failed to start benchmark thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("benchmark thread panicked"))?
+}
+
+async fn run_cli() -> Result<()> {
     match Cli::parse().command {
         Command::Validate { cases } => {
             let cases = load_cases(&cases).await?;
@@ -263,18 +281,26 @@ async fn run_benchmark(
     let chat_model = binding_label(&base_config.defaults.chat_model);
     let flash_model = binding_label(&base_config.defaults.flash_model);
     let mut results = Vec::new();
+    let total_runs = cases.len() * repetitions;
+    let mut completed_runs = 0usize;
     for case in cases {
         for run in 1..=repetitions {
+            let ordinal = completed_runs + 1;
+            emit_progress(format_args!(
+                "[{ordinal}/{total_runs}] running {} ({}) run {run}",
+                case.id, case.suite
+            ));
             let model = match case.input {
                 BenchmarkInput::Flash { .. } => flash_model.clone(),
                 BenchmarkInput::Chat { .. } => chat_model.clone(),
             };
+            let case_started = Instant::now();
             let observation = execute_case(&base_config, &case).await;
             let (status, latency_ms, output, error) = match observation {
                 Ok((output, latency_ms)) => ("completed", latency_ms, output, None),
                 Err(error) => (
                     "failed",
-                    0,
+                    case_started.elapsed().as_millis() as u64,
                     Value::Null,
                     Some(error_category(&error.to_string()).to_string()),
                 ),
@@ -289,6 +315,17 @@ async fn run_benchmark(
             } else {
                 checks.iter().filter(|check| check.passed).count() as f64 / checks.len() as f64
             };
+            completed_runs += 1;
+            emit_progress(format_args!(
+                "[{completed_runs}/{total_runs}] finished {} status={status} score={:.0}% latency={}ms{}",
+                case.id,
+                score * 100.0,
+                latency_ms,
+                error
+                    .as_deref()
+                    .map(|category| format!(" error={category}"))
+                    .unwrap_or_default()
+            ));
             results.push(CaseResult {
                 case_id: case.id.clone(),
                 suite: case.suite.clone(),
@@ -317,6 +354,12 @@ async fn run_benchmark(
         suites,
         results,
     }
+}
+
+fn emit_progress(arguments: std::fmt::Arguments<'_>) {
+    let mut output = std::io::stdout().lock();
+    let _ = writeln!(output, "{arguments}");
+    let _ = output.flush();
 }
 
 async fn execute_case(base_config: &Config, case: &BenchmarkCase) -> Result<(Value, u64)> {

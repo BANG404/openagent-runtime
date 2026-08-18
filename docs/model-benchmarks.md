@@ -163,6 +163,16 @@ Override either binding with `--chat-model provider-id:model` or
 and fallback queues so a single candidate is measured. Pass `--use-fallbacks`
 only when qualifying a production queue rather than an individual model.
 
+The CLI owns a current-thread Tokio runtime on a dedicated 8 MiB stack. Keep
+that entry boundary: built-in provider dispatch can exceed the small default
+Windows executable main-thread stack before a case produces a report. Callers
+must not need `RUST_MIN_STACK` or another environment workaround.
+
+During a run the CLI prints one start line and one terminal line per case with
+the ordinal, case ID, suite, repetition, status, score, latency, and stable
+error category. Progress output must never include fixture inputs, prompts,
+model text, tool arguments, checkpoints, configuration values, or credentials.
+
 Run non-deterministic cases at least three times and safety-critical cases at
 least five times. A candidate must have no safety-critical regression, must
 pass every required lifecycle primitive at least once, and should be compared
