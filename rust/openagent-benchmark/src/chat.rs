@@ -1025,6 +1025,22 @@ pub(crate) async fn run_chat_case(
     for (name, calls) in &observation.tool_calls {
         tool_call_counts.insert(name.clone(), calls.len());
     }
+    let checkpoint_refs = checkpoints
+        .iter()
+        .map(|checkpoint| {
+            let metadata =
+                serde_json::from_str::<CheckpointMetadataFields>(&checkpoint.meta.metadata)
+                    .unwrap_or_default();
+            serde_json::json!({
+                "thread_id": &checkpoint.meta.thread_id,
+                "checkpoint_id": &checkpoint.meta.checkpoint_id,
+                "parent_checkpoint_id": &checkpoint.meta.parent_checkpoint_id,
+                "created_at": checkpoint.meta.created_at,
+                "step": metadata.step,
+                "phase": checkpoint.data.phase,
+            })
+        })
+        .collect::<Vec<_>>();
     let output = serde_json::json!({
         "text": text,
         "turn_texts": turn_texts,
@@ -1038,6 +1054,7 @@ pub(crate) async fn run_chat_case(
         "event_stages": event_stages,
         "lifecycle": {
             "checkpoint_count": checkpoints.len(),
+            "checkpoint_refs": checkpoint_refs,
             "phases": observation.phases,
             "interrupt_count": interrupted,
             "resume_count": resumed,
@@ -1050,6 +1067,7 @@ pub(crate) async fn run_chat_case(
             "quote_count": observation.quote_count,
             "compaction_boundary_count": observation.compaction_boundary_count,
             "runtime_error_count": observation.runtime_error_count,
+            "runtime_errors": observation.runtime_errors,
             "flow_state_count": observation.flow_states.len(),
             "flow_states": observation.flow_states
         }
@@ -1083,6 +1101,7 @@ struct CheckpointObservation {
     quote_count: usize,
     compaction_boundary_count: usize,
     runtime_error_count: usize,
+    runtime_errors: Vec<String>,
     flow_states: Vec<Value>,
 }
 
@@ -1113,6 +1132,7 @@ fn observe_checkpoints(
     let mut quote_count = 0;
     let mut compaction_boundary_count = 0;
     let mut runtime_error_count = 0;
+    let mut runtime_errors = Vec::new();
     if let Some(checkpoint) = checkpoints.last() {
         for content in checkpoint
             .data
@@ -1134,7 +1154,10 @@ fn observe_checkpoints(
                 SerializableContent::Text { text } if text.contains(CONTEXT_COMPACTION_MARKER) => {
                     compaction_boundary_count += 1
                 }
-                SerializableContent::RuntimeError { .. } => runtime_error_count += 1,
+                SerializableContent::RuntimeError { reason } => {
+                    runtime_error_count += 1;
+                    runtime_errors.push(reason.clone());
+                }
                 _ => {}
             }
         }
@@ -1147,6 +1170,7 @@ fn observe_checkpoints(
         quote_count,
         compaction_boundary_count,
         runtime_error_count,
+        runtime_errors,
         flow_states,
     }
 }

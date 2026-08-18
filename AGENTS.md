@@ -60,7 +60,15 @@ touches the host application's transcript UI, read the host repository's
   must exercise Flash tasks through the runtime benchmark facade and Chat
   through `submit_agent_input`; never duplicate provider adapters or agent
   execution. Benchmark runs use isolated state, and committed fixtures and
-  reports must not contain provider secrets, raw prompts, or raw completions.
+  shareable reports must not contain provider secrets, raw prompts, or raw
+  completions. Keep metadata-only progress/trace separate from local sensitive
+  per-case diagnostics, join them with stable diagnostic IDs, and retain only
+  checkpoint-chain metadata rather than checkpoint message contents. An
+  explicit provider/runtime rejection of image input may mark the effective
+  multimodal binding unsupported for that run; later multimodal cases must be
+  skipped without model calls and excluded from score and latency denominators.
+  Transient and generic invalid-request failures must not infer unsupported
+  capability.
   Keep `fixtures/chat-regression.jsonl` and its coverage-guard test aligned with
   the complete Chat matrix in `docs/model-benchmarks.md`. The benchmark grades
   model capability only: instruction following, tool choice and arguments,

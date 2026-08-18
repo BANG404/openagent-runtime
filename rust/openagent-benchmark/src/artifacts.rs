@@ -8,7 +8,9 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
 const TRACE_SCHEMA_VERSION: u32 = 1;
-const MANIFEST_SCHEMA_VERSION: u32 = 1;
+const DIAGNOSTIC_SCHEMA_VERSION: u32 = 1;
+const MANIFEST_SCHEMA_VERSION: u32 = 2;
+const SENSITIVE_DIAGNOSTICS_PATH: &str = "private/diagnostics.jsonl";
 
 pub(crate) struct RunJournal {
     run_id: String,
@@ -16,6 +18,7 @@ pub(crate) struct RunJournal {
     sequence: u64,
     progress: File,
     trace: File,
+    diagnostics: File,
 }
 
 #[derive(Serialize)]
@@ -36,6 +39,18 @@ struct TraceRecord<'a> {
 }
 
 #[derive(Serialize)]
+struct DiagnosticRecord<'a> {
+    schema_version: u32,
+    run_id: &'a str,
+    record_id: &'a str,
+    timestamp_unix_ms: u128,
+    case_id: &'a str,
+    suite: &'a str,
+    repetition: usize,
+    snapshot: Value,
+}
+
+#[derive(Serialize)]
 struct ArtifactManifest<'a> {
     schema_version: u32,
     run_id: &'a str,
@@ -50,6 +65,7 @@ struct ArtifactEntry {
     path: String,
     bytes: u64,
     description: &'static str,
+    sensitive: bool,
 }
 
 impl RunJournal {
@@ -68,20 +84,29 @@ impl RunJournal {
                 }
             }
         }
+        let private_dir = output_dir.join("private");
+        tokio::fs::create_dir_all(&private_dir)
+            .await
+            .with_context(|| format!("failed to create {}", private_dir.display()))?;
         let progress_path = output_dir.join("progress.log");
         let trace_path = output_dir.join("trace.jsonl");
+        let diagnostics_path = output_dir.join(SENSITIVE_DIAGNOSTICS_PATH);
         let progress = File::create(&progress_path)
             .await
             .with_context(|| format!("failed to create {}", progress_path.display()))?;
         let trace = File::create(&trace_path)
             .await
             .with_context(|| format!("failed to create {}", trace_path.display()))?;
+        let diagnostics = File::create(&diagnostics_path)
+            .await
+            .with_context(|| format!("failed to create {}", diagnostics_path.display()))?;
         Ok(Self {
             run_id: format!("benchmark-{}", unix_ms()),
             started: Instant::now(),
             sequence: 0,
             progress,
             trace,
+            diagnostics,
         })
     }
 
@@ -128,9 +153,35 @@ impl RunJournal {
         Ok(())
     }
 
+    pub(crate) async fn diagnostic_snapshot(
+        &mut self,
+        case_id: &str,
+        suite: &str,
+        repetition: usize,
+        snapshot: Value,
+    ) -> Result<String> {
+        let record_id = uuid::Uuid::new_v4().to_string();
+        let record = DiagnosticRecord {
+            schema_version: DIAGNOSTIC_SCHEMA_VERSION,
+            run_id: &self.run_id,
+            record_id: &record_id,
+            timestamp_unix_ms: unix_ms(),
+            case_id,
+            suite,
+            repetition,
+            snapshot,
+        };
+        let mut encoded = serde_json::to_vec(&record)?;
+        encoded.push(b'\n');
+        self.diagnostics.write_all(&encoded).await?;
+        self.diagnostics.flush().await?;
+        Ok(record_id)
+    }
+
     pub(crate) async fn flush(&mut self) -> Result<()> {
         self.progress.flush().await?;
         self.trace.flush().await?;
+        self.diagnostics.flush().await?;
         Ok(())
     }
 
@@ -145,25 +196,35 @@ pub(crate) async fn write_manifest(output_dir: &Path, run_id: &str) -> Result<Pa
             "report_json",
             "report.json",
             "Machine-readable aggregate results and deterministic check outcomes.",
+            false,
         ),
         (
             "report_markdown",
             "report.md",
             "Human-readable model, routing, suite, and failure summary.",
+            false,
         ),
         (
             "progress_log",
             "progress.log",
             "Incrementally flushed operator progress without prompts or completions.",
+            false,
         ),
         (
             "execution_trace",
             "trace.jsonl",
             "Incrementally flushed structured route and lifecycle trajectory.",
+            false,
+        ),
+        (
+            "private_case_diagnostics",
+            SENSITIVE_DIAGNOSTICS_PATH,
+            "Sensitive per-case snapshots with model output, tool effects, and complete runtime errors; keep local.",
+            true,
         ),
     ];
     let mut entries = Vec::new();
-    for (kind, name, description) in artifacts {
+    for (kind, name, description, sensitive) in artifacts {
         let path = output_dir.join(name);
         let metadata = tokio::fs::metadata(&path)
             .await
@@ -173,13 +234,14 @@ pub(crate) async fn write_manifest(output_dir: &Path, run_id: &str) -> Result<Pa
             path: name.to_string(),
             bytes: metadata.len(),
             description,
+            sensitive,
         });
     }
     let manifest = ArtifactManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         run_id,
         generated_at_unix_ms: unix_ms(),
-        privacy: "Fixture inputs, prompts, completions, provider payloads, tool arguments, checkpoints, and credentials are excluded.",
+        privacy: "Shareable reports, progress, and trace exclude fixture inputs, prompts, completions, provider payloads, tool arguments, checkpoints, and credentials. Sensitive per-case snapshots are isolated under private/ and never contain credentials or provider payloads.",
         artifacts: entries,
     };
     let path = output_dir.join("manifest.json");
@@ -223,6 +285,15 @@ mod tests {
             )
             .await
             .unwrap();
+        let diagnostic_id = journal
+            .diagnostic_snapshot(
+                "case-1",
+                "suite",
+                1,
+                serde_json::json!({"output": "raw model response"}),
+            )
+            .await
+            .unwrap();
         let run_id = journal.run_id().to_string();
         journal.flush().await.unwrap();
         tokio::fs::write(output.path().join("report.json"), b"{}")
@@ -239,13 +310,19 @@ mod tests {
         let progress = tokio::fs::read_to_string(output.path().join("progress.log"))
             .await
             .unwrap();
+        let diagnostics = tokio::fs::read_to_string(output.path().join(SENSITIVE_DIAGNOSTICS_PATH))
+            .await
+            .unwrap();
         let manifest_json: Value =
             serde_json::from_slice(&tokio::fs::read(manifest).await.unwrap()).unwrap();
 
         assert!(trace.contains("route_selected"));
         assert!(trace.contains("provider:model"));
         assert!(progress.contains("case 1 started"));
+        assert!(diagnostics.contains(&diagnostic_id));
+        assert!(diagnostics.contains("raw model response"));
         assert_eq!(manifest_json["run_id"], run_id);
-        assert_eq!(manifest_json["artifacts"].as_array().unwrap().len(), 4);
+        assert_eq!(manifest_json["artifacts"].as_array().unwrap().len(), 5);
+        assert_eq!(manifest_json["artifacts"][4]["sensitive"], true);
     }
 }

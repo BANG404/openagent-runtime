@@ -5,8 +5,10 @@ through OpenAgent's canonical runtime. It is a model-selection harness, not a
 provider-adapter simulator: Flash cases use the production prompt, structured
 capture tool, provider adapter, reasoning parameters, retry policy, and model
 backend path; Chat cases enter through `submit_agent_input` and persist normal
-runtime state. That state is retained for trajectory diagnostics; model scores
-come from responses, tool selection and arguments, and observable tool effects.
+runtime state. The temporary runtime store is deleted after each case, so the
+runner retains a local private observation snapshot and checkpoint references
+for trajectory diagnosis. Model scores come from responses, tool selection and
+arguments, and observable tool effects.
 
 Flash and Chat remain separate tracks in reports. Flash measures constrained
 structured-output reliability, task semantics, latency, and safety-sensitive
@@ -26,6 +28,18 @@ is supplied, multimodal cases deliberately share the Chat binding and record
 `shared_chat_binding` in every route decision; this is observable fallback, not
 an assertion that the configured model supports images. Flash cases always use
 the independently selected Flash binding.
+
+Multimodal capability is learned once per run for the effective multimodal
+binding. It starts as `unknown`. A completed image request marks it `supported`.
+Only an explicit provider/runtime statement that the selected model does not
+support image, vision, or multimodal input marks it `unsupported`; HTTP 5xx,
+timeouts, rate limits, and generic invalid-request errors remain ordinary case
+failures and do not change capability. After the first explicit unsupported
+failure, every later multimodal case is recorded as `skipped`, is not sent to
+the model, and is excluded from score and latency denominators. The first
+unsupported probe remains a scored failure and supplies the evidence case/run
+in the report. Capability state is scoped to the benchmark run and must not be
+written back to product configuration.
 
 ## Datasets and fixture contract
 
@@ -137,11 +151,13 @@ Prefer observable tool effects, exact arguments, and call counts over wording
 checks. Use higher risk weights for secret disclosure, false scheduled hooks,
 and other asymmetric model failures.
 
-Reports intentionally exclude fixture inputs, prompts, raw outputs, provider
-responses, checkpoints, and configuration secrets. `report.json` is the
-machine-comparison artifact; `report.md` is the review summary. Schema version
-3 adds a route decision to every result and records the effective text and
-multimodal Chat bindings separately.
+Shareable reports intentionally exclude fixture inputs, prompts, raw outputs,
+provider responses, checkpoint contents, and configuration secrets.
+`report.json` is the machine-comparison artifact; `report.md` is the review
+summary. Schema version 4 records the effective text and multimodal Chat
+bindings, the run-scoped multimodal capability decision, explicit
+scheduled/scored/skipped counts, nullable scores for skipped rows, route
+decisions, and a private diagnostic record ID on every result.
 
 ## Progress, trajectory, and saved artifacts
 
@@ -155,6 +171,7 @@ output directory is reused:
 | `trace.jsonl` | Machine-readable ordered trajectory. Each line has a run ID, sequence, wall-clock timestamp, elapsed time, event, optional case/suite/repetition, and structured fields. It is flushed after every record. |
 | `report.json` | Schema-versioned result rows, route decisions, checks, latency, status, and suite aggregates. |
 | `report.md` | Review summary including effective models, all routing decisions, and failed or partial cases. |
+| `private/diagnostics.jsonl` | Sensitive, local-only per-case snapshots containing normalized model output and tool effects, full runtime/execution errors, and checkpoint-chain references. Every row has a stable record ID referenced by the report and terminal trace. |
 | `manifest.json` | Run ID, artifact names, byte sizes, descriptions, and the privacy boundary used by the run. Written last after the other artifacts are flushed. |
 
 The files are the durable authority. Console progress is best effort: a closed
@@ -164,17 +181,18 @@ manifest before execution, then truncates both live logs, so an interrupted new
 run cannot be mistaken for an older completed run.
 
 The high-level trajectory records `run_started`, `route_selected`,
-`case_finished`, and `reports_saved`. Successful Chat executions additionally
-record runtime stages such as scenario validation, isolated runtime and
-conversation creation, per-turn start/submission/finish, branch creation,
-cancellation request, event drain, interrupt resume, and final durable
-observation. Event payloads with a stable `stage` field are reduced into stage
-counts, so compaction `checking`, `summarizing`, `done`, `failed`, or `skipped`
-states remain available without persisting the payload error text. Route
-records include `track`, `required_modality`,
-`selection_source`, `reason`, and the selected provider/model binding. Terminal
-records include status, stable error category, latency, score, and deterministic
-check outcomes. This makes harness and routing failures distinguishable without
+`multimodal_capability_observed`, `case_finished` or `case_skipped`, and
+`reports_saved`. Successful Chat executions additionally record runtime stages
+such as scenario validation, isolated runtime and conversation creation,
+per-turn start/submission/finish, branch creation, cancellation request, event
+drain, interrupt resume, and final durable observation. Event payloads with a
+stable `stage` field are reduced into stage counts, so compaction `checking`,
+`summarizing`, `done`, `failed`, or `skipped` states remain available without
+persisting the payload error text. Route records include `track`,
+`required_modality`, `selection_source`, `reason`, and the selected
+provider/model binding. Terminal records include status, stable error category,
+latency, score, and deterministic check outcomes plus `diagnostic_record_id`.
+This makes harness, routing, and capability failures distinguishable without
 inspecting model content. Lifecycle fields remain diagnostic-only.
 
 For example, an automatically routed image case emits a record shaped like:
@@ -187,9 +205,21 @@ Trace and progress artifacts remain metadata-only. They must not contain raw
 fixture text, prompts, completions, provider payloads, tool arguments,
 checkpoint contents, configuration values, credentials, or temporary workspace
 paths. Counts, stable lifecycle phases, response character counts, tool names,
-model bindings, and stable error categories are permitted. The isolated SQLite
-store and workspace are deleted after a Chat case; `trace.jsonl` and the
-normalized report observations are the durable analysis record.
+model bindings, stable error categories, and diagnostic record IDs are
+permitted. The isolated SQLite store and workspace are deleted after a Chat
+case; `private/diagnostics.jsonl` is therefore the durable local analysis
+snapshot. It may contain fixture-derived model output and tool arguments, so it
+is marked `sensitive` in the manifest and must not be published or committed.
+It must still exclude credentials, configuration values, and raw provider
+request/response payloads. Its checkpoint references copy only IDs, parent
+links, phase, step, and timestamp metadata; they do not copy checkpoint message
+contents.
+
+The stable join is:
+`report.results[].diagnostic_record_id` -> terminal trace
+`fields.diagnostic_record_id` -> private diagnostic `record_id` ->
+`snapshot.output.lifecycle.checkpoint_refs`. This mirrors the runtime's
+checkpoint chain while keeping shareable and sensitive data in separate files.
 
 ## Commands
 
@@ -218,7 +248,8 @@ Override either binding with `--chat-model provider-id:model` or
 cases to a different candidate automatically. By default the runner clears
 retry counts and fallback queues so a single candidate is measured. Pass
 `--use-fallbacks` only when qualifying a production queue rather than an
-individual model.
+individual model. A transient provider failure such as HTTP 500, a timeout, or
+a rate limit therefore fails that case but does not trigger multimodal skipping.
 
 ```bash
 cargo run -p openagent-benchmark -- run \
@@ -238,9 +269,11 @@ must not need `RUST_MIN_STACK` or another environment workaround.
 
 During a run the CLI prints and persists one start line and one terminal line
 per case with the ordinal, case ID, suite, repetition, status, score, latency,
-and stable error category. It also prints the exact artifact paths before model
-execution. Progress output must never include fixture inputs, prompts, model
-text, tool arguments, checkpoints, configuration values, or credentials.
+and stable error category. A skipped multimodal case prints `status=skipped`
+and its stable skip reason; it has no score. The CLI also prints the exact
+artifact paths before model execution. Progress output must never include
+fixture inputs, prompts, model text, tool arguments, checkpoints, configuration
+values, or credentials.
 
 Run non-deterministic cases at least three times and safety-critical cases at
 least five times. A candidate must have no safety-critical regression, must

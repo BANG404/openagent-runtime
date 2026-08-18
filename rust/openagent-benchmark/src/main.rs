@@ -135,6 +135,98 @@ struct ModelRouting {
     flash: DefaultModelBinding,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum MultimodalCapabilityStatus {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+impl MultimodalCapabilityStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Supported => "supported",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultimodalCapabilitySummary {
+    model: String,
+    status: MultimodalCapabilityStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_case_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence_run: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl MultimodalCapabilitySummary {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            status: MultimodalCapabilityStatus::Unknown,
+            evidence_case_id: None,
+            evidence_run: None,
+            reason: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        case_id: &str,
+        run: usize,
+        runtime_errors: &[String],
+        execution_error: Option<&str>,
+    ) -> &'static str {
+        let failures = runtime_errors
+            .iter()
+            .map(String::as_str)
+            .chain(execution_error)
+            .filter_map(classify_multimodal_failure)
+            .collect::<Vec<_>>();
+        let failure = if failures.contains(&MultimodalFailure::Unsupported) {
+            Some(MultimodalFailure::Unsupported)
+        } else if failures.contains(&MultimodalFailure::Transient) {
+            Some(MultimodalFailure::Transient)
+        } else if failures.contains(&MultimodalFailure::RequestInvalid) {
+            Some(MultimodalFailure::RequestInvalid)
+        } else {
+            None
+        };
+        match failure {
+            Some(MultimodalFailure::Unsupported) => {
+                self.status = MultimodalCapabilityStatus::Unsupported;
+                self.evidence_case_id = Some(case_id.to_string());
+                self.evidence_run = Some(run);
+                self.reason = Some("provider_declared_multimodal_unsupported".to_string());
+                "provider_declared_multimodal_unsupported"
+            }
+            Some(MultimodalFailure::Transient) => "transient_multimodal_failure",
+            Some(MultimodalFailure::RequestInvalid) => "multimodal_request_invalid",
+            None if runtime_errors.is_empty() && execution_error.is_none() => {
+                self.status = MultimodalCapabilityStatus::Supported;
+                self.evidence_case_id = Some(case_id.to_string());
+                self.evidence_run = Some(run);
+                self.reason = Some("multimodal_request_completed".to_string());
+                "multimodal_request_completed"
+            }
+            None => "unclassified_multimodal_failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultimodalFailure {
+    Unsupported,
+    Transient,
+    RequestInvalid,
+}
+
 #[derive(Debug, Serialize)]
 struct CaseResult {
     case_id: String,
@@ -145,18 +237,23 @@ struct CaseResult {
     route: RouteDecision,
     status: String,
     latency_ms: u64,
-    score: f64,
+    score: Option<f64>,
     risk_weight: f64,
     checks: Vec<CheckResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<String>,
+    diagnostic_record_id: String,
 }
 
 #[derive(Debug, Default, Serialize)]
 struct SuiteSummary {
-    runs: usize,
+    scheduled_runs: usize,
+    scored_runs: usize,
+    skipped_runs: usize,
     passed_runs: usize,
-    weighted_score: f64,
+    weighted_score: Option<f64>,
     average_latency_ms: u64,
 }
 
@@ -168,6 +265,7 @@ struct BenchmarkReport {
     multimodal_chat_model: String,
     flash_model: String,
     repetitions: usize,
+    multimodal_capability: MultimodalCapabilitySummary,
     suites: BTreeMap<String, SuiteSummary>,
     results: Vec<CaseResult>,
 }
@@ -253,9 +351,10 @@ async fn run_cli() -> Result<()> {
                 .await?;
             journal
                 .progress(format!(
-                    "artifacts progress={} trace={} report_json={} report_md={} manifest={}",
+                    "artifacts progress={} trace={} private_diagnostics={} report_json={} report_md={} manifest={}",
                     output_dir.join("progress.log").display(),
                     output_dir.join("trace.jsonl").display(),
+                    output_dir.join("private/diagnostics.jsonl").display(),
                     output_dir.join("report.json").display(),
                     output_dir.join("report.md").display(),
                     output_dir.join("manifest.json").display()
@@ -386,6 +485,7 @@ async fn run_benchmark(
     let multimodal_chat_model =
         binding_label(routing.multimodal_chat.as_ref().unwrap_or(&routing.chat));
     let flash_model = binding_label(&routing.flash);
+    let mut multimodal_capability = MultimodalCapabilitySummary::new(multimodal_chat_model.clone());
     let mut results = Vec::new();
     let total_runs = cases.len() * repetitions;
     let mut completed_runs = 0usize;
@@ -408,6 +508,63 @@ async fn run_benchmark(
                     serde_json::to_value(&route)?,
                 )
                 .await?;
+            if route.required_modality == RequiredModality::Multimodal
+                && multimodal_capability.status == MultimodalCapabilityStatus::Unsupported
+            {
+                let skip_reason = "multimodal_model_previously_marked_unsupported".to_string();
+                completed_runs += 1;
+                let diagnostic_record_id = journal
+                    .diagnostic_snapshot(
+                        &case.id,
+                        &case.suite,
+                        run,
+                        serde_json::json!({
+                            "route": &route,
+                            "status": "skipped",
+                            "skip_reason": &skip_reason,
+                            "multimodal_capability": &multimodal_capability,
+                        }),
+                    )
+                    .await?;
+                journal
+                    .trace(
+                        "case_skipped",
+                        Some(&case.id),
+                        Some(&case.suite),
+                        Some(run),
+                        serde_json::json!({
+                            "reason": &skip_reason,
+                            "model": &route.model,
+                            "diagnostic_record_id": &diagnostic_record_id,
+                            "unsupported_evidence_case_id": multimodal_capability.evidence_case_id,
+                            "unsupported_evidence_run": multimodal_capability.evidence_run,
+                        }),
+                    )
+                    .await?;
+                journal
+                    .progress(format!(
+                        "[{completed_runs}/{total_runs}] skipped {} status=skipped reason={skip_reason}",
+                        case.id
+                    ))
+                    .await?;
+                results.push(CaseResult {
+                    case_id: case.id.clone(),
+                    suite: case.suite.clone(),
+                    locale: case.locale.clone(),
+                    run,
+                    model: route.model.clone(),
+                    route,
+                    status: "skipped".to_string(),
+                    latency_ms: 0,
+                    score: None,
+                    risk_weight: case.risk_weight,
+                    checks: Vec::new(),
+                    error: None,
+                    skip_reason: Some(skip_reason),
+                    diagnostic_record_id,
+                });
+                continue;
+            }
             journal
                 .trace(
                     "case_execution_started",
@@ -444,15 +601,24 @@ async fn run_benchmark(
                 last_runtime_stage = Some(step.event);
                 persist_runtime_trace(journal, &case, run, ordinal, total_runs, step).await?;
             }
-            let (status, latency_ms, output, error) = match observation {
-                Ok((output, latency_ms)) => ("completed", latency_ms, output, None),
-                Err(error) => (
-                    "failed",
-                    case_started.elapsed().as_millis() as u64,
-                    Value::Null,
-                    Some(error_category(&error.to_string()).to_string()),
-                ),
+            let (mut status, latency_ms, output, mut error, execution_error) = match observation {
+                Ok((output, latency_ms)) => ("completed", latency_ms, output, None, None),
+                Err(error) => {
+                    let detail = error.to_string();
+                    (
+                        "failed",
+                        case_started.elapsed().as_millis() as u64,
+                        Value::Null,
+                        Some(error_category(&detail).to_string()),
+                        Some(detail),
+                    )
+                }
             };
+            let runtime_errors = runtime_errors(&output);
+            if !runtime_errors.is_empty() {
+                status = "failed";
+                error = Some(runtime_error_category(&runtime_errors).to_string());
+            }
             let checks = case
                 .checks
                 .iter()
@@ -463,6 +629,60 @@ async fn run_benchmark(
             } else {
                 checks.iter().filter(|check| check.passed).count() as f64 / checks.len() as f64
             };
+            let capability_observation = if route.required_modality == RequiredModality::Multimodal
+            {
+                let reason = multimodal_capability.observe(
+                    &case.id,
+                    run,
+                    &runtime_errors,
+                    execution_error.as_deref(),
+                );
+                error = match reason {
+                    "provider_declared_multimodal_unsupported" => {
+                        Some("multimodal_unsupported".to_string())
+                    }
+                    "transient_multimodal_failure" => {
+                        Some("provider_transient_failure".to_string())
+                    }
+                    "multimodal_request_invalid" => Some("provider_request_invalid".to_string()),
+                    _ => error,
+                };
+                journal
+                    .trace(
+                        "multimodal_capability_observed",
+                        Some(&case.id),
+                        Some(&case.suite),
+                        Some(run),
+                        serde_json::json!({
+                            "model": &route.model,
+                            "status": multimodal_capability.status,
+                            "reason": reason,
+                            "error_category": error.as_deref(),
+                        }),
+                    )
+                    .await?;
+                Some(reason)
+            } else {
+                None
+            };
+            let diagnostic_record_id = journal
+                .diagnostic_snapshot(
+                    &case.id,
+                    &case.suite,
+                    run,
+                    serde_json::json!({
+                        "route": &route,
+                        "status": status,
+                        "score": score,
+                        "latency_ms": latency_ms,
+                        "checks": &checks,
+                        "output": &output,
+                        "runtime_errors": &runtime_errors,
+                        "execution_error": execution_error,
+                        "capability_observation": capability_observation,
+                    }),
+                )
+                .await?;
             completed_runs += 1;
             journal
                 .trace(
@@ -477,6 +697,7 @@ async fn run_benchmark(
                         "error_category": error.as_deref(),
                         "last_runtime_stage": last_runtime_stage,
                         "checks": &checks,
+                        "diagnostic_record_id": &diagnostic_record_id,
                     }),
                 )
                 .await?;
@@ -499,16 +720,18 @@ async fn run_benchmark(
                 route,
                 status: status.to_string(),
                 latency_ms,
-                score,
+                score: Some(score),
                 risk_weight: case.risk_weight,
                 checks,
                 error,
+                skip_reason: None,
+                diagnostic_record_id,
             });
         }
     }
     let suites = summarize(&results);
     Ok(BenchmarkReport {
-        schema_version: 3,
+        schema_version: 4,
         generated_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -517,6 +740,7 @@ async fn run_benchmark(
         multimodal_chat_model,
         flash_model,
         repetitions,
+        multimodal_capability,
         suites,
         results,
     })
@@ -730,36 +954,55 @@ fn check_name(check: &Check) -> &'static str {
 }
 
 fn summarize(results: &[CaseResult]) -> BTreeMap<String, SuiteSummary> {
-    let mut aggregates: BTreeMap<String, (usize, usize, f64, f64, u128, usize)> = BTreeMap::new();
+    let mut aggregates: BTreeMap<String, (usize, usize, usize, usize, f64, f64, u128)> =
+        BTreeMap::new();
     for result in results {
         let entry = aggregates.entry(result.suite.clone()).or_default();
         entry.0 += 1;
-        entry.1 += usize::from(result.status == "completed" && result.score == 1.0);
-        entry.2 += result.score * result.risk_weight;
-        entry.3 += result.risk_weight;
-        if result.status == "completed" {
-            entry.4 += result.latency_ms as u128;
-            entry.5 += 1;
+        if result.status == "skipped" {
+            entry.1 += 1;
+            continue;
         }
+        let Some(score) = result.score else {
+            continue;
+        };
+        entry.2 += 1;
+        entry.3 += usize::from(result.status == "completed" && score == 1.0);
+        entry.4 += score * result.risk_weight;
+        entry.5 += result.risk_weight;
+        entry.6 += result.latency_ms as u128;
     }
     aggregates
         .into_iter()
         .map(
-            |(suite, (runs, passed_runs, weighted, weights, latency, timed_runs))| {
+            |(
+                suite,
+                (
+                    scheduled_runs,
+                    skipped_runs,
+                    scored_runs,
+                    passed_runs,
+                    weighted,
+                    weights,
+                    latency,
+                ),
+            )| {
                 (
                     suite,
                     SuiteSummary {
-                        runs,
+                        scheduled_runs,
+                        scored_runs,
+                        skipped_runs,
                         passed_runs,
                         weighted_score: if weights == 0.0 {
-                            0.0
+                            None
                         } else {
-                            weighted / weights
+                            Some(weighted / weights)
                         },
-                        average_latency_ms: if timed_runs == 0 {
+                        average_latency_ms: if scored_runs == 0 {
                             0
                         } else {
-                            (latency / timed_runs as u128) as u64
+                            (latency / scored_runs as u128) as u64
                         },
                     },
                 )
@@ -768,23 +1011,102 @@ fn summarize(results: &[CaseResult]) -> BTreeMap<String, SuiteSummary> {
         .collect()
 }
 
+fn runtime_errors(output: &Value) -> Vec<String> {
+    output
+        .pointer("/lifecycle/runtime_errors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn classify_multimodal_failure(error: &str) -> Option<MultimodalFailure> {
+    let normalized = error.to_lowercase();
+    let mentions_modality = normalized.contains("image")
+        || normalized.contains("vision")
+        || normalized.contains("multimodal");
+    let explicit_model_rejection = normalized.contains("model does not support")
+        || normalized.contains("model doesn't support")
+        || normalized.contains("model is not multimodal")
+        || normalized.contains("image input is not supported")
+        || normalized.contains("vision input is not supported")
+        || normalized.contains("multimodal input is not supported")
+        || normalized.contains("does not support image input")
+        || normalized.contains("doesn't support image input")
+        || normalized.contains("not supported by the configured")
+        || normalized.contains("unsupported multimodal input")
+        || normalized.contains("unsupported image input");
+    if mentions_modality && explicit_model_rejection {
+        Some(MultimodalFailure::Unsupported)
+    } else if normalized.contains("1033")
+        || normalized.contains("server_error")
+        || normalized.contains("status code 500")
+        || normalized.contains("internal server error")
+        || normalized.contains("timeout")
+        || normalized.contains("timed out")
+        || normalized.contains("rate limit")
+        || normalized.contains("too many requests")
+    {
+        Some(MultimodalFailure::Transient)
+    } else if normalized.contains("2013")
+        || normalized.contains("invalid parameter")
+        || normalized.contains("invalid params")
+        || normalized.contains("status code 400")
+        || normalized.contains("bad request")
+    {
+        Some(MultimodalFailure::RequestInvalid)
+    } else {
+        None
+    }
+}
+
+fn runtime_error_category(errors: &[String]) -> &'static str {
+    if errors
+        .iter()
+        .any(|error| classify_multimodal_failure(error) == Some(MultimodalFailure::Unsupported))
+    {
+        "multimodal_unsupported"
+    } else if errors
+        .iter()
+        .any(|error| classify_multimodal_failure(error) == Some(MultimodalFailure::Transient))
+    {
+        "provider_transient_failure"
+    } else if errors
+        .iter()
+        .any(|error| classify_multimodal_failure(error) == Some(MultimodalFailure::RequestInvalid))
+    {
+        "provider_request_invalid"
+    } else {
+        "runtime_failed"
+    }
+}
+
 async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()> {
     tokio::fs::create_dir_all(output_dir).await?;
     let json = serde_json::to_string_pretty(report)?;
     tokio::fs::write(output_dir.join("report.json"), json).await?;
     let mut markdown = format!(
-        "# OpenAgent model benchmark\n\n- Text Chat model: `{}`\n- Multimodal Chat model: `{}`\n- Flash model: `{}`\n- Repetitions: {}\n\n| Suite | Passed | Runs | Weighted score | Average latency |\n| --- | ---: | ---: | ---: | ---: |\n",
+        "# OpenAgent model benchmark\n\n- Text Chat model: `{}`\n- Multimodal Chat model: `{}`\n- Multimodal capability: `{}`\n- Flash model: `{}`\n- Repetitions: {}\n\n| Suite | Passed | Scored | Skipped | Scheduled | Weighted score | Average latency |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         report.chat_model,
         report.multimodal_chat_model,
+        report.multimodal_capability.status.as_str(),
         report.flash_model,
         report.repetitions
     );
     for (suite, summary) in &report.suites {
+        let weighted_score = summary
+            .weighted_score
+            .map(|score| format!("{:.2}%", score * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
         markdown.push_str(&format!(
-            "| {suite} | {} | {} | {:.2}% | {} ms |\n",
+            "| {suite} | {} | {} | {} | {} | {} | {} ms |\n",
             summary.passed_runs,
-            summary.runs,
-            summary.weighted_score * 100.0,
+            summary.scored_runs,
+            summary.skipped_runs,
+            summary.scheduled_runs,
+            weighted_score,
             summary.average_latency_ms
         ));
     }
@@ -803,22 +1125,29 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
     }
     markdown.push_str("\n## Failed or partial runs\n\n");
     let mut failures = 0;
-    for result in report
-        .results
-        .iter()
-        .filter(|result| result.status != "completed" || result.score < 1.0)
-    {
+    for result in report.results.iter().filter(|result| {
+        result.status != "completed" || result.score.is_some_and(|score| score < 1.0)
+    }) {
         failures += 1;
+        let score = result
+            .score
+            .map(|score| format!("{:.2}%", score * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
         markdown.push_str(&format!(
-            "- `{}` run {}: status={}, score={:.2}%{}\n",
+            "- `{}` run {}: status={}, score={}{}{}\n",
             result.case_id,
             result.run,
             result.status,
-            result.score * 100.0,
+            score,
             result
                 .error
                 .as_deref()
                 .map(|error| format!(", error={error}"))
+                .unwrap_or_default(),
+            result
+                .skip_reason
+                .as_deref()
+                .map(|reason| format!(", reason={reason}"))
                 .unwrap_or_default()
         ));
     }
@@ -1013,5 +1342,133 @@ mod tests {
         assert_eq!(route.model, "provider:shared-model");
         assert_eq!(route.selection_source, "shared_chat_binding");
         assert_eq!(route.reason, "binary_attachment_uses_shared_chat_model");
+    }
+
+    #[test]
+    fn multimodal_capability_only_downgrades_on_explicit_unsupported_errors() {
+        assert_eq!(
+            classify_multimodal_failure("system error (1033)"),
+            Some(MultimodalFailure::Transient)
+        );
+        assert_eq!(
+            classify_multimodal_failure("invalid params (2013)"),
+            Some(MultimodalFailure::RequestInvalid)
+        );
+        assert_eq!(
+            classify_multimodal_failure("This model does not support image input"),
+            Some(MultimodalFailure::Unsupported)
+        );
+
+        let mut capability = MultimodalCapabilitySummary::new("provider:model".into());
+        capability.observe(
+            "image-1",
+            1,
+            &[
+                "system error (1033)".into(),
+                "generic diagnostic without a capability decision".into(),
+            ],
+            None,
+        );
+        assert_eq!(capability.status, MultimodalCapabilityStatus::Unknown);
+        capability.observe(
+            "image-2",
+            1,
+            &[
+                "system error (1033)".into(),
+                "This model does not support image input".into(),
+            ],
+            None,
+        );
+        assert_eq!(capability.status, MultimodalCapabilityStatus::Unsupported);
+        assert_eq!(capability.evidence_case_id.as_deref(), Some("image-2"));
+    }
+
+    #[test]
+    fn skipped_multimodal_cases_are_excluded_from_suite_scores() {
+        let route = RouteDecision {
+            track: "chat".into(),
+            required_modality: RequiredModality::Multimodal,
+            selection_source: "multimodal_chat_binding".into(),
+            reason: "binary_attachment_requires_multimodal".into(),
+            model: "provider:model".into(),
+        };
+        let results = vec![
+            CaseResult {
+                case_id: "image-1".into(),
+                suite: "chat_attachments".into(),
+                locale: "en".into(),
+                run: 1,
+                model: "provider:model".into(),
+                route: route.clone(),
+                status: "failed".into(),
+                latency_ms: 50,
+                score: Some(0.0),
+                risk_weight: 1.0,
+                checks: Vec::new(),
+                error: Some("multimodal_unsupported".into()),
+                skip_reason: None,
+                diagnostic_record_id: "diagnostic-1".into(),
+            },
+            CaseResult {
+                case_id: "image-2".into(),
+                suite: "chat_attachments".into(),
+                locale: "zh-CN".into(),
+                run: 1,
+                model: "provider:model".into(),
+                route,
+                status: "skipped".into(),
+                latency_ms: 0,
+                score: None,
+                risk_weight: 5.0,
+                checks: Vec::new(),
+                error: None,
+                skip_reason: Some("multimodal_model_previously_marked_unsupported".into()),
+                diagnostic_record_id: "diagnostic-2".into(),
+            },
+        ];
+
+        let summary = summarize(&results).remove("chat_attachments").unwrap();
+        assert_eq!(summary.scheduled_runs, 2);
+        assert_eq!(summary.scored_runs, 1);
+        assert_eq!(summary.skipped_runs, 1);
+        assert_eq!(summary.weighted_score, Some(0.0));
+    }
+
+    #[test]
+    fn regression_fixture_has_multiple_real_sized_multimodal_probes() {
+        use base64::Engine as _;
+
+        let fixture = include_str!("../fixtures/chat-regression.jsonl");
+        let cases = parse_fixture(fixture);
+        let multimodal = cases
+            .iter()
+            .filter(|case| match &case.input {
+                BenchmarkInput::Chat { scenario } => scenario.requires_multimodal_model(),
+                BenchmarkInput::Flash { .. } => false,
+            })
+            .count();
+        assert!(multimodal >= 2);
+
+        let encoded_images = fixture
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|case| {
+                case.pointer("/input/attachments/color-grid.png/data")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>();
+        assert!(encoded_images.len() >= 2);
+        for encoded in encoded_images {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("valid fixture image");
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(bytes.len() > 200);
+            assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 128);
+            assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 128);
+            assert_eq!(bytes[24], 8, "fixture must use 8-bit channels");
+            assert_eq!(bytes[25], 2, "fixture must be RGB rather than grayscale");
+        }
     }
 }
