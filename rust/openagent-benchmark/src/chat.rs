@@ -658,7 +658,7 @@ pub(crate) async fn run_chat_case(
         };
         match submission {
             Ok(SubmissionOutcome::RunCompleted) => {}
-            Ok(outcome) => bail!("chat benchmark returned an unexpected outcome: {outcome:?}"),
+            Ok(SubmissionOutcome::ImmediateCommand { .. }) => {}
             Err(error) if turn.cancel_after_ms.is_some() => {
                 *event_counts
                     .entry("submission_cancel_error".into())
