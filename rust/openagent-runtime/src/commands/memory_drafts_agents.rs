@@ -1259,6 +1259,69 @@ fn validate_hook_flash_response(response: &HookFlashResponse) -> Result<(), Stri
     Ok(())
 }
 
+fn parse_validated_structured_response<T>(
+    raw: &str,
+    validate: fn(&T) -> Result<(), String>,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let trimmed = raw.trim();
+    let json = if trimmed.starts_with("```") {
+        let (opening, body) = trimmed
+            .split_once('\n')
+            .ok_or_else(|| "structured response fence is incomplete".to_string())?;
+        if opening != "```" && !opening.eq_ignore_ascii_case("```json") {
+            return Err("structured response uses an unsupported fence".to_string());
+        }
+        body.strip_suffix("```")
+            .map(str::trim)
+            .ok_or_else(|| "structured response fence is incomplete".to_string())?
+    } else {
+        trimmed
+    };
+    let response = serde_json::from_str::<T>(json)
+        .map_err(|error| format!("failed to parse structured response: {error}"))?;
+    validate(&response)?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod structured_response_tests {
+    use super::{
+        parse_validated_structured_response, validate_hook_flash_response, HookFlashResponse,
+    };
+
+    #[test]
+    fn accepts_valid_plain_or_fenced_single_tool_arguments() {
+        for raw in [
+            r#"{"hooks":[]}"#,
+            "```json\n{\"hooks\":[]}\n```",
+            "```\n{\"hooks\":[]}\n```",
+        ] {
+            let response: HookFlashResponse =
+                parse_validated_structured_response(raw, validate_hook_flash_response)
+                    .expect("valid structured response");
+            assert!(response.hooks.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_prose_wrapped_invalid_or_schema_failing_json() {
+        for raw in [
+            "Here is the result: {\"hooks\":[]}",
+            "```json\n{\"hooks\":[]}",
+            r#"{"hooks":[{"message":""}]}"#,
+        ] {
+            assert!(parse_validated_structured_response::<HookFlashResponse>(
+                raw,
+                validate_hook_flash_response,
+            )
+            .is_err());
+        }
+    }
+}
+
 pub(crate) async fn request_structured_tool_output<T, ToolT>(
     agent_config: &AgentConfig,
     preamble: &str,
@@ -1294,14 +1357,14 @@ where
 
     let captured = captured.lock().ok().and_then(|captured| captured.clone());
     if let Some(raw) = captured {
-        return serde_json::from_str::<T>(&raw)
+        return parse_validated_structured_response(&raw, validate)
             .map_err(|error| format!("failed to parse captured structured tool output: {error}"));
     }
 
     match prompt_result {
-        Ok(raw) => Err(format!(
-            "model ended without a valid {tool_name} tool call; final response: {raw}"
-        )),
+        Ok(raw) => parse_validated_structured_response(&raw, validate).map_err(|_| {
+            format!("model ended without a valid {tool_name} tool call; final response: {raw}")
+        }),
         Err(error) => Err(format!(
             "model failed to produce a valid {tool_name} tool call within {STRUCTURED_TOOL_MAX_TURNS} turns: {error}"
         )),

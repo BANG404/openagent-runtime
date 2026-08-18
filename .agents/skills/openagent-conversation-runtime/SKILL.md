@@ -148,6 +148,11 @@ state transition over reconciliation or reconstruction heuristics.
   `reasoning.effort` additional parameters to every Rig agent construction
   path (ordinary chat, interrupt resume, and structured flash work); never
   project that provider control to other dialects or registered host backends.
+- Structured Flash work should prefer the registered capture tool. When a
+  single-tool request ends without a tool call, accept only a whole-response
+  JSON object (optionally inside one JSON fence) that deserializes to the same
+  response type and passes the same semantic validator. Never extract JSON
+  from surrounding prose or bypass the task validator.
 
 ## Compaction
 
