@@ -8,14 +8,14 @@ use openagent_runtime::{
     AgentInputRequest, CreateConversationRequest, ResumeInterruptRequest, RuntimeEventReceiver,
     RuntimeTool, RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome, UserMessageContext,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc::UnboundedSender, Mutex};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChatScenario {
@@ -114,6 +114,41 @@ impl ChatScenario {
         }
         Ok(())
     }
+
+    pub(crate) fn requires_multimodal_model(&self) -> bool {
+        self.turns.iter().any(|turn| {
+            turn.attachments.iter().any(|name| {
+                matches!(
+                    self.attachments.get(name),
+                    Some(AttachmentFixture::Base64 { .. })
+                )
+            })
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RuntimeTraceStep {
+    pub(crate) elapsed_ms: u64,
+    pub(crate) event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<usize>,
+    pub(crate) fields: Value,
+}
+
+fn push_trace(
+    trace: &UnboundedSender<RuntimeTraceStep>,
+    started: Instant,
+    event: &'static str,
+    turn: Option<usize>,
+    fields: Value,
+) {
+    let _ = trace.send(RuntimeTraceStep {
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        event,
+        turn,
+        fields,
+    });
 }
 
 #[derive(Default)]
@@ -506,8 +541,24 @@ impl RuntimeTool for AskUserTool {
 pub(crate) async fn run_chat_case(
     mut config: Config,
     scenario: &ChatScenario,
+    trace: &UnboundedSender<RuntimeTraceStep>,
 ) -> Result<(Value, u64)> {
+    let started = Instant::now();
     scenario.validate()?;
+    push_trace(
+        trace,
+        started,
+        "chat_scenario_validated",
+        None,
+        serde_json::json!({
+            "turn_count": scenario.turns.len(),
+            "requires_multimodal_model": scenario.requires_multimodal_model(),
+            "tool_profile": match scenario.tool_profile {
+                ToolProfile::Benchmark => "benchmark",
+                ToolProfile::Production => "production",
+            },
+        }),
+    );
     config.context_compaction_enabled = scenario.context_compaction.is_some();
     if let Some(compaction) = &scenario.context_compaction {
         config.context_compaction_threshold = compaction.threshold.max(1_000);
@@ -570,6 +621,17 @@ pub(crate) async fn run_chat_case(
         .build()
         .context("failed to build Chat benchmark runtime")?
         .runtime;
+    push_trace(
+        trace,
+        started,
+        "chat_runtime_built",
+        None,
+        serde_json::json!({
+            "isolated_sqlite": true,
+            "isolated_workspace": true,
+            "context_compaction_enabled": scenario.context_compaction.is_some(),
+        }),
+    );
     let mut events = runtime.subscribe();
     let facade = runtime.facade();
     let conv_id = uuid::Uuid::new_v4().to_string();
@@ -583,16 +645,38 @@ pub(crate) async fn run_chat_case(
         })
         .await
         .map_err(anyhow::Error::msg)?;
+    push_trace(
+        trace,
+        started,
+        "conversation_created",
+        None,
+        serde_json::json!({"durable_in_isolated_store": true}),
+    );
+    let latency_started = Instant::now();
 
-    let started = Instant::now();
     let mut event_counts = BTreeMap::<String, usize>::new();
+    let mut event_stages = BTreeMap::<String, BTreeMap<String, usize>>::new();
     let mut turn_texts = Vec::new();
     let mut interrupted = 0usize;
     let mut resumed = 0usize;
     let mut unused_interrupt_responses = 0usize;
     let mut active_branch_id = None;
 
-    for turn in &scenario.turns {
+    for (turn_index, turn) in scenario.turns.iter().enumerate() {
+        let turn_number = turn_index + 1;
+        push_trace(
+            trace,
+            started,
+            "turn_started",
+            Some(turn_number),
+            serde_json::json!({
+                "attachment_count": turn.attachments.len(),
+                "has_quote": turn.quote.is_some(),
+                "fork_requested": turn.fork_from_previous,
+                "interrupt_response_count": turn.interrupt_responses.len(),
+                "cancel_after_ms": turn.cancel_after_ms,
+            }),
+        );
         let (parent_checkpoint_id, branch_id) = if turn.fork_from_previous {
             let checkpoints = facade
                 .renderable_checkpoints(conv_id.clone())
@@ -614,6 +698,13 @@ pub(crate) async fn run_chat_case(
                 .await
                 .map_err(anyhow::Error::msg)?;
             active_branch_id = Some(branch.clone());
+            push_trace(
+                trace,
+                started,
+                "branch_created",
+                Some(turn_number),
+                serde_json::json!({"branch_count_delta": 1}),
+            );
             (Some(parent), Some(branch))
         } else {
             (None, active_branch_id.clone())
@@ -644,10 +735,24 @@ pub(crate) async fn run_chat_case(
             assistant_message_id: Some(assistant_message_id),
         };
 
+        push_trace(
+            trace,
+            started,
+            "submission_started",
+            Some(turn_number),
+            serde_json::json!({"route": "submit_agent_input"}),
+        );
         let submission = if let Some(cancel_after_ms) = turn.cancel_after_ms {
             let submit_facade = facade.clone();
             let task = tokio::spawn(async move { submit_facade.submit_agent_input(request).await });
             tokio::time::sleep(std::time::Duration::from_millis(cancel_after_ms)).await;
+            push_trace(
+                trace,
+                started,
+                "cancellation_requested",
+                Some(turn_number),
+                serde_json::json!({"scheduled_after_ms": cancel_after_ms}),
+            );
             facade
                 .cancel_conversation(conv_id.clone())
                 .await
@@ -656,21 +761,46 @@ pub(crate) async fn run_chat_case(
         } else {
             facade.submit_agent_input(request).await
         };
-        match submission {
-            Ok(SubmissionOutcome::RunCompleted) => {}
-            Ok(SubmissionOutcome::ImmediateCommand { .. }) => {}
+        let submission_outcome = match submission {
+            Ok(SubmissionOutcome::RunCompleted) => "run_completed",
+            Ok(SubmissionOutcome::ImmediateCommand { .. }) => "immediate_command",
             Err(error) if turn.cancel_after_ms.is_some() => {
                 *event_counts
                     .entry("submission_cancel_error".into())
                     .or_default() += 1;
                 let _ = error;
+                "cancel_error"
             }
             Err(error) => return Err(anyhow::Error::msg(error)),
-        }
+        };
+        push_trace(
+            trace,
+            started,
+            "submission_finished",
+            Some(turn_number),
+            serde_json::json!({"outcome": submission_outcome}),
+        );
 
         let mut streamed_text = String::new();
-        let mut interrupt_ids = drain_events(&mut events, &mut event_counts, &mut streamed_text);
+        let mut interrupt_ids = drain_events(
+            &mut events,
+            &mut event_counts,
+            &mut event_stages,
+            &mut streamed_text,
+        );
         interrupted += interrupt_ids.len();
+        push_trace(
+            trace,
+            started,
+            "runtime_events_drained",
+            Some(turn_number),
+            serde_json::json!({
+                "event_counts": event_counts,
+                "event_stages": event_stages,
+                "interrupts_observed": interrupt_ids.len(),
+                "streamed_text_chars": streamed_text.chars().count(),
+            }),
+        );
         let mut responses = turn.interrupt_responses.iter();
         while let Some(interrupt_id) = interrupt_ids.pop() {
             let Some(response) = responses.next() else {
@@ -688,8 +818,19 @@ pub(crate) async fn run_chat_case(
                 .await
                 .map_err(anyhow::Error::msg)?;
             resumed += 1;
-            let new_interrupt_ids =
-                drain_events(&mut events, &mut event_counts, &mut streamed_text);
+            push_trace(
+                trace,
+                started,
+                "interrupt_resumed",
+                Some(turn_number),
+                serde_json::json!({"resume_count": resumed}),
+            );
+            let new_interrupt_ids = drain_events(
+                &mut events,
+                &mut event_counts,
+                &mut event_stages,
+                &mut streamed_text,
+            );
             interrupted += new_interrupt_ids.len();
             interrupt_ids.extend(new_interrupt_ids);
         }
@@ -702,9 +843,20 @@ pub(crate) async fn run_chat_case(
             streamed_text = latest_assistant_text(&checkpoints);
         }
         turn_texts.push(streamed_text);
+        push_trace(
+            trace,
+            started,
+            "turn_finished",
+            Some(turn_number),
+            serde_json::json!({
+                "response_chars": turn_texts.last().map(|text| text.chars().count()).unwrap_or(0),
+                "interrupt_count": interrupted,
+                "resume_count": resumed,
+            }),
+        );
     }
 
-    let latency_ms = started.elapsed().as_millis() as u64;
+    let latency_ms = latency_started.elapsed().as_millis() as u64;
     let checkpoints = facade
         .renderable_checkpoints(conv_id.clone())
         .await
@@ -752,6 +904,7 @@ pub(crate) async fn run_chat_case(
         "records": state.records.lock().await.clone(),
         "files": files,
         "events": event_counts,
+        "event_stages": event_stages,
         "lifecycle": {
             "checkpoint_count": checkpoints.len(),
             "phases": observation.phases,
@@ -770,6 +923,24 @@ pub(crate) async fn run_chat_case(
             "flow_states": observation.flow_states
         }
     });
+    push_trace(
+        trace,
+        started,
+        "chat_observation_saved",
+        None,
+        serde_json::json!({
+            "checkpoint_count": checkpoints.len(),
+            "branch_count": branches.len(),
+            "child_conversation_count": child_conversations.len(),
+            "event_counts": event_counts,
+            "event_stages": event_stages,
+            "tool_call_counts": tool_call_counts,
+            "checkpoint_phases": observation.phases,
+            "attachment_count": observation.attachment_count,
+            "compaction_boundary_count": observation.compaction_boundary_count,
+            "runtime_error_count": observation.runtime_error_count,
+        }),
+    );
     Ok((output, latency_ms))
 }
 
@@ -852,11 +1023,19 @@ fn observe_checkpoints(
 fn drain_events(
     events: &mut RuntimeEventReceiver,
     counts: &mut BTreeMap<String, usize>,
+    stages: &mut BTreeMap<String, BTreeMap<String, usize>>,
     streamed_text: &mut String,
 ) -> Vec<String> {
     let mut interrupt_ids = Vec::new();
     while let Ok(event) = events.try_recv() {
         *counts.entry(event.name.clone()).or_default() += 1;
+        if let Some(stage) = event.payload.get("stage").and_then(Value::as_str) {
+            *stages
+                .entry(event.name.clone())
+                .or_default()
+                .entry(stage.to_string())
+                .or_default() += 1;
+        }
         if event.name == "chat-chunk" {
             if let Some(chunk) = event.payload.get("text").and_then(Value::as_str) {
                 streamed_text.push_str(chunk);

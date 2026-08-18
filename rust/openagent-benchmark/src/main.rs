@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+mod artifacts;
 mod chat;
+use artifacts::{write_manifest, RunJournal};
 use chat::ChatScenario;
 use openagent_runtime::benchmark::FlashBenchmarkTask;
 use openagent_runtime::config::{normalize_config, Config, DefaultModelBinding};
@@ -8,7 +10,6 @@ use openagent_runtime::OpenAgentRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,8 +37,12 @@ enum Command {
         output_dir: PathBuf,
         #[arg(long, default_value_t = 1)]
         repetitions: usize,
+        /// Model used for text-only Chat cases and as the explicit shared fallback.
         #[arg(long, value_name = "PROVIDER_ID:MODEL")]
         chat_model: Option<String>,
+        /// Model used automatically for Chat cases with binary/image attachments.
+        #[arg(long, value_name = "PROVIDER_ID:MODEL")]
+        multimodal_chat_model: Option<String>,
         #[arg(long, value_name = "PROVIDER_ID:MODEL")]
         flash_model: Option<String>,
         /// Retain configured retry counts and fallback queues instead of isolating one model.
@@ -98,6 +103,38 @@ struct CheckResult {
     detail: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RequiredModality {
+    Text,
+    Multimodal,
+}
+
+impl RequiredModality {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Multimodal => "multimodal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RouteDecision {
+    track: String,
+    required_modality: RequiredModality,
+    selection_source: String,
+    reason: String,
+    model: String,
+}
+
+#[derive(Debug, Clone)]
+struct ModelRouting {
+    chat: DefaultModelBinding,
+    multimodal_chat: Option<DefaultModelBinding>,
+    flash: DefaultModelBinding,
+}
+
 #[derive(Debug, Serialize)]
 struct CaseResult {
     case_id: String,
@@ -105,6 +142,7 @@ struct CaseResult {
     locale: String,
     run: usize,
     model: String,
+    route: RouteDecision,
     status: String,
     latency_ms: u64,
     score: f64,
@@ -127,6 +165,7 @@ struct BenchmarkReport {
     schema_version: u32,
     generated_at_unix_ms: u128,
     chat_model: String,
+    multimodal_chat_model: String,
     flash_model: String,
     repetitions: usize,
     suites: BTreeMap<String, SuiteSummary>,
@@ -172,6 +211,7 @@ async fn run_cli() -> Result<()> {
             output_dir,
             repetitions,
             chat_model,
+            multimodal_chat_model,
             flash_model,
             use_fallbacks,
         } => {
@@ -187,17 +227,79 @@ async fn run_cli() -> Result<()> {
             if let Some(binding) = flash_model.as_deref() {
                 config.defaults.flash_model = parse_binding(binding)?;
             }
+            let multimodal_chat_model = multimodal_chat_model
+                .as_deref()
+                .map(parse_binding)
+                .transpose()?;
             if !use_fallbacks {
                 config.model_retry.retry_count = 0;
                 config.model_retry.chat_queue.clear();
                 config.model_retry.flash_queue.clear();
             }
-            let report = run_benchmark(config, cases, repetitions).await;
+            let routing = ModelRouting {
+                chat: config.defaults.chat_model.clone(),
+                multimodal_chat: multimodal_chat_model,
+                flash: config.defaults.flash_model.clone(),
+            };
+            let mut journal = RunJournal::create(&output_dir).await?;
+            journal
+                .progress(format!(
+                    "run={} cases={} repetitions={} output={}",
+                    journal.run_id(),
+                    cases.len(),
+                    repetitions,
+                    output_dir.display()
+                ))
+                .await?;
+            journal
+                .progress(format!(
+                    "artifacts progress={} trace={} report_json={} report_md={} manifest={}",
+                    output_dir.join("progress.log").display(),
+                    output_dir.join("trace.jsonl").display(),
+                    output_dir.join("report.json").display(),
+                    output_dir.join("report.md").display(),
+                    output_dir.join("manifest.json").display()
+                ))
+                .await?;
+            journal
+                .trace(
+                    "run_started",
+                    None,
+                    None,
+                    None,
+                    serde_json::json!({
+                        "case_count": cases.len(),
+                        "repetitions": repetitions,
+                        "fallbacks_enabled": use_fallbacks,
+                        "chat_model": binding_label(&routing.chat),
+                        "multimodal_chat_model": routing.multimodal_chat.as_ref().map(binding_label),
+                        "flash_model": binding_label(&routing.flash),
+                    }),
+                )
+                .await?;
+            let report = run_benchmark(config, routing, cases, repetitions, &mut journal).await?;
             write_report(&output_dir, &report).await?;
+            journal
+                .trace(
+                    "reports_saved",
+                    None,
+                    None,
+                    None,
+                    serde_json::json!({"report_json": "report.json", "report_markdown": "report.md"}),
+                )
+                .await?;
+            journal
+                .progress(format!(
+                    "completed results={} status=reports_saved",
+                    report.results.len()
+                ))
+                .await?;
+            journal.flush().await?;
+            let manifest_path = write_manifest(&output_dir, journal.run_id()).await?;
             println!(
-                "Wrote {} results to {}",
+                "Wrote {} results and artifact manifest to {}",
                 report.results.len(),
-                output_dir.display()
+                manifest_path.display()
             );
         }
     }
@@ -275,27 +377,73 @@ fn parse_binding(value: &str) -> Result<DefaultModelBinding> {
 
 async fn run_benchmark(
     base_config: Config,
+    routing: ModelRouting,
     cases: Vec<BenchmarkCase>,
     repetitions: usize,
-) -> BenchmarkReport {
-    let chat_model = binding_label(&base_config.defaults.chat_model);
-    let flash_model = binding_label(&base_config.defaults.flash_model);
+    journal: &mut RunJournal,
+) -> Result<BenchmarkReport> {
+    let chat_model = binding_label(&routing.chat);
+    let multimodal_chat_model =
+        binding_label(routing.multimodal_chat.as_ref().unwrap_or(&routing.chat));
+    let flash_model = binding_label(&routing.flash);
     let mut results = Vec::new();
     let total_runs = cases.len() * repetitions;
     let mut completed_runs = 0usize;
     for case in cases {
         for run in 1..=repetitions {
             let ordinal = completed_runs + 1;
-            emit_progress(format_args!(
-                "[{ordinal}/{total_runs}] running {} ({}) run {run}",
-                case.id, case.suite
-            ));
-            let model = match case.input {
-                BenchmarkInput::Flash { .. } => flash_model.clone(),
-                BenchmarkInput::Chat { .. } => chat_model.clone(),
-            };
+            let (route, selected_binding) = select_route(&case, &routing);
+            journal
+                .progress(format!(
+                    "[{ordinal}/{total_runs}] running {} ({}) run {run}",
+                    case.id, case.suite
+                ))
+                .await?;
+            journal
+                .trace(
+                    "route_selected",
+                    Some(&case.id),
+                    Some(&case.suite),
+                    Some(run),
+                    serde_json::to_value(&route)?,
+                )
+                .await?;
+            journal
+                .trace(
+                    "case_execution_started",
+                    Some(&case.id),
+                    Some(&case.suite),
+                    Some(run),
+                    serde_json::json!({
+                        "ordinal": ordinal,
+                        "total_runs": total_runs,
+                        "selected_model": route.model,
+                    }),
+                )
+                .await?;
             let case_started = Instant::now();
-            let observation = execute_case(&base_config, &case).await;
+            let (trace_sender, mut trace_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let execution = execute_case(&base_config, &case, &selected_binding, trace_sender);
+            tokio::pin!(execution);
+            let mut last_runtime_stage = None;
+            let observation = loop {
+                tokio::select! {
+                    step = trace_receiver.recv() => {
+                        match step {
+                            Some(step) => {
+                                last_runtime_stage = Some(step.event);
+                                persist_runtime_trace(journal, &case, run, ordinal, total_runs, step).await?;
+                            }
+                            None => break (&mut execution).await,
+                        }
+                    }
+                    observation = &mut execution => break observation,
+                }
+            };
+            while let Ok(step) = trace_receiver.try_recv() {
+                last_runtime_stage = Some(step.event);
+                persist_runtime_trace(journal, &case, run, ordinal, total_runs, step).await?;
+            }
             let (status, latency_ms, output, error) = match observation {
                 Ok((output, latency_ms)) => ("completed", latency_ms, output, None),
                 Err(error) => (
@@ -316,7 +464,23 @@ async fn run_benchmark(
                 checks.iter().filter(|check| check.passed).count() as f64 / checks.len() as f64
             };
             completed_runs += 1;
-            emit_progress(format_args!(
+            journal
+                .trace(
+                    "case_finished",
+                    Some(&case.id),
+                    Some(&case.suite),
+                    Some(run),
+                    serde_json::json!({
+                        "status": status,
+                        "score": score,
+                        "latency_ms": latency_ms,
+                        "error_category": error.as_deref(),
+                        "last_runtime_stage": last_runtime_stage,
+                        "checks": &checks,
+                    }),
+                )
+                .await?;
+            journal.progress(format!(
                 "[{completed_runs}/{total_runs}] finished {} status={status} score={:.0}% latency={}ms{}",
                 case.id,
                 score * 100.0,
@@ -325,13 +489,14 @@ async fn run_benchmark(
                     .as_deref()
                     .map(|category| format!(" error={category}"))
                     .unwrap_or_default()
-            ));
+            )).await?;
             results.push(CaseResult {
                 case_id: case.id.clone(),
                 suite: case.suite.clone(),
                 locale: case.locale.clone(),
                 run,
-                model,
+                model: route.model.clone(),
+                route,
                 status: status.to_string(),
                 latency_ms,
                 score,
@@ -342,27 +507,126 @@ async fn run_benchmark(
         }
     }
     let suites = summarize(&results);
-    BenchmarkReport {
-        schema_version: 2,
+    Ok(BenchmarkReport {
+        schema_version: 3,
         generated_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis(),
         chat_model,
+        multimodal_chat_model,
         flash_model,
         repetitions,
         suites,
         results,
+    })
+}
+
+async fn persist_runtime_trace(
+    journal: &mut RunJournal,
+    case: &BenchmarkCase,
+    run: usize,
+    ordinal: usize,
+    total_runs: usize,
+    step: chat::RuntimeTraceStep,
+) -> Result<()> {
+    let progress_stage = matches!(
+        step.event,
+        "chat_runtime_built"
+            | "turn_started"
+            | "submission_started"
+            | "submission_finished"
+            | "cancellation_requested"
+            | "interrupt_resumed"
+            | "turn_finished"
+            | "chat_observation_saved"
+    );
+    if progress_stage {
+        journal
+            .progress(format!(
+                "[{ordinal}/{total_runs}] {} stage={}{}",
+                case.id,
+                step.event,
+                step.turn
+                    .map(|turn| format!(" turn={turn}"))
+                    .unwrap_or_default()
+            ))
+            .await?;
+    }
+    journal
+        .trace(
+            "runtime_trajectory",
+            Some(&case.id),
+            Some(&case.suite),
+            Some(run),
+            serde_json::json!({
+                "runtime_elapsed_ms": step.elapsed_ms,
+                "stage": step.event,
+                "turn": step.turn,
+                "details": step.fields,
+            }),
+        )
+        .await
+}
+
+fn select_route(
+    case: &BenchmarkCase,
+    routing: &ModelRouting,
+) -> (RouteDecision, DefaultModelBinding) {
+    match &case.input {
+        BenchmarkInput::Flash { .. } => (
+            RouteDecision {
+                track: "flash".to_string(),
+                required_modality: RequiredModality::Text,
+                selection_source: "flash_binding".to_string(),
+                reason: "flash_structured_task".to_string(),
+                model: binding_label(&routing.flash),
+            },
+            routing.flash.clone(),
+        ),
+        BenchmarkInput::Chat { scenario } if scenario.requires_multimodal_model() => {
+            let (binding, source, reason) = match &routing.multimodal_chat {
+                Some(binding) => (
+                    binding,
+                    "multimodal_chat_binding",
+                    "binary_attachment_requires_multimodal",
+                ),
+                None => (
+                    &routing.chat,
+                    "shared_chat_binding",
+                    "binary_attachment_uses_shared_chat_model",
+                ),
+            };
+            (
+                RouteDecision {
+                    track: "chat".to_string(),
+                    required_modality: RequiredModality::Multimodal,
+                    selection_source: source.to_string(),
+                    reason: reason.to_string(),
+                    model: binding_label(binding),
+                },
+                binding.clone(),
+            )
+        }
+        BenchmarkInput::Chat { .. } => (
+            RouteDecision {
+                track: "chat".to_string(),
+                required_modality: RequiredModality::Text,
+                selection_source: "chat_binding".to_string(),
+                reason: "text_only_chat_case".to_string(),
+                model: binding_label(&routing.chat),
+            },
+            routing.chat.clone(),
+        ),
     }
 }
 
-fn emit_progress(arguments: std::fmt::Arguments<'_>) {
-    let mut output = std::io::stdout().lock();
-    let _ = writeln!(output, "{arguments}");
-    let _ = output.flush();
-}
-
-async fn execute_case(base_config: &Config, case: &BenchmarkCase) -> Result<(Value, u64)> {
+async fn execute_case(
+    base_config: &Config,
+    case: &BenchmarkCase,
+    selected_binding: &DefaultModelBinding,
+    runtime_trace: tokio::sync::mpsc::UnboundedSender<chat::RuntimeTraceStep>,
+) -> Result<(Value, u64)> {
     let mut config = base_config.clone();
     config.language = if case.locale.starts_with("en") {
         "en".to_string()
@@ -371,6 +635,7 @@ async fn execute_case(base_config: &Config, case: &BenchmarkCase) -> Result<(Val
     };
     match &case.input {
         BenchmarkInput::Flash { task } => {
+            config.defaults.flash_model = selected_binding.clone();
             let runtime = OpenAgentRuntime::builder(config)
                 .build()
                 .context("failed to build Flash benchmark runtime")?
@@ -381,7 +646,10 @@ async fn execute_case(base_config: &Config, case: &BenchmarkCase) -> Result<(Val
                 .map_err(anyhow::Error::msg)?;
             Ok((observation.output, observation.latency_ms))
         }
-        BenchmarkInput::Chat { scenario } => chat::run_chat_case(config, scenario).await,
+        BenchmarkInput::Chat { scenario } => {
+            config.defaults.chat_model = selected_binding.clone();
+            chat::run_chat_case(config, scenario, &runtime_trace).await
+        }
     }
 }
 
@@ -505,8 +773,11 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
     let json = serde_json::to_string_pretty(report)?;
     tokio::fs::write(output_dir.join("report.json"), json).await?;
     let mut markdown = format!(
-        "# OpenAgent model benchmark\n\n- Chat model: `{}`\n- Flash model: `{}`\n- Repetitions: {}\n\n| Suite | Passed | Runs | Weighted score | Average latency |\n| --- | ---: | ---: | ---: | ---: |\n",
-        report.chat_model, report.flash_model, report.repetitions
+        "# OpenAgent model benchmark\n\n- Text Chat model: `{}`\n- Multimodal Chat model: `{}`\n- Flash model: `{}`\n- Repetitions: {}\n\n| Suite | Passed | Runs | Weighted score | Average latency |\n| --- | ---: | ---: | ---: | ---: |\n",
+        report.chat_model,
+        report.multimodal_chat_model,
+        report.flash_model,
+        report.repetitions
     );
     for (suite, summary) in &report.suites {
         markdown.push_str(&format!(
@@ -515,6 +786,19 @@ async fn write_report(output_dir: &Path, report: &BenchmarkReport) -> Result<()>
             summary.runs,
             summary.weighted_score * 100.0,
             summary.average_latency_ms
+        ));
+    }
+    markdown.push_str("\n## Routing decisions\n\n| Case | Run | Track | Required modality | Selection | Model | Reason |\n| --- | ---: | --- | --- | --- | --- | --- |\n");
+    for result in &report.results {
+        markdown.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | `{}` | {} |\n",
+            result.case_id,
+            result.run,
+            result.route.track,
+            result.route.required_modality.as_str(),
+            result.route.selection_source,
+            result.route.model,
+            result.route.reason,
         ));
     }
     markdown.push_str("\n## Failed or partial runs\n\n");
@@ -682,5 +966,52 @@ mod tests {
         );
         assert!(parse_binding("model-only").is_err());
         assert!(parse_binding(":model").is_err());
+    }
+
+    #[test]
+    fn routes_binary_attachments_to_the_multimodal_binding() {
+        let cases = parse_fixture(include_str!("../fixtures/chat-regression.jsonl"));
+        let image = cases
+            .iter()
+            .find(|case| case.id == "chat-image-attachment-en-001")
+            .expect("image fixture");
+        let text = cases
+            .iter()
+            .find(|case| case.id == "chat-text-attachment-en-001")
+            .expect("text fixture");
+        let routing = ModelRouting {
+            chat: parse_binding("provider:text-model").unwrap(),
+            multimodal_chat: Some(parse_binding("provider:vision-model").unwrap()),
+            flash: parse_binding("provider:flash-model").unwrap(),
+        };
+
+        let (image_route, _) = select_route(image, &routing);
+        assert_eq!(image_route.required_modality, RequiredModality::Multimodal);
+        assert_eq!(image_route.model, "provider:vision-model");
+        assert_eq!(image_route.selection_source, "multimodal_chat_binding");
+
+        let (text_route, _) = select_route(text, &routing);
+        assert_eq!(text_route.required_modality, RequiredModality::Text);
+        assert_eq!(text_route.model, "provider:text-model");
+        assert_eq!(text_route.selection_source, "chat_binding");
+    }
+
+    #[test]
+    fn records_when_multimodal_cases_share_the_text_chat_binding() {
+        let cases = parse_fixture(include_str!("../fixtures/chat-regression.jsonl"));
+        let image = cases
+            .iter()
+            .find(|case| case.id == "chat-image-attachment-en-001")
+            .expect("image fixture");
+        let routing = ModelRouting {
+            chat: parse_binding("provider:shared-model").unwrap(),
+            multimodal_chat: None,
+            flash: parse_binding("provider:flash-model").unwrap(),
+        };
+
+        let (route, _) = select_route(image, &routing);
+        assert_eq!(route.model, "provider:shared-model");
+        assert_eq!(route.selection_source, "shared_chat_binding");
+        assert_eq!(route.reason, "binary_attachment_uses_shared_chat_model");
     }
 }
