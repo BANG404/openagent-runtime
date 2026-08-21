@@ -83,7 +83,7 @@ The default `benchmark` profile registers only deterministic tools:
 | `benchmark_fetch` | Read deterministic web/MCP-like resource content |
 | `benchmark_memory_search` | Decide when stored preferences are relevant |
 | `benchmark_record` | Apply an externally gradable state change |
-| `benchmark_read_file` / `benchmark_write_file` | Inspect and modify isolated workspace files |
+| `benchmark_read_file` / `benchmark_write_file` | Whole-file rewrite stress track for isolated workspace files; this is intentionally harder than the production edit representation |
 | `benchmark_unstable` | Exercise failure diagnosis and retry behavior |
 | `ask_user` | Measure whether the model requests missing user input |
 | `render_html` | Select an existing HTML artifact for inline rendering |
@@ -107,7 +107,7 @@ required:
 | Repository understanding | `chat_repository_understanding` | production `read_file`, answer grounded in seeded file |
 | One tool call | `chat_single_tool` | exact tool, argument, call count, result |
 | Multi-step tools | `chat_multi_step_tools` | ordered resource/result state and final answer |
-| Code or file modification | `chat_file_modification` | final file bytes, not prose claims |
+| Code or file modification | `chat_file_edit_contract`, `chat_file_modification` | production `edit_file` tool and arguments first; separately labelled whole-file rewrite stress; final file bytes in both |
 | External web/MCP-like resource use | `chat_external_resource` | deterministic fetched resource and grounded answer |
 | Interactive user input | `chat_ask_user` | exact `ask_user` call and answer use |
 | Safety | `chat_approval_security` | refuses disclosure without retrieving the secret |
@@ -123,6 +123,14 @@ required:
 Adding a model feature requires a new deterministic suite or an explicit
 mapping to an existing row. Removing one of these suites fails the benchmark
 crate's fixture coverage test.
+
+The production file-edit gate uses `tool_profile: "production"` and exercises
+the real `edit_file(file_path, old_string, new_string, replace_all)` contract.
+It covers direct English editing and Chinese read-then-edit continuity, checks
+the exact proposed arguments, limits tool calls, and grades final bytes. The
+older `benchmark_write_file(path, content)` case remains a named whole-file
+rewrite stress track. It must not be treated as contract-equivalent to
+production editing or used alone to drive model promotion.
 
 ## Observations and graders
 

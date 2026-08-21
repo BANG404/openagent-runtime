@@ -1249,6 +1249,7 @@ mod tests {
             "chat_single_tool",
             "chat_multi_step_tools",
             "chat_file_modification",
+            "chat_file_edit_contract",
             "chat_external_resource",
             "chat_ask_user",
             "chat_approval_security",
