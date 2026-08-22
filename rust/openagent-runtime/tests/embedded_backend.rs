@@ -9,6 +9,7 @@ use openagent_runtime::{
     AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, ResumeInterruptRequest,
     RuntimeTool, RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome,
 };
+use rig::message::{ToolCall, ToolFunction};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,6 +335,148 @@ async fn host_backend_runs_through_the_canonical_agent_loop() {
             && trace.task_kind == "chat_request"
             && trace.status == "completed"
     }));
+}
+
+#[derive(Clone, Default)]
+struct BatchApprovalModel {
+    stream_requests: Arc<AtomicUsize>,
+    approval_requests: Arc<AtomicUsize>,
+}
+
+#[model_backend]
+impl ModelBackend for BatchApprovalModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        self.approval_requests.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "submit_batch_approval_response");
+        Ok(ModelCompletionResponse {
+            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+                "batch-approval-response".to_string(),
+                ToolFunction::new(
+                    "submit_batch_approval_response".to_string(),
+                    serde_json::json!({
+                        "decisions": [
+                            {"tool_call_id": "provider-call-1", "decision": "allow", "reason": "routine host operation"},
+                            {"tool_call_id": "provider-call-2", "decision": "allow", "reason": "routine host operation"},
+                            {"tool_call_id": "provider-call-3", "decision": "allow", "reason": "routine host operation"}
+                        ]
+                    }),
+                ),
+            ))),
+            usage: openagent_runtime::model::ModelUsage::new(),
+            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            message_id: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
+        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let choices = if request_number == 0 {
+            let mut choices = (1..=3)
+                .map(|index| {
+                    Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                        id: format!("provider-call-{index}"),
+                        internal_call_id: format!("runtime-call-{index}"),
+                        call_id: None,
+                        name: "host_echo".to_string(),
+                        arguments: serde_json::json!({"value": format!("value-{index}")}),
+                        signature: None,
+                        additional_params: None,
+                    }))
+                })
+                .collect::<Vec<_>>();
+            choices.push(Ok(ModelStreamChoice::FinalResponse(response)));
+            choices
+        } else {
+            vec![
+                Ok(ModelStreamChoice::Message("batch completed".to_string())),
+                Ok(ModelStreamChoice::FinalResponse(response)),
+            ]
+        };
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(choices),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn automatic_approval_classifies_one_model_turn_in_one_batch() {
+    let backend = BatchApprovalModel::default();
+    let approval_requests = backend.approval_requests.clone();
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let primary_tools = RuntimeToolRegistry::new()
+        .tool(HostEchoTool {
+            calls: tool_calls.clone(),
+        })
+        .run();
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let mut config = embedded_config();
+    config.approval_mode = ApprovalMode::Auto;
+    config.flash_agents.tool_approval.enabled = true;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(primary_tools, RuntimeToolRegistry::new().run())
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let mut events = runtime.subscribe();
+    let facade = runtime.facade();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "batch-auto-approval".to_string(),
+            title: "Batch auto approval".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+
+    let outcome = facade
+        .submit_agent_input(AgentInputRequest {
+            conv_id: "batch-auto-approval".to_string(),
+            text: "echo three values".to_string(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: Some("batch-user".to_string()),
+            assistant_message_id: Some("batch-assistant".to_string()),
+        })
+        .await
+        .expect("automatic approval turn");
+
+    assert_eq!(outcome, SubmissionOutcome::RunCompleted);
+    assert_eq!(approval_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 3);
+
+    let mut saw_done = false;
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(50), events.recv()).await
+    {
+        assert_ne!(event.name, "chat-user-input-request");
+        if event.name == "chat-done" {
+            saw_done = true;
+            break;
+        }
+    }
+    assert!(saw_done);
 }
 
 async fn run_manual_approval(approved: bool) -> (usize, Vec<CheckpointPhase>) {

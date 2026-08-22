@@ -935,7 +935,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                         attempt_agent,
                                         &system_prompt,
                                         attempt.context_compaction_threshold,
-                                        prompt_checkpoint_writer
+                                        prompt_checkpoint_writer,
+                                        chat_lifecycle_hook
                                     )
                                 }
                             )

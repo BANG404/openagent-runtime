@@ -546,7 +546,7 @@ macro_rules! stream_chat_agent_tracked {
         $runtime:expr, $cid:expr, $agent:expr, $prompt:expr, $prompt_text:expr, $history:expr, $cancel:expr,
         $snapshot_q:expr, $pending_fc:expr, $tools_used:expr, $ck_id:expr, $max_turns:expr,
         $config:expr, $fallback_agent:expr, $system_prompt:expr,
-        $context_compaction_threshold:expr, $checkpoint_writer:expr
+        $context_compaction_threshold:expr, $checkpoint_writer:expr, $lifecycle_hook:expr
     ) => {{
         // Keep the provider/tool streaming state on the heap. This macro is
         // instantiated once for every concrete Rig provider branch; polling
@@ -915,8 +915,14 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     MultiTurnStreamItem::StreamAssistantItem(
-                        StreamedAssistantContent::ToolCall { tool_call, .. },
+                        StreamedAssistantContent::ToolCall {
+                            tool_call,
+                            internal_call_id,
+                        },
                     ) => {
+                        $lifecycle_hook
+                            .record_streamed_tool_call(&internal_call_id, &tool_call.id)
+                            .await;
                         let tc_name = tool_call.function.name.clone();
                         let tc_args = tool_call.function.arguments.clone();
                         if tc_name == "ask_user" {

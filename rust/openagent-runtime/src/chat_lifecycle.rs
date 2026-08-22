@@ -926,6 +926,17 @@ impl ChatLifecycleHook {
         self.context_compaction_threshold
             .store(threshold, Ordering::SeqCst);
     }
+
+    pub(crate) async fn record_streamed_tool_call(
+        &self,
+        internal_call_id: &str,
+        provider_tool_call_id: &str,
+    ) {
+        self.streamed_tool_call_ids.lock().await.insert(
+            internal_call_id.to_string(),
+            provider_tool_call_id.to_string(),
+        );
+    }
 }
 
 impl AgentHook for ChatLifecycleHook {
@@ -1188,7 +1199,11 @@ impl AgentHook for ChatLifecycleHook {
     fn observes(&self, kind: StepEventKind) -> bool {
         matches!(
             kind,
-            StepEventKind::CompletionCall | StepEventKind::ToolCall | StepEventKind::TextDelta
+            StepEventKind::CompletionCall
+                | StepEventKind::ModelTurnFinished
+                | StepEventKind::ToolCall
+                | StepEventKind::ToolCallDelta
+                | StepEventKind::TextDelta
         )
     }
 }
@@ -1229,6 +1244,29 @@ mod tests {
         assert!(hook.should_handoff_text_delta());
         turn_control.set_queued_message_pending(false);
         assert!(!hook.should_handoff_text_delta());
+    }
+
+    #[test]
+    fn lifecycle_hook_observes_batch_approval_boundaries() {
+        let hook = ChatLifecycleHook::new(
+            Arc::new(Mutex::new(crate::config::Config::default())),
+            crate::state::SharedRuntimeHandle::default(),
+            crate::RuntimeEventBus::default().emitter(),
+            "conversation".into(),
+            None,
+            false,
+            24_000,
+            Arc::new(ChatCancellation::new()),
+        );
+
+        assert!(rig::agent::AgentHook::observes(
+            &hook,
+            rig::agent::StepEventKind::ModelTurnFinished
+        ));
+        assert!(rig::agent::AgentHook::observes(
+            &hook,
+            rig::agent::StepEventKind::ToolCallDelta
+        ));
     }
 
     #[tokio::test]

@@ -601,7 +601,8 @@ pub(super) async fn resume_interrupted_chat_impl(
                             &chat_agent,
                             &system_prompt,
                             context_compaction_threshold,
-                            prompt_checkpoint_writer
+                            prompt_checkpoint_writer,
+                            chat_lifecycle_hook
                         )
                     }
                 )

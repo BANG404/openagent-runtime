@@ -200,8 +200,14 @@ state transition over reconciliation or reconstruction heuristics.
   single structured Flash request and key every result by the durable provider
   tool-call ID. Require an exact, duplicate-free result set; any classifier
   failure or ID mismatch must fail closed to manual review for every unresolved
-  call. Single calls keep the single-decision path, and manual/off modes never
-  invoke the batch classifier.
+  call. Public read-only web tools (`websearch` and `fetch`) bypass approval
+  deterministically; they must not consume a Flash request or interrupt the
+  user merely because they access the network. Preserve the provider-to-internal
+  call-ID mapping for both full streamed calls and delta-assembled calls before
+  Rig invokes per-tool hooks; otherwise a valid batch result can miss its cache
+  key and silently regress to per-tool classification. Single remaining calls
+  keep the single-decision path, and manual/off modes never invoke the batch
+  classifier.
 - Match every pending `ToolCall` to its `ToolResult`; do not assume only the
   final call is unresolved. Keep the phase interrupted until none remain.
 - Remove synthetic interrupt results. Append the real answer/approval/denial
