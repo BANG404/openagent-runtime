@@ -154,7 +154,10 @@ desktop access.
   skills, reserve global installation for cross-workspace capabilities, and
   review third-party content before requesting or relying on an installation.
 - Tool approval and runtime permissions are independent. Approval is `manual`,
-  flash-model `auto`, or `off`; it never selects a confinement boundary. The
+  flash-model `auto`, or `off`; it never selects a confinement boundary. Auto
+  classifies each accepted model turn's tool-call batch with one structured
+  Flash request, requires one result per durable call ID, and fails closed to
+  manual review if the response does not match the batch exactly. The
   removed legacy `sandbox` approval value is read once as `off` so the next
   configuration save writes the canonical value. `Config` separately owns a
   canonical `managed` or `disabled` permission profile; managed

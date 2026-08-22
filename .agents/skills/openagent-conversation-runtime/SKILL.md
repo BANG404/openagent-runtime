@@ -196,6 +196,12 @@ state transition over reconciliation or reconstruction heuristics.
   its provider request or retry delay to finish. Approval modes must remain
   limited to manual, automatic, and off; filesystem or network confinement is
   represented only by `permission_profile`.
+- In automatic mode, classify all tool calls from one accepted model turn in a
+  single structured Flash request and key every result by the durable provider
+  tool-call ID. Require an exact, duplicate-free result set; any classifier
+  failure or ID mismatch must fail closed to manual review for every unresolved
+  call. Single calls keep the single-decision path, and manual/off modes never
+  invoke the batch classifier.
 - Match every pending `ToolCall` to its `ToolResult`; do not assume only the
   final call is unresolved. Keep the phase interrupted until none remain.
 - Remove synthetic interrupt results. Append the real answer/approval/denial

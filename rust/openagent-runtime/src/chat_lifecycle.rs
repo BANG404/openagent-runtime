@@ -5,14 +5,14 @@ use crate::checkpoint::{
     CheckpointMetadataFields, CheckpointPhase, ProviderRoleReference, SerializableContent,
     SerializableMessage,
 };
-use crate::config::Config;
+use crate::config::{ApprovalMode, Config};
 use crate::conversation_memory::ConversationMemory;
 use crate::state::{ChatCancellation, SharedRuntimeHandle};
 use crate::tools::AskUserInterruptEnvelope;
 use crate::RuntimeEventEmitter;
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, ObservationAction, StepEventKind,
-    TextDelta, ToolCall, ToolCallAction, ToolCallDelta,
+    AgentHook, CompletionCallAction, CompletionCallEvent, ModelTurnAction, ModelTurnFinished,
+    ObservationAction, StepEventKind, TextDelta, ToolCall, ToolCallAction, ToolCallDelta,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -48,6 +48,7 @@ pub(crate) struct ChatLifecycleHook {
     force_compaction_after_tool_result: Arc<AtomicBool>,
     streamed_tool_call_ids: Arc<Mutex<HashMap<String, String>>>,
     approval_tool_call_ids_claimed: Arc<Mutex<HashSet<String>>>,
+    batch_approval_decisions: Arc<Mutex<HashMap<String, crate::tool_approval::ApprovalDecision>>>,
 }
 
 /// Persists an application-owned recovery snapshot before every distinct Rig
@@ -897,6 +898,7 @@ impl ChatLifecycleHook {
             )),
             streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
             approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
+            batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -951,19 +953,76 @@ impl AgentHook for ChatLifecycleHook {
         }
     }
 
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        let config = self.config.lock().await.clone();
+        if config.approval_mode != ApprovalMode::Auto {
+            return ModelTurnAction::continue_run();
+        }
+        let calls = event
+            .content
+            .iter()
+            .filter_map(|item| {
+                let rig::message::AssistantContent::ToolCall(call) = item else {
+                    return None;
+                };
+                Some(crate::tool_approval::ApprovalCall {
+                    id: call.id.clone(),
+                    tool_name: call.function.name.clone(),
+                    args: serde_json::to_string(&call.function.arguments)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                })
+            })
+            .collect::<Vec<_>>();
+        if calls.len() < 2 {
+            return ModelTurnAction::continue_run();
+        }
+
+        let Some(decisions) = self
+            .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
+                &config, &calls,
+            ))
+            .await
+        else {
+            return ModelTurnAction::stop(
+                "Tool calls did not run because the chat was cancelled during approval",
+            );
+        };
+        self.batch_approval_decisions.lock().await.extend(decisions);
+        ModelTurnAction::continue_run()
+    }
+
     async fn on_tool_call(
         &self,
         _ctx: &rig::agent::HookContext,
         event: ToolCall<'_>,
     ) -> ToolCallAction {
-        let config = self.config.lock().await.clone();
-        let decision = self
-            .wait_for_tool_approval(crate::tool_approval::classify(
+        let streamed_tool_call_id = self
+            .streamed_tool_call_ids
+            .lock()
+            .await
+            .get(event.internal_call_id)
+            .cloned();
+        let cached_id = event.tool_call_id.or(streamed_tool_call_id.as_deref());
+        let cached_decision = if let Some(id) = cached_id {
+            self.batch_approval_decisions.lock().await.remove(id)
+        } else {
+            None
+        };
+        let decision = if let Some(decision) = cached_decision {
+            Some(decision)
+        } else {
+            let config = self.config.lock().await.clone();
+            self.wait_for_tool_approval(crate::tool_approval::classify(
                 &config,
                 event.tool_name,
                 event.args,
             ))
-            .await;
+            .await
+        };
         match decision {
             None => ToolCallAction::skip(
                 "Tool call did not run because the chat was cancelled during approval",
@@ -973,12 +1032,6 @@ impl AgentHook for ChatLifecycleHook {
                 format!("Tool call denied because the tool approval task is disabled: {reason}"),
             ),
             Some(crate::tool_approval::ApprovalDecision::Require(reason)) => {
-                let streamed_tool_call_id = self
-                    .streamed_tool_call_ids
-                    .lock()
-                    .await
-                    .get(event.internal_call_id)
-                    .cloned();
                 let claimed = self.approval_tool_call_ids_claimed.lock().await.clone();
                 let snapshot_tool_call_id = if streamed_tool_call_id.is_none() {
                     if let Some(writer) = self.checkpoint_writer.as_ref() {
