@@ -269,6 +269,12 @@ fn append_recoverable_workspaces(
     changed
 }
 
+fn retain_available_workspaces(recent_workspaces: &mut Vec<RecentWorkspace>) -> bool {
+    let previous_len = recent_workspaces.len();
+    recent_workspaces.retain(|workspace| Path::new(&workspace.path).is_dir());
+    recent_workspaces.len() != previous_len
+}
+
 async fn startup_conversation_bundle(
     memory: &ConversationMemory,
     conv_id: &str,
@@ -298,8 +304,11 @@ pub async fn get_startup_bootstrap(
     let workspace_path = launch_context
         .workspace
         .clone()
-        .filter(|path| !path.is_empty())
-        .or_else(|| (!config.workspace.is_empty()).then(|| config.workspace.clone()))
+        .filter(|path| !path.is_empty() && Path::new(path).is_dir())
+        .or_else(|| {
+            (!config.workspace.is_empty() && Path::new(&config.workspace).is_dir())
+                .then(|| config.workspace.clone())
+        })
         .or_else(|| dirs::home_dir().map(|path| path.to_string_lossy().into_owned()))
         .unwrap_or_default();
     config.workspace = workspace_path.clone();
@@ -428,7 +437,10 @@ pub async fn get_startup_bootstrap(
         None => Vec::new(),
     };
     drop(memory);
-    if append_recoverable_workspaces(&mut config.recent_workspaces, recovered_workspaces) {
+    let recent_workspaces_changed = retain_available_workspaces(&mut config.recent_workspaces);
+    if append_recoverable_workspaces(&mut config.recent_workspaces, recovered_workspaces)
+        || recent_workspaces_changed
+    {
         state.config.lock().await.recent_workspaces = config.recent_workspaces.clone();
     }
     let workspace = workspace_task.await.map_err(|error| error.to_string())?;
@@ -477,6 +489,12 @@ pub async fn set_workspace(
     runtime: Arc<OpenAgentRuntime>,
     path: Option<String>,
 ) -> Result<(), String> {
+    if path
+        .as_deref()
+        .is_some_and(|workspace| !Path::new(workspace).is_dir())
+    {
+        return Err("Workspace path is not an existing directory".to_string());
+    }
     let state = runtime.state();
     *state.current_workspace.lock().await = path.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
@@ -1109,6 +1127,26 @@ mod tests {
             vec!["/projects/current".to_string()],
         ));
         assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn unavailable_recent_workspaces_are_removed_before_recovery() {
+        let existing = tempfile::tempdir().unwrap();
+        let missing = existing.path().join("renamed-workspace");
+        let mut recent = vec![
+            RecentWorkspace {
+                path: missing.to_string_lossy().into_owned(),
+                name: "renamed-workspace".to_string(),
+            },
+            RecentWorkspace {
+                path: existing.path().to_string_lossy().into_owned(),
+                name: "existing".to_string(),
+            },
+        ];
+
+        assert!(retain_available_workspaces(&mut recent));
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].name, "existing");
     }
 
     #[test]
