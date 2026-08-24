@@ -33,7 +33,7 @@ glob = "0.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 fastembed = { version = "4", features = ["ort-download-binaries"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "blocking"] }
 reqwest-mcp = { package = "reqwest", version = "0.13.2", default-features = false, features = ["rustls", "json", "stream"] }
 spider = { version = "2.52.9", default-features = false, features = ["sync", "reqwest_rustls_tls"] }
 sys-locale = "0.3"

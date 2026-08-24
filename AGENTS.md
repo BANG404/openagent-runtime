@@ -130,6 +130,10 @@ touches the host application's transcript UI, read the host repository's
   Any background title, suggestion, memory, hook, skill, approval, or compaction task that
   can invoke a model must explicitly re-enter `scope_model_backends` with the
   owning runtime's registry.
+- The OTLP diagnostic log batch processor owns a dedicated non-Tokio worker
+  thread. Its HTTP exporter must use the blocking Reqwest client; attaching an
+  async client makes DNS resolution call Tokio outside a runtime and turns a
+  recoverable diagnostic into a process-ending panic.
 
 ## Commands
 

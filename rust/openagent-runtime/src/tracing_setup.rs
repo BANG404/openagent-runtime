@@ -250,7 +250,7 @@ fn build_log_exporter(
     headers.insert("authorization".to_string(), format!("Bearer {token}"));
     Ok(LogExporter::builder()
         .with_http()
-        .with_http_client(reqwest::Client::new())
+        .with_http_client(reqwest::blocking::Client::new())
         .with_endpoint(endpoint)
         .with_headers(headers)
         .build()?)
@@ -323,7 +323,9 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+    use std::io::{self, Read, Write};
+    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
 
@@ -397,16 +399,52 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_log_exporter_uses_explicit_http_client() {
-        let exporter = build_log_exporter(
-            "https://example.invalid/v1/logs".to_string(),
-            "test-ingest-token",
-        );
+    fn diagnostic_log_exporter_runs_on_the_batch_processor_thread() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test log collector");
+        let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+        let collector = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept diagnostic export");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).expect("read diagnostic export");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("respond to diagnostic export");
+        });
 
-        assert!(
-            exporter.is_ok(),
-            "diagnostic log exporter should build: {:?}",
-            exporter.err()
-        );
+        let exporter =
+            build_log_exporter(endpoint, "test-ingest-token").expect("build log exporter");
+        let provider = SdkLoggerProvider::builder()
+            .with_batch_exporter(exporter)
+            .build();
+        let logger = provider.logger("diagnostic-export-test");
+        logger.emit(logger.create_log_record());
+
+        provider.force_flush().expect("export diagnostic log");
+        provider.shutdown().expect("shut down log provider");
+        collector.join().expect("join test log collector");
     }
 }
