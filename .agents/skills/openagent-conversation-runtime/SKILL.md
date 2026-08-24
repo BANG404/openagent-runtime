@@ -111,6 +111,10 @@ state transition over reconciliation or reconstruction heuristics.
   unconstrained node that a provider adapter can serialize as an invalid type.
   Exercise the complete built-in registry through each distinct Rig provider
   schema converter so a new tool cannot bypass this contract.
+- Keep `ask_user` option schemas as portable string arrays while normalizing the
+  common provider-emitted `{ value }`, `{ label }`, and `{ text }` option-object
+  shapes into that same string representation before execution. Provider
+  tolerance must not widen the persisted interrupt or frontend contract.
 - A host-registered `ModelBackend` must receive that same projected Rig request
   and run inside the standard agent driver. Custom models must not bypass tool
   execution, checkpoint writes, interrupts, cancellation, or retry recovery.

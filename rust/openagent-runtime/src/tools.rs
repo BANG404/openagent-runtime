@@ -3155,7 +3155,8 @@ pub enum AskUserField {
 }
 
 /// Accept the string arrays documented in the tool schema, plus the common
-/// `{ label, value }` shape emitted by some OpenAI-compatible providers.
+/// `{ label, value }` and `{ text }` shapes emitted by some OpenAI-compatible
+/// providers.
 ///
 /// We keep the public representation as `Vec<String>` so the frontend and
 /// persisted interrupt payloads remain unchanged.
@@ -3173,15 +3174,16 @@ where
             serde_json::Value::Object(object) => object
                 .get("value")
                 .or_else(|| object.get("label"))
+                .or_else(|| object.get("text"))
                 .and_then(serde_json::Value::as_str)
                 .map(ToString::to_string)
                 .ok_or_else(|| {
                     <D::Error as serde::de::Error>::custom(format!(
-                        "ask_user options[{index}] must be a string or an object with a string 'value' or 'label'"
+                        "ask_user options[{index}] must be a string or an object with a string 'value', 'label', or 'text'"
                     ))
                 }),
             _ => Err(<D::Error as serde::de::Error>::custom(format!(
-                "ask_user options[{index}] must be a string or an object with a string 'value' or 'label'"
+                "ask_user options[{index}] must be a string or an object with a string 'value', 'label', or 'text'"
             ))),
         })
         .collect()
@@ -3342,6 +3344,22 @@ mod ask_user_tests {
         assert!(matches!(
             args.fields.as_slice(),
             [AskUserField::Select { options, .. }] if options == &["github", "GitLab"]
+        ));
+    }
+
+    #[test]
+    fn ask_user_fields_accept_text_options_from_compatible_providers() {
+        let args: AskUserArgs = serde_json::from_str(
+            r#"{"fields":[{"type":"select","name":"source","label":"Source","options":[{"text":"GitHub"},{"text":"GitLab"}]},{"type":"checkbox_group","name":"features","label":"Features","options":[{"text":"Issues"},{"text":"Pull requests"}]}]}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            args.fields.as_slice(),
+            [
+                AskUserField::Select { options: sources, .. },
+                AskUserField::CheckboxGroup { options: features, .. }
+            ] if sources == &["GitHub", "GitLab"] && features == &["Issues", "Pull requests"]
         ));
     }
 
