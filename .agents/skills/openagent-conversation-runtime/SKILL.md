@@ -77,11 +77,13 @@ state transition over reconciliation or reconstruction heuristics.
   completions, and errors remain in the access-controlled task trace rather
   than becoming required log fields.
 - During startup restoration, scan only conversations owned by the starting
-  workspace and atomically recover a first run left with only
-  `before_completion` snapshots, one branch with no head, and no active tip.
-  Persist the latest complete snapshot through the normal cancelled terminal
-  representation and advance both tips in the same transaction. Do not scan
-  other workspaces or guess between multiple unheaded branches.
+  workspace and atomically recover a run whose latest checkpoint is a linear
+  `before_completion` tail descending from the selected branch head. This
+  includes first runs with one unheaded branch and later turns that extend the
+  current durable tip. Persist the latest complete snapshot through the normal
+  cancelled terminal representation and advance the selected branch and
+  conversation tips in the same transaction. Do not scan other workspaces,
+  guess between matching branches, or rewrite a completed turn.
 - Preserve complete OpenAgent tool error text as the model-visible tool result
   and in checkpoint snapshots. Do not replace it with kind-level feedback;
   callers rely on the original diagnostic to understand and recover from the

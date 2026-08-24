@@ -1826,7 +1826,7 @@ impl ConversationMemory {
         .await?
     }
 
-    /// Recover every orphaned first run owned by the workspace being started.
+    /// Recover every orphaned run owned by the workspace being started.
     /// Workspace ownership is established before this scan, so another process's
     /// active workspace conversations remain outside the recovery boundary.
     pub(crate) async fn recover_orphaned_startup_conversations(
@@ -1837,9 +1837,15 @@ impl ConversationMemory {
         let candidates = tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
             let mut statement = conn.prepare(
-                "SELECT id FROM conversations
-                 WHERE workspace = ?1 AND active_tip_checkpoint_id IS NULL
-                 ORDER BY created_at ASC, id ASC",
+                "SELECT c.id FROM conversations c
+                 WHERE c.workspace = ?1
+                   AND EXISTS (
+                     SELECT 1 FROM checkpoints cp
+                     WHERE cp.thread_id = c.id
+                       AND (c.active_tip_checkpoint_id IS NULL
+                            OR cp.parent_checkpoint_id = c.active_tip_checkpoint_id)
+                   )
+                 ORDER BY c.created_at ASC, c.id ASC",
             )?;
             let rows = statement
                 .query_map(params![workspace], |row| row.get::<_, String>(0))?
@@ -1860,9 +1866,9 @@ impl ConversationMemory {
         Ok(recovered)
     }
 
-    /// The transaction deliberately requires one unheaded branch and no
-    /// renderable checkpoint so it cannot guess between branch lineages or
-    /// rewrite a completed conversation.
+    /// The transaction follows only the selected branch head into one linear
+    /// `before_completion` tail. This covers both a first run and a later turn
+    /// without guessing between branch lineages or rewriting a completed turn.
     async fn recover_orphaned_startup_conversation(
         &self,
         conv_id: String,
@@ -1879,10 +1885,6 @@ impl ConversationMemory {
                 )
                 .optional()?
                 .flatten();
-            if active_tip.is_some() {
-                return Ok(None);
-            }
-
             let branches = {
                 let mut statement = transaction.prepare(
                     "SELECT id, head_checkpoint_id FROM branches WHERE conv_id = ?1 ORDER BY created_at ASC",
@@ -1894,14 +1896,20 @@ impl ConversationMemory {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             };
-            if branches.len() != 1 || branches[0].1.is_some() {
+            let matching_branches = branches
+                .iter()
+                .filter(|(_, head)| head.as_ref() == active_tip.as_ref())
+                .collect::<Vec<_>>();
+            if matching_branches.len() != 1 {
                 return Ok(None);
             }
+            if active_tip.is_none() && branches.len() != 1 {
+                return Ok(None);
+            }
+            let selected_branch_id = matching_branches[0].0.clone();
 
             let checkpoints = checkpoint_rows_for_conversation(&transaction, &conv_id)?;
-            if checkpoints.is_empty()
-                || !renderable_checkpoints_from_rows(checkpoints.clone()).is_empty()
-            {
+            if checkpoints.is_empty() {
                 return Ok(None);
             }
             let (latest_meta, mut terminal_data) = checkpoints
@@ -1909,6 +1917,34 @@ impl ConversationMemory {
                 .cloned()
                 .expect("a non-empty checkpoint list");
             if terminal_data.phase != Some(CheckpointPhase::BeforeCompletion) {
+                return Ok(None);
+            }
+            let checkpoints_by_id = checkpoints
+                .iter()
+                .map(|(meta, data)| (meta.checkpoint_id.as_str(), (meta, data)))
+                .collect::<HashMap<_, _>>();
+            let mut cursor = &latest_meta;
+            loop {
+                let Some(parent_id) = cursor.parent_checkpoint_id.as_deref() else {
+                    if active_tip.is_some() {
+                        return Ok(None);
+                    }
+                    break;
+                };
+                if active_tip.as_deref() == Some(parent_id) {
+                    break;
+                }
+                let Some((parent_meta, parent_data)) = checkpoints_by_id.get(parent_id) else {
+                    return Ok(None);
+                };
+                if parent_data.phase != Some(CheckpointPhase::BeforeCompletion) {
+                    return Ok(None);
+                }
+                cursor = parent_meta;
+            }
+            if active_tip.is_none()
+                && !renderable_checkpoints_from_rows(checkpoints.clone()).is_empty()
+            {
                 return Ok(None);
             }
 
@@ -1941,19 +1977,20 @@ impl ConversationMemory {
             )?;
             let branch_updated = transaction.execute(
                 "UPDATE branches SET head_checkpoint_id = ?1, updated_at = ?2
-                 WHERE id = ?3 AND head_checkpoint_id IS NULL",
-                params![terminal_checkpoint_id, now_secs(), branches[0].0],
+                 WHERE id = ?3 AND head_checkpoint_id IS ?4",
+                params![terminal_checkpoint_id, now_secs(), selected_branch_id, active_tip],
             )?;
             let (flow_kind, flow_status) = checkpoint_flow_fields(&terminal_data);
             let conversation_updated = transaction.execute(
                 "UPDATE conversations
                  SET active_tip_checkpoint_id = ?1, flow_kind = ?2, flow_status = ?3
-                 WHERE id = ?4 AND active_tip_checkpoint_id IS NULL",
+                 WHERE id = ?4 AND active_tip_checkpoint_id IS ?5",
                 params![
                     terminal_checkpoint_id,
                     flow_kind,
                     flow_status,
                     conv_id,
+                    active_tip,
                 ],
             )?;
             if branch_updated != 1 || conversation_updated != 1 {
@@ -3015,6 +3052,163 @@ mod tests {
                 .unwrap(),
             Vec::<String>::new(),
             "startup recovery must be idempotent"
+        );
+
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_terminalizes_a_later_orphaned_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-orphaned-later-turn-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_active_conversation(test_conversation("conv", "Orphaned later turn", 1, false))
+            .await
+            .unwrap();
+        memory
+            .create_branch(BranchMeta {
+                id: "branch".into(),
+                conv_id: "conv".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        let completed = CheckpointData {
+            messages: vec![CheckpointMessage {
+                id: "previous-user".into(),
+                role: "user".into(),
+                content: vec![SerializableContent::Text {
+                    text: "previous request".into(),
+                }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp: 1,
+                first_token_at: None,
+                completed_at: Some(2),
+                tags: Vec::new(),
+            }],
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::FinalCompleted),
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "completed".into(),
+                None,
+                "{\"step\":1,\"tools_used\":[]}".into(),
+                &completed,
+            )
+            .await
+            .unwrap();
+        memory
+            .set_branch_head("branch".into(), "completed".into())
+            .await
+            .unwrap();
+        memory
+            .set_active_branch_tip("conv".into(), "completed".into())
+            .await
+            .unwrap();
+
+        let pending = CheckpointData {
+            messages: vec![
+                completed.messages[0].clone(),
+                CheckpointMessage {
+                    id: "later-user".into(),
+                    role: "user".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "later request".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 10,
+                    first_token_at: None,
+                    completed_at: None,
+                    tags: Vec::new(),
+                },
+                CheckpointMessage {
+                    id: "later-assistant".into(),
+                    role: "assistant".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "partial later response".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 11,
+                    first_token_at: Some(12),
+                    completed_at: None,
+                    tags: Vec::new(),
+                },
+            ],
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::BeforeCompletion),
+            flow: None,
+        };
+        let metadata = CheckpointMetadataFields {
+            step: 2,
+            tools_used: Vec::new(),
+            turn: Some(CheckpointTurnMetadata {
+                id: "later-assistant".into(),
+                input_message_id: "later-user".into(),
+                response_message_id: "later-assistant".into(),
+                status: CheckpointTurnStatus::Running,
+                started_at: 10,
+                first_token_at: Some(12),
+                completed_at: None,
+                duration_ms: None,
+            }),
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "pending".into(),
+                Some("completed".into()),
+                serde_json::to_string(&metadata).unwrap(),
+                &pending,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory
+                .recover_orphaned_startup_conversations("workspace".into())
+                .await
+                .unwrap(),
+            vec!["conv"]
+        );
+        let terminal_id = memory
+            .get_active_branch_tip("conv".into())
+            .await
+            .unwrap()
+            .expect("later orphaned turn should be recovered");
+        assert_ne!(terminal_id, "completed");
+        assert_eq!(
+            memory.get_branches("conv".into()).await.unwrap()[0].head_checkpoint_id,
+            Some(terminal_id.clone())
+        );
+        let renderable = memory
+            .get_renderable_checkpoints("conv".into())
+            .await
+            .unwrap();
+        assert_eq!(renderable.len(), 2);
+        assert_eq!(renderable[0].meta.checkpoint_id, "completed");
+        assert_eq!(renderable[1].meta.checkpoint_id, terminal_id);
+        assert_eq!(
+            renderable[1].meta.parent_checkpoint_id.as_deref(),
+            Some("completed")
+        );
+        assert_eq!(
+            renderable[1].data.phase,
+            Some(CheckpointPhase::FinalCancelled)
         );
 
         drop(memory);
