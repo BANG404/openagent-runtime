@@ -183,6 +183,21 @@ pub fn provider_default_base_url(provider: &str) -> &'static str {
     }
 }
 
+fn provider_name_from_request_url(provider: &ProviderConfig) -> String {
+    let configured = provider.base_url.trim();
+    let request_url = if configured.is_empty() {
+        provider_default_base_url(&provider.provider)
+    } else {
+        configured
+    };
+
+    reqwest::Url::parse(request_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| provider_display_name(&provider.provider).to_string())
+}
+
 pub fn provider_requires_api_key(provider: &str) -> bool {
     !matches!(provider, "ollama" | "llamafile" | "chatgpt")
 }
@@ -825,7 +840,7 @@ pub fn normalize_config(config: &mut Config) {
             provider.enabled = false;
         }
         if provider.name.trim().is_empty() {
-            provider.name = provider_display_name(&provider.provider).to_string();
+            provider.name = provider_name_from_request_url(provider);
         }
         provider.models.retain(|model| !model.trim().is_empty());
         provider.models.sort();
@@ -1582,6 +1597,42 @@ network = "restricted"
         assert_eq!(config.defaults.flash_model, config.defaults.chat_model);
         assert!(config.model_retry.chat_queue.is_empty());
         assert!(!config.mcp.servers[0].enabled);
+    }
+
+    #[test]
+    fn normalization_names_unnamed_services_from_the_request_domain() {
+        let mut config = Config::default();
+        config.providers = vec![
+            ProviderConfig {
+                id: "custom".into(),
+                name: "  ".into(),
+                provider: "openai".into(),
+                api_key: "key".into(),
+                base_url: "https://gateway.example.com/v1".into(),
+                enabled: false,
+                models: vec![],
+                model_context_compaction_thresholds: HashMap::new(),
+                model_reasoning_efforts: HashMap::new(),
+                model_reasoning_effort_enabled: HashMap::new(),
+            },
+            ProviderConfig {
+                id: "default".into(),
+                name: String::new(),
+                provider: "anthropic".into(),
+                api_key: "key".into(),
+                base_url: String::new(),
+                enabled: false,
+                models: vec![],
+                model_context_compaction_thresholds: HashMap::new(),
+                model_reasoning_efforts: HashMap::new(),
+                model_reasoning_effort_enabled: HashMap::new(),
+            },
+        ];
+
+        normalize_config(&mut config);
+
+        assert_eq!(config.providers[0].name, "gateway.example.com");
+        assert_eq!(config.providers[1].name, "api.anthropic.com");
     }
 
     #[test]
