@@ -151,6 +151,10 @@ pub fn is_workspace_window_process() -> bool {
     std::env::args_os().any(|arg| arg == "--openagent-workspace-window")
 }
 
+fn is_detached_workspace_window_process() -> bool {
+    std::env::args_os().any(|arg| arg == "--openagent-detached-workspace-window")
+}
+
 #[derive(Serialize)]
 pub struct WorkspaceContext {
     pub path: Option<String>,
@@ -321,9 +325,12 @@ pub async fn get_startup_bootstrap(
         workspace_value.clone(),
         state.model_backends.clone(),
     );
-    if let Err(error) = register_workspace_window(runtime.clone(), workspace_value.as_deref()).await
-    {
-        tracing::warn!(%error, "failed to register workspace window during startup");
+    if !is_detached_workspace_window_process() {
+        if let Err(error) =
+            register_workspace_window(runtime.clone(), workspace_value.as_deref()).await
+        {
+            tracing::warn!(%error, "failed to register workspace window during startup");
+        }
     }
 
     let workspace_task = tokio::spawn(workspace_context_for_path(workspace_value.clone()));
@@ -503,8 +510,10 @@ pub async fn set_workspace(
         path.clone(),
         state.model_backends.clone(),
     );
-    if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
-        tracing::warn!(%error, "failed to register workspace window");
+    if !is_detached_workspace_window_process() {
+        if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
+            tracing::warn!(%error, "failed to register workspace window");
+        }
     }
     Ok(())
 }
@@ -542,16 +551,36 @@ pub async fn open_workspace_window(
         return Ok(());
     }
 
+    spawn_workspace_window(path, request.conversation_id, request.message_id, false)
+}
+
+pub fn create_workspace_window(path: String) -> Result<(), String> {
+    if !std::path::Path::new(&path).is_dir() {
+        return Err("Workspace path is not a directory".to_string());
+    }
+
+    spawn_workspace_window(path, None, None, true)
+}
+
+fn spawn_workspace_window(
+    path: String,
+    conversation_id: Option<String>,
+    message_id: Option<String>,
+    detached: bool,
+) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = std::process::Command::new(executable);
     command
         .arg("--openagent-workspace-window")
         .arg("--openagent-workspace")
         .arg(&path);
-    if let Some(conversation_id) = request.conversation_id {
+    if detached {
+        command.arg("--openagent-detached-workspace-window");
+    }
+    if let Some(conversation_id) = conversation_id {
         command.arg("--openagent-conversation").arg(conversation_id);
     }
-    if let Some(message_id) = request.message_id {
+    if let Some(message_id) = message_id {
         command.arg("--openagent-message").arg(message_id);
     }
 
@@ -1085,6 +1114,22 @@ mod tests {
     #[test]
     fn startup_selection_preserves_explicit_new_conversation_state() {
         assert!(startup_conversation_candidates(None, None).is_empty());
+    }
+
+    #[test]
+    fn duplicate_workspace_window_rejects_a_missing_directory_before_spawning() {
+        let missing = std::env::temp_dir()
+            .join(format!(
+                "openagent-missing-workspace-{}",
+                uuid::Uuid::new_v4()
+            ))
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(
+            create_workspace_window(missing),
+            Err("Workspace path is not a directory".to_string())
+        );
     }
 
     #[test]
