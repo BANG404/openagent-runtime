@@ -238,11 +238,17 @@ fn config_with_model_reasoning_effort(
         .iter_mut()
         .find(|provider| provider.id == provider_id && provider.enabled)
         .ok_or_else(|| "Selected model provider is unavailable".to_string())?;
-    if provider.provider != "chatgpt" {
-        return Err("Reasoning effort is only supported for ChatGPT OAuth models".to_string());
-    }
     if !provider.models.iter().any(|configured| configured == model) {
         return Err("Selected model is unavailable".to_string());
+    }
+    if provider.provider != "chatgpt"
+        && !provider
+            .model_reasoning_effort_enabled
+            .get(model)
+            .copied()
+            .unwrap_or(false)
+    {
+        return Err("Reasoning effort is not enabled for the selected model".to_string());
     }
     provider
         .model_reasoning_efforts
@@ -421,6 +427,7 @@ mod tests {
             models: vec!["chat-a".into(), "chat-b".into()],
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
+            model_reasoning_effort_enabled: Default::default(),
         }];
         config.defaults.chat_model = DefaultModelBinding {
             provider_id: "provider-a".into(),
@@ -465,6 +472,7 @@ mod tests {
             models: vec!["gpt-5.6".into()],
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
+            model_reasoning_effort_enabled: Default::default(),
         }];
 
         let updated =
@@ -488,6 +496,7 @@ mod tests {
             models: Vec::new(),
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
+            model_reasoning_effort_enabled: Default::default(),
         }
     }
 

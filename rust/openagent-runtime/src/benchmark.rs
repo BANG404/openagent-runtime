@@ -181,6 +181,7 @@ mod tests {
             models: vec!["benchmark-model".to_string()],
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
+            model_reasoning_effort_enabled: Default::default(),
         }];
         let binding = DefaultModelBinding {
             provider_id: "benchmark-provider".to_string(),

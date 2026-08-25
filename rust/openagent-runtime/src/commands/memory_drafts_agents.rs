@@ -3452,6 +3452,7 @@ mod local_test_model_tests {
             api_key: config.api_key.clone(),
             base_url: config.base_url.clone(),
             reasoning_effort: None,
+            supports_reasoning_effort: false,
         };
         request_structured_tool_output(&agent_config, preamble, prompt, tool, tool_name, validate)
             .await

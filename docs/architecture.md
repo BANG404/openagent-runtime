@@ -140,11 +140,13 @@ desktop access.
 - `openagent-protocol` owns serializable contracts only. Cancellation state,
   event fan-out, providers, tools, persistence, and workspace behavior are
   execution concerns owned by `openagent-runtime`.
-- ChatGPT OAuth reasoning effort is an optional per-model runtime setting. The
-  runtime projects it as Responses API `reasoning.effort` for the built-in
-  `chatgpt` dialect across chat, interrupt-resume, retry, and flash-agent paths;
-  it is not part of public run inputs and is not forwarded to other provider
-  dialects or registered host backends.
+- Reasoning effort is an optional per-model runtime setting. ChatGPT OAuth
+  projects it as Responses API `reasoning.effort`; another model must be
+  explicitly marked as supporting the OpenAI-compatible `reasoning_effort`
+  field before the runtime projects it through Rig `additional_params`. Both
+  forms cover chat, interrupt-resume, retry, and flash-agent paths. The setting
+  is not part of public run inputs and is not forwarded to registered host
+  backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
 - When the bundled `find-skills` skill is available, skill discovery guidance

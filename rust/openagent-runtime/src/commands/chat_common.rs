@@ -1068,6 +1068,7 @@ mod draft_mention_tests {
             api_key: "test".into(),
             base_url: String::new(),
             reasoning_effort: None,
+            supports_reasoning_effort: false,
         };
 
         let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
@@ -1087,6 +1088,7 @@ mod draft_mention_tests {
             api_key: "test".into(),
             base_url: String::new(),
             reasoning_effort: None,
+            supports_reasoning_effort: false,
         };
 
         let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
@@ -1109,6 +1111,7 @@ mod draft_mention_tests {
             models: vec!["primary".into(), "fallback".into()],
             model_context_compaction_thresholds: HashMap::from([("fallback".into(), 48_000)]),
             model_reasoning_efforts: HashMap::new(),
+            model_reasoning_effort_enabled: HashMap::new(),
         }];
         config.defaults.chat_model = crate::config::DefaultModelBinding {
             provider_id: "provider".into(),

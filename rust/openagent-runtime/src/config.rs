@@ -28,6 +28,8 @@ pub struct AgentConfig {
     pub base_url: String,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub supports_reasoning_effort: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,14 +55,21 @@ impl ReasoningEffort {
 }
 
 impl AgentConfig {
-    /// ChatGPT OAuth uses OpenAI's Responses API, where reasoning effort is
-    /// projected as `reasoning.effort`. Other provider dialects intentionally
-    /// receive no provider-specific payload from this setting.
+    /// Rig carries provider-specific fields through `additional_params`.
+    /// ChatGPT OAuth uses the Responses API's nested `reasoning.effort`; models
+    /// explicitly marked as supporting reasoning effort use the conventional
+    /// OpenAI-compatible top-level `reasoning_effort` field.
     pub fn reasoning_additional_params(&self) -> Option<serde_json::Value> {
-        (self.provider == "chatgpt")
+        (self.provider == "chatgpt" || self.supports_reasoning_effort)
             .then_some(self.reasoning_effort)
             .flatten()
-            .map(|effort| serde_json::json!({ "reasoning": { "effort": effort.as_str() } }))
+            .map(|effort| {
+                if self.provider == "chatgpt" {
+                    serde_json::json!({ "reasoning": { "effort": effort.as_str() } })
+                } else {
+                    serde_json::json!({ "reasoning_effort": effort.as_str() })
+                }
+            })
     }
 }
 
@@ -80,10 +89,15 @@ pub struct ProviderConfig {
     /// the global `context_compaction_threshold`.
     #[serde(default)]
     pub model_context_compaction_thresholds: std::collections::HashMap<String, usize>,
-    /// Optional ChatGPT OAuth reasoning effort per configured model. Missing
-    /// entries leave the provider default unchanged.
+    /// Optional reasoning effort per configured model. Missing entries leave
+    /// the provider default unchanged.
     #[serde(default)]
     pub model_reasoning_efforts: std::collections::HashMap<String, ReasoningEffort>,
+    /// Models explicitly declared by the user as accepting the OpenAI-compatible
+    /// `reasoning_effort` request field. ChatGPT OAuth models always use the
+    /// Responses API form and do not need an entry here.
+    #[serde(default)]
+    pub model_reasoning_effort_enabled: std::collections::HashMap<String, bool>,
 }
 
 pub const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
@@ -825,9 +839,11 @@ pub fn normalize_config(config: &mut Config) {
         provider
             .model_reasoning_efforts
             .retain(|model, _| provider.models.iter().any(|configured| configured == model));
-        if provider.provider != "chatgpt" {
-            provider.model_reasoning_efforts.clear();
-        }
+        provider
+            .model_reasoning_effort_enabled
+            .retain(|model, enabled| {
+                *enabled && provider.models.iter().any(|configured| configured == model)
+            });
         if provider.models.is_empty() {
             provider.enabled = false;
         }
@@ -904,6 +920,12 @@ pub fn agent_for_binding(
             .model_reasoning_efforts
             .get(&binding.model)
             .copied(),
+        supports_reasoning_effort: provider.provider == "chatgpt"
+            || provider
+                .model_reasoning_effort_enabled
+                .get(&binding.model)
+                .copied()
+                .unwrap_or(false),
     })
 }
 
@@ -1298,6 +1320,7 @@ prompt = "legacy"
                 api_key: String::new(),
                 base_url: String::new(),
                 reasoning_effort: None,
+                supports_reasoning_effort: false,
             }));
         }
         assert!(!agent_credentials_configured(&AgentConfig {
@@ -1307,11 +1330,12 @@ prompt = "legacy"
             api_key: "  ".into(),
             base_url: String::new(),
             reasoning_effort: None,
+            supports_reasoning_effort: false,
         }));
     }
 
     #[test]
-    fn reasoning_effort_projects_only_for_chatgpt_oauth() {
+    fn reasoning_effort_uses_the_configured_provider_dialect() {
         let mut agent = AgentConfig {
             provider_id: "provider".into(),
             provider: "chatgpt".into(),
@@ -1319,6 +1343,7 @@ prompt = "legacy"
             api_key: String::new(),
             base_url: String::new(),
             reasoning_effort: Some(ReasoningEffort::Xhigh),
+            supports_reasoning_effort: true,
         };
 
         assert_eq!(
@@ -1326,7 +1351,14 @@ prompt = "legacy"
             Some(serde_json::json!({ "reasoning": { "effort": "xhigh" } }))
         );
         agent.provider = "openai".into();
+        agent.supports_reasoning_effort = false;
         assert_eq!(agent.reasoning_additional_params(), None);
+
+        agent.supports_reasoning_effort = true;
+        assert_eq!(
+            agent.reasoning_additional_params(),
+            Some(serde_json::json!({ "reasoning_effort": "xhigh" }))
+        );
     }
 
     #[test]
@@ -1505,6 +1537,7 @@ network = "restricted"
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
+                model_reasoning_effort_enabled: HashMap::new(),
             },
             ProviderConfig {
                 id: "ready".into(),
@@ -1516,6 +1549,7 @@ network = "restricted"
                 models: vec!["model-b".into(), "model-a".into(), "model-a".into()],
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
+                model_reasoning_effort_enabled: HashMap::new(),
             },
         ];
         config.defaults.chat_model = DefaultModelBinding {
@@ -1584,6 +1618,7 @@ network = "restricted"
                 ("removed".into(), 96_000),
             ]),
             model_reasoning_efforts: HashMap::new(),
+            model_reasoning_effort_enabled: HashMap::new(),
         }];
 
         normalize_config(&mut config);
