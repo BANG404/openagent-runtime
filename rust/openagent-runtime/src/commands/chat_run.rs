@@ -9,6 +9,10 @@ struct ChatAttemptFailure {
     error: String,
 }
 
+fn tool_available_for_run(run_kind: &str, tool_name: &str) -> bool {
+    run_kind != "goal" || tool_name != "create_goal"
+}
+
 fn terminal_failure_reason(failures: &[ChatAttemptFailure]) -> Option<String> {
     match failures {
         [] => None,
@@ -688,7 +692,24 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         initial_compacted_prompt = Some(projected_prompt);
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
-    let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
+    let (available_tools, active_tool_names) = {
+        let span = tracing::Span::current();
+        let mut tool_defs = tool_server_handle
+            .get_tool_defs(None)
+            .await
+            .unwrap_or_default();
+        tool_defs.retain(|tool| tool_available_for_run(run_kind, &tool.name));
+        let names = tool_defs
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        span.record("gen_ai.tools", names.join(",").as_str());
+        (
+            serde_json::to_string_pretty(&tool_defs).unwrap_or_else(|_| "[]".to_string()),
+            (run_kind == "goal").then_some(names),
+        )
+    };
+    let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
         state.events.clone(),
@@ -698,20 +719,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         context_compaction_threshold,
         cancel_flag.clone(),
     );
-    let available_tools = {
-        let span = tracing::Span::current();
-        let tool_defs = tool_server_handle
-            .get_tool_defs(None)
-            .await
-            .unwrap_or_default();
-        let names = tool_defs
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        span.record("gen_ai.tools", names.as_str());
-        serde_json::to_string_pretty(&tool_defs).unwrap_or_else(|_| "[]".to_string())
-    };
+    if let Some(active_tool_names) = active_tool_names {
+        chat_lifecycle_hook = chat_lifecycle_hook.with_active_tools(active_tool_names);
+    }
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
     // Queue: positional match between tool-call and tool-result events.
@@ -1466,7 +1476,9 @@ pub async fn run_background_chat_hook(
 
 #[cfg(test)]
 mod retry_delay_tests {
-    use super::{terminal_failure_reason, wait_for_chat_retry, ChatAttemptFailure};
+    use super::{
+        terminal_failure_reason, tool_available_for_run, wait_for_chat_retry, ChatAttemptFailure,
+    };
     use crate::state::ChatCancellation;
     use std::{sync::Arc, time::Duration};
 
@@ -1530,5 +1542,13 @@ mod retry_delay_tests {
                  [2/2] fallback\ninvalid image payload"
             )
         );
+    }
+
+    #[test]
+    fn goal_runs_hide_the_redundant_goal_creation_tool() {
+        assert!(!tool_available_for_run("goal", "create_goal"));
+        assert!(tool_available_for_run("goal", "update_goal"));
+        assert!(tool_available_for_run("graph", "create_goal"));
+        assert!(tool_available_for_run("chat", "create_goal"));
     }
 }
