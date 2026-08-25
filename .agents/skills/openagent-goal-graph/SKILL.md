@@ -30,6 +30,10 @@ service or event-derived state machine.
 ## Provider boundary and continuation
 
 - Route `/goal` and `/graph` through `submit_agent_input`.
+- A `/goal` run starts with checkpoint Goal state already initialized. Exclude
+  `create_goal` from every provider request in that run while keeping
+  `update_goal` and the rest of the shared tool registry available; do not
+  mutate the process-wide tool server to implement per-run availability.
 - Keep the original prefixed user text in checkpoints. Replace only its textual
   content with the host-built Goal/Graph instruction at provider projection.
 - Reuse the submitted turn's preallocated assistant message ID for the initial

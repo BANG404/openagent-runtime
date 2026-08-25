@@ -12,7 +12,8 @@ use crate::tools::AskUserInterruptEnvelope;
 use crate::RuntimeEventEmitter;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, ModelTurnAction, ModelTurnFinished,
-    ObservationAction, StepEventKind, TextDelta, ToolCall, ToolCallAction, ToolCallDelta,
+    ObservationAction, RequestPatch, StepEventKind, TextDelta, ToolCall, ToolCallAction,
+    ToolCallDelta,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -43,6 +44,7 @@ pub(crate) struct ChatLifecycleHook {
     checkpoint_writer: Option<PromptCheckpointWriter>,
     turn_control: Arc<ChatCancellation>,
     context_compaction_threshold: Arc<AtomicUsize>,
+    active_tools: Option<Arc<Vec<String>>>,
     /// Development-only diagnostic: compact exactly once when the agent is
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
@@ -893,6 +895,7 @@ impl ChatLifecycleHook {
             checkpoint_writer,
             turn_control,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
+            active_tools: None,
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
                 force_compaction_after_tool_result,
             )),
@@ -900,6 +903,11 @@ impl ChatLifecycleHook {
             approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
             batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn with_active_tools(mut self, active_tools: Vec<String>) -> Self {
+        self.active_tools = Some(Arc::new(active_tools));
+        self
     }
 
     fn should_handoff_text_delta(&self) -> bool {
@@ -1192,6 +1200,11 @@ impl AgentHook for ChatLifecycleHook {
                     "openagent:checkpoint-persistence-failed: {error}"
                 ));
             }
+        }
+        if let Some(active_tools) = self.active_tools.as_ref() {
+            return CompletionCallAction::patch(
+                RequestPatch::new().active_tools(active_tools.iter().cloned()),
+            );
         }
         CompletionCallAction::continue_run()
     }
