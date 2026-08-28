@@ -295,6 +295,19 @@ impl EmbeddingResourceManager {
                 .map_err(|error| format!("failed to replace embedding resource: {error}"))?;
         }
         if let Err(error) = tokio::fs::rename(staging, &self.model_dir).await {
+            let installed_by_another_process = tokio::task::spawn_blocking({
+                let model_dir = self.model_dir.clone();
+                move || inspect_model_dir(&model_dir).ready()
+            })
+            .await
+            .unwrap_or(false);
+            if installed_by_another_process {
+                let _ = tokio::fs::remove_dir_all(staging).await;
+                if had_existing {
+                    let _ = tokio::fs::remove_dir_all(&backup).await;
+                }
+                return Ok(());
+            }
             if had_existing {
                 let _ = tokio::fs::rename(&backup, &self.model_dir).await;
             }
