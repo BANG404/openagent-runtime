@@ -306,8 +306,12 @@ impl Default for WebSearchProvider {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct WebSearchConfig {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_enabled")]
+    pub provider_enabled: bool,
     #[serde(default)]
     pub provider: WebSearchProvider,
     #[serde(default)]
@@ -318,6 +322,19 @@ pub struct WebSearchConfig {
     pub searxng_base_url: String,
 }
 
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider_enabled: true,
+            provider: WebSearchProvider::default(),
+            brave_api_key: String::new(),
+            tavily_api_key: String::new(),
+            searxng_base_url: String::new(),
+        }
+    }
+}
+
 impl WebSearchConfig {
     /// Whether the selected provider has the minimum configuration needed to search.
     pub fn is_configured(&self) -> bool {
@@ -326,6 +343,11 @@ impl WebSearchConfig {
             WebSearchProvider::Tavily => !self.tavily_api_key.trim().is_empty(),
             WebSearchProvider::Searxng => !self.searxng_base_url.trim().is_empty(),
         }
+    }
+
+    /// Whether web search and its configured provider are both available to agents.
+    pub fn is_available(&self) -> bool {
+        self.enabled && self.provider_enabled && self.is_configured()
     }
 }
 
@@ -1289,6 +1311,31 @@ mod tests {
         let enabled: Config = toml::from_str("memory_retrieval_enabled = true")
             .expect("explicit memory retrieval setting should deserialize");
         assert!(enabled.memory_retrieval_enabled);
+    }
+
+    #[test]
+    fn web_search_enablement_defaults_on_and_disables_each_layer_independently() {
+        let legacy: Config = toml::from_str(
+            r#"
+[web_search]
+provider = "brave"
+brave_api_key = "retained-secret"
+"#,
+        )
+        .expect("legacy web search config should deserialize");
+        assert!(legacy.web_search.enabled);
+        assert!(legacy.web_search.provider_enabled);
+        assert!(legacy.web_search.is_available());
+
+        let mut disabled = legacy.clone();
+        disabled.web_search.enabled = false;
+        assert!(!disabled.web_search.is_available());
+        assert_eq!(disabled.web_search.brave_api_key, "retained-secret");
+
+        disabled.web_search.enabled = true;
+        disabled.web_search.provider_enabled = false;
+        assert!(!disabled.web_search.is_available());
+        assert_eq!(disabled.web_search.brave_api_key, "retained-secret");
     }
 
     #[test]

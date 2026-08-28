@@ -2598,6 +2598,11 @@ impl Tool for WebSearchTool {
 
         let (provider, brave_key, tavily_key, searxng_base) = {
             let cfg = self.config.lock().await;
+            if !cfg.web_search.is_available() {
+                return Err(ToolCallError(
+                    "Web search or its configured provider is disabled.".into(),
+                ));
+            }
             (
                 cfg.web_search.provider.clone(),
                 cfg.web_search.brave_api_key.clone(),

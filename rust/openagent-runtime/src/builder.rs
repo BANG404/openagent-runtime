@@ -152,7 +152,7 @@ impl RuntimeBuilder {
             }
         }
         let initial_locale = self.config.language.clone();
-        let web_search_enabled = self.config.web_search.is_configured();
+        let web_search_enabled = self.config.web_search.is_available();
         let config = Arc::new(Mutex::new(self.config));
         let workspace = self.workspace;
         let interrupt_channels: InterruptChannels = Arc::new(Mutex::new(HashMap::new()));

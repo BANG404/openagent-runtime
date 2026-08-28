@@ -494,7 +494,7 @@ impl Tool for DispatchRoleTool {
             sub_tools = sub_tools.tool(FetchTool {
                 config: tool.config.clone(),
             });
-            if config.web_search.is_configured() {
+            if config.web_search.is_available() {
                 sub_tools = sub_tools.tool(WebSearchTool {
                     config: tool.config.clone(),
                 });

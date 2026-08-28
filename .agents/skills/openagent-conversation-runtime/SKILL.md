@@ -97,6 +97,12 @@ state transition over reconciliation or reconstruction heuristics.
   30 seconds. Keep that wait cancellation-aware, retain explicit user settings,
   and emit each failed attempt in order within the same logical assistant turn.
 - UI-only records are durable but must be filtered from provider projection.
+- Register and execute the built-in `websearch` tool only while both its global
+  feature switch and selected-provider switch are enabled and the selected
+  provider has its required credential or URL. Missing enablement fields in an
+  older configuration default on, and disabling either layer must preserve the
+  provider selection and credentials. The independent `fetch` tool remains
+  available.
 
 ## Provider projection
 
