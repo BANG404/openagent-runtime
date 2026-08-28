@@ -66,7 +66,10 @@ state transition over reconciliation or reconstruction heuristics.
   terminal event keep the resume request's distinct message ID. Goal and Graph
   bootstraps must carry the request's preallocated assistant message ID into the
   same scheduling and Turn-metadata path even when their final assistant fallback
-  record is not persisted. After a committed
+  record is not persisted. Persist a successful suggestion result by that stable
+  response ID before emitting its live event, and project it with renderable
+  checkpoints so reloads, branch switches, and remote history share one durable
+  source. After a committed
   title update, derive the new-conversation suggestions from at most the five
   most recently updated top-level titles in that workspace.
 - Keep local lifecycle logs sufficient to diagnose terminal handoff latency

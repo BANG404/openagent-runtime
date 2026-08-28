@@ -154,6 +154,8 @@ pub struct CheckpointMeta {
 pub struct RenderableCheckpoint {
     pub meta: CheckpointMeta,
     pub data: CheckpointData,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_suggestions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

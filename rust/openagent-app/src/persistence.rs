@@ -55,7 +55,9 @@ pub fn pending_persistence_transition() -> anyhow::Result<Option<PersistenceTran
     );
     let reset_conversations = !matches!(
         inspect_conversation_schema(&data_dir),
-        ConversationSchemaCompatibility::MissingOrEmpty | ConversationSchemaCompatibility::Current
+        ConversationSchemaCompatibility::MissingOrEmpty
+            | ConversationSchemaCompatibility::Current
+            | ConversationSchemaCompatibility::Legacy(1)
     );
     if !reset_config && !reset_conversations {
         return Ok(None);
@@ -175,6 +177,42 @@ mod tests {
     #[test]
     fn fresh_state_requires_no_transition() {
         with_data_root(|_| assert!(pending_persistence_transition().unwrap().is_none()));
+    }
+
+    #[test]
+    fn valid_schema_v1_is_left_for_the_registered_automatic_migration() {
+        with_data_root(|root| {
+            config::save_config(&Config::default()).unwrap();
+            let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
+            let conn = Connection::open(&memory.db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE follow_up_suggestions;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            drop(conn);
+            drop(memory);
+
+            assert!(pending_persistence_transition().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn invalid_schema_v1_still_requires_a_safe_transition() {
+        with_data_root(|root| {
+            config::save_config(&Config::default()).unwrap();
+            let conn = Connection::open(root.join("messages.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversations (id TEXT PRIMARY KEY);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            drop(conn);
+
+            let plan = pending_persistence_transition().unwrap().unwrap();
+            assert!(!plan.reset_config);
+            assert!(plan.reset_conversations);
+        });
     }
 
     #[test]

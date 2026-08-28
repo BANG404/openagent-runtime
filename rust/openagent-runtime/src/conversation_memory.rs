@@ -69,7 +69,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -175,7 +175,7 @@ fn require_schema_object(conn: &Connection, object_type: &str, name: &str) -> Re
     Ok(())
 }
 
-fn validate_current_schema(conn: &Connection) -> Result<()> {
+fn validate_schema(conn: &Connection, require_follow_up_suggestions: bool) -> Result<()> {
     require_columns(
         conn,
         "agent_memories",
@@ -296,6 +296,18 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
             "created_at",
         ],
     )?;
+    if require_follow_up_suggestions {
+        require_columns(
+            conn,
+            "follow_up_suggestions",
+            &[
+                "conv_id",
+                "response_message_id",
+                "suggestions",
+                "created_at",
+            ],
+        )?;
+    }
 
     for table in ["agent_memories_fts", "agent_roles_fts"] {
         require_schema_object(conn, "table", table)?;
@@ -314,6 +326,9 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
     ] {
         require_schema_object(conn, "index", index)?;
     }
+    if require_follow_up_suggestions {
+        require_schema_object(conn, "index", "idx_follow_up_suggestions_conv")?;
+    }
     for trigger in [
         "agent_memories_ai",
         "agent_memories_ad",
@@ -327,6 +342,10 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn validate_current_schema(conn: &Connection) -> Result<()> {
+    validate_schema(conn, true)
+}
+
 fn contains_application_tables(conn: &Connection) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
@@ -335,7 +354,8 @@ fn contains_application_tables(conn: &Connection) -> Result<bool> {
              WHERE type = 'table'
                AND name IN (
                    'agent_memories', 'agent_roles', 'conversations', 'branches',
-                   'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes'
+                   'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes',
+                   'follow_up_suggestions'
                )
          )",
         [],
@@ -405,6 +425,13 @@ pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompati
             ConversationSchemaCompatibility::Invalid
         };
     }
+    if version == 1 {
+        return if validate_schema(&conn, false).is_ok() {
+            ConversationSchemaCompatibility::Legacy(1)
+        } else {
+            ConversationSchemaCompatibility::Invalid
+        };
+    }
     if version == 0 && contains_application_tables(&conn).ok() == Some(false) {
         return ConversationSchemaCompatibility::MissingOrEmpty;
     }
@@ -447,6 +474,7 @@ pub struct ConversationPage {
 
 fn renderable_checkpoints_from_rows(
     all: Vec<(CheckpointMeta, CheckpointData)>,
+    follow_up_suggestions: &HashMap<String, Vec<String>>,
 ) -> Vec<RenderableCheckpoint> {
     let referenced_parent_ids = all
         .iter()
@@ -474,7 +502,22 @@ fn renderable_checkpoints_from_rows(
     let mut out = all
         .into_iter()
         .filter(|(meta, _)| !internal_ids.contains(&meta.checkpoint_id))
-        .map(|(meta, data)| RenderableCheckpoint { meta, data })
+        .map(|(meta, data)| {
+            let suggestions = serde_json::from_str::<CheckpointMetadataFields>(&meta.metadata)
+                .ok()
+                .and_then(|metadata| metadata.turn)
+                .and_then(|turn| {
+                    follow_up_suggestions
+                        .get(&turn.response_message_id)
+                        .cloned()
+                })
+                .unwrap_or_default();
+            RenderableCheckpoint {
+                meta,
+                data,
+                follow_up_suggestions: suggestions,
+            }
+        })
         .collect::<Vec<_>>();
     for checkpoint in &mut out {
         while checkpoint
@@ -528,6 +571,31 @@ fn checkpoint_rows_for_conversation(
         ))
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+fn follow_up_suggestions_for_conversation(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT response_message_id, suggestions
+         FROM follow_up_suggestions
+         WHERE conv_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![conv_id], |row| {
+        let suggestions_json: String = row.get(1)?;
+        let suggestions =
+            serde_json::from_str::<Vec<String>>(&suggestions_json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        Ok((row.get::<_, String>(0)?, suggestions))
+    })?;
+    rows.collect::<std::result::Result<HashMap<_, _>, _>>()
         .map_err(Into::into)
 }
 
@@ -761,6 +829,28 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
+        if version == 1 {
+            transaction
+                .execute_batch(
+                    "CREATE TABLE follow_up_suggestions (
+                         conv_id             TEXT NOT NULL,
+                         response_message_id TEXT PRIMARY KEY,
+                         suggestions         TEXT NOT NULL,
+                         created_at          INTEGER NOT NULL
+                     );
+                     CREATE INDEX idx_follow_up_suggestions_conv
+                         ON follow_up_suggestions(conv_id);",
+                )
+                .context("Failed to migrate durable follow-up suggestions")?;
+            transaction
+                .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                .context("Failed to record SQLite schema version")?;
+            transaction
+                .commit()
+                .context("Failed to migrate SQLite schema from version 1 to 2")?;
+            validate_current_schema(&conn)?;
+            return Ok(Self { db_path });
+        }
         if version != 0 {
             bail!(
                 "No SQLite schema migration is registered from version {version} to {CURRENT_SCHEMA_VERSION}"
@@ -889,6 +979,18 @@ impl ConversationMemory {
              );
              CREATE INDEX IF NOT EXISTS idx_checkpoints_thread
                  ON checkpoints(thread_id, created_at DESC);
+
+             -- Follow-up suggestions are keyed to the stable logical Turn
+             -- response ID so branch navigation and restoration can recover
+             -- them without WebView-local state.
+             CREATE TABLE IF NOT EXISTS follow_up_suggestions (
+                 conv_id             TEXT NOT NULL,
+                 response_message_id TEXT PRIMARY KEY,
+                 suggestions         TEXT NOT NULL,
+                 created_at          INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_follow_up_suggestions_conv
+                 ON follow_up_suggestions(conv_id);
 
              -- Content-addressed attachment payloads. Checkpoint messages keep
              -- only stable blob references and display metadata.
@@ -1441,16 +1543,22 @@ impl ConversationMemory {
     pub async fn delete_conversation(&self, conv_id: String) -> Result<()> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&db_path)?;
-            conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
-            conn.execute(
+            let mut conn = Connection::open(&db_path)?;
+            let transaction = conn.transaction()?;
+            transaction.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
+            transaction.execute(
                 "DELETE FROM checkpoints WHERE thread_id = ?1",
                 params![conv_id],
             )?;
-            conn.execute(
+            transaction.execute(
                 "DELETE FROM file_changes WHERE conv_id = ?1",
                 params![conv_id],
             )?;
+            transaction.execute(
+                "DELETE FROM follow_up_suggestions WHERE conv_id = ?1",
+                params![conv_id],
+            )?;
+            transaction.commit()?;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -1798,9 +1906,10 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
             Ok::<_, anyhow::Error>(
-                renderable_checkpoints_from_rows(checkpoint_rows_for_conversation(
-                    &conn, &conv_id,
-                )?)
+                renderable_checkpoints_from_rows(
+                    checkpoint_rows_for_conversation(&conn, &conv_id)?,
+                    &HashMap::new(),
+                )
                 .into_iter()
                 .map(|checkpoint| checkpoint.meta)
                 .collect(),
@@ -1819,11 +1928,56 @@ impl ConversationMemory {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
+            let suggestions = follow_up_suggestions_for_conversation(&conn, &conv_id)?;
             Ok::<_, anyhow::Error>(renderable_checkpoints_from_rows(
                 checkpoint_rows_for_conversation(&conn, &conv_id)?,
+                &suggestions,
             ))
         })
         .await?
+    }
+
+    pub async fn save_follow_up_suggestions(
+        &self,
+        conv_id: String,
+        response_message_id: String,
+        suggestions: Vec<String>,
+    ) -> Result<()> {
+        if suggestions.len() != 3 {
+            bail!("Follow-up suggestions must contain exactly three items");
+        }
+        let mut unique = HashSet::new();
+        for suggestion in &suggestions {
+            if suggestion.is_empty()
+                || suggestion.chars().count() > 120
+                || suggestion.contains(['\n', '\r'])
+                || !unique.insert(suggestion.to_lowercase())
+            {
+                bail!("Follow-up suggestions contain an invalid item");
+            }
+        }
+        let suggestions_json = serde_json::to_string(&suggestions)?;
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let changed = conn.execute(
+                "INSERT INTO follow_up_suggestions
+                     (conv_id, response_message_id, suggestions, created_at)
+                 SELECT ?1, ?2, ?3, ?4
+                 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?1)
+                 ON CONFLICT(response_message_id) DO UPDATE SET
+                     conv_id = excluded.conv_id,
+                     suggestions = excluded.suggestions,
+                     created_at = excluded.created_at",
+                params![conv_id, response_message_id, suggestions_json, now_secs()],
+            )?;
+            if changed == 0 {
+                bail!("Conversation no longer exists");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 
     /// Recover every orphaned run owned by the workspace being started.
@@ -1943,7 +2097,7 @@ impl ConversationMemory {
                 cursor = parent_meta;
             }
             if active_tip.is_none()
-                && !renderable_checkpoints_from_rows(checkpoints.clone()).is_empty()
+                && !renderable_checkpoints_from_rows(checkpoints.clone(), &HashMap::new()).is_empty()
             {
                 return Ok(None);
             }
@@ -3485,6 +3639,173 @@ mod tests {
     }
 
     #[test]
+    fn schema_v1_is_backed_up_and_migrated_to_durable_suggestions() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v1-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE follow_up_suggestions;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&migrated.db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_schema_v1_migration_rolls_back_and_preserves_source() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v1-rollback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE follow_up_suggestions;
+             CREATE TABLE follow_up_suggestions (legacy_value TEXT NOT NULL);
+             INSERT INTO follow_up_suggestions VALUES ('preserve me');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(ConversationMemory::try_new(dir.clone()).is_err());
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        let value: String = conn
+            .query_row(
+                "SELECT legacy_value FROM follow_up_suggestions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(value, "preserve me");
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_up_suggestions_are_restored_with_their_logical_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-follow-up-suggestions-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(test_conversation("conv", "Suggestions", 1, false))
+            .await
+            .unwrap();
+        let data = CheckpointData {
+            messages: vec![
+                CheckpointMessage {
+                    id: "user".into(),
+                    role: "user".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "Help me continue".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 1,
+                    first_token_at: None,
+                    completed_at: Some(1),
+                    tags: Vec::new(),
+                },
+                CheckpointMessage {
+                    id: "assistant-record".into(),
+                    role: "assistant".into(),
+                    content: vec![SerializableContent::Text {
+                        text: "Here is a response".into(),
+                    }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp: 2,
+                    first_token_at: Some(2),
+                    completed_at: Some(3),
+                    tags: Vec::new(),
+                },
+            ],
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::FinalCompleted),
+            flow: None,
+        };
+        let metadata = CheckpointMetadataFields {
+            step: 1,
+            tools_used: Vec::new(),
+            turn: Some(CheckpointTurnMetadata {
+                id: "logical-response".into(),
+                input_message_id: "user".into(),
+                response_message_id: "logical-response".into(),
+                status: CheckpointTurnStatus::Completed,
+                started_at: 1,
+                first_token_at: Some(2),
+                completed_at: Some(3),
+                duration_ms: Some(2),
+            }),
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "checkpoint".into(),
+                None,
+                serde_json::to_string(&metadata).unwrap(),
+                &data,
+            )
+            .await
+            .unwrap();
+        let suggestions = vec![
+            "Continue with tests".to_string(),
+            "Review the design".to_string(),
+            "Summarize the result".to_string(),
+        ];
+        memory
+            .save_follow_up_suggestions(
+                "conv".into(),
+                "logical-response".into(),
+                suggestions.clone(),
+            )
+            .await
+            .unwrap();
+
+        let renderable = memory
+            .get_renderable_checkpoints("conv".into())
+            .await
+            .unwrap();
+        assert_eq!(renderable.len(), 1);
+        assert_eq!(renderable[0].follow_up_suggestions, suggestions);
+
+        memory.delete_conversation("conv".into()).await.unwrap();
+        let conn = Connection::open(&memory.db_path).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM follow_up_suggestions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        drop(conn);
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unversioned_database_adds_known_legacy_columns_and_preserves_data() {
         let dir = std::env::temp_dir().join(format!(
             "openagent-known-schema-migration-{}",
@@ -3652,7 +3973,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE future_data (value TEXT NOT NULL);
              INSERT INTO future_data VALUES ('untouched');
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .unwrap();
         drop(conn);
@@ -3664,7 +3985,7 @@ mod tests {
             .to_string()
             .contains("newer than this OpenAgent build"));
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(schema_version(&conn).unwrap(), 3);
         let value: String = conn
             .query_row("SELECT value FROM future_data", [], |row| row.get(0))
             .unwrap();

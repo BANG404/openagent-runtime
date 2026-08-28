@@ -2465,6 +2465,37 @@ async fn run_follow_up_suggestions_flash_agent(
         }
     };
     if let Some(runtime) = runtime_handle.get() {
+        let state = runtime.state();
+        let persistence = {
+            let memory = state.conversation_memory.lock().await;
+            match memory.as_ref() {
+                Some(memory) => {
+                    memory
+                        .save_follow_up_suggestions(
+                            conv_id.to_string(),
+                            assistant_message_id.to_string(),
+                            suggestions.clone(),
+                        )
+                        .await
+                }
+                None => Ok(()),
+            }
+        };
+        if let Err(error) = persistence {
+            tracing::warn!(
+                conversation_id = conv_id,
+                task_kind = "suggestions",
+                error_kind = "persistence",
+                "suggestions persistence failed"
+            );
+            emit_flash_task_failed(
+                &runtime_handle,
+                "suggestions",
+                Some(conv_id),
+                error.to_string(),
+            );
+            return;
+        }
         runtime
             .state()
             .events
