@@ -9,9 +9,9 @@ use crate::terminal::{
     TerminalSessions, TerminalStartTool, TerminalWriteTool,
 };
 use crate::tools::{
-    AskUserTool, CreateGoalGraphTool, CreateGoalTool, EditFileTool, FetchTool,
-    GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool,
-    RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
+    AskUserTool, CreateGoalGraphTool, CreateGoalTool, EditFileTool, GetSkillDescriptionsTool,
+    GlobTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool, RenderMermaidTool,
+    ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
     UpdateAgentMemoryTool, UpdateGoalTool, WorkspaceArc, WriteFileTool,
 };
 use http::{HeaderName, HeaderValue};
@@ -47,7 +47,7 @@ pub fn build_base_tool_server(
     cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
     agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
-    let mut server = ToolServer::new()
+    let server = ToolServer::new()
         .tool(ReadFileTool {
             workspace: workspace.clone(),
             config: config.clone(),
@@ -76,9 +76,6 @@ pub fn build_base_tool_server(
             workspace: workspace.clone(),
             plugin_roots: agent_plugin_roots.clone(),
         });
-    server = server.tool(FetchTool {
-        config: config.clone(),
-    });
     let server = server
         .tool(RenderHtmlTool {
             workspace: workspace.clone(),

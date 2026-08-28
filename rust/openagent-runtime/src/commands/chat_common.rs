@@ -1158,13 +1158,13 @@ mod draft_mention_tests {
             PendingToolCall {
                 id: "call-1".into(),
                 call_id: None,
-                name: "fetch".into(),
+                name: "read_file".into(),
                 arguments: serde_json::json!({}),
             },
             PendingToolCall {
                 id: "call-2".into(),
                 call_id: None,
-                name: "fetch".into(),
+                name: "read_file".into(),
                 arguments: serde_json::json!({}),
             },
         ];
@@ -1216,7 +1216,7 @@ mod draft_mention_tests {
                 id: "call-before-compaction".into(),
                 call_id: None,
                 function: rig::message::ToolFunction {
-                    name: "fetch".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({ "url": "https://example.com" }),
                 },
                 signature: None,

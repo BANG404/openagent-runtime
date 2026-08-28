@@ -10,9 +10,9 @@ use crate::terminal::{
     TerminalSessions, TerminalStartTool, TerminalWriteTool,
 };
 use crate::tools::{
-    AskUserTool, EditFileTool, FetchTool, GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool,
-    ReadFileTool, RenderHtmlTool, RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool,
-    ToolCallError, UpdateAgentMemoryTool, WorkspaceArc, WriteFileTool, ACTIVE_CONV_ID,
+    AskUserTool, EditFileTool, GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool, ReadFileTool,
+    RenderHtmlTool, RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError,
+    UpdateAgentMemoryTool, WorkspaceArc, WriteFileTool, ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
 use rig::tool::Tool;
@@ -460,7 +460,7 @@ impl Tool for DispatchRoleTool {
         };
         let run_app = app.clone();
         let run = async move {
-            let mut sub_tools = ToolServer::new()
+            let sub_tools = ToolServer::new()
                 .tool(ReadFileTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),
@@ -489,9 +489,6 @@ impl Tool for DispatchRoleTool {
                     workspace: tool.workspace.clone(),
                     plugin_roots: tool.agent_plugin_roots.clone(),
                 });
-            sub_tools = sub_tools.tool(FetchTool {
-                config: tool.config.clone(),
-            });
             let tool_server = sub_tools
                 .tool(RenderHtmlTool {
                     workspace: tool.workspace.clone(),

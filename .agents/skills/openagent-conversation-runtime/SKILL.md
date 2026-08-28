@@ -97,9 +97,8 @@ state transition over reconciliation or reconstruction heuristics.
   30 seconds. Keep that wait cancellation-aware, retain explicit user settings,
   and emit each failed attempt in order within the same logical assistant turn.
 - UI-only records are durable but must be filtered from provider projection.
-- Keep the built-in `fetch` tool available in the base and delegated-role tool
-  registries. Do not restore the removed search-provider configuration or
-  `websearch` tool contract.
+- Do not restore the removed built-in webpage search or fetching tools, their
+  provider configuration, or their base and delegated-role registrations.
 
 ## Provider projection
 
@@ -209,10 +208,8 @@ state transition over reconciliation or reconstruction heuristics.
   single structured Flash request and key every result by the durable provider
   tool-call ID. Require an exact, duplicate-free result set; any classifier
   failure or ID mismatch must fail closed to manual review for every unresolved
-  call. Public read-only `fetch` calls bypass approval deterministically; they
-  must not consume a Flash request or interrupt the user merely because they
-  access the network. Preserve the provider-to-internal
-  call-ID mapping for both full streamed calls and delta-assembled calls before
+  call. Preserve the provider-to-internal call-ID mapping for both full streamed
+  calls and delta-assembled calls before
   Rig invokes per-tool hooks; otherwise a valid batch result can miss its cache
   key and silently regress to per-tool classification. Single remaining calls
   keep the single-decision path, and manual/off modes never invoke the batch

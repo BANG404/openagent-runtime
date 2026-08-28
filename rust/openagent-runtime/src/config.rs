@@ -394,20 +394,6 @@ impl Default for HtmlPreviewConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct FetchConfig {
-    #[serde(default = "default_fetch_page_size")]
-    pub page_size: usize,
-}
-
-impl Default for FetchConfig {
-    fn default() -> Self {
-        Self {
-            page_size: default_fetch_page_size(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RecentWorkspace {
     pub path: String,
     pub name: String,
@@ -566,8 +552,11 @@ pub struct Config {
     pub removed_web_search: Option<toml::Value>,
     #[serde(default)]
     pub html_preview: HtmlPreviewConfig,
-    #[serde(default)]
-    pub fetch: FetchConfig,
+    /// Read-and-discard tombstone for configurations written before webpage
+    /// fetching was removed. It is never exposed or persisted again.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "fetch")]
+    pub removed_fetch: Option<toml::Value>,
     #[serde(default)]
     pub launch_on_startup: bool,
     /// Whether the user has completed the first-run product setup flow.
@@ -743,10 +732,6 @@ fn default_html_preview_fixed_height() -> usize {
     480
 }
 
-fn default_fetch_page_size() -> usize {
-    12_000
-}
-
 pub fn normalize_config(config: &mut Config) {
     config.config_version = CURRENT_CONFIG_VERSION;
     if !valid_quick_chat_shortcut(&config.quick_chat_shortcut) {
@@ -781,10 +766,6 @@ pub fn normalize_config(config: &mut Config) {
         config.html_preview.fixed_height = default_html_preview_fixed_height();
     }
     config.html_preview.fixed_height = config.html_preview.fixed_height.clamp(160, 1200);
-    if config.fetch.page_size == 0 {
-        config.fetch.page_size = default_fetch_page_size();
-    }
-    config.fetch.page_size = config.fetch.page_size.clamp(1_000, 50_000);
     config.model_retry.retry_count = config.model_retry.retry_count.min(10);
     config.model_retry.retry_delay_ms = config.model_retry.retry_delay_ms.min(60_000);
     config
@@ -955,7 +936,7 @@ impl Default for Config {
             language: "zh".to_string(),
             removed_web_search: None,
             html_preview: HtmlPreviewConfig::default(),
-            fetch: FetchConfig::default(),
+            removed_fetch: None,
             launch_on_startup: false,
             onboarding_completed: false,
             diagnostic_log_collection_enabled: true,
@@ -1260,18 +1241,22 @@ mod tests {
     }
 
     #[test]
-    fn removed_web_search_settings_are_ignored_and_not_reserialized() {
+    fn removed_web_tools_settings_are_ignored_and_not_reserialized() {
         let config: Config = toml::from_str(
             r#"
 [web_search]
 provider = "tavily"
 tavily_api_key = "retained-secret"
+
+[fetch]
+page_size = 24000
 "#,
         )
         .expect("removed web search settings should not block startup");
 
         let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
         assert!(!serialized.contains("web_search"));
+        assert!(!serialized.contains("[fetch]"));
         assert!(!serialized.contains("retained-secret"));
     }
 

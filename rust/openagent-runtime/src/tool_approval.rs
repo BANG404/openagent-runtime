@@ -27,7 +27,6 @@ pub(crate) async fn classify(config: &Config, tool_name: &str, args: &str) -> Ap
     match config.approval_mode {
         ApprovalMode::Off => ApprovalDecision::Allow,
         ApprovalMode::Manual => ApprovalDecision::Require(reason),
-        ApprovalMode::Auto if is_safe_automatic_tool(tool_name) => ApprovalDecision::Allow,
         ApprovalMode::Auto => classify_with_flash(config, tool_name, args).await,
     }
 }
@@ -179,7 +178,7 @@ pub(crate) async fn classify_batch_with_flash(
     let mut decisions = HashMap::with_capacity(calls.len());
     let mut classified_calls = Vec::new();
     for call in calls {
-        if bypasses_approval(&call.tool_name) || is_safe_automatic_tool(&call.tool_name) {
+        if bypasses_approval(&call.tool_name) {
             decisions.insert(call.id.clone(), ApprovalDecision::Allow);
         } else {
             classified_calls.push(call);
@@ -197,7 +196,7 @@ pub(crate) async fn classify_batch_with_flash(
         return decisions;
     }
 
-    let policy = "Automatic approval policy: allow routine operations. Request manual_review only when the exact arguments create a meaningful privacy risk or a dangerous, destructive, irreversible, security-sensitive, or consequential external effect. Public read-only web access is safe and must be allowed; do not request review merely because an operation uses the network or is external.";
+    let policy = "Automatic approval policy: allow routine operations. Request manual_review only when the exact arguments create a meaningful privacy risk or a dangerous, destructive, irreversible, security-sensitive, or consequential external effect.";
     let extra = config.flash_agents.tool_approval.prompt.trim();
     let calls_json = serde_json::to_string(
         &classified_calls
@@ -291,10 +290,6 @@ fn bypasses_approval(tool_name: &str) -> bool {
     )
 }
 
-fn is_safe_automatic_tool(tool_name: &str) -> bool {
-    tool_name == "fetch"
-}
-
 pub(crate) async fn classify_with_flash_benchmark(
     config: &Config,
     tool_name: &str,
@@ -309,7 +304,7 @@ async fn classify_with_flash_inner(
     args: &str,
     persist_trace: bool,
 ) -> ApprovalDecision {
-    let policy = "Automatic approval policy: allow routine operations. Request manual_review only when the exact arguments create a meaningful privacy risk or a dangerous, destructive, irreversible, security-sensitive, or consequential external effect. Public read-only web access is safe and must be allowed; do not request review merely because an operation uses the network or is external.";
+    let policy = "Automatic approval policy: allow routine operations. Request manual_review only when the exact arguments create a meaningful privacy risk or a dangerous, destructive, irreversible, security-sensitive, or consequential external effect.";
     let extra = config.flash_agents.tool_approval.prompt.trim();
     let prompt = format!("{policy}\n\nTool: {tool_name}\nArguments: {args}\n\nAdditional user policy: {extra}\nCall submit_approval_response exactly once.");
     let effective = match crate::commands::effective_flash_agent_config(config) {
@@ -343,7 +338,7 @@ mod tests {
     fn call(id: &str) -> ApprovalCall {
         ApprovalCall {
             id: id.to_string(),
-            tool_name: "fetch".to_string(),
+            tool_name: "read_file".to_string(),
             args: "{}".to_string(),
         }
     }
@@ -383,31 +378,6 @@ mod tests {
                 decisions: vec![item("call-1")],
             },
             &calls,
-        ));
-    }
-
-    #[test]
-    fn public_read_only_fetch_bypasses_approval() {
-        assert!(is_safe_automatic_tool("fetch"));
-        assert!(!is_safe_automatic_tool("read_file"));
-        assert!(!is_safe_automatic_tool("write_file"));
-    }
-
-    #[tokio::test]
-    async fn public_web_reads_skip_only_automatic_approval() {
-        let mut config = Config {
-            approval_mode: ApprovalMode::Auto,
-            ..Config::default()
-        };
-        assert!(matches!(
-            classify(&config, "fetch", r#"{"url":"https://example.com"}"#).await,
-            ApprovalDecision::Allow
-        ));
-
-        config.approval_mode = ApprovalMode::Manual;
-        assert!(matches!(
-            classify(&config, "fetch", r#"{"url":"https://example.com"}"#).await,
-            ApprovalDecision::Require(_)
         ));
     }
 }

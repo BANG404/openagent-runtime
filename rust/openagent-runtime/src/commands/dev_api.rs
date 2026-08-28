@@ -1330,7 +1330,7 @@ mod tests {
                 content: vec![SerializableContent::ToolUse {
                     id: "call_1".to_string(),
                     call_id: None,
-                    name: "fetch".to_string(),
+                    name: "read_file".to_string(),
                     input: serde_json::json!({"url":"https://example.com"}),
                     signature: None,
                     additional_params: None,

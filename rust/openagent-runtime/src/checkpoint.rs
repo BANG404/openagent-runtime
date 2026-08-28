@@ -2796,7 +2796,7 @@ mod checkpoint_message_tests {
         let tool_call = |id: &str| SerializableContent::ToolUse {
             id: id.to_string(),
             call_id: None,
-            name: "fetch".to_string(),
+            name: "read_file".to_string(),
             input: serde_json::json!({ "url": "https://example.com" }),
             signature: None,
             additional_params: None,
@@ -2921,7 +2921,7 @@ mod checkpoint_message_tests {
             content: vec![SerializableContent::ToolUse {
                 id: "call-1".to_string(),
                 call_id: None,
-                name: "fetch".to_string(),
+                name: "read_file".to_string(),
                 input: serde_json::json!({}),
                 signature: None,
                 additional_params: None,
