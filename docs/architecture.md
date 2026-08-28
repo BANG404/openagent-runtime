@@ -26,6 +26,13 @@ thin binary entry points. It consumes `rust/openagent-app` only for product
 bootstrap and `rust/openagent-runtime` for execution APIs, while backend
 implementation and history remain in this private repository.
 
+`openagent-app` also owns installation of the versioned embedding resource
+beneath the selected OpenAgent application-data root. Product hosts may supply
+a packaged seed directory and project progress to their UI, but resource
+identity, GitHub download location, byte counts, SHA-256 verification, staging,
+and atomic activation remain Tauri-independent product composition behavior.
+The runtime loads only a fully verified immutable model directory.
+
 Non-Rust clients run `openagent-server` and use the same authenticated Remote
 Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
 equivalent HTTP client. Rust applications embed `openagent-runtime` directly,

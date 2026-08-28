@@ -10,8 +10,13 @@ use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
+mod embedding_resource;
 mod persistence;
 
+pub use embedding_resource::{
+    EmbeddingResourceManager, EmbeddingResourceProgress, EmbeddingResourceState,
+    EmbeddingResourceStatus,
+};
 pub use persistence::{
     apply_persistence_transition, pending_persistence_transition, PersistenceTransitionPlan,
 };
