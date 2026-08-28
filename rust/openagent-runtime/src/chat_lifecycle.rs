@@ -617,13 +617,10 @@ impl PromptCheckpointWriter {
     /// of turning each transport chunk into an application message.
     pub(crate) async fn append_stream_message(&self, message: SerializableMessage) {
         let _update = self.snapshot_update_lock.lock().await;
-        let assistant_has_text = matches!(
+        let assistant_has_response = matches!(
             &message,
             SerializableMessage::Assistant { content, .. }
-                if content.iter().any(|item| matches!(
-                    item,
-                    SerializableContent::Text { text } if !text.is_empty()
-                ))
+                if content.iter().any(is_observable_model_response)
         );
         let snapshot = {
             let mut snapshots = self.conversation_snapshots.lock().await;
@@ -666,7 +663,7 @@ impl PromptCheckpointWriter {
                     if assistant.timestamp == 0 {
                         assistant.timestamp = now;
                     }
-                    if assistant_has_text && assistant.first_token_at.is_none() {
+                    if assistant_has_response && assistant.first_token_at.is_none() {
                         assistant.first_token_at = Some(now);
                     }
                 }
@@ -1221,11 +1218,25 @@ impl AgentHook for ChatLifecycleHook {
     }
 }
 
+fn is_observable_model_response(content: &SerializableContent) -> bool {
+    match content {
+        SerializableContent::Text { text } => !text.is_empty(),
+        SerializableContent::Reasoning {
+            text,
+            provider_content,
+            ..
+        } => !text.is_empty() || !provider_content.is_empty(),
+        SerializableContent::ToolUse { .. } => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        is_interrupt_tool_result, latest_context_compaction_boundary, latest_text_user_prompt,
-        request_from_checkpoint, ChatLifecycleHook, PromptCheckpointWriter,
+        is_interrupt_tool_result, is_observable_model_response, latest_context_compaction_boundary,
+        latest_text_user_prompt, request_from_checkpoint, ChatLifecycleHook,
+        PromptCheckpointWriter,
     };
     use crate::checkpoint::{
         checkpoint_agent_messages, messages_from_serializable, AgentMessageTag, AttachmentKind,
@@ -1237,6 +1248,40 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, sync::Arc};
     use tokio::sync::Mutex;
+
+    #[test]
+    fn first_response_accepts_text_reasoning_and_tool_use() {
+        assert!(is_observable_model_response(&SerializableContent::Text {
+            text: "answer".into(),
+        }));
+        assert!(is_observable_model_response(
+            &SerializableContent::Reasoning {
+                id: None,
+                text: "thinking".into(),
+                provider_content: Vec::new(),
+            }
+        ));
+        assert!(is_observable_model_response(
+            &SerializableContent::Reasoning {
+                id: None,
+                text: String::new(),
+                provider_content: vec![rig::message::ReasoningContent::Encrypted("opaque".into(),)],
+            }
+        ));
+        assert!(is_observable_model_response(
+            &SerializableContent::ToolUse {
+                id: "tool-1".into(),
+                call_id: None,
+                name: "terminal_exec".into(),
+                input: json!({}),
+                signature: None,
+                additional_params: None,
+            }
+        ));
+        assert!(!is_observable_model_response(&SerializableContent::Text {
+            text: String::new(),
+        }));
+    }
 
     #[test]
     fn text_delta_handoff_follows_frontend_queue_state() {
@@ -1454,6 +1499,12 @@ mod tests {
             .expect("user message");
         assert_eq!(user.id, "stable-user-id");
         assert_eq!(user.timestamp, 10);
+        let assistant = snapshot
+            .messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("assistant message");
+        assert!(assistant.first_token_at.is_some());
     }
 
     #[tokio::test]

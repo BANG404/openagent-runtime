@@ -151,7 +151,10 @@ state transition over reconciliation or reconstruction heuristics.
   carries the same response-owned turn id and its current timing/status
   metadata; interrupt resume retains that id, while regeneration allocates a
   new one. Historical turn metadata is reduced from checkpoints on the selected
-  branch.
+  branch. Preserve `first_token_at` as the compatibility field name, but record
+  it from the first observable model response: non-empty text, reasoning
+  (including opaque provider reasoning), or a tool call. Stream connection and
+  runtime-only terminal records are not model responses.
 - Omit OpenAI image `detail` during provider projection for compatible
   multimodal routing.
 - Keep ChatGPT OAuth reasoning effort in the provider/model configuration, not

@@ -173,6 +173,9 @@ pub struct CheckpointTurnMetadata {
     pub response_message_id: String,
     pub status: CheckpointTurnStatus,
     pub started_at: i64,
+    /// Timestamp of the first observable model response: non-empty text,
+    /// reasoning, or a tool call. The serialized field name is retained for
+    /// checkpoint compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
