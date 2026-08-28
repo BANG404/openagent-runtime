@@ -160,8 +160,8 @@ desktop access.
   classifies each accepted model turn's tool-call batch with one structured
   Flash request, requires one result per durable call ID, and fails closed to
   manual review if the response does not match the batch exactly. Public
-  read-only `websearch` and `fetch` calls bypass classification and human
-  confirmation deterministically. The classifier reserves manual review for
+  read-only `fetch` calls bypass classification and human confirmation
+  deterministically. The classifier reserves manual review for
   calls whose exact arguments create a meaningful privacy risk or a dangerous,
   destructive, irreversible, security-sensitive, or consequential external
   effect. The

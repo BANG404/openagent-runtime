@@ -292,7 +292,7 @@ fn bypasses_approval(tool_name: &str) -> bool {
 }
 
 fn is_safe_automatic_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "websearch" | "fetch")
+    tool_name == "fetch"
 }
 
 pub(crate) async fn classify_with_flash_benchmark(
@@ -387,9 +387,8 @@ mod tests {
     }
 
     #[test]
-    fn public_read_only_web_tools_bypass_approval() {
+    fn public_read_only_fetch_bypasses_approval() {
         assert!(is_safe_automatic_tool("fetch"));
-        assert!(is_safe_automatic_tool("websearch"));
         assert!(!is_safe_automatic_tool("read_file"));
         assert!(!is_safe_automatic_tool("write_file"));
     }

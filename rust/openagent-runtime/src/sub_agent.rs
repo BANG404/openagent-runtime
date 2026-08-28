@@ -12,8 +12,7 @@ use crate::terminal::{
 use crate::tools::{
     AskUserTool, EditFileTool, FetchTool, GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool,
     ReadFileTool, RenderHtmlTool, RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool,
-    ToolCallError, UpdateAgentMemoryTool, WebSearchTool, WorkspaceArc, WriteFileTool,
-    ACTIVE_CONV_ID,
+    ToolCallError, UpdateAgentMemoryTool, WorkspaceArc, WriteFileTool, ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
 use rig::tool::Tool;
@@ -374,7 +373,6 @@ impl Tool for DispatchRoleTool {
             format!("{} · {}", role.name, instruction_title)
         };
 
-        let config = self.config.lock().await.clone();
         // Create the child conversation and its selected root branch before
         // streaming so canonical checkpoint persistence can advance both tips.
         {
@@ -494,11 +492,6 @@ impl Tool for DispatchRoleTool {
             sub_tools = sub_tools.tool(FetchTool {
                 config: tool.config.clone(),
             });
-            if config.web_search.is_available() {
-                sub_tools = sub_tools.tool(WebSearchTool {
-                    config: tool.config.clone(),
-                });
-            }
             let tool_server = sub_tools
                 .tool(RenderHtmlTool {
                     workspace: tool.workspace.clone(),

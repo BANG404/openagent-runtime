@@ -12,7 +12,7 @@ use crate::tools::{
     AskUserTool, CreateGoalGraphTool, CreateGoalTool, EditFileTool, FetchTool,
     GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool,
     RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
-    UpdateAgentMemoryTool, UpdateGoalTool, WebSearchTool, WorkspaceArc, WriteFileTool,
+    UpdateAgentMemoryTool, UpdateGoalTool, WorkspaceArc, WriteFileTool,
 };
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
@@ -44,7 +44,6 @@ pub fn build_base_tool_server(
     conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     embedding_model: EmbeddingModel,
     conversation_recall_enabled: bool,
-    web_search_enabled: bool,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
     agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
@@ -80,11 +79,6 @@ pub fn build_base_tool_server(
     server = server.tool(FetchTool {
         config: config.clone(),
     });
-    if web_search_enabled {
-        server = server.tool(WebSearchTool {
-            config: config.clone(),
-        });
-    }
     let server = server
         .tool(RenderHtmlTool {
             workspace: workspace.clone(),
@@ -635,7 +629,6 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             true,
-            true,
             Arc::new(Mutex::new(HashMap::new())),
             None,
         );
@@ -652,7 +645,6 @@ mod tests {
             );
             assert_portable_schema(&definition.parameters, &definition.name);
         }
-        assert!(names.contains("websearch"));
         assert!(names.contains("search_conversation_messages"));
 
         let gemini = rig::providers::gemini::completion::gemini_api_types::Tool::try_from(

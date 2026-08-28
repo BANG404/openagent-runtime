@@ -293,68 +293,6 @@ pub struct McpSettings {
     pub servers: Vec<McpServerConfig>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum WebSearchProvider {
-    /// Brave Search API.
-    Brave,
-    /// Tavily Search API.
-    Tavily,
-    /// Self-hosted SearXNG instance (JSON output).
-    Searxng,
-}
-
-impl Default for WebSearchProvider {
-    fn default() -> Self {
-        WebSearchProvider::Brave
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct WebSearchConfig {
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-    #[serde(default = "default_enabled")]
-    pub provider_enabled: bool,
-    #[serde(default)]
-    pub provider: WebSearchProvider,
-    #[serde(default)]
-    pub brave_api_key: String,
-    #[serde(default)]
-    pub tavily_api_key: String,
-    #[serde(default)]
-    pub searxng_base_url: String,
-}
-
-impl Default for WebSearchConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            provider_enabled: true,
-            provider: WebSearchProvider::default(),
-            brave_api_key: String::new(),
-            tavily_api_key: String::new(),
-            searxng_base_url: String::new(),
-        }
-    }
-}
-
-impl WebSearchConfig {
-    /// Whether the selected provider has the minimum configuration needed to search.
-    pub fn is_configured(&self) -> bool {
-        match self.provider {
-            WebSearchProvider::Brave => !self.brave_api_key.trim().is_empty(),
-            WebSearchProvider::Tavily => !self.tavily_api_key.trim().is_empty(),
-            WebSearchProvider::Searxng => !self.searxng_base_url.trim().is_empty(),
-        }
-    }
-
-    /// Whether web search and its configured provider are both available to agents.
-    pub fn is_available(&self) -> bool {
-        self.enabled && self.provider_enabled && self.is_configured()
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DefaultModelsConfig {
     #[serde(default)]
@@ -621,8 +559,11 @@ pub struct Config {
     pub theme: String,
     #[serde(default = "default_language")]
     pub language: String,
-    #[serde(default)]
-    pub web_search: WebSearchConfig,
+    /// Read-and-discard tombstone for configurations written before the web
+    /// search feature was removed. It is never exposed or persisted again.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "web_search")]
+    pub removed_web_search: Option<toml::Value>,
     #[serde(default)]
     pub html_preview: HtmlPreviewConfig,
     #[serde(default)]
@@ -1012,7 +953,7 @@ impl Default for Config {
             mcp: McpSettings::default(),
             theme: "system".to_string(),
             language: "zh".to_string(),
-            web_search: WebSearchConfig::default(),
+            removed_web_search: None,
             html_preview: HtmlPreviewConfig::default(),
             fetch: FetchConfig::default(),
             launch_on_startup: false,
@@ -1319,28 +1260,19 @@ mod tests {
     }
 
     #[test]
-    fn web_search_enablement_defaults_on_and_disables_each_layer_independently() {
-        let legacy: Config = toml::from_str(
+    fn removed_web_search_settings_are_ignored_and_not_reserialized() {
+        let config: Config = toml::from_str(
             r#"
 [web_search]
-provider = "brave"
-brave_api_key = "retained-secret"
+provider = "tavily"
+tavily_api_key = "retained-secret"
 "#,
         )
-        .expect("legacy web search config should deserialize");
-        assert!(legacy.web_search.enabled);
-        assert!(legacy.web_search.provider_enabled);
-        assert!(legacy.web_search.is_available());
+        .expect("removed web search settings should not block startup");
 
-        let mut disabled = legacy.clone();
-        disabled.web_search.enabled = false;
-        assert!(!disabled.web_search.is_available());
-        assert_eq!(disabled.web_search.brave_api_key, "retained-secret");
-
-        disabled.web_search.enabled = true;
-        disabled.web_search.provider_enabled = false;
-        assert!(!disabled.web_search.is_available());
-        assert_eq!(disabled.web_search.brave_api_key, "retained-secret");
+        let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
+        assert!(!serialized.contains("web_search"));
+        assert!(!serialized.contains("retained-secret"));
     }
 
     #[test]

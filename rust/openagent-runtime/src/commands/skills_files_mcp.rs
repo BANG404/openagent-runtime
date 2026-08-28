@@ -437,7 +437,6 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
         state.conversation_memory.clone(),
         state.embedding_model.clone(),
         false,
-        config.web_search.is_available(),
         state.cancel_flags.clone(),
         state.agent_plugin_roots.clone(),
     );
@@ -452,7 +451,6 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
         state.conversation_memory.clone(),
         state.embedding_model.clone(),
         true,
-        config.web_search.is_available(),
         state.cancel_flags.clone(),
         state.agent_plugin_roots.clone(),
     );
