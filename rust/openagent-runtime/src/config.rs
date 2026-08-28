@@ -272,6 +272,10 @@ pub struct McpServerConfig {
     /// this empty; portable Agent Plugins supply a validated absolute path.
     #[serde(default)]
     pub cwd: String,
+    /// MCP tool names that remain discoverable in Settings but are not exposed
+    /// to agents or dispatchable through the runtime.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
 }
 
 impl McpServerConfig {
@@ -889,6 +893,7 @@ pub fn normalize_config(config: &mut Config) {
         if !server.is_configured() {
             server.enabled = false;
         }
+        normalize_string_list(&mut server.disabled_tools);
     }
 
     let is_valid_binding = |binding: &DefaultModelBinding| {
@@ -1632,6 +1637,7 @@ network = "restricted"
             args: vec![],
             env: HashMap::new(),
             cwd: String::new(),
+            disabled_tools: vec!["zeta".into(), " alpha ".into(), "alpha".into()],
         }];
 
         normalize_config(&mut config);
@@ -1644,6 +1650,7 @@ network = "restricted"
         assert_eq!(config.defaults.flash_model, config.defaults.chat_model);
         assert!(config.model_retry.chat_queue.is_empty());
         assert!(!config.mcp.servers[0].enabled);
+        assert_eq!(config.mcp.servers[0].disabled_tools, vec!["alpha", "zeta"]);
     }
 
     #[test]

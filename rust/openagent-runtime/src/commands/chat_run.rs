@@ -655,10 +655,14 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
     let tool_server_handle = if let Some(tool_server) = run_profile.tool_server.clone() {
         tool_server
-    } else if conversation_recall_enabled {
-        state.recall_tool_server.lock().await.clone()
     } else {
-        state.tool_server.lock().await.clone()
+        let base = if conversation_recall_enabled {
+            state.recall_tool_server.lock().await.clone()
+        } else {
+            state.tool_server.lock().await.clone()
+        };
+        let connections = state.mcp_join_handles.lock().await;
+        crate::mcp::compose_tool_server(base, &connections).await
     };
     // A compaction before this turn's first provider request has no tool hook
     // through which to persist itself. Write the complete recovery snapshot

@@ -6,6 +6,11 @@ conversation snapshots, checkpoints, compaction, interrupts and approvals,
 Goal/Graph, MCP, terminal sessions, memory, configuration and the transport-
 neutral application facade.
 
+Native MCP configuration supports a persisted per-server `disabled_tools`
+policy. MCP servers retain their own live Rig registries so list-change
+notifications continue to update discovery, while each Agent turn composes a
+dispatchable registry that excludes disabled names.
+
 Rust applications that own their configuration and lifecycle construct it with
 `RuntimeBuilder`. The builder does not inspect environment variables, select an
 application directory, install bundled skills, open a database implicitly, or

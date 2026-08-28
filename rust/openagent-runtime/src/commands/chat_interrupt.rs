@@ -185,7 +185,9 @@ pub(super) async fn resume_interrupted_chat_impl(
         resolved_tool_output = if approved {
             let args = serde_json::to_string(&tool_call.arguments)
                 .map_err(|error| format!("Failed to serialize approved tool arguments: {error}"))?;
-            let tool_server = state.tool_server.lock().await.clone();
+            let base = state.tool_server.lock().await.clone();
+            let connections = state.mcp_join_handles.lock().await;
+            let tool_server = crate::mcp::compose_tool_server(base, &connections).await;
             match crate::tools::ACTIVE_CONV_ID
                 .scope(conv_id.clone(), async {
                     let result = tool_server
@@ -487,11 +489,13 @@ pub(super) async fn resume_interrupted_chat_impl(
         span.record("gen_ai.system", system_prompt.as_str());
         span.record("gen_ai.prompt", response.as_str());
     }
-    let tool_server_handle = if conversation_recall_enabled {
+    let base_tool_server = if conversation_recall_enabled {
         state.recall_tool_server.lock().await.clone()
     } else {
         state.tool_server.lock().await.clone()
     };
+    let connections = state.mcp_join_handles.lock().await;
+    let tool_server_handle = crate::mcp::compose_tool_server(base_tool_server, &connections).await;
     let prompt_checkpoint_writer = crate::chat_lifecycle::PromptCheckpointWriter::new(
         state.conversation_memory.clone(),
         state.conversation_histories.clone(),

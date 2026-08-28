@@ -460,7 +460,7 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     *state.tool_server.lock().await = new_server.clone();
     *state.recall_tool_server.lock().await = new_recall_server.clone();
     let servers = effective_mcp_servers(state, config).await;
-    *connection_handles = mcp::connect_mcp_servers(&servers, &[new_server, new_recall_server]);
+    *connection_handles = mcp::connect_mcp_servers(&servers);
 }
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {

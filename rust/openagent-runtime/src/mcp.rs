@@ -17,11 +17,12 @@ use crate::tools::{
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
+use rig::tool::{DynamicTool, ToolExecutionError};
 use rmcp::model::ClientInfo;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::ServiceExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex};
@@ -241,8 +242,15 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
 }
 
 pub struct McpConnectionHandle {
+    tool_source: McpToolSource,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct McpToolSource {
+    tool_server: ToolServerHandle,
+    disabled_tools: HashSet<String>,
 }
 
 impl McpConnectionHandle {
@@ -262,24 +270,22 @@ impl McpConnectionHandle {
     }
 }
 
-pub fn connect_mcp_servers(
-    servers: &[McpServerConfig],
-    handles: &[ToolServerHandle],
-) -> Vec<McpConnectionHandle> {
+pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHandle> {
     servers
         .iter()
         .filter(|s| s.enabled)
-        .flat_map(|cfg| {
-            handles
-                .iter()
-                .map(move |handle| (cfg.clone(), handle.clone()))
-        })
-        .map(|(cfg, handle)| {
+        .map(|cfg| {
+            let cfg = cfg.clone();
+            let tool_server = ToolServer::new().run();
+            let tool_source = McpToolSource {
+                tool_server: tool_server.clone(),
+                disabled_tools: cfg.disabled_tools.iter().cloned().collect(),
+            };
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
-                let handler = McpClientHandler::new(ClientInfo::default(), handle);
+                let handler = McpClientHandler::new(ClientInfo::default(), tool_server);
 
                 let connect = async {
                     match cfg.transport {
@@ -328,11 +334,71 @@ pub fn connect_mcp_servers(
             });
 
             McpConnectionHandle {
+                tool_source,
                 shutdown_tx: Some(shutdown_tx),
                 task,
             }
         })
         .collect()
+}
+
+fn proxy_tool(
+    definition: rig::completion::ToolDefinition,
+    source: ToolServerHandle,
+) -> DynamicTool {
+    let name = definition.name.clone();
+    DynamicTool::new(
+        definition.name,
+        definition.description,
+        definition.parameters,
+        move |context, arguments| {
+            let source = source.clone();
+            let name = name.clone();
+            Box::pin(async move {
+                let arguments = serde_json::to_string(&arguments).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "failed to serialize MCP tool arguments: {error}"
+                    ))
+                    .with_source(error)
+                })?;
+                let result = source.execute(&name, &arguments, context).await;
+                if let Some(error) = result.error().or_else(|| result.refusal()) {
+                    Err(error.clone())
+                } else {
+                    Ok(result.output().clone())
+                }
+            })
+        },
+    )
+}
+
+/// Build a turn-scoped tool registry from the current built-ins and live MCP
+/// sources. Disabled MCP tools are omitted from both provider definitions and
+/// dispatch, while list-changed notifications remain owned by Rig's dedicated
+/// per-server registry and are reflected on the next turn.
+pub async fn compose_tool_server(
+    base: ToolServerHandle,
+    connections: &[McpConnectionHandle],
+) -> ToolServerHandle {
+    let mut composed = ToolServer::new();
+    for definition in base.get_tool_defs(None).await.unwrap_or_default() {
+        composed = composed.dynamic_tool(proxy_tool(definition, base.clone()));
+    }
+    for connection in connections {
+        let source = &connection.tool_source;
+        for definition in source
+            .tool_server
+            .get_tool_defs(None)
+            .await
+            .unwrap_or_default()
+        {
+            if source.disabled_tools.contains(&definition.name) {
+                continue;
+            }
+            composed = composed.dynamic_tool(proxy_tool(definition, source.tool_server.clone()));
+        }
+    }
+    composed.run()
 }
 
 pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, String> {
@@ -391,11 +457,12 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 
 #[cfg(test)]
 mod tests {
-    use super::build_base_tool_server;
+    use super::{build_base_tool_server, compose_tool_server, McpConnectionHandle, McpToolSource};
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
     use rig::tool::rmcp::McpClientHandler;
     use rig::tool::server::ToolServer;
+    use rig::tool::{DynamicTool, ToolContext, ToolOutput};
     use rmcp::model::{
         ClientInfo, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
         ServerCapabilities, ServerInfo, Tool as McpTool,
@@ -496,6 +563,63 @@ mod tests {
             .expect("failed to read tool definitions");
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].name, "mirrored_tool");
+    }
+
+    #[tokio::test]
+    async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_dispatch() {
+        let base = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "built_in",
+                "Built in",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
+            ))
+            .run();
+        let mcp_tools = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "allowed_tool",
+                "Allowed",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("allowed")) }),
+            ))
+            .dynamic_tool(DynamicTool::new(
+                "blocked_tool",
+                "Blocked",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("blocked")) }),
+            ))
+            .run();
+        let connection = McpConnectionHandle {
+            tool_source: McpToolSource {
+                tool_server: mcp_tools,
+                disabled_tools: HashSet::from(["blocked_tool".to_string()]),
+            },
+            shutdown_tx: None,
+            task: tokio::spawn(async {}),
+        };
+
+        let composed = compose_tool_server(base, &[connection]).await;
+        let definitions = composed
+            .get_tool_defs(None)
+            .await
+            .expect("composed definitions");
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["built_in", "allowed_tool"]
+        );
+
+        let allowed = composed
+            .execute("allowed_tool", "{}", &mut ToolContext::new())
+            .await;
+        assert!(allowed.is_success());
+        assert_eq!(allowed.output().render(), "allowed");
+        let blocked = composed
+            .execute("blocked_tool", "{}", &mut ToolContext::new())
+            .await;
+        assert!(blocked.is_error());
     }
 
     #[tokio::test]
