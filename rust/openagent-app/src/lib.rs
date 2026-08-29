@@ -12,6 +12,7 @@ use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
 
 mod embedding_resource;
 mod persistence;
+mod runtime_resource;
 
 pub use embedding_resource::{
     EmbeddingResourceManager, EmbeddingResourceProgress, EmbeddingResourceState,
@@ -19,6 +20,11 @@ pub use embedding_resource::{
 };
 pub use persistence::{
     apply_persistence_transition, pending_persistence_transition, PersistenceTransitionPlan,
+};
+pub use runtime_resource::{
+    current_runtime_resource_target, InstalledRuntimeResource, RuntimeResourceArtifact,
+    RuntimeResourceManager, RuntimeResourceManifest, RuntimeResourceProgress,
+    RuntimeResourceSource,
 };
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]

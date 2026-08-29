@@ -69,6 +69,16 @@ directory, and restart the process to load a new runtime. A failed download or
 startup restarts the previous verified version. Active runs are not an
 ABI boundary and must not be transferred between processes; hosts drain them or
 explicitly cancel them before reloading, then restore durable conversations.
+`openagent-app` owns the reusable runtime-resource installer. It accepts a
+host-selected manifest URL, detached Minisign signature URL, trusted public key,
+and supported protocol version; verifies the manifest signature before parsing
+it; rejects unsafe versions, filenames, platforms, and protocol ranges; streams
+the selected binary through declared size and SHA-256 checks; and atomically
+installs the complete manifest, signature, and executable beneath
+`OPENAGENT_HOME/resources/runtime/<version>/<target>/`. Installation never
+activates a candidate or opens durable application state. The supervising host
+owns drain, stop, startup probe, transport reconnection, active/fallback
+selection, and rollback.
 
 ## Transport capabilities
 
