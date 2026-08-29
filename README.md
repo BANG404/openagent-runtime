@@ -60,6 +60,9 @@ authenticated proxy. Debug desktop builds retain the source-level embedded
 adapter for development. The paired Remote Gateway keeps the existing
 cookie/CSRF authentication flow; the process Bearer token is retained by the
 host and is never exposed to WebView JavaScript.
+Runtime resource verification accepts the Base64-wrapped minisign detached
+signature emitted by the Tauri signer while continuing to validate the exact
+manifest bytes before installation.
 
 ## Standalone harness server
 

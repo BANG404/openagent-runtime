@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use minisign_verify::{PublicKey, Signature};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -520,9 +521,8 @@ fn verify_and_parse_manifest(
 ) -> Result<RuntimeResourceManifest, String> {
     let public_key = PublicKey::decode(public_key_text)
         .map_err(|error| format!("runtime signing public key is invalid: {error}"))?;
-    let signature_text = std::str::from_utf8(signature_bytes)
-        .map_err(|_| "runtime manifest signature is not UTF-8".to_string())?;
-    let signature = Signature::decode(signature_text)
+    let signature_text = decode_signature_text(signature_bytes, "runtime manifest signature")?;
+    let signature = Signature::decode(&signature_text)
         .map_err(|error| format!("runtime manifest signature is invalid: {error}"))?;
     public_key
         .verify(manifest_bytes, &signature, false)
@@ -532,6 +532,19 @@ fn verify_and_parse_manifest(
         .map_err(|error| format!("runtime manifest is invalid JSON: {error}"))?;
     validate_manifest(&manifest, protocol_version)?;
     Ok(manifest)
+}
+
+fn decode_signature_text(bytes: &[u8], label: &str) -> Result<String, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| format!("{label} is not UTF-8"))?
+        .trim();
+    if text.starts_with("untrusted comment:") {
+        return Ok(text.to_string());
+    }
+    let decoded = STANDARD
+        .decode(text)
+        .map_err(|error| format!("{label} is neither minisign text nor Tauri Base64: {error}"))?;
+    String::from_utf8(decoded).map_err(|_| format!("decoded {label} is not UTF-8"))
 }
 
 fn validate_manifest(
@@ -741,6 +754,127 @@ async fn set_executable(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const TAURI_TEST_PUBLIC_KEY: &str = "untrusted comment: minisign public key: F3E2CE91678DD036\nRWQ20I1nkc7i86e8j0+Jk41TEAN1vbGE+xIhUYs28OcUGs7zKUI9YDWI\n";
+    const TAURI_RUNTIME_MANIFEST_BASE64: &str = "ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInZlcnNpb24iOiAiOS45LjktdGVzdC4xIiwKICAicHJvdG9jb2wiOiB7ICJtaW4iOiAyLCAibWF4IjogMiB9LAogICJhcnRpZmFjdHMiOiB7CiAgICAibGludXgteDY0IjogewogICAgICAiZmlsZSI6ICJvcGVuYWdlbnQtc2VydmVyLmJpbiIsCiAgICAgICJzaGEyNTYiOiAiMzM2NmE0ZGM2MDI4NzU2MjM2ZGFiZmZiNzZkNzlkZDY1NGE0NGNiZWIxYjFmMTRhNjE1MTlhZDg0YzA5ZmY4MyIsCiAgICAgICJzaXplIjogMTUKICAgIH0sCiAgICAibWFjb3MtYXJtNjQiOiB7CiAgICAgICJmaWxlIjogIm9wZW5hZ2VudC1zZXJ2ZXIuYmluIiwKICAgICAgInNoYTI1NiI6ICIzMzY2YTRkYzYwMjg3NTYyMzZkYWJmZmI3NmQ3OWRkNjU0YTQ0Y2JlYjFiMWYxNGE2MTUxOWFkODRjMDlmZjgzIiwKICAgICAgInNpemUiOiAxNQogICAgfSwKICAgICJtYWNvcy14NjQiOiB7CiAgICAgICJmaWxlIjogIm9wZW5hZ2VudC1zZXJ2ZXIuYmluIiwKICAgICAgInNoYTI1NiI6ICIzMzY2YTRkYzYwMjg3NTYyMzZkYWJmZmI3NmQ3OWRkNjU0YTQ0Y2JlYjFiMWYxNGE2MTUxOWFkODRjMDlmZjgzIiwKICAgICAgInNpemUiOiAxNQogICAgfSwKICAgICJ3aW5kb3dzLXg2NCI6IHsKICAgICAgImZpbGUiOiAib3BlbmFnZW50LXNlcnZlci5iaW4iLAogICAgICAic2hhMjU2IjogIjMzNjZhNGRjNjAyODc1NjIzNmRhYmZmYjc2ZDc5ZGQ2NTRhNDRjYmViMWIxZjE0YTYxNTE5YWQ4NGMwOWZmODMiLAogICAgICAic2l6ZSI6IDE1CiAgICB9CiAgfQp9Cg==";
+    const TAURI_RUNTIME_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRMjBJMW5rYzdpOC8wdFhNbVkxYm1FRXFoRkFLc0l1VGNjYVkzUytjN0JPUVMvZEMzODRBL1NlUEloN1Q4OEkyN2ZCdUl0RDBpdm9oZUlRYUhPYTM3UWF5Uk5wM1A0VXd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzg4MDEwMDQ1CWZpbGU6b3BlbmFnZW50LXNkay1tYW5pZmVzdC5qc29uCmNvd0VNaDNrTFdBdnNjRk01U3g5aEhlK05rY3BFU1htNzlKM25EWFhCdHhRUGtHVDdmNklBQXY3VFFmanJDdkh0aEo0ZjVPMitMNGVsRzNBQUV0N0RRPT0K";
+
+    #[test]
+    fn verifies_tauri_base64_runtime_manifest_signatures() {
+        let manifest_bytes = STANDARD.decode(TAURI_RUNTIME_MANIFEST_BASE64).unwrap();
+        let manifest = verify_and_parse_manifest(
+            &manifest_bytes,
+            TAURI_RUNTIME_SIGNATURE.as_bytes(),
+            TAURI_TEST_PUBLIC_KEY,
+            2,
+        )
+        .unwrap();
+        assert_eq!(manifest.version, "9.9.9-test.1");
+
+        let mut tampered = manifest_bytes;
+        tampered[1] ^= 1;
+        assert!(verify_and_parse_manifest(
+            &tampered,
+            TAURI_RUNTIME_SIGNATURE.as_bytes(),
+            TAURI_TEST_PUBLIC_KEY,
+            2,
+        )
+        .is_err());
+    }
+
+    fn serve_signed_runtime_fixture(artifact: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let manifest = STANDARD.decode(TAURI_RUNTIME_MANIFEST_BASE64).unwrap();
+        let signature = TAURI_RUNTIME_SIGNATURE.as_bytes().to_vec();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap();
+                let body = match path {
+                    "/openagent-sdk-manifest.json" => &manifest,
+                    "/openagent-sdk-manifest.json.sig" => &signature,
+                    "/openagent-server.bin" => &artifact,
+                    _ => panic!("unexpected fixture request {path}"),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn installs_a_tauri_signed_runtime_over_http_and_rejects_tampering() {
+        let artifact = b"runtime-fixture".to_vec();
+        let (origin, server) = serve_signed_runtime_fixture(artifact.clone());
+        let home = tempfile::tempdir().unwrap();
+        let manager = RuntimeResourceManager::new(
+            home.path().to_path_buf(),
+            RuntimeResourceSource {
+                manifest_url: format!("{origin}/openagent-sdk-manifest.json"),
+                signature_url: format!("{origin}/openagent-sdk-manifest.json.sig"),
+                public_key: TAURI_TEST_PUBLIC_KEY.to_string(),
+            },
+            2,
+        );
+        let mut progress = Vec::new();
+        let installed = manager
+            .install_latest(|event| progress.push(event))
+            .await
+            .unwrap();
+        assert_eq!(installed.version, "9.9.9-test.1");
+        assert_eq!(
+            tokio::fs::read(&installed.binary_path).await.unwrap(),
+            artifact
+        );
+        assert!(progress
+            .last()
+            .is_some_and(|event| { event.downloaded_bytes == 15 && event.total_bytes == 15 }));
+        manager.activate(&installed).await.unwrap();
+        assert_eq!(
+            manager.active_resource().await.unwrap().unwrap().version,
+            "9.9.9-test.1"
+        );
+        server.join().unwrap();
+
+        let mut tampered = b"runtime-fixture".to_vec();
+        tampered[0] ^= 1;
+        let (origin, server) = serve_signed_runtime_fixture(tampered);
+        let home = tempfile::tempdir().unwrap();
+        let manager = RuntimeResourceManager::new(
+            home.path().to_path_buf(),
+            RuntimeResourceSource {
+                manifest_url: format!("{origin}/openagent-sdk-manifest.json"),
+                signature_url: format!("{origin}/openagent-sdk-manifest.json.sig"),
+                public_key: TAURI_TEST_PUBLIC_KEY.to_string(),
+            },
+            2,
+        );
+        assert!(manager.install_latest(|_| {}).await.is_err());
+        server.join().unwrap();
+    }
 
     #[test]
     fn verifies_minisign_before_parsing_manifest_content() {
