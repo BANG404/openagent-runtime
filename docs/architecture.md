@@ -111,6 +111,13 @@ supervised server also accepts the single
 `shutdown` control line over its inherited stdin pipe. That private lifecycle
 signal stops the gateway and flushes tracing before process exit; it is not a
 network API and does not weaken Bearer authentication on loopback transports.
+The product composition also exposes a pre-Runtime launch descriptor for thin
+desktop supervisors. It validates the configured data root and compatibility
+boundary, resolves an existing launch/configured/home workspace, and returns the
+initial locale without opening SQLite or constructing an in-process Runtime. A
+fresh `openagent-server` loads the verified persistent embedding resource when
+available; a missing or corrupt resource remains an onboarding repair state and
+never falls back to unverified model bytes.
 
 ## Transport capabilities
 

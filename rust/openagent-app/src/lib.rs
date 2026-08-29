@@ -8,7 +8,10 @@ use anyhow::Context;
 use openagent_runtime::commands::get_workspace_launch_context;
 use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
+use openagent_runtime::state::OpenAgentRuntime;
 use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod embedding_resource;
 mod persistence;
@@ -26,6 +29,76 @@ pub use runtime_resource::{
     RuntimeResourceManager, RuntimeResourceManifest, RuntimeResourceProgress,
     RuntimeResourceSource,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalRuntimeLaunch {
+    pub openagent_home: PathBuf,
+    pub workspace: PathBuf,
+    pub initial_locale: String,
+}
+
+/// Resolve product-owned launch inputs without constructing a Runtime or
+/// opening its SQLite store. A supervising desktop host uses this before it
+/// starts the single external process that owns durable state.
+pub fn prepare_external_runtime_launch() -> anyhow::Result<ExternalRuntimeLaunch> {
+    config::ensure_config_dir().context("Failed to prepare application data directory")?;
+    if let Some(plan) = pending_persistence_transition()? {
+        anyhow::bail!(
+            "A confirmed persistence transition is required for {} before startup; back up data under {}",
+            plan.scope_label(),
+            plan.backup_dir.display()
+        );
+    }
+    let config = load_config().context("Failed to load persisted OpenAgent configuration")?;
+    let launch_workspace = get_workspace_launch_context().workspace;
+    let workspace = resolve_external_workspace(
+        launch_workspace.as_deref(),
+        (!config.workspace.is_empty()).then_some(config.workspace.as_str()),
+        dirs::home_dir().as_deref(),
+    )
+    .context("Failed to resolve an existing workspace for the external Runtime")?;
+    Ok(ExternalRuntimeLaunch {
+        openagent_home: config::config_dir(),
+        workspace,
+        initial_locale: config.language,
+    })
+}
+
+fn resolve_external_workspace(
+    launch_workspace: Option<&str>,
+    configured_workspace: Option<&str>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    launch_workspace
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            configured_workspace
+                .map(PathBuf::from)
+                .filter(|path| path.is_dir())
+        })
+        .or_else(|| home.map(Path::to_path_buf).filter(|path| path.is_dir()))
+}
+
+/// Load the verified persistent embedding resource into a freshly constructed
+/// Runtime. Missing resources are an onboarding state rather than a startup
+/// failure; corrupt resources remain unloaded until the product repairs them.
+pub async fn load_installed_embedding_model(
+    runtime: Arc<OpenAgentRuntime>,
+) -> Result<bool, String> {
+    let manager = EmbeddingResourceManager::default();
+    if !manager.status().await.ready() {
+        return Ok(false);
+    }
+    let model_dir = manager.model_dir().to_path_buf();
+    let model = tokio::task::spawn_blocking(move || {
+        openagent_runtime::embedding::load_bundled_model(model_dir).map(Arc::new)
+    })
+    .await
+    .map_err(|error| format!("embedding task failed: {error}"))??;
+    *runtime.state().embedding_model.lock().await = Some(model);
+    Ok(true)
+}
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 const _: &str = env!(
@@ -165,12 +238,44 @@ fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstra
     builder.build().map_err(Into::into)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
-    use super::qualified_windows_account_name;
+    use super::resolve_external_workspace;
 
     #[test]
+    fn external_workspace_prefers_launch_then_config_then_home() {
+        let launch = tempfile::tempdir().unwrap();
+        let configured = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let missing = launch.path().join("missing");
+
+        assert_eq!(
+            resolve_external_workspace(
+                launch.path().to_str(),
+                configured.path().to_str(),
+                Some(home.path()),
+            ),
+            Some(launch.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_external_workspace(
+                missing.to_str(),
+                configured.path().to_str(),
+                Some(home.path()),
+            ),
+            Some(configured.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_external_workspace(missing.to_str(), Some(""), Some(home.path())),
+            Some(home.path().to_path_buf())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn qualifies_bare_windows_username_for_sandbox_setup_acl() {
+        use super::qualified_windows_account_name;
+
         assert_eq!(
             qualified_windows_account_name(Some("agent"), Some("WORKSTATION")),
             Some(r"WORKSTATION\agent".to_string())

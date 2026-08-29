@@ -1,4 +1,7 @@
-use openagent_app::{bootstrap_runtime, run_native_process_sandbox_helper_if_requested};
+use openagent_app::{
+    bootstrap_runtime, load_installed_embedding_model,
+    run_native_process_sandbox_helper_if_requested,
+};
 use openagent_runtime::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
@@ -53,6 +56,9 @@ async fn run() -> Result<(), String> {
     tracing_setup::init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
     let bootstrap = bootstrap_runtime(false).map_err(|error| format!("{error:#}"))?;
     let runtime = bootstrap.runtime;
+    if let Err(error) = load_installed_embedding_model(runtime.clone()).await {
+        eprintln!("[openagent] Failed to load verified embedding resource: {error}");
+    }
     if !runtime.set_host(Arc::new(StandaloneHost)) {
         return Err("Runtime host was already initialized".to_string());
     }
