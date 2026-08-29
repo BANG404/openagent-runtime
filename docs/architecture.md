@@ -61,6 +61,17 @@ It never exposes the desktop local-capability bridge or durable runtime
 records. The publishable TypeScript package owns no runtime behavior and does
 not depend on Tauri.
 
+The supervised desktop process may use the product `/api` routes through the
+same loopback-only server with its process-scoped Bearer token. Bearer-authenticated
+product reads and writes do not create a browser session and do not require
+Cookie or CSRF headers. The paired browser gateway continues to require its
+existing Cookie, same-origin, and CSRF checks; this machine-authenticated path
+does not enable browser assets, pairing, LAN access, or unrestricted workspaces.
+The authenticated `/api/events` stream projects the transport-neutral Runtime
+event bus for the supervising desktop host. A lagged subscriber receives an
+explicit `resync` event and must restore durable state before consuming later
+live events.
+
 Released server binaries are immutable process resources rather than dynamic
 libraries. The release manifest binds one SDK version and Harness protocol
 range to a size and SHA-256 for each supported target. Supervising hosts install

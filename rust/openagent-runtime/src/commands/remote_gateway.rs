@@ -598,6 +598,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/models", get(models))
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
+        .route("/api/events", get(runtime_events))
         .route("/api/attachments", post(upload_attachment))
         .route(
             "/api/attachments/{blob_id}",
@@ -3415,11 +3416,46 @@ async fn authorize_read(
     state: &GatewayState,
     headers: &HeaderMap,
 ) -> Result<GatewaySession, GatewayError> {
+    if authenticate_bearer(state, headers) {
+        return Ok(GatewaySession {
+            csrf: String::new(),
+            expires_at: Instant::now() + SESSION_LIFETIME,
+        });
+    }
     ensure_enabled(state).await?;
     authenticate(state, headers).await
 }
 
+async fn runtime_events(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let receiver = state.runtime.subscribe();
+    let events = futures::stream::unfold(receiver, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(event) => {
+                    let data = serde_json::to_string(&event).unwrap_or_else(|_| {
+                        "{\"name\":\"runtime-event-error\",\"payload\":null}".to_string()
+                    });
+                    return Some((Ok(Event::default().event("runtime").data(data)), receiver));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    return Some((Ok(Event::default().event("resync").data("{}")), receiver));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Ok(Sse::new(events)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
 async fn authorize_write(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
+    if authenticate_bearer(state, headers) {
+        return Ok(());
+    }
     let session = authorize_read(state, headers).await?;
     validate_same_origin(headers)?;
     let csrf = headers
@@ -3704,6 +3740,21 @@ mod tests {
             HeaderValue::from_static("Bearer wrong-token"),
         );
         assert!(!bearer_token_matches(&expected, &headers));
+    }
+
+    #[test]
+    fn bearer_product_requests_do_not_require_browser_csrf_headers() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let expected = hash_secret(token);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+
+        assert!(bearer_token_matches(&expected, &headers));
+        assert!(headers.get("x-openagent-csrf").is_none());
+        assert!(headers.get(header::COOKIE).is_none());
     }
 
     #[test]
