@@ -76,9 +76,11 @@ touches the host application's transcript UI, read the host repository's
   tool selection. Runtime lifecycle invariants such as approval allow/deny,
   cancellation, checkpoint persistence, branch ownership, and compaction
   belong to `openagent-runtime` software tests and must not affect model scores.
-- `typescript/` owns the typed client plus Tauri and authenticated HTTP
-  transports. Product frontends call this client instead of selecting native
-  commands, HTTP routes, or event sources themselves.
+- `typescript/` owns the publishable, behavior-free typed client plus Tauri and
+  authenticated HTTP transports. Product frontends call this client instead of
+  selecting native commands, HTTP routes, or event sources themselves. Its
+  public package may expose contracts and transport adapters but never runtime
+  implementation, prompts, persistence, provider payloads, or diagnostics.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
@@ -183,6 +185,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   workflow with every capability and the full cross-platform tier selected.
   The SDK Release workflow must observe the exact commit's successful
   `Public SDK full validation passed` status before any build or publish job.
+  Nightly and explicit full runs may additionally refresh public development
+  Runtime and TypeScript-client artifacts for external frontend debugging; each
+  manifest must identify the exact immutable SDK commit, and tag-triggered
+  validation must not overwrite the development channel.
   Keep package classification in `scripts/sdk-ci-changes.mjs` aligned with crate
   ownership even though these authoritative runs currently force every
   capability. Never send SDK paths, source, patches, command output, build

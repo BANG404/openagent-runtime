@@ -10,7 +10,7 @@ export const SERVER_ARTIFACTS = {
   "windows-x64": "openagent-server-windows-x64.exe",
 };
 
-export async function createServerManifest({ artifactsDirectory, version, protocolVersion }) {
+export async function createServerManifest({ artifactsDirectory, version, protocolVersion, sdkSha }) {
   const artifacts = {};
   for (const [target, file] of Object.entries(SERVER_ARTIFACTS)) {
     const path = join(artifactsDirectory, file);
@@ -24,6 +24,7 @@ export async function createServerManifest({ artifactsDirectory, version, protoc
   return {
     schema_version: 1,
     version,
+    ...(sdkSha ? { sdk_sha: sdkSha } : {}),
     protocol: { min: protocolVersion, max: protocolVersion },
     artifacts,
   };
@@ -38,13 +39,22 @@ async function main() {
   const artifactsDirectory = value("--artifacts");
   const output = value("--output");
   const version = value("--version");
+  const sdkSha = value("--sdk-sha");
   const protocolVersion = Number(value("--protocol"));
   if (!artifactsDirectory || !output || !version || !Number.isInteger(protocolVersion)) {
     throw new Error(
       "Usage: server-artifacts.mjs --artifacts <dir> --output <file> --version <semver> --protocol <integer>",
     );
   }
-  const manifest = await createServerManifest({ artifactsDirectory, version, protocolVersion });
+  if (sdkSha && !/^[0-9a-f]{40}$/.test(sdkSha)) {
+    throw new Error("SDK SHA must be a full lowercase commit SHA");
+  }
+  const manifest = await createServerManifest({
+    artifactsDirectory,
+    version,
+    protocolVersion,
+    sdkSha,
+  });
   await writeFile(output, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 

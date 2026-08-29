@@ -5,7 +5,7 @@ const manifests = [
   "rust/openagent-app/Cargo.toml",
   "rust/openagent-server/Cargo.toml",
 ];
-const packagePath = "harness-typescript/package.json";
+const packagePaths = ["harness-typescript/package.json", "typescript/package.json"];
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function requestedValue(flag) {
@@ -22,19 +22,24 @@ async function versions() {
       return [path, version];
     }),
   );
-  const packageJson = JSON.parse(await readFile(packagePath, "utf8"));
+  const packages = await Promise.all(
+    packagePaths.map(async (path) => {
+      const packageJson = JSON.parse(await readFile(path, "utf8"));
+      return [path, packageJson.version];
+    }),
+  );
   const openapi = await readFile("harness-typescript/openapi.yaml", "utf8");
   const openapiVersion = openapi.match(/^  version: ([^\s]+)$/m)?.[1];
   if (!openapiVersion) throw new Error("Missing OpenAPI info.version");
   return [
     ...cargo,
-    [packagePath, packageJson.version],
+    ...packages,
     ["harness-typescript/openapi.yaml", openapiVersion],
   ];
 }
 
 async function verifyProtocolVersion() {
-  const rust = await readFile("rust/openagent-runtime/src/lib.rs", "utf8");
+  const rust = await readFile("rust/openagent-protocol/src/lib.rs", "utf8");
   const typescript = await readFile("harness-typescript/src/types.ts", "utf8");
   const openapi = await readFile("harness-typescript/openapi.yaml", "utf8");
   const values = [
@@ -54,9 +59,11 @@ if (setVersion) {
     const content = await readFile(path, "utf8");
     await writeFile(path, content.replace(/^version = "[^"]+"/m, `version = "${setVersion}"`));
   }
-  const packageJson = JSON.parse(await readFile(packagePath, "utf8"));
-  packageJson.version = setVersion;
-  await writeFile(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);
+  for (const path of packagePaths) {
+    const packageJson = JSON.parse(await readFile(path, "utf8"));
+    packageJson.version = setVersion;
+    await writeFile(path, `${JSON.stringify(packageJson, null, 2)}\n`);
+  }
   const openapiPath = "harness-typescript/openapi.yaml";
   const openapi = await readFile(openapiPath, "utf8");
   await writeFile(openapiPath, openapi.replace(/^  version: [^\s]+$/m, `  version: ${setVersion}`));

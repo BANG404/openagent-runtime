@@ -47,7 +47,8 @@ jobs:
             rust/openagent-app/Cargo.toml \
             rust/openagent-server/Cargo.toml \
             harness-typescript/package.json \
-            harness-typescript/openapi.yaml
+            harness-typescript/openapi.yaml \
+            typescript/package.json
           git commit -m "chore(release): prepare $tag"
           git push origin "HEAD:refs/heads/main"
           {

@@ -62,5 +62,6 @@ jobs:
             -f "inputs[windows_sandbox]=${{ steps.changes.outputs.windowsSandbox }}" \
             -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}" \
             -f "inputs[harness]=${{ steps.changes.outputs.harness }}" \
-            -f "inputs[host]=${{ steps.changes.outputs.host }}"
+            -f "inputs[host]=${{ steps.changes.outputs.host }}" \
+            -f "inputs[publish_dev]=${{ github.event_name != 'push' }}"
 

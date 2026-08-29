@@ -18,6 +18,7 @@ export interface OpenAgentBinaryArtifact {
 export interface OpenAgentBinaryManifest {
   schema_version: 1;
   version: string;
+  sdk_sha?: string;
   protocol: { min: number; max: number };
   artifacts: Record<OpenAgentBinaryTarget, OpenAgentBinaryArtifact>;
 }
