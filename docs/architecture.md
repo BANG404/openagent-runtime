@@ -275,7 +275,11 @@ desktop access.
   approvals, and delegated roles retain that same backend. The runtime
   canonicalizes managed roots and rejects a registered backend that lacks a
   required filesystem or restricted-network capability before it prepares a
-  child command. Broad managed write roots contain implicit read-only
+  child command. On Windows the runtime applies `CREATE_NO_WINDOW` to the final
+  terminal command after optional sandbox wrapping, so both direct shells and
+  replacement wrappers remain invisible while retaining piped standard I/O,
+  cancellation, and exit-status reporting. Broad managed write roots contain
+  implicit read-only
   carve-outs for `.git`, `.agents`, and `.codex`; a more-specific explicit
   write entry is required to reopen one of those metadata subtrees. The same
   compiled rules govern in-process file tools and native child processes.

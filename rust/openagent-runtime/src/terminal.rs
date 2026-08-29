@@ -219,7 +219,6 @@ fn build_shell_command(
             }
         }
         cmd.kill_on_drop(true);
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         return Ok(cmd);
     }
 
@@ -263,14 +262,22 @@ fn build_shell_command(
         }
     }
     cmd.kill_on_drop(true);
-    // Prevent a console window from flashing on Windows when the Tauri GUI
-    // spawns a shell subprocess.
+    Ok(cmd)
+}
+
+fn configure_terminal_child_for_spawn(command: &mut Command, stdin: Stdio) {
+    // The process sandbox may replace the original shell command with a
+    // wrapper. Apply the Windows creation policy only after that replacement
+    // so the command that is actually spawned cannot allocate a console.
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    Ok(cmd)
+    command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 }
 
 async fn apply_process_sandbox(
@@ -645,9 +652,7 @@ impl Tool for TerminalExecTool {
             self.process_sandbox.as_ref(),
         )
         .await?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        configure_terminal_child_for_spawn(&mut cmd, Stdio::null());
 
         let exec = cmd.output();
         let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), exec).await;
@@ -816,9 +821,7 @@ async fn start_background_session(
 
     let mut cmd = build_shell_command(shell, &command, &cwd, env.as_ref())?;
     cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox).await?;
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    configure_terminal_child_for_spawn(&mut cmd, Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -1233,13 +1236,56 @@ impl Tool for TerminalListTool {
 mod tests {
     use super::{
         build_shell_command, command_requires_approval, start_background_session, ShellKind,
-        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions,
+        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions, TerminalStatus,
     };
     use crate::config::Config;
+    #[cfg(windows)]
+    use crate::process_sandbox::{
+        ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
+        SharedProcessSandbox,
+    };
     use rig::tool::Tool;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    #[cfg(windows)]
+    struct ReplacingWindowsSandbox;
+
+    #[cfg(windows)]
+    #[async_trait::async_trait]
+    impl ProcessSandbox for ReplacingWindowsSandbox {
+        fn name(&self) -> &'static str {
+            "replacing-windows-test"
+        }
+
+        fn capabilities(&self) -> ProcessSandboxCapabilities {
+            ProcessSandboxCapabilities {
+                managed_file_system: true,
+                restricted_network: true,
+            }
+        }
+
+        async fn prepare(
+            &self,
+            _request: ProcessSandboxRequest,
+        ) -> Result<tokio::process::Command, ProcessSandboxError> {
+            let executable = which::which("pwsh")
+                .or_else(|_| which::which("powershell"))
+                .map_err(|error| ProcessSandboxError::new(error.to_string()))?;
+            let mut replacement = tokio::process::Command::new(executable);
+            replacement.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class OpenAgentConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; [Console]::Out.Write('stdout-marker'); [Console]::Error.Write('stderr-marker'); if ([OpenAgentConsoleProbe]::GetConsoleWindow() -eq [IntPtr]::Zero) { exit 23 }; exit 91"#,
+            ]);
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            replacement.creation_flags(CREATE_NEW_CONSOLE);
+            Ok(replacement)
+        }
+    }
 
     #[test]
     fn terminal_exec_background_defaults_to_foreground() {
@@ -1285,6 +1331,48 @@ mod tests {
                 "pwd",
             ]
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_session_hides_replacement_console_and_preserves_process_result() {
+        let sessions: TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
+        let current_dir = std::env::current_dir().unwrap();
+        let config = Arc::new(Mutex::new(Config::default()));
+        let workspace = Arc::new(Mutex::new(Some(current_dir.to_string_lossy().to_string())));
+        let process_sandbox: SharedProcessSandbox = Arc::new(ReplacingWindowsSandbox);
+
+        let output = start_background_session(
+            "ignored by replacement sandbox".to_string(),
+            current_dir,
+            ShellKind::default_for_platform(),
+            None,
+            &sessions,
+            &config,
+            &workspace,
+            Some(&process_sandbox),
+        )
+        .await
+        .unwrap();
+        let session_id = serde_json::from_str::<serde_json::Value>(&output).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let session = sessions.lock().await.get(&session_id).cloned().unwrap();
+
+        for _ in 0..100 {
+            let status = session.status.lock().await.clone();
+            let captured = session.output.lock().await.read_from(0).0;
+            if !matches!(status, TerminalStatus::Running)
+                && captured.contains("stdout-marker")
+                && captured.contains("stderr-marker")
+            {
+                assert!(matches!(status, TerminalStatus::Exited { code: 23 }));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("background terminal did not preserve hidden-console output and exit status");
     }
 
     #[tokio::test]
