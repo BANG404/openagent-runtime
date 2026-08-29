@@ -94,6 +94,7 @@ async fn run() -> Result<(), String> {
     let workspace = argument_value("--workspace")
         .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
     set_workspace(runtime.clone(), Some(workspace.clone())).await?;
+    let expose_product_api = has_argument("--desktop-api");
     if has_argument("--desktop-primary") {
         start_primary_desktop_services(runtime.clone()).await;
     }
@@ -111,6 +112,7 @@ async fn run() -> Result<(), String> {
             listen,
             bearer_token,
             allowed_workspaces: vec![workspace],
+            expose_product_api,
         },
     )
     .await?;

@@ -80,10 +80,11 @@ The first stdout line is a stable `ready` JSON object containing the ephemeral
 loopback endpoint, process ID, server version, and supported protocol range.
 The token is accepted only as `Authorization: Bearer ...`; it is never printed.
 The server rejects non-loopback listeners and workspaces not supplied at
-startup. In addition to the public `/v1` Harness contract, a supervising
-OpenAgent desktop host may use that same token for the typed product `/api`
-operations required during Runtime process extraction. Browser pairing and
-Cookie/CSRF authentication remain disabled in this server mode.
+startup. Standalone Harness launches expose only the public `/v1` contract;
+private product `/api` paths return `404`. A supervising OpenAgent desktop host
+explicitly enables those typed product operations with `--desktop-api` during
+Runtime process extraction. Browser pairing and Cookie/CSRF authentication
+remain disabled in this server mode.
 
 Node and Bun callers normally let the package own the process:
 

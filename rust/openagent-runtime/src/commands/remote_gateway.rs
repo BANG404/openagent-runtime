@@ -85,6 +85,7 @@ pub struct RemoteGatewayOptions {
     pub listen: SocketAddr,
     pub bearer_token: String,
     pub allowed_workspaces: Vec<String>,
+    pub expose_product_api: bool,
 }
 
 /// A running headless gateway. Dropping the handle does not stop the server;
@@ -567,7 +568,11 @@ pub async fn start_headless_gateway(
         false,
         Some(false),
     );
-    let router = gateway_router(state);
+    let router = if options.expose_product_api {
+        gateway_router(state)
+    } else {
+        harness_gateway_router(state)
+    };
     let (shutdown, wait_for_shutdown) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = axum::serve(
@@ -701,6 +706,21 @@ fn gateway_router(state: GatewayState) -> Router {
         )
         .merge(harness_router())
         .fallback(get(frontend_asset))
+        .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
+        .layer(middleware::map_response(apply_security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_writes_while_draining,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_network_scope,
+        ))
+        .with_state(state)
+}
+
+fn harness_gateway_router(state: GatewayState) -> Router {
+    harness_router()
         .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
         .layer(middleware::map_response(apply_security_headers))
         .layer(middleware::from_fn_with_state(

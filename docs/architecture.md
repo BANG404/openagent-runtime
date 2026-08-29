@@ -128,9 +128,11 @@ supervised server also accepts the single
 `shutdown` control line over its inherited stdin pipe. That private lifecycle
 signal stops the gateway and flushes tracing before process exit; it is not a
 network API and does not weaken Bearer authentication on loopback transports.
-When a supervising desktop starts `openagent-server` with `--desktop-primary`,
-that process also owns the product channel supervisor, configured remote
-gateway, scheduled-hook restoration, and MCP connections. Workspace-window
+Every supervising desktop Runtime starts `openagent-server` with
+`--desktop-api`, while standalone Harness launches expose only `/v1` and return
+`404` for product `/api` paths. When the primary desktop additionally passes
+`--desktop-primary`, that process also owns the product channel supervisor,
+configured remote gateway, scheduled-hook restoration, and MCP connections. Workspace-window
 processes omit the flag, so primary-only background services are never
 duplicated. The flag changes process composition only; it does not alter the
 HTTP authorization or durable-data boundary.
