@@ -71,6 +71,9 @@ The authenticated `/api/events` stream projects the transport-neutral Runtime
 event bus for the supervising desktop host. A lagged subscriber receives an
 explicit `resync` event and must restore durable state before consuming later
 live events.
+The Bearer-only `/api/desktop/health` route identifies the serving process and
+is the supervisor's post-readiness liveness probe. The reported PID must match
+the inherited-stdout readiness record before the host accepts the connection.
 The Bearer-only `/api/desktop/bootstrap` route returns the complete durable
 desktop startup snapshot without making configuration data available to paired
 browser sessions. The Tauri adapter selects the external HTTP path only after
@@ -83,6 +86,13 @@ unknown names are rejected rather than dispatched dynamically. In embedded
 debug composition the same typed calls map to their existing Tauri commands.
 The endpoint is unavailable to browser Cookie/CSRF sessions and contains no
 native-window, updater, dialog, shell, Inspector, or process-lifecycle actions.
+Path opening preserves that boundary: the Runtime resolves the path against its
+active workspace through a finite desktop operation, while the Tauri transport
+performs the native OS open. Runtime-issued media and HTML asset grants are
+rewritten only by the desktop transport to a host-owned private scheme whose
+Rust handler permits authenticated GET/HEAD requests solely for those grant
+routes, including byte ranges. The process Bearer token is never returned to
+the WebView or embedded in an asset URL.
 The Bearer-only `POST /api/desktop/drain` route is the authoritative reload
 barrier. It observes held conversation-run guards inside the Runtime, optionally
 cancels every active conversation, waits up to 15 seconds for those guards to

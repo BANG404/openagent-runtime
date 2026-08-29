@@ -47,6 +47,21 @@ interface RuntimeProxyResponse {
 }
 
 const RUNTIME_PROXY_ORIGIN = "http://openagent.runtime";
+const RUNTIME_ASSET_ORIGIN = "openagent-runtime://localhost";
+
+export function runtimeAssetUrl(source: string): string {
+  const url = new URL(source, RUNTIME_PROXY_ORIGIN);
+  if (
+    url.origin !== RUNTIME_PROXY_ORIGIN ||
+    !(
+      url.pathname.startsWith("/api/media-assets/") ||
+      url.pathname.startsWith("/api/html-assets/")
+    )
+  ) {
+    throw new Error("Runtime asset URL is outside the supervised asset boundary");
+  }
+  return `${RUNTIME_ASSET_ORIGIN}${url.pathname}${url.search}`;
+}
 
 async function runtimeProxyFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const source = typeof input === "string" || input instanceof URL ? input.toString() : input.url;
@@ -97,6 +112,10 @@ export class TauriTransport implements OpenAgentTransport {
     operation: Operation,
     request: OpenAgentOperationMap[Operation]["request"],
   ): Promise<OpenAgentOperationMap[Operation]["response"]> {
+    if (operation === "workspace.open_path") {
+      const { path } = request as OpenAgentOperationMap["workspace.open_path"]["request"];
+      return invoke("open_path", { path }) as Promise<OpenAgentOperationMap[Operation]["response"]>;
+    }
     if (operation === "product.invoke_desktop") {
       const input = request as OpenAgentOperationMap["product.invoke_desktop"]["request"];
       if (await this.usesRuntimeProxy()) {
@@ -107,11 +126,19 @@ export class TauriTransport implements OpenAgentTransport {
       >;
     }
     if (await this.usesRuntimeProxy()) {
-      return this.runtime.request(operation, request);
-    }
-    if (operation === "workspace.open_path") {
-      const { path } = request as OpenAgentOperationMap["workspace.open_path"]["request"];
-      return invoke("open_path", { path }) as Promise<OpenAgentOperationMap[Operation]["response"]>;
+      const response = await this.runtime.request(operation, request);
+      if (operation === "workspace.resolve_media") {
+        const media = response as OpenAgentOperationMap["workspace.resolve_media"]["response"];
+        return { ...media, url: runtimeAssetUrl(media.url) } as OpenAgentOperationMap[Operation]["response"];
+      }
+      if (operation === "workspace.read_html_preview") {
+        const preview = response as OpenAgentOperationMap["workspace.read_html_preview"]["response"];
+        return {
+          ...preview,
+          assetBaseUrl: runtimeAssetUrl(preview.assetBaseUrl),
+        } as OpenAgentOperationMap[Operation]["response"];
+      }
+      return response;
     }
     if (operation === "attachment.repair_blob") {
       const input = request as OpenAgentOperationMap["attachment.repair_blob"]["request"];

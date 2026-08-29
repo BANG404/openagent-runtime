@@ -1,5 +1,6 @@
 // @ts-nocheck -- Bun's test runtime is available without @types/bun in the app tsconfig.
 import { describe, expect, test } from "bun:test";
+import { runtimeAssetUrl } from "../src/tauriTransport";
 import { OpenAgentClient } from "../src/client";
 import { OPENAGENT_PROTOCOL_VERSION } from "../src/contracts";
 
@@ -58,6 +59,19 @@ function chatHandlers(overrides = {}) {
     ...overrides,
   };
 }
+
+describe("Tauri Runtime asset URLs", () => {
+  test("maps only supervised media and HTML assets to the private scheme", () => {
+    expect(runtimeAssetUrl("http://openagent.runtime/api/media-assets/token")).toBe(
+      "openagent-runtime://localhost/api/media-assets/token",
+    );
+    expect(runtimeAssetUrl("/api/html-assets/token/index.css")).toBe(
+      "openagent-runtime://localhost/api/html-assets/token/index.css",
+    );
+    expect(() => runtimeAssetUrl("/api/desktop/bootstrap")).toThrow();
+    expect(() => runtimeAssetUrl("https://example.com/api/media-assets/token")).toThrow();
+  });
+});
 
 describe("OpenAgentClient", () => {
   test("publishes the current transport contract version", () => {

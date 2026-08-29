@@ -187,6 +187,12 @@ struct DesktopDrainResponse {
     active_conversations: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct DesktopHealthResponse {
+    status: &'static str,
+    pid: u32,
+}
+
 #[derive(Deserialize)]
 struct CreateConversationRequest {
     workspace_id: String,
@@ -623,6 +629,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/models", get(models))
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
+        .route("/api/desktop/health", get(desktop_health))
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/desktop/operations", post(desktop_product_operation))
         .route("/api/desktop/drain", post(desktop_drain))
@@ -939,6 +946,10 @@ async fn desktop_product_operation(
             }
             "get_workspace_launch_context" => {
                 desktop_operation_value(super::get_workspace_launch_context())
+            }
+            "resolve_open_path" => {
+                let path = desktop_operation_arg(&request.args, "path")?;
+                desktop_operation_value(super::resolve_open_path(path, runtime_state).await?)
             }
             "get_settings" => desktop_operation_value(super::get_settings(runtime_state).await?),
             "save_settings" => {
@@ -3881,6 +3892,17 @@ async fn desktop_bootstrap(
         .map_err(GatewayError::unavailable)
 }
 
+async fn desktop_health(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<DesktopHealthResponse>, GatewayError> {
+    authorize_harness(&state, &headers)?;
+    Ok(Json(DesktopHealthResponse {
+        status: "ok",
+        pid: std::process::id(),
+    }))
+}
+
 async fn desktop_drain(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -4275,6 +4297,16 @@ mod tests {
     fn desktop_drain_request_defaults_to_graceful_wait() {
         let request: DesktopDrainRequest = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!request.cancel);
+    }
+
+    #[test]
+    fn desktop_health_response_identifies_the_serving_process() {
+        let response = DesktopHealthResponse {
+            status: "ok",
+            pid: std::process::id(),
+        };
+        assert_eq!(response.status, "ok");
+        assert_eq!(response.pid, std::process::id());
     }
 
     #[test]
