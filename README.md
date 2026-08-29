@@ -104,7 +104,11 @@ that commit. The tag dispatches complete public qualification. The Release
 workflow waits for that exact full result before it rebuilds and tests the
 source, publishes the thin npm client through npm Trusted Publishing, builds
 checksummed private server binaries for Windows, Linux, and macOS, and creates
-a release in this private repository.
+a release in this private repository. Each release includes
+`openagent-sdk-manifest.json`, which records the protocol range, target files,
+byte sizes, and SHA-256 digests used by the Node installer and other supervised
+hosts. Windows x64, Linux x64, macOS arm64, and macOS x64 are first-class binary
+targets.
 
 Before the first automated npm release, reserve
 `@bang404/openagent-harness` with one manual publish, create the `npm` GitHub

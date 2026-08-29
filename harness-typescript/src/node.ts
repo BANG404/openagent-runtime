@@ -2,6 +2,14 @@ import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { OpenAgentHarnessClient } from "./client.js";
+export {
+  currentOpenAgentBinaryTarget,
+  installOpenAgentBinary,
+  type InstallOpenAgentBinaryOptions,
+  type InstalledOpenAgentBinary,
+  type OpenAgentBinaryManifest,
+  type OpenAgentBinaryTarget,
+} from "./binary.js";
 
 export interface SpawnOpenAgentOptions {
   binaryPath?: string;
@@ -17,6 +25,12 @@ export interface SpawnedOpenAgent {
   /** Process-scoped credential. Keep it out of logs and untrusted child processes. */
   token: string;
   process: ChildProcessWithoutNullStreams;
+  stop(): Promise<void>;
+}
+
+export interface ReloadableOpenAgent {
+  readonly current: SpawnedOpenAgent;
+  reload(binaryPath?: string): Promise<SpawnedOpenAgent>;
   stop(): Promise<void>;
 }
 
@@ -102,5 +116,44 @@ export async function spawnOpenAgent(
     token,
     process: child,
     stop,
+  };
+}
+
+/**
+ * Supervises a versioned server process. Reload deliberately crosses a process
+ * boundary: the old process stops before the new binary opens durable state.
+ */
+export async function spawnReloadableOpenAgent(
+  options: SpawnOpenAgentOptions,
+): Promise<ReloadableOpenAgent> {
+  let binaryPath = options.binaryPath;
+  let current = await spawnOpenAgent(options);
+  return {
+    get current() {
+      return current;
+    },
+    async reload(nextBinaryPath = binaryPath) {
+      const previousBinaryPath = binaryPath;
+      await current.stop();
+      try {
+        const replacement = await spawnOpenAgent({ ...options, binaryPath: nextBinaryPath });
+        binaryPath = nextBinaryPath;
+        current = replacement;
+        return current;
+      } catch (replacementError) {
+        try {
+          current = await spawnOpenAgent({ ...options, binaryPath: previousBinaryPath });
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [replacementError, rollbackError],
+            "OpenAgent server reload and rollback both failed",
+          );
+        }
+        throw replacementError;
+      }
+    },
+    async stop() {
+      await current.stop();
+    },
   };
 }

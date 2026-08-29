@@ -61,6 +61,15 @@ It never exposes the desktop local-capability bridge or durable runtime
 records. The publishable TypeScript package owns no runtime behavior and does
 not depend on Tauri.
 
+Released server binaries are immutable process resources rather than dynamic
+libraries. The release manifest binds one SDK version and Harness protocol
+range to a size and SHA-256 for each supported target. Supervising hosts install
+into a versioned staging directory, verify all bytes, atomically activate that
+directory, and restart the process to load a new runtime. A failed download or
+startup restarts the previous verified version. Active runs are not an
+ABI boundary and must not be transferred between processes; hosts drain them or
+explicitly cancel them before reloading, then restore durable conversations.
+
 ## Transport capabilities
 
 The shared cross-transport surface currently covers:
