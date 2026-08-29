@@ -9,6 +9,7 @@ use openagent_runtime::commands::{
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
 use serde_json::json;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -80,8 +81,6 @@ async fn run() -> Result<(), String> {
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);
-    tracing_setup::set_diagnostic_log_collection_enabled(diagnostic_logs_enabled);
-    tracing_setup::init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
     let bootstrap = bootstrap_runtime(false).map_err(|error| format!("{error:#}"))?;
     let runtime = bootstrap.runtime;
     if let Err(error) = load_installed_embedding_model(runtime.clone()).await {
@@ -136,6 +135,13 @@ async fn run() -> Result<(), String> {
         );
         println!("Press Ctrl+C to stop.");
     }
+    std::io::stdout()
+        .flush()
+        .map_err(|error| format!("Failed to flush Runtime readiness: {error}"))?;
+    // stdout is the inherited lifecycle/control channel in supervised mode.
+    // Publish and flush readiness before tracing can emit any diagnostics.
+    tracing_setup::set_diagnostic_log_collection_enabled(diagnostic_logs_enabled);
+    tracing_setup::init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
 
     wait_for_shutdown().await?;
     gateway.shutdown().await;
