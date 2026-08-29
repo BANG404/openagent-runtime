@@ -19,7 +19,7 @@ use axum::{
     extract::{
         ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State as AxumState,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware,
     middleware::Next,
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
@@ -34,7 +34,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
@@ -70,6 +73,7 @@ struct GatewayState {
     harness_runs: Arc<Mutex<HashMap<String, HarnessRunRecord>>>,
     harness_idempotency: Arc<Mutex<HashMap<String, String>>>,
     harness_sessions: Arc<Mutex<HashSet<String>>>,
+    draining: Arc<AtomicBool>,
 }
 
 /// Runtime options for an embedded, authenticated HTTP gateway. Desktop callers
@@ -161,6 +165,18 @@ struct RemotePreferences {
     message_layout: String,
     message_double_column_min_width: usize,
     book_mode_font_size: usize,
+}
+
+#[derive(Deserialize)]
+struct DesktopDrainRequest {
+    #[serde(default)]
+    cancel: bool,
+}
+
+#[derive(Serialize)]
+struct DesktopDrainResponse {
+    drained: bool,
+    active_conversations: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +597,7 @@ fn gateway_state(
         harness_runs: Arc::new(Mutex::new(HashMap::new())),
         harness_idempotency: Arc::new(Mutex::new(HashMap::new())),
         harness_sessions: Arc::new(Mutex::new(HashSet::new())),
+        draining: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -599,6 +616,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
+        .route("/api/desktop/drain", post(desktop_drain))
         .route("/api/events", get(runtime_events))
         .route("/api/attachments", post(upload_attachment))
         .route(
@@ -669,6 +687,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .fallback(get(frontend_asset))
         .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
         .layer(middleware::map_response(apply_security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_writes_while_draining,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_network_scope,
@@ -1175,6 +1197,32 @@ async fn enforce_network_scope(
     } else {
         Err(GatewayError::forbidden("LAN access is disabled"))
     }
+}
+
+async fn reject_writes_while_draining(
+    AxumState(state): AxumState<GatewayState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, GatewayError> {
+    if write_blocked_while_draining(
+        request.method(),
+        request.uri().path(),
+        state.draining.load(Ordering::Acquire),
+    ) {
+        return Err(GatewayError::unavailable(
+            "Runtime is draining for a supervised restart",
+        ));
+    }
+    Ok(next.run(request).await)
+}
+
+fn write_blocked_while_draining(method: &Method, path: &str, draining: bool) -> bool {
+    draining
+        && path != "/api/desktop/drain"
+        && matches!(
+            *method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        )
 }
 
 fn remote_peer_allowed(peer: SocketAddr, allow_lan_access: bool) -> bool {
@@ -3438,6 +3486,52 @@ async fn desktop_bootstrap(
         .map_err(GatewayError::unavailable)
 }
 
+async fn desktop_drain(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<DesktopDrainRequest>,
+) -> Result<Json<DesktopDrainResponse>, GatewayError> {
+    authorize_harness(&state, &headers)?;
+    if state.draining.swap(true, Ordering::AcqRel) {
+        return Err(GatewayError::unavailable("Runtime is already draining"));
+    }
+
+    let app_state = state.runtime.state();
+    let active = app_state
+        .conversation_run_locks
+        .active_conversations()
+        .await;
+    if request.cancel {
+        for conv_id in active {
+            if let Err(error) = cancel_chat_message(app_state, conv_id).await {
+                state.draining.store(false, Ordering::Release);
+                return Err(GatewayError::unavailable(error));
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let active_conversations = loop {
+        let active = app_state
+            .conversation_run_locks
+            .active_conversations()
+            .await;
+        if active.is_empty() || Instant::now() >= deadline {
+            break active;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let drained = active_conversations.is_empty();
+    if !drained {
+        state.draining.store(false, Ordering::Release);
+    }
+    Ok(Json(DesktopDrainResponse {
+        drained,
+        active_conversations,
+    }))
+}
+
 async fn runtime_events(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -3767,6 +3861,49 @@ mod tests {
         assert!(bearer_token_matches(&expected, &headers));
         assert!(headers.get("x-openagent-csrf").is_none());
         assert!(headers.get(header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn browser_cookie_cannot_authorize_desktop_control() {
+        let expected = hash_secret("0123456789abcdef0123456789abcdef");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("openagent_remote_session=browser-session"),
+        );
+        headers.insert("x-openagent-csrf", HeaderValue::from_static("browser-csrf"));
+
+        assert!(!bearer_token_matches(&expected, &headers));
+    }
+
+    #[test]
+    fn desktop_drain_request_defaults_to_graceful_wait() {
+        let request: DesktopDrainRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!request.cancel);
+    }
+
+    #[test]
+    fn draining_blocks_new_writes_but_keeps_reads_and_control_available() {
+        assert!(write_blocked_while_draining(
+            &Method::POST,
+            "/api/conversations/example/runs",
+            true,
+        ));
+        assert!(!write_blocked_while_draining(
+            &Method::GET,
+            "/api/desktop/bootstrap",
+            true,
+        ));
+        assert!(!write_blocked_while_draining(
+            &Method::POST,
+            "/api/desktop/drain",
+            true,
+        ));
+        assert!(!write_blocked_while_draining(
+            &Method::POST,
+            "/api/conversations/example/runs",
+            false,
+        ));
     }
 
     #[test]

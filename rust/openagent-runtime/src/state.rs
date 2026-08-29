@@ -217,6 +217,22 @@ impl ConversationRunLocks {
     pub async fn acquire(&self, conv_id: &str) -> OwnedMutexGuard<()> {
         self.lock_for(conv_id).await.lock_owned().await
     }
+
+    pub async fn active_conversations(&self) -> Vec<String> {
+        let locks = self
+            .inner
+            .lock()
+            .await
+            .iter()
+            .map(|(conv_id, lock)| (conv_id.clone(), lock.clone()))
+            .collect::<Vec<_>>();
+        let mut active = locks
+            .into_iter()
+            .filter_map(|(conv_id, lock)| lock.try_lock_owned().is_err().then_some(conv_id))
+            .collect::<Vec<_>>();
+        active.sort();
+        active
+    }
 }
 
 #[derive(Clone)]
@@ -358,5 +374,18 @@ mod conversation_run_lock_tests {
         drop(first);
         drop(other);
         assert!(locks.try_acquire("conversation").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn reports_only_held_conversation_runs() {
+        let locks = ConversationRunLocks::default();
+        let held = locks.acquire("held").await;
+        let released = locks.acquire("released").await;
+        drop(released);
+
+        assert_eq!(locks.active_conversations().await, vec!["held"]);
+
+        drop(held);
+        assert!(locks.active_conversations().await.is_empty());
     }
 }

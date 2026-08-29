@@ -76,6 +76,14 @@ desktop startup snapshot without making configuration data available to paired
 browser sessions. The Tauri adapter selects the external HTTP path only after
 the host reports a running supervised process; otherwise the in-process command
 adapter remains authoritative during extraction.
+The Bearer-only `POST /api/desktop/drain` route is the authoritative reload
+barrier. It observes held conversation-run guards inside the Runtime, optionally
+cancels every active conversation, waits up to 15 seconds for those guards to
+release, and reports any conversations still running. While draining, the
+gateway rejects new HTTP writes but keeps reads available for final durable
+observation. A timed-out drain reopens writes; a successful drain stays frozen
+until the supervisor stops the process. Browser Cookie/CSRF sessions cannot
+invoke this process-lifecycle operation.
 
 Released server binaries are immutable process resources rather than dynamic
 libraries. The release manifest binds one SDK version and Harness protocol
