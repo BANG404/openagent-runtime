@@ -187,6 +187,25 @@ export interface HtmlPreviewFile {
   assetBaseUrl: string;
 }
 
+export type ResolvedAgentInput =
+  | { type: "chat"; text: string }
+  | {
+      type: "agent_command";
+      command: "compact" | "goal" | "graph";
+      argument: string;
+      original_text: string;
+    }
+  | {
+      type: "client_action";
+      action:
+        | "new_conversation"
+        | "open_model_settings"
+        | "open_memory"
+        | "open_skills"
+        | "open_settings";
+      original_text: string;
+    };
+
 /** Privacy-filtered desktop diagnostic. Raw messages and stack traces are excluded. */
 export interface FrontendDiagnosticRequest {
   eventName: string;
@@ -195,6 +214,7 @@ export interface FrontendDiagnosticRequest {
 }
 
 export interface DesktopProductCommandMap {
+  resolve_agent_input: { request: { text: string }; response: ResolvedAgentInput };
   get_conversations: { request: { workspace?: string | null }; response: unknown };
   get_conversation_page: {
     request: {
@@ -343,6 +363,7 @@ export interface DesktopProductCommandMap {
 export type DesktopProductCommand = keyof DesktopProductCommandMap;
 
 export const DESKTOP_PRODUCT_COMMANDS = [
+  "resolve_agent_input",
   "get_conversations",
   "get_conversation_page",
   "get_conversation_meta",

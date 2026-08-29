@@ -53,12 +53,13 @@ contract. Provider requests, prompts, reasoning, tool payload history,
 checkpoints, persistence schemas, and Inspector records are never part of that
 contract.
 
-The desktop application is migrating from an embedded `openagent-runtime` to a
-supervised `openagent-server` process. The typed Tauri transport keeps native
-capabilities local and can route product operations through a Rust-owned
-authenticated proxy once that supervised process is running. Its paired Remote
-Gateway keeps the existing cookie/CSRF authentication flow; the process Bearer
-token is retained by the host and is never exposed to WebView JavaScript.
+Release desktop applications run one supervised `openagent-server` process as
+the sole durable-state Runtime. The typed Tauri transport keeps native
+capabilities local and routes product operations through a Rust-owned
+authenticated proxy. Debug desktop builds retain the source-level embedded
+adapter for development. The paired Remote Gateway keeps the existing
+cookie/CSRF authentication flow; the process Bearer token is retained by the
+host and is never exposed to WebView JavaScript.
 
 ## Standalone harness server
 

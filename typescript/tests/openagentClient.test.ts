@@ -167,6 +167,18 @@ describe("OpenAgentClient", () => {
     ]);
   });
 
+  test("routes slash-command parsing through the replaceable desktop Runtime", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+
+    await client.invokeProduct("resolve_agent_input", { text: "/goal ship it" });
+
+    expect(transport.requests.at(-1)).toEqual({
+      operation: "product.invoke_desktop",
+      request: { operation: "resolve_agent_input", args: { text: "/goal ship it" } },
+    });
+  });
+
   test("projects transport event payloads into stable chat handlers", async () => {
     const transport = new MockTransport();
     const client = new OpenAgentClient(transport);

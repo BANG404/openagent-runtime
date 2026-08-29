@@ -764,6 +764,13 @@ async fn desktop_product_operation(
     let runtime_state = state.runtime.state();
     let result: Result<Value, String> = async {
         match request.operation.as_str() {
+            "resolve_agent_input" => {
+                let text = desktop_operation_arg(&request.args, "text")?;
+                let resolved = super::resolve_agent_input_text(text).map_err(|error| {
+                    serde_json::to_string(&error).unwrap_or_else(|_| error.to_string())
+                })?;
+                desktop_operation_value(resolved)
+            }
             "get_conversations" => {
                 let workspace = desktop_operation_arg(&request.args, "workspace")?;
                 desktop_operation_value(super::get_conversations(runtime_state, workspace).await?)

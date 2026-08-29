@@ -334,8 +334,31 @@ export class HttpTransport implements OpenAgentTransport {
       },
     });
     if (!response.ok) {
-      const body = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(body?.error || `${response.status} ${response.statusText}`);
+      const body = await response.json().catch(() => null) as { error?: unknown } | null;
+      let detail: Record<string, unknown> | null = null;
+      if (body?.error && typeof body.error === "object") {
+        detail = body.error as Record<string, unknown>;
+      } else if (typeof body?.error === "string" && body.error.startsWith("{")) {
+        try {
+          detail = JSON.parse(body.error) as Record<string, unknown>;
+        } catch {
+          detail = null;
+        }
+      }
+      if (detail) {
+        const error = new Error(
+          typeof detail.message === "string"
+            ? detail.message
+            : `${response.status} ${response.statusText}`,
+        );
+        Object.assign(error, detail);
+        throw error;
+      }
+      throw new Error(
+        typeof body?.error === "string"
+          ? body.error
+          : `${response.status} ${response.statusText}`,
+      );
     }
     if (response.status === 204) return undefined as T;
     if (response.status === 202 && !response.headers.get("content-type")?.includes("json")) {

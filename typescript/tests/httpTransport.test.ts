@@ -227,6 +227,28 @@ describe("HttpTransport", () => {
     await expect(client.restoreRemoteSession()).resolves.toBe(false);
   });
 
+  test("preserves structured Runtime input errors across HTTP", async () => {
+    const client = new OpenAgentClient(new HttpTransport({
+      fetch: async () => json({
+        error: JSON.stringify({
+          code: "missing_argument",
+          command: "goal",
+          message: "The /goal command requires text",
+        }),
+      }, 400),
+    }));
+
+    try {
+      await client.invokeProduct("resolve_agent_input", { text: "/goal" });
+      throw new Error("expected resolve_agent_input to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toBe("The /goal command requires text");
+      expect(error.code).toBe("missing_argument");
+      expect(error.command).toBe("goal");
+    }
+  });
+
   test("subscribes conversation state through scoped SSE", async () => {
     const sources = [];
     const transport = new HttpTransport({
