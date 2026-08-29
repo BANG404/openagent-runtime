@@ -24,6 +24,10 @@ import type { OpenAgentTransport, Unsubscribe } from "./transport";
 export class OpenAgentClient {
   constructor(private readonly transport: OpenAgentTransport) {}
 
+  getStartupBootstrap<Response>(): Promise<Response> {
+    return this.transport.request("product.get_startup_bootstrap", {}) as Promise<Response>;
+  }
+
   submitInput(request: SubmitAgentInputRequest): Promise<SubmitAgentInputOutcome> {
     return this.transport.request("agent.submit_input", request);
   }

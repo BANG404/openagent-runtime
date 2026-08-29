@@ -15,6 +15,9 @@ describe("HttpTransport", () => {
     const calls = [];
     const fetch = async (url, init = {}) => {
       calls.push({ url, init });
+      if (url.endsWith("/api/desktop/bootstrap")) {
+        return json({ workspace_path: "C:/workspace", conversations: [] });
+      }
       if (url.endsWith("/api/session")) return json({ csrf: "csrf-1", protocol_version: 2 });
       if (url.endsWith("/api/workspaces")) return json([{ id: "workspace-1", name: "OpenAgent" }]);
       if (url.endsWith("/roles")) return json([]);
@@ -53,6 +56,10 @@ describe("HttpTransport", () => {
     };
     const client = new OpenAgentClient(new HttpTransport({ baseUrl: "https://agent.test/", fetch }));
 
+    await expect(client.getStartupBootstrap()).resolves.toEqual({
+      workspace_path: "C:/workspace",
+      conversations: [],
+    });
     await expect(client.restoreRemoteSession()).resolves.toBe(true);
     await expect(client.listRemoteWorkspaces()).resolves.toEqual([
       { id: "workspace-1", name: "OpenAgent" },

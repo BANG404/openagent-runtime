@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { OpenAgentEventMap, OpenAgentOperationMap } from "./contracts";
+import { HttpTransport } from "./httpTransport";
 import type {
   OpenAgentEvent,
   OpenAgentOperation,
@@ -10,6 +11,7 @@ import type {
 } from "./transport";
 
 const commandNames = {
+  "product.get_startup_bootstrap": "get_startup_bootstrap",
   "agent.submit_input": "submit_agent_input",
   "agent.resume_interrupt": "resume_interrupted_chat",
   "agent.submit_interrupt_response": "submit_interrupt_response",
@@ -37,7 +39,42 @@ const eventNames = {
   "chat.cancelled": "chat-cancelled",
 } as const satisfies Partial<Record<OpenAgentEvent, string>>;
 
+interface RuntimeProxyResponse {
+  status: number;
+  statusText: string;
+  contentType?: string | null;
+  body: string;
+}
+
+const RUNTIME_PROXY_ORIGIN = "http://openagent.runtime";
+
+async function runtimeProxyFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const source = typeof input === "string" || input instanceof URL ? input.toString() : input.url;
+  const url = new URL(source, RUNTIME_PROXY_ORIGIN);
+  if (url.origin !== RUNTIME_PROXY_ORIGIN || !url.pathname.startsWith("/api/")) {
+    throw new Error("Runtime transport rejected a request outside the product API");
+  }
+  const response = await invoke<RuntimeProxyResponse>("proxy_runtime_request", {
+    request: {
+      method: (init.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase(),
+      path: `${url.pathname}${url.search}`,
+      body: typeof init.body === "string" ? init.body : null,
+    },
+  });
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.contentType ? { "content-type": response.contentType } : undefined,
+  });
+}
+
 export class TauriTransport implements OpenAgentTransport {
+  private runtimeProxyEnabled: Promise<boolean> | null = null;
+  private readonly runtime = new HttpTransport({
+    baseUrl: RUNTIME_PROXY_ORIGIN,
+    fetch: runtimeProxyFetch as typeof fetch,
+  });
+
   emitLocal<Payload>(event: string, payload?: Payload): Promise<void> {
     return emit(event, payload);
   }
@@ -56,10 +93,13 @@ export class TauriTransport implements OpenAgentTransport {
     return invoke<Response>(command, args);
   }
 
-  request<Operation extends OpenAgentOperation>(
+  async request<Operation extends OpenAgentOperation>(
     operation: Operation,
     request: OpenAgentOperationMap[Operation]["request"],
   ): Promise<OpenAgentOperationMap[Operation]["response"]> {
+    if (await this.usesRuntimeProxy()) {
+      return this.runtime.request(operation, request);
+    }
     if (operation === "workspace.open_path") {
       const { path } = request as OpenAgentOperationMap["workspace.open_path"]["request"];
       return invoke("open_path", { path }) as Promise<OpenAgentOperationMap[Operation]["response"]>;
@@ -110,7 +150,7 @@ export class TauriTransport implements OpenAgentTransport {
     }
     const command = commandNames[operation as keyof typeof commandNames];
     if (!command) {
-      return Promise.reject(new Error(`Tauri transport does not support ${operation}`));
+      throw new Error(`Tauri transport does not support ${operation}`);
     }
     return invoke<OpenAgentOperationMap[Operation]["response"]>(
       command,
@@ -127,6 +167,23 @@ export class TauriTransport implements OpenAgentTransport {
     if (!eventName) {
       return Promise.reject(new Error(`Tauri transport does not support ${event}`));
     }
-    return listen<OpenAgentEventMap[Event]>(eventName, ({ payload }) => handler(payload));
+    return listen<OpenAgentEventMap[Event]>(eventName, ({ payload }) => handler(payload))
+      .then(async (unsubscribe) => {
+        try {
+          if (await this.usesRuntimeProxy()) {
+            await invoke<number>("start_runtime_event_proxy");
+          }
+          return unsubscribe;
+        } catch (error) {
+          unsubscribe();
+          throw error;
+        }
+      });
+  }
+
+  private usesRuntimeProxy(): Promise<boolean> {
+    this.runtimeProxyEnabled ??= invoke<"embedded" | "external">("runtime_transport_mode")
+      .then((mode) => mode === "external");
+    return this.runtimeProxyEnabled;
   }
 }

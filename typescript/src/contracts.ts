@@ -195,6 +195,10 @@ export interface FrontendDiagnosticRequest {
 }
 
 export interface OpenAgentOperationMap {
+  "product.get_startup_bootstrap": {
+    request: Record<string, never>;
+    response: unknown;
+  };
   "agent.submit_input": {
     request: SubmitAgentInputRequest;
     response: SubmitAgentInputOutcome;

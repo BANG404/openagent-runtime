@@ -598,6 +598,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/models", get(models))
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
+        .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/events", get(runtime_events))
         .route("/api/attachments", post(upload_attachment))
         .route(
@@ -3424,6 +3425,17 @@ async fn authorize_read(
     }
     ensure_enabled(state).await?;
     authenticate(state, headers).await
+}
+
+async fn desktop_bootstrap(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<Json<StartupBootstrap>, GatewayError> {
+    authorize_harness(&state, &headers)?;
+    get_startup_bootstrap(state.runtime.clone())
+        .await
+        .map(Json)
+        .map_err(GatewayError::unavailable)
 }
 
 async fn runtime_events(

@@ -13,7 +13,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
 | Standalone host | `rust/openagent-server` | Runs the application backend as an authenticated HTTP/JSON process for non-Rust clients |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
-| Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations/events to Tauri commands and events |
+| Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations to the embedded command adapter or the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
 | Public harness client | `harness-typescript` | Tauri-free, behavior-free client for the machine-authenticated `/v1` contract |
 
@@ -71,6 +71,11 @@ The authenticated `/api/events` stream projects the transport-neutral Runtime
 event bus for the supervising desktop host. A lagged subscriber receives an
 explicit `resync` event and must restore durable state before consuming later
 live events.
+The Bearer-only `/api/desktop/bootstrap` route returns the complete durable
+desktop startup snapshot without making configuration data available to paired
+browser sessions. The Tauri adapter selects the external HTTP path only after
+the host reports a running supervised process; otherwise the in-process command
+adapter remains authoritative during extraction.
 
 Released server binaries are immutable process resources rather than dynamic
 libraries. The release manifest binds one SDK version and Harness protocol

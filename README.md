@@ -53,11 +53,12 @@ contract. Provider requests, prompts, reasoning, tool payload history,
 checkpoints, persistence schemas, and Inspector records are never part of that
 contract.
 
-The desktop application embeds `openagent-runtime`, obtains the standard
-product configuration from `openagent-app`, and uses the typed Tauri transport.
-Its paired Remote Gateway keeps the existing cookie/CSRF
-authentication flow; the headless Bearer token exists only in a separately
-started server process.
+The desktop application is migrating from an embedded `openagent-runtime` to a
+supervised `openagent-server` process. The typed Tauri transport keeps native
+capabilities local and can route product operations through a Rust-owned
+authenticated proxy once that supervised process is running. Its paired Remote
+Gateway keeps the existing cookie/CSRF authentication flow; the process Bearer
+token is retained by the host and is never exposed to WebView JavaScript.
 
 ## Standalone harness server
 
