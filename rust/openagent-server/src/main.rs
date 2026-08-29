@@ -2,7 +2,10 @@ use openagent_app::{
     bootstrap_runtime, load_installed_embedding_model,
     run_native_process_sandbox_helper_if_requested,
 };
-use openagent_runtime::commands::{set_workspace, start_headless_gateway, RemoteGatewayOptions};
+use openagent_runtime::commands::{
+    effective_mcp_servers, set_workspace, start_headless_gateway, start_remote_gateway,
+    RemoteGatewayOptions,
+};
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
 use serde_json::json;
@@ -39,6 +42,31 @@ fn argument_value(name: &str) -> Option<String> {
     None
 }
 
+fn has_argument(name: &str) -> bool {
+    std::env::args_os().any(|argument| argument == name)
+}
+
+async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::OpenAgentRuntime>) {
+    openagent_runtime::channels::start_channel_supervisor(
+        runtime.clone(),
+        openagent_runtime::config::config_dir(),
+    );
+    if let Err(error) = start_remote_gateway(runtime.clone()) {
+        tracing::warn!(%error, "OpenAgent remote gateway did not start");
+    }
+    match openagent_runtime::tools::restore_scheduled_chat_hooks(runtime.clone()).await {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "restored scheduled chat hooks");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::error!(%error, "scheduled chat hook restoration failed"),
+    }
+    let state = runtime.state();
+    let config = state.config.lock().await.clone();
+    let servers = effective_mcp_servers(state, &config).await;
+    *state.mcp_join_handles.lock().await = openagent_runtime::mcp::connect_mcp_servers(&servers);
+}
+
 fn main() -> Result<(), String> {
     run_native_process_sandbox_helper_if_requested();
     tokio::runtime::Builder::new_multi_thread()
@@ -67,6 +95,9 @@ async fn run() -> Result<(), String> {
     let workspace = argument_value("--workspace")
         .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
     set_workspace(runtime.clone(), Some(workspace.clone())).await?;
+    if has_argument("--desktop-primary") {
+        start_primary_desktop_services(runtime.clone()).await;
+    }
     let listen = argument_value("--listen")
         .unwrap_or_else(|| "127.0.0.1:0".to_string())
         .parse::<SocketAddr>()
