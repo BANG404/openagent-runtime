@@ -29,6 +29,7 @@ use axum::{
 #[cfg(debug_assertions)]
 use futures::{SinkExt, StreamExt};
 use openagent_protocol::{AgentInputRequest, ChatModelBinding, ResumeInterruptRequest};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -171,6 +172,13 @@ struct RemotePreferences {
 struct DesktopDrainRequest {
     #[serde(default)]
     cancel: bool,
+}
+
+#[derive(Deserialize)]
+struct DesktopProductOperationRequest {
+    operation: String,
+    #[serde(default)]
+    args: Value,
 }
 
 #[derive(Serialize)]
@@ -616,6 +624,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/commands", get(agent_commands))
         .route("/api/preferences", get(remote_preferences))
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
+        .route("/api/desktop/operations", post(desktop_product_operation))
         .route("/api/desktop/drain", post(desktop_drain))
         .route("/api/events", get(runtime_events))
         .route("/api/attachments", post(upload_attachment))
@@ -724,6 +733,392 @@ fn authorize_harness(state: &GatewayState, headers: &HeaderMap) -> Result<(), Ga
     } else {
         Err(GatewayError::unauthorized())
     }
+}
+
+fn desktop_operation_arg<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    name: &str,
+) -> Result<T, String> {
+    serde_json::from_value(args.get(name).cloned().unwrap_or(Value::Null))
+        .map_err(|error| format!("Desktop product operation argument {name} was invalid: {error}"))
+}
+
+fn desktop_operation_value<T: Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value)
+        .map_err(|error| format!("Desktop product operation response was invalid: {error}"))
+}
+
+async fn desktop_product_operation(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<DesktopProductOperationRequest>,
+) -> Result<Json<Value>, GatewayError> {
+    authorize_harness(&state, &headers)?;
+    let runtime_state = state.runtime.state();
+    let result: Result<Value, String> = async {
+        match request.operation.as_str() {
+            "get_conversations" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                desktop_operation_value(super::get_conversations(runtime_state, workspace).await?)
+            }
+            "get_conversation_page" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                let cursor = desktop_operation_arg(&request.args, "cursor")?;
+                let limit = desktop_operation_arg(&request.args, "limit")?;
+                let search_query = desktop_operation_arg(&request.args, "searchQuery")?;
+                let filter_by_role = desktop_operation_arg(&request.args, "filterByRole")?;
+                let role_id = desktop_operation_arg(&request.args, "roleId")?;
+                desktop_operation_value(
+                    super::get_conversation_page(
+                        runtime_state,
+                        workspace,
+                        cursor,
+                        limit,
+                        search_query,
+                        filter_by_role,
+                        role_id,
+                    )
+                    .await?,
+                )
+            }
+            "get_conversation_meta" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::get_conversation_meta(runtime_state, conv_id).await?)
+            }
+            "get_child_conversations" => {
+                let parent_conv_id = desktop_operation_arg(&request.args, "parentConvId")?;
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                desktop_operation_value(
+                    super::get_child_conversations(runtime_state, parent_conv_id, workspace)
+                        .await?,
+                )
+            }
+            "create_conversation" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                let title = desktop_operation_arg(&request.args, "title")?;
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                let parent_conv_id = desktop_operation_arg(&request.args, "parentConvId")?;
+                let role_id = desktop_operation_arg(&request.args, "roleId")?;
+                desktop_operation_value(
+                    super::create_conversation(
+                        runtime_state,
+                        id,
+                        title,
+                        workspace,
+                        parent_conv_id,
+                        role_id,
+                    )
+                    .await?,
+                )
+            }
+            "update_conversation" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let patch = desktop_operation_arg(&request.args, "patch")?;
+                desktop_operation_value(
+                    super::update_conversation(runtime_state, conv_id, patch).await?,
+                )
+            }
+            "create_branch" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let parent_branch_id = desktop_operation_arg(&request.args, "parentBranchId")?;
+                let forked_from_checkpoint_id =
+                    desktop_operation_arg(&request.args, "forkedFromCheckpointId")?;
+                let forked_from_message_id =
+                    desktop_operation_arg(&request.args, "forkedFromMessageId")?;
+                desktop_operation_value(
+                    super::create_branch(
+                        runtime_state,
+                        id,
+                        conv_id,
+                        parent_branch_id,
+                        forked_from_checkpoint_id,
+                        forked_from_message_id,
+                    )
+                    .await?,
+                )
+            }
+            "get_branches" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::get_branches(runtime_state, conv_id).await?)
+            }
+            "set_active_branch_tip" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let checkpoint_id = desktop_operation_arg(&request.args, "checkpointId")?;
+                desktop_operation_value(
+                    super::set_active_branch_tip(runtime_state, conv_id, checkpoint_id).await?,
+                )
+            }
+            "get_active_branch_tip" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::get_active_branch_tip(runtime_state, conv_id).await?)
+            }
+            "delete_conversation" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::delete_conversation(runtime_state, conv_id).await?)
+            }
+            "get_task_traces" => {
+                desktop_operation_value(super::get_task_traces(runtime_state).await?)
+            }
+            "get_renderable_checkpoints" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(
+                    super::get_renderable_checkpoints(runtime_state, conv_id).await?,
+                )
+            }
+            "rollback_to_checkpoint" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let checkpoint_id = desktop_operation_arg(&request.args, "checkpointId")?;
+                desktop_operation_value(
+                    super::rollback_to_checkpoint(runtime_state, conv_id, checkpoint_id).await?,
+                )
+            }
+            "restore_agent_history" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let checkpoint_id = desktop_operation_arg(&request.args, "checkpointId")?;
+                desktop_operation_value(
+                    super::restore_agent_history(runtime_state, conv_id, checkpoint_id).await?,
+                )
+            }
+            "get_file_changes" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::get_file_changes(runtime_state, conv_id).await?)
+            }
+            "revert_file_change" => {
+                let change_id = desktop_operation_arg(&request.args, "changeId")?;
+                desktop_operation_value(super::revert_file_change(runtime_state, change_id).await?)
+            }
+            "revert_file_change_keep" => {
+                let change_id = desktop_operation_arg(&request.args, "changeId")?;
+                desktop_operation_value(
+                    super::revert_file_change_keep(runtime_state, change_id).await?,
+                )
+            }
+            "apply_file_change_forward" => {
+                let change_id = desktop_operation_arg(&request.args, "changeId")?;
+                desktop_operation_value(
+                    super::apply_file_change_forward(runtime_state, change_id).await?,
+                )
+            }
+            "cancel_chat_message" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::cancel_chat_message(runtime_state, conv_id).await?)
+            }
+            "set_chat_queue_pending" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let pending = desktop_operation_arg(&request.args, "pending")?;
+                desktop_operation_value(
+                    super::set_chat_queue_pending(runtime_state, conv_id, pending).await?,
+                )
+            }
+            "save_workspace_prefs" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                let recent_workspaces = desktop_operation_arg(&request.args, "recentWorkspaces")?;
+                desktop_operation_value(
+                    super::save_workspace_prefs(runtime_state, workspace, recent_workspaces)
+                        .await?,
+                )
+            }
+            "set_active_conversation" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                desktop_operation_value(
+                    super::set_active_conversation(runtime_state, conv_id, workspace).await?,
+                )
+            }
+            "get_active_conv_id" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                desktop_operation_value(super::get_active_conv_id(runtime_state, workspace).await?)
+            }
+            "set_workspace" => {
+                let path = desktop_operation_arg(&request.args, "path")?;
+                desktop_operation_value(super::set_workspace(state.runtime.clone(), path).await?)
+            }
+            "get_workspace_context" => {
+                desktop_operation_value(super::get_workspace_context(runtime_state).await?)
+            }
+            "get_workspace_launch_context" => {
+                desktop_operation_value(super::get_workspace_launch_context())
+            }
+            "get_settings" => desktop_operation_value(super::get_settings(runtime_state).await?),
+            "save_settings" => {
+                let config = desktop_operation_arg(&request.args, "config")?;
+                let base_config = desktop_operation_arg(&request.args, "baseConfig")?;
+                desktop_operation_value(
+                    super::save_settings(runtime_state, config, base_config).await?,
+                )
+            }
+            "set_default_chat_model" => {
+                let binding = desktop_operation_arg(&request.args, "binding")?;
+                desktop_operation_value(
+                    super::set_default_chat_model(runtime_state, binding).await?,
+                )
+            }
+            "set_model_reasoning_effort" => {
+                let provider_id = desktop_operation_arg(&request.args, "providerId")?;
+                let model = desktop_operation_arg(&request.args, "model")?;
+                let effort = desktop_operation_arg(&request.args, "effort")?;
+                desktop_operation_value(
+                    super::set_model_reasoning_effort(runtime_state, provider_id, model, effort)
+                        .await?,
+                )
+            }
+            "test_provider_connection" => {
+                let probe = desktop_operation_arg(&request.args, "request")?;
+                desktop_operation_value(
+                    super::test_provider_connection(state.runtime.as_ref(), probe).await?,
+                )
+            }
+            "fetch_provider_models" => {
+                let probe = desktop_operation_arg(&request.args, "request")?;
+                desktop_operation_value(
+                    super::fetch_provider_models(state.runtime.as_ref(), probe).await?,
+                )
+            }
+            "get_chatgpt_auth_status" => {
+                desktop_operation_value(super::get_chatgpt_auth_status().await?)
+            }
+            "logout_chatgpt" => desktop_operation_value(super::logout_chatgpt().await?),
+            "get_channel_statuses" => {
+                desktop_operation_value(crate::channels::get_channel_statuses(runtime_state).await)
+            }
+            "get_wechat_channel_status" => desktop_operation_value(
+                crate::channels::get_wechat_channel_status(runtime_state).await,
+            ),
+            "reset_wechat_channel" => {
+                desktop_operation_value(crate::channels::reset_wechat_channel(runtime_state).await?)
+            }
+            "get_remote_gateway_status" => {
+                desktop_operation_value(super::get_remote_gateway_status().await?)
+            }
+            "rotate_remote_gateway_pairing_code" => {
+                desktop_operation_value(super::rotate_remote_gateway_pairing_code().await?)
+            }
+            "list_scheduled_chat_hooks" => {
+                desktop_operation_value(super::list_scheduled_chat_hooks(runtime_state).await?)
+            }
+            "cancel_scheduled_chat_hook" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::cancel_scheduled_chat_hook(runtime_state, id).await?)
+            }
+            "schedule_chat_hook" => {
+                let args = desktop_operation_arg(&request.args, "args")?;
+                desktop_operation_value(super::schedule_chat_hook(runtime_state, args).await?)
+            }
+            "update_scheduled_chat_hook" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                let args = desktop_operation_arg(&request.args, "args")?;
+                desktop_operation_value(
+                    super::update_scheduled_chat_hook(runtime_state, id, args).await?,
+                )
+            }
+            "list_agent_roles" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                desktop_operation_value(super::list_agent_roles(runtime_state, scope).await?)
+            }
+            "list_agent_roles_for_workspace" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                desktop_operation_value(
+                    super::list_agent_roles_for_workspace(runtime_state, workspace).await?,
+                )
+            }
+            "get_memory_status" => {
+                desktop_operation_value(super::get_memory_status(runtime_state).await?)
+            }
+            "export_memory_backup" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                desktop_operation_value(
+                    super::export_memory_backup(state.runtime.as_ref(), runtime_state, scope)
+                        .await?,
+                )
+            }
+            "import_memory_backup" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                let content = desktop_operation_arg(&request.args, "content")?;
+                let replace = desktop_operation_arg(&request.args, "replace")?;
+                desktop_operation_value(
+                    super::import_memory_backup(
+                        state.runtime.as_ref(),
+                        runtime_state,
+                        scope,
+                        content,
+                        replace,
+                    )
+                    .await?,
+                )
+            }
+            "clear_memory" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                desktop_operation_value(
+                    super::clear_memory(state.runtime.as_ref(), runtime_state, scope).await?,
+                )
+            }
+            "list_agent_plugins" => {
+                desktop_operation_value(super::list_agent_plugins(runtime_state).await?)
+            }
+            "install_agent_plugin" => {
+                let source_path = desktop_operation_arg(&request.args, "sourcePath")?;
+                desktop_operation_value(
+                    super::install_agent_plugin(runtime_state, source_path).await?,
+                )
+            }
+            "uninstall_agent_plugin" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::uninstall_agent_plugin(runtime_state, id).await?)
+            }
+            "list_project_drafts" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                desktop_operation_value(
+                    super::list_project_drafts(state.runtime.as_ref(), runtime_state, scope)
+                        .await?,
+                )
+            }
+            "list_workspace_files" => {
+                let query = desktop_operation_arg(&request.args, "query")?;
+                desktop_operation_value(super::list_workspace_files(runtime_state, query).await?)
+            }
+            "test_mcp_server" => {
+                let server = desktop_operation_arg(&request.args, "server")?;
+                desktop_operation_value(super::test_mcp_server(server).await?)
+            }
+            "save_pasted_attachment" => {
+                let name = desktop_operation_arg(&request.args, "name")?;
+                let content_base64 = desktop_operation_arg(&request.args, "contentBase64")?;
+                desktop_operation_value(super::save_pasted_attachment(name, content_base64).await?)
+            }
+            "materialize_attachment_blob" => {
+                let blob_id = desktop_operation_arg(&request.args, "blobId")?;
+                let name = desktop_operation_arg(&request.args, "name")?;
+                desktop_operation_value(
+                    super::materialize_attachment_blob(runtime_state, blob_id, name).await?,
+                )
+            }
+            "repair_attachment_blob" => {
+                let blob_id = desktop_operation_arg(&request.args, "blobId")?;
+                let name = desktop_operation_arg(&request.args, "name")?;
+                let path = desktop_operation_arg(&request.args, "path")?;
+                desktop_operation_value(
+                    super::repair_attachment_blob(runtime_state, blob_id, name, path).await?,
+                )
+            }
+            "read_attachment_preview" => {
+                let locator = desktop_operation_arg(&request.args, "locator")?;
+                let name = desktop_operation_arg(&request.args, "name")?;
+                desktop_operation_value(
+                    super::read_attachment_preview(runtime_state, locator, name).await?,
+                )
+            }
+            "submit_quick_chat" => {
+                let submission = desktop_operation_arg(&request.args, "request")?;
+                desktop_operation_value(
+                    super::submit_quick_chat(state.runtime.clone(), submission).await?,
+                )
+            }
+            _ => Err("Desktop product operation is not supported".to_string()),
+        }
+    }
+    .await;
+    result.map(Json).map_err(GatewayError::bad_request)
 }
 
 async fn harness_capabilities(

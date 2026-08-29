@@ -76,6 +76,13 @@ desktop startup snapshot without making configuration data available to paired
 browser sessions. The Tauri adapter selects the external HTTP path only after
 the host reports a running supervised process; otherwise the in-process command
 adapter remains authoritative during extraction.
+The Bearer-only `POST /api/desktop/operations` route carries the finite
+`DesktopProductCommandMap` used by the desktop client for product-owned state.
+Both the TypeScript client and Rust gateway enumerate supported operation names;
+unknown names are rejected rather than dispatched dynamically. In embedded
+debug composition the same typed calls map to their existing Tauri commands.
+The endpoint is unavailable to browser Cookie/CSRF sessions and contains no
+native-window, updater, dialog, shell, Inspector, or process-lifecycle actions.
 The Bearer-only `POST /api/desktop/drain` route is the authoritative reload
 barrier. It observes held conversation-run guards inside the Runtime, optionally
 cancels every active conversation, waits up to 15 seconds for those guards to
@@ -148,6 +155,7 @@ The shared cross-transport surface currently covers:
 | Attachment upload, preview, digest-verified repair | Local attachment commands | Authenticated attachment resources |
 | File rollback, snippets, media, HTML, open path | Workspace commands | Conversation-scoped named capabilities and opaque asset grants |
 | Workspace, role, model, command, theme, language discovery | Local state | Read-only authenticated projections |
+| Desktop configuration, roles, hooks, plugins, memory, and workspace state | Finite typed product commands | Bearer-only finite desktop-operation map |
 | Browser-local links and downloads | OS opener/download commands | Browser UI capability; no controlled-PC side effect |
 | Provider secrets, updater, tray, Inspector, unrestricted OS access | Explicit local bridge | Intentionally unavailable |
 
@@ -155,6 +163,10 @@ Presentation capabilities are named SDK operations. The host application maps th
 existing desktop commands; HTTP maps them to conversation-scoped routes. This
 lets `MessageList`, AGUI file/media/HTML rendering, and tool-result cards use
 one component tree without exposing a generic IPC-over-HTTP endpoint.
+The desktop product-operation envelope follows the same rule: its command union
+is closed in source and each Rust match arm deserializes named arguments into the
+existing runtime command types. It must never become an arbitrary command name,
+path, method, or untyped value dispatcher.
 
 The desktop adapter additionally exposes an explicit local-capability bridge
 through `invokeLocal`, `listenLocal`, and `emitLocal`. It is used for operating

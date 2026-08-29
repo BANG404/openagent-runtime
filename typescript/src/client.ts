@@ -1,6 +1,8 @@
 import type {
   AgentCommandSpec,
   ChatEventHandlers,
+  DesktopProductCommand,
+  DesktopProductCommandMap,
   AttachmentPreviewPayload,
   ForkRemoteRunRequest,
   HtmlPreviewFile,
@@ -26,6 +28,16 @@ export class OpenAgentClient {
 
   getStartupBootstrap<Response>(): Promise<Response> {
     return this.transport.request("product.get_startup_bootstrap", {}) as Promise<Response>;
+  }
+
+  invokeProduct<Command extends DesktopProductCommand>(
+    operation: Command,
+    args: DesktopProductCommandMap[Command]["request"],
+  ): Promise<DesktopProductCommandMap[Command]["response"]> {
+    return this.transport.request("product.invoke_desktop", {
+      operation,
+      args: args as Record<string, unknown>,
+    }) as Promise<DesktopProductCommandMap[Command]["response"]>;
   }
 
   submitInput(request: SubmitAgentInputRequest): Promise<SubmitAgentInputOutcome> {

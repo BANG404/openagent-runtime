@@ -1,4 +1,5 @@
 import { OpenAgentClient } from "./client";
+import { isDesktopProductCommand } from "./contracts";
 import { TauriTransport } from "./tauriTransport";
 
 export const desktopOpenAgent = new OpenAgentClient(new TauriTransport());
@@ -12,6 +13,12 @@ export function invoke<Response>(
   command: string,
   args?: Record<string, unknown>,
 ): Promise<Response> {
+  if (isDesktopProductCommand(command)) {
+    return desktopOpenAgent.invokeProduct(
+      command,
+      (args ?? {}) as never,
+    ) as Promise<Response>;
+  }
   return desktopOpenAgent.invokeLocal<Response>(command, args);
 }
 

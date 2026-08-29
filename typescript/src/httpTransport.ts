@@ -44,6 +44,10 @@ export class HttpTransport implements OpenAgentTransport {
     switch (operation) {
       case "product.get_startup_bootstrap":
         return this.read("/api/desktop/bootstrap");
+      case "product.invoke_desktop": {
+        const input = request as OpenAgentOperationMap["product.invoke_desktop"]["request"];
+        return this.write("/api/desktop/operations", input, false);
+      }
       case "gateway.restore_session": {
         try {
           const session = await this.read<SessionResponse>("/api/session");

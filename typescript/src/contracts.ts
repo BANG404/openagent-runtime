@@ -194,9 +194,229 @@ export interface FrontendDiagnosticRequest {
   errorKind: string;
 }
 
+export interface DesktopProductCommandMap {
+  get_conversations: { request: { workspace?: string | null }; response: unknown };
+  get_conversation_page: {
+    request: {
+      workspace?: string | null;
+      cursor?: unknown;
+      limit: number;
+      searchQuery?: string | null;
+      filterByRole?: boolean | null;
+      roleId?: string | null;
+    };
+    response: unknown;
+  };
+  get_conversation_meta: { request: { convId: string }; response: unknown };
+  get_child_conversations: {
+    request: { parentConvId: string; workspace?: string | null };
+    response: unknown;
+  };
+  create_conversation: {
+    request: {
+      id: string;
+      title: string;
+      workspace: string;
+      parentConvId?: string | null;
+      roleId?: string | null;
+    };
+    response: void;
+  };
+  update_conversation: { request: { convId: string; patch: ConvPatch }; response: void };
+  create_branch: {
+    request: {
+      id: string;
+      convId: string;
+      parentBranchId?: string | null;
+      forkedFromCheckpointId?: string | null;
+      forkedFromMessageId?: string | null;
+    };
+    response: void;
+  };
+  get_branches: { request: { convId: string }; response: BranchMeta[] };
+  set_active_branch_tip: {
+    request: { convId: string; checkpointId: string };
+    response: void;
+  };
+  get_active_branch_tip: { request: { convId: string }; response: string | null };
+  delete_conversation: { request: { convId: string }; response: void };
+  get_task_traces: { request: Record<string, never>; response: unknown };
+  get_renderable_checkpoints: {
+    request: { convId: string };
+    response: RenderableCheckpoint[];
+  };
+  rollback_to_checkpoint: {
+    request: { convId: string; checkpointId: string };
+    response: void;
+  };
+  restore_agent_history: {
+    request: { convId: string; checkpointId?: string | null };
+    response: void;
+  };
+  get_file_changes: { request: { convId: string }; response: FileChange[] };
+  revert_file_change: { request: { changeId: string }; response: string };
+  revert_file_change_keep: { request: { changeId: string }; response: string };
+  apply_file_change_forward: { request: { changeId: string }; response: string };
+  cancel_chat_message: { request: { convId: string }; response: void };
+  set_chat_queue_pending: {
+    request: { convId: string; pending: boolean };
+    response: void;
+  };
+  save_workspace_prefs: {
+    request: { workspace: string; recentWorkspaces: unknown[] };
+    response: void;
+  };
+  set_active_conversation: {
+    request: { convId?: string | null; workspace: string };
+    response: void;
+  };
+  get_active_conv_id: { request: { workspace: string }; response: string | null };
+  set_workspace: { request: { path?: string | null }; response: void };
+  get_workspace_context: { request: Record<string, never>; response: unknown };
+  get_workspace_launch_context: { request: Record<string, never>; response: unknown };
+  get_settings: { request: Record<string, never>; response: unknown };
+  save_settings: {
+    request: { config: unknown; baseConfig?: unknown | null };
+    response: unknown;
+  };
+  set_default_chat_model: { request: { binding: unknown }; response: unknown };
+  set_model_reasoning_effort: {
+    request: { providerId: string; model: string; effort: unknown };
+    response: unknown;
+  };
+  test_provider_connection: { request: { request: unknown }; response: unknown };
+  fetch_provider_models: { request: { request: unknown }; response: string[] };
+  get_chatgpt_auth_status: { request: Record<string, never>; response: boolean };
+  logout_chatgpt: { request: Record<string, never>; response: boolean };
+  get_channel_statuses: { request: Record<string, never>; response: unknown };
+  get_wechat_channel_status: { request: Record<string, never>; response: unknown };
+  reset_wechat_channel: { request: Record<string, never>; response: void };
+  get_remote_gateway_status: { request: Record<string, never>; response: unknown };
+  rotate_remote_gateway_pairing_code: {
+    request: Record<string, never>;
+    response: string;
+  };
+  list_scheduled_chat_hooks: { request: Record<string, never>; response: unknown };
+  cancel_scheduled_chat_hook: { request: { id: string }; response: void };
+  schedule_chat_hook: { request: { args: unknown }; response: string };
+  update_scheduled_chat_hook: {
+    request: { id: string; args: unknown };
+    response: string;
+  };
+  list_agent_roles: { request: { scope: string }; response: AgentRole[] };
+  list_agent_roles_for_workspace: {
+    request: { workspace: string };
+    response: AgentRole[];
+  };
+  get_memory_status: { request: Record<string, never>; response: boolean };
+  export_memory_backup: { request: { scope: string }; response: string };
+  import_memory_backup: {
+    request: { scope: string; content: string; replace: boolean };
+    response: { user_memory_imported: boolean; agent_memories_imported: number };
+  };
+  clear_memory: { request: { scope: string }; response: void };
+  list_agent_plugins: { request: Record<string, never>; response: unknown };
+  install_agent_plugin: { request: { sourcePath: string }; response: unknown };
+  uninstall_agent_plugin: { request: { id: string }; response: void };
+  list_project_drafts: { request: { scope: string }; response: unknown };
+  list_workspace_files: { request: { query?: string | null }; response: string[] };
+  test_mcp_server: { request: { server: unknown }; response: unknown };
+  save_pasted_attachment: {
+    request: { name: string; contentBase64: string };
+    response: string;
+  };
+  materialize_attachment_blob: {
+    request: { blobId: string; name: string };
+    response: string;
+  };
+  repair_attachment_blob: {
+    request: { blobId: string; name: string; path: string };
+    response: void;
+  };
+  read_attachment_preview: {
+    request: { locator: string; name: string };
+    response: AttachmentPreviewPayload;
+  };
+  submit_quick_chat: { request: { request: unknown }; response: string };
+}
+
+export type DesktopProductCommand = keyof DesktopProductCommandMap;
+
+export const DESKTOP_PRODUCT_COMMANDS = [
+  "get_conversations",
+  "get_conversation_page",
+  "get_conversation_meta",
+  "get_child_conversations",
+  "create_conversation",
+  "update_conversation",
+  "create_branch",
+  "get_branches",
+  "set_active_branch_tip",
+  "get_active_branch_tip",
+  "delete_conversation",
+  "get_task_traces",
+  "get_renderable_checkpoints",
+  "rollback_to_checkpoint",
+  "restore_agent_history",
+  "get_file_changes",
+  "revert_file_change",
+  "revert_file_change_keep",
+  "apply_file_change_forward",
+  "cancel_chat_message",
+  "set_chat_queue_pending",
+  "save_workspace_prefs",
+  "set_active_conversation",
+  "get_active_conv_id",
+  "set_workspace",
+  "get_workspace_context",
+  "get_workspace_launch_context",
+  "get_settings",
+  "save_settings",
+  "set_default_chat_model",
+  "set_model_reasoning_effort",
+  "test_provider_connection",
+  "fetch_provider_models",
+  "get_chatgpt_auth_status",
+  "logout_chatgpt",
+  "get_channel_statuses",
+  "get_wechat_channel_status",
+  "reset_wechat_channel",
+  "get_remote_gateway_status",
+  "rotate_remote_gateway_pairing_code",
+  "list_scheduled_chat_hooks",
+  "cancel_scheduled_chat_hook",
+  "schedule_chat_hook",
+  "update_scheduled_chat_hook",
+  "list_agent_roles",
+  "list_agent_roles_for_workspace",
+  "get_memory_status",
+  "export_memory_backup",
+  "import_memory_backup",
+  "clear_memory",
+  "list_agent_plugins",
+  "install_agent_plugin",
+  "uninstall_agent_plugin",
+  "list_project_drafts",
+  "list_workspace_files",
+  "test_mcp_server",
+  "save_pasted_attachment",
+  "materialize_attachment_blob",
+  "repair_attachment_blob",
+  "read_attachment_preview",
+  "submit_quick_chat",
+] as const satisfies readonly DesktopProductCommand[];
+
+export function isDesktopProductCommand(command: string): command is DesktopProductCommand {
+  return (DESKTOP_PRODUCT_COMMANDS as readonly string[]).includes(command);
+}
+
 export interface OpenAgentOperationMap {
   "product.get_startup_bootstrap": {
     request: Record<string, never>;
+    response: unknown;
+  };
+  "product.invoke_desktop": {
+    request: { operation: DesktopProductCommand; args: Record<string, unknown> };
     response: unknown;
   };
   "agent.submit_input": {

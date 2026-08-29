@@ -97,6 +97,15 @@ export class TauriTransport implements OpenAgentTransport {
     operation: Operation,
     request: OpenAgentOperationMap[Operation]["request"],
   ): Promise<OpenAgentOperationMap[Operation]["response"]> {
+    if (operation === "product.invoke_desktop") {
+      const input = request as OpenAgentOperationMap["product.invoke_desktop"]["request"];
+      if (await this.usesRuntimeProxy()) {
+        return this.runtime.request(operation, request);
+      }
+      return invoke(input.operation, input.args) as Promise<
+        OpenAgentOperationMap[Operation]["response"]
+      >;
+    }
     if (await this.usesRuntimeProxy()) {
       return this.runtime.request(operation, request);
     }
