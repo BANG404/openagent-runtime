@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 
 const MANIFEST_FILE: &str = "openagent-sdk-manifest.json";
 const SIGNATURE_FILE: &str = "openagent-sdk-manifest.json.sig";
+const ACTIVE_FILE: &str = "active.json";
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 
@@ -58,6 +59,21 @@ pub struct InstalledRuntimeResource {
     pub signature_path: PathBuf,
     pub protocol_min: u32,
     pub protocol_max: u32,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct RuntimeResourceSelectionEntry {
+    version: String,
+    target: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct RuntimeResourceSelection {
+    schema_version: u32,
+    active: RuntimeResourceSelectionEntry,
+    previous: Option<RuntimeResourceSelectionEntry>,
 }
 
 #[derive(Clone)]
@@ -86,6 +102,68 @@ impl RuntimeResourceManager {
 
     pub fn resources_dir(&self) -> &Path {
         &self.resources_dir
+    }
+
+    pub async fn active_resource(&self) -> Result<Option<InstalledRuntimeResource>, String> {
+        let _guard = self.operation.lock().await;
+        self.active_resource_locked().await
+    }
+
+    pub async fn activate(&self, candidate: &InstalledRuntimeResource) -> Result<(), String> {
+        let _guard = self.operation.lock().await;
+        let verified = self
+            .load_installed(&candidate.version, &candidate.target)
+            .await?;
+        if verified.binary_path != candidate.binary_path
+            || verified.size != candidate.size
+            || verified.sha256 != candidate.sha256
+        {
+            return Err("Runtime candidate does not match its verified installation".to_string());
+        }
+        let active = self.active_resource_locked().await?;
+        let active_entry = selection_entry(&verified);
+        let previous = active
+            .as_ref()
+            .filter(|active| selection_entry(active) != active_entry)
+            .map(selection_entry);
+        write_active(
+            &self.resources_dir,
+            &RuntimeResourceSelection {
+                schema_version: 1,
+                active: active_entry,
+                previous,
+            },
+        )
+    }
+
+    pub async fn rollback_active(&self) -> Result<Option<InstalledRuntimeResource>, String> {
+        let _guard = self.operation.lock().await;
+        let Some(selection) = read_active(&self.resources_dir)? else {
+            return Ok(None);
+        };
+        let Some(previous) = selection.previous else {
+            remove_active(&self.resources_dir)?;
+            return Ok(None);
+        };
+        let resource = match self
+            .load_installed(&previous.version, &previous.target)
+            .await
+        {
+            Ok(resource) => resource,
+            Err(_) => {
+                remove_active(&self.resources_dir)?;
+                return Ok(None);
+            }
+        };
+        write_active(
+            &self.resources_dir,
+            &RuntimeResourceSelection {
+                schema_version: 1,
+                active: selection_entry(&resource),
+                previous: None,
+            },
+        )?;
+        Ok(Some(resource))
     }
 
     pub async fn install_latest<F>(
@@ -196,6 +274,96 @@ impl RuntimeResourceManager {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+
+    async fn active_resource_locked(&self) -> Result<Option<InstalledRuntimeResource>, String> {
+        let Some(selection) = read_active(&self.resources_dir)? else {
+            return Ok(None);
+        };
+        if selection.schema_version != 1
+            || !safe_version(&selection.active.version)
+            || selection.active.target != current_runtime_resource_target()?
+        {
+            remove_active(&self.resources_dir)?;
+            return Ok(None);
+        }
+        match self
+            .load_installed(&selection.active.version, &selection.active.target)
+            .await
+        {
+            Ok(resource) => Ok(Some(resource)),
+            Err(active_error) => {
+                let Some(previous) = selection.previous else {
+                    remove_active(&self.resources_dir)?;
+                    return Err(format!(
+                        "active Runtime resource failed verification: {active_error}"
+                    ));
+                };
+                match self
+                    .load_installed(&previous.version, &previous.target)
+                    .await
+                {
+                    Ok(resource) => {
+                        write_active(
+                            &self.resources_dir,
+                            &RuntimeResourceSelection {
+                                schema_version: 1,
+                                active: selection_entry(&resource),
+                                previous: None,
+                            },
+                        )?;
+                        Ok(Some(resource))
+                    }
+                    Err(previous_error) => {
+                        remove_active(&self.resources_dir)?;
+                        Err(format!(
+                            "active Runtime resource failed verification ({active_error}); previous Runtime also failed verification ({previous_error})"
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn load_installed(
+        &self,
+        version: &str,
+        target: &str,
+    ) -> Result<InstalledRuntimeResource, String> {
+        if !safe_version(version) || target != current_runtime_resource_target()? {
+            return Err("Runtime activation selection is unsafe or incompatible".to_string());
+        }
+        let version_dir = self.resources_dir.join(version).join(target);
+        let manifest_path = version_dir.join(MANIFEST_FILE);
+        let signature_path = version_dir.join(SIGNATURE_FILE);
+        let manifest_bytes =
+            read_bounded_file(&manifest_path, MAX_MANIFEST_BYTES, "runtime manifest").await?;
+        let signature_bytes = read_bounded_file(
+            &signature_path,
+            MAX_SIGNATURE_BYTES,
+            "runtime manifest signature",
+        )
+        .await?;
+        let manifest = verify_and_parse_manifest(
+            &manifest_bytes,
+            &signature_bytes,
+            &self.source.public_key,
+            self.protocol_version,
+        )?;
+        if manifest.version != version {
+            return Err(
+                "Runtime manifest version does not match its installation directory".to_string(),
+            );
+        }
+        let artifact = manifest
+            .artifacts
+            .get(target)
+            .ok_or_else(|| format!("runtime manifest has no artifact for {target}"))?;
+        let installed = installed_resource(&version_dir, &manifest, target, artifact);
+        if !verify_installed(&installed, artifact).await {
+            return Err("installed Runtime resource failed verification".to_string());
+        }
+        Ok(installed)
     }
 
     async fn download_artifact<F>(
@@ -442,7 +610,97 @@ fn installed_resource(
         signature_path: version_dir.join(SIGNATURE_FILE),
         protocol_min: manifest.protocol.min,
         protocol_max: manifest.protocol.max,
+        size: artifact.size,
+        sha256: artifact.sha256.clone(),
     }
+}
+
+fn selection_entry(resource: &InstalledRuntimeResource) -> RuntimeResourceSelectionEntry {
+    RuntimeResourceSelectionEntry {
+        version: resource.version.clone(),
+        target: resource.target.clone(),
+    }
+}
+
+fn active_path(resources_dir: &Path) -> PathBuf {
+    resources_dir.join(ACTIVE_FILE)
+}
+
+fn read_active(resources_dir: &Path) -> Result<Option<RuntimeResourceSelection>, String> {
+    match std::fs::read(active_path(resources_dir)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("Runtime activation state is invalid: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("failed to read Runtime activation state: {error}")),
+    }
+}
+
+fn write_active(resources_dir: &Path, selection: &RuntimeResourceSelection) -> Result<(), String> {
+    std::fs::create_dir_all(resources_dir)
+        .map_err(|error| format!("failed to create Runtime resource directory: {error}"))?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("system clock cannot name Runtime activation state: {error}"))?
+        .as_nanos();
+    let temporary = resources_dir.join(format!(".{ACTIVE_FILE}.{}-{nonce}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(selection)
+        .map_err(|error| format!("failed to encode Runtime activation state: {error}"))?;
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("failed to stage Runtime activation state: {error}"))?;
+    replace_file(&temporary, &active_path(resources_dir))
+}
+
+fn remove_active(resources_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(active_path(resources_dir)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to clear Runtime activation state: {error}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
+    std::fs::rename(source, destination)
+        .map_err(|error| format!("failed to activate Runtime selection: {error}"))
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|error| format!("failed to activate Runtime selection: {error}"))
+}
+
+async fn read_bounded_file(path: &Path, maximum: usize, label: &str) -> Result<Vec<u8>, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("failed to inspect installed {label}: {error}"))?;
+    if metadata.len() > maximum as u64 {
+        return Err(format!(
+            "installed {label} exceeds the maximum allowed size"
+        ));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("failed to read installed {label}: {error}"))
 }
 
 async fn verify_installed(
@@ -583,5 +841,52 @@ y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+b
             tokio::fs::read(&installed.binary_path).await.unwrap(),
             bytes
         );
+    }
+
+    #[test]
+    fn activation_state_round_trips_active_and_previous_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let resources = temp.path().join("resources").join("runtime");
+        let selection = RuntimeResourceSelection {
+            schema_version: 1,
+            active: RuntimeResourceSelectionEntry {
+                version: "1.2.3".to_string(),
+                target: current_runtime_resource_target().unwrap().to_string(),
+            },
+            previous: Some(RuntimeResourceSelectionEntry {
+                version: "1.2.2".to_string(),
+                target: current_runtime_resource_target().unwrap().to_string(),
+            }),
+        };
+
+        write_active(&resources, &selection).unwrap();
+        assert_eq!(read_active(&resources).unwrap(), Some(selection));
+    }
+
+    #[tokio::test]
+    async fn unsafe_activation_state_is_cleared_before_path_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = RuntimeResourceManager::new(
+            temp.path().to_path_buf(),
+            RuntimeResourceSource {
+                manifest_url: "https://example.invalid/openagent-sdk-manifest.json".to_string(),
+                signature_url: "https://example.invalid/openagent-sdk-manifest.json.sig"
+                    .to_string(),
+                public_key: String::new(),
+            },
+            2,
+        );
+        std::fs::create_dir_all(manager.resources_dir()).unwrap();
+        std::fs::write(
+            active_path(manager.resources_dir()),
+            format!(
+                "{{\"schema_version\":1,\"active\":{{\"version\":\"../../escape\",\"target\":\"{}\"}},\"previous\":null}}",
+                current_runtime_resource_target().unwrap()
+            ),
+        )
+        .unwrap();
+
+        assert!(manager.active_resource().await.unwrap().is_none());
+        assert!(!active_path(manager.resources_dir()).exists());
     }
 }

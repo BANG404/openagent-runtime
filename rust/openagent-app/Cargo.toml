@@ -31,3 +31,4 @@ codex-sandboxing = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf
 
 [target.'cfg(windows)'.dependencies]
 codex-windows-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }
+windows = { version = "0.62.2", features = ["Win32_Storage_FileSystem"] }

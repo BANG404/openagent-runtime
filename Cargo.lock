@@ -6397,6 +6397,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "windows 0.62.2",
 ]
 
 [[package]]

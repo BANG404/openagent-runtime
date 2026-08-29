@@ -92,9 +92,14 @@ it; rejects unsafe versions, filenames, platforms, and protocol ranges; streams
 the selected binary through declared size and SHA-256 checks; and atomically
 installs the complete manifest, signature, and executable beneath
 `OPENAGENT_HOME/resources/runtime/<version>/<target>/`. Installation never
-activates a candidate or opens durable application state. The supervising host
-owns drain, stop, startup probe, transport reconnection, active/fallback
-selection, and rollback. A supervised server also accepts the single
+activates a candidate or opens durable application state. After the host has
+successfully restarted and restored through a candidate, `openagent-app`
+atomically records its verified version/target in `active.json` while retaining
+one previous verified selection. Startup re-verifies the stored signed manifest
+and executable and promotes the previous selection when the active resource is
+invalid. The supervising host owns drain, stop, startup probe, transport
+reconnection, and the decision to commit or roll back that selection. A
+supervised server also accepts the single
 `shutdown` control line over its inherited stdin pipe. That private lifecycle
 signal stops the gateway and flushes tracing before process exit; it is not a
 network API and does not weaken Bearer authentication on loopback transports.
