@@ -125,10 +125,24 @@ jobs:
           fi
       - name: Publish public thin client
         working-directory: harness-typescript
-        run: npm publish --tag "${{ steps.distribution.outputs.tag }}"
+        env:
+          DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if ! npm view "@bang404/openagent-harness@$version" version >/dev/null 2>&1; then
+            npm publish --tag "$DISTRIBUTION_TAG"
+          fi
+          npm dist-tag add "@bang404/openagent-harness@$version" "$DISTRIBUTION_TAG"
       - name: Publish public typed client
         working-directory: typescript
-        run: npm publish --tag "${{ steps.distribution.outputs.tag }}"
+        env:
+          DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if ! npm view "@bang404/openagent-sdk@$version" version >/dev/null 2>&1; then
+            npm publish --tag "$DISTRIBUTION_TAG"
+          fi
+          npm dist-tag add "@bang404/openagent-sdk@$version" "$DISTRIBUTION_TAG"
 
   github-release:
     needs: [verify, build-server, publish-client]
