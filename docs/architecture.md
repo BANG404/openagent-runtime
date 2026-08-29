@@ -78,7 +78,10 @@ installs the complete manifest, signature, and executable beneath
 `OPENAGENT_HOME/resources/runtime/<version>/<target>/`. Installation never
 activates a candidate or opens durable application state. The supervising host
 owns drain, stop, startup probe, transport reconnection, active/fallback
-selection, and rollback.
+selection, and rollback. A supervised server also accepts the single
+`shutdown` control line over its inherited stdin pipe. That private lifecycle
+signal stops the gateway and flushes tracing before process exit; it is not a
+network API and does not weaken Bearer authentication on loopback transports.
 
 ## Transport capabilities
 

@@ -6,6 +6,7 @@ use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct StandaloneHost;
 
@@ -99,10 +100,36 @@ async fn run() -> Result<(), String> {
         println!("Press Ctrl+C to stop.");
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|error| error.to_string())?;
+    wait_for_shutdown().await?;
     gateway.shutdown().await;
     tracing_setup::shutdown_tracing();
     Ok(())
+}
+
+async fn wait_for_shutdown() -> Result<(), String> {
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.map_err(|error| error.to_string()),
+        command = input.next_line() => match command.map_err(|error| error.to_string())? {
+            Some(command) if is_shutdown_command(&command) => Ok(()),
+            Some(_) => Err("Unsupported Runtime control command".to_string()),
+            None => tokio::signal::ctrl_c().await.map_err(|error| error.to_string()),
+        },
+    }
+}
+
+fn is_shutdown_command(command: &str) -> bool {
+    command.trim() == "shutdown"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_shutdown_command;
+
+    #[test]
+    fn accepts_only_the_explicit_runtime_shutdown_command() {
+        assert!(is_shutdown_command("shutdown\n"));
+        assert!(!is_shutdown_command("stop"));
+        assert!(!is_shutdown_command("shutdown now"));
+    }
 }
