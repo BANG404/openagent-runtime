@@ -1,13 +1,22 @@
 name: Publish SDK Release
+run-name: Publish SDK Release ${{ inputs.sdk_tag || github.ref_name }}
 
 on:
   push:
     tags: ["sdk-v*"]
   workflow_dispatch:
+    inputs:
+      sdk_tag:
+        description: Existing immutable sdk-v* tag to publish
+        required: true
+        type: string
 
 concurrency:
-  group: sdk-release-${{ github.sha }}
+  group: sdk-release-${{ inputs.sdk_tag || github.sha }}
   cancel-in-progress: false
+
+env:
+  SDK_RELEASE_TAG: ${{ inputs.sdk_tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -20,21 +29,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
-      - name: Require an immutable SDK tag ref
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SDK_RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Require an immutable SDK tag source
+        id: source
         env:
-          SDK_REF_NAME: ${{ github.ref_name }}
-          SDK_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ env.SDK_RELEASE_TAG }}
         shell: bash
         run: |
-          if [[ "$SDK_REF_TYPE" != "tag" || "$SDK_REF_NAME" != sdk-v* ]]; then
-            echo "SDK publication must run from an immutable sdk-v* tag." >&2
+          if [[ "$RELEASE_TAG" != sdk-v* ]]; then
+            echo "SDK publication requires an immutable sdk-v* tag." >&2
             exit 1
           fi
+          release_sha="$(git rev-parse HEAD)"
+          tag_sha="$(git rev-list -n 1 "$RELEASE_TAG")"
+          if [[ "$tag_sha" != "$release_sha" ]]; then
+            echo "$RELEASE_TAG points to $tag_sha, not checked-out source $release_sha." >&2
+            exit 1
+          fi
+          echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
 
       - name: Require successful full SDK status
         env:
           GH_TOKEN: ${{ github.token }}
-          SDK_SHA: ${{ github.sha }}
+          SDK_SHA: ${{ steps.source.outputs.sha }}
           SDK_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -62,6 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SDK_RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -69,8 +92,8 @@ jobs:
         with:
           bun-version: 1.2.21
       - name: Stamp release artifact versions
-        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
-      - run: node scripts/release.mjs --verify-tag "${{ github.ref_name }}"
+        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
+      - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features
       - run: cargo test --workspace --all-features
@@ -103,9 +126,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SDK_RELEASE_TAG }}
       - name: Stamp release artifact versions
         shell: bash
-        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
+        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - run: cargo build --release -p openagent-server
@@ -122,6 +147,8 @@ jobs:
     environment: npm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SDK_RELEASE_TAG }}
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -131,7 +158,7 @@ jobs:
           bun-version: 1.2.21
       - name: Stamp release artifact versions
         shell: bash
-        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
+        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: bun install --frozen-lockfile && bun run build
         working-directory: harness-typescript
       - run: bun install --frozen-lockfile && bun run build
@@ -139,7 +166,7 @@ jobs:
       - name: Select npm distribution tag
         id: distribution
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ env.SDK_RELEASE_TAG }}
         run: |
           version="${RELEASE_TAG#sdk-v}"
           if [[ "$version" == *-* ]]; then
@@ -173,13 +200,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SDK_RELEASE_TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
       - name: Create machine-readable server manifest
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ env.SDK_RELEASE_TAG }}
         run: |
           version="${RELEASE_TAG#sdk-v}"
           protocol="$(sed -n 's/^pub const SDK_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' rust/openagent-protocol/src/lib.rs)"
@@ -192,7 +221,7 @@ jobs:
       - name: Publish private core binaries
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.SDK_RELEASE_TAG }}
         run: |
           gh release create "$TAG" release-artifacts/* \
             --repo "$GITHUB_REPOSITORY" \
