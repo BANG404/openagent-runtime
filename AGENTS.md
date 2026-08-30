@@ -185,10 +185,14 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   exact immutable gitlink commit without creating a version-only source commit.
   Release jobs stamp package metadata in their build worktrees; a SHA with no
   release-worthy SDK commits reuses its newest ancestor release. SDK release
-  tags and explicit workflow dispatches send the immutable SDK commit to the
-  public host repository's trusted `sdk-ci.yml` workflow with every capability
-  and the full cross-platform tier selected. Host-driven releases explicitly
-  dispatch current `main` SDK CI with the immutable commit SHA and dispatch SDK
+  tags, nightly schedules, and manual dispatches with `full` selected send the
+  immutable SDK commit to the public host repository's trusted `sdk-ci.yml`
+  workflow with every capability and the full cross-platform tier selected.
+  Manual dispatches may clear `full` to classify the requested commit against
+  its first parent so unrelated platform sandboxes are skipped. Keep `full`
+  enabled by default until every external release caller passes it explicitly.
+  Host-driven releases explicitly dispatch current `main` SDK CI with the
+  immutable commit SHA and `full=true`, then dispatch SDK
   publication with the immutable `sdk-v*` tag as explicit inputs. CI validates
   that the requested commit belongs to `main`; publication checks out and
   verifies the immutable tag. Automation fixes can therefore safely retry an
@@ -203,8 +207,9 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   manifest must identify the exact immutable SDK commit, and tag-triggered
   validation must not overwrite the development channel.
   Keep package classification in `scripts/sdk-ci-changes.mjs` aligned with crate
-  ownership even though these authoritative runs currently force every
-  capability. Never send SDK paths, source, patches, command output, build
+  ownership. Full qualification forces every capability; manual validation with
+  `full` cleared uses the classifier without sending private paths outside this repository.
+  Never send SDK paths, source, patches, command output, build
   artifacts, or credentials as dispatch inputs.
 - Public logs intentionally contain only generic pass/fail diagnostics. When a
   public SDK job fails, reproduce the named stage with the commands above in a

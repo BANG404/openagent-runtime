@@ -13,12 +13,17 @@ on:
         description: Exact immutable SDK commit to qualify
         required: true
         type: string
+      full:
+        description: Run release-grade workspace and cross-platform qualification
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: sdk-ci-${{ inputs.sdk_sha || github.sha || github.ref }}
+  group: sdk-ci-${{ inputs.sdk_sha || github.sha || github.ref }}-${{ github.event_name == 'workflow_dispatch' && !inputs.full && 'fast' || 'full' }}
   cancel-in-progress: true
 
 jobs:
@@ -26,6 +31,8 @@ jobs:
     name: Dispatch public SDK CI
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      SDK_CI_FULL: ${{ github.event_name != 'workflow_dispatch' || inputs.full }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,9 +64,9 @@ jobs:
       - name: Classify changed SDK capabilities
         id: changes
         env:
-          SDK_CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SDK_CI_BASE_SHA: ${{ github.event.before || format('{0}^', steps.source.outputs.sha) }}
           SDK_CI_HEAD_SHA: ${{ steps.source.outputs.sha }}
-          SDK_CI_FORCE_ALL: true
+          SDK_CI_FORCE_ALL: ${{ env.SDK_CI_FULL }}
         run: node scripts/sdk-ci-changes.mjs >> "$GITHUB_OUTPUT"
 
       - name: Create public CI dispatcher token
@@ -75,14 +82,14 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SDK_SHA: ${{ steps.source.outputs.sha }}
-          SDK_PUBLISH_DEV: ${{ github.event_name != 'push' }}
+          SDK_PUBLISH_DEV: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full) }}
         run: |
           args=(
             --method POST
             repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches
             -f ref=master
             -f "inputs[sdk_sha]=$SDK_SHA"
-            -f "inputs[full]=true"
+            -f "inputs[full]=$SDK_CI_FULL"
             -f "inputs[rust]=${{ steps.changes.outputs.rust }}"
             -f "inputs[rust_packages]=${{ steps.changes.outputs.rustPackages }}"
             -f "inputs[linux_sandbox]=${{ steps.changes.outputs.linuxSandbox }}"

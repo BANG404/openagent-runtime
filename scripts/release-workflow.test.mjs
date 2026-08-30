@@ -18,11 +18,22 @@ test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.doesNotMatch(workflow, /GITHUB_REF_NAME#sdk-v/);
 });
 
-test("SDK CI qualifies an explicit immutable revision with current automation", () => {
+test("SDK CI path-selects manual runs without weakening full qualification", () => {
   assert.match(ciWorkflow, /run-name: SDK CI \$\{\{ inputs\.sdk_sha \|\| github\.sha \}\}/);
   assert.match(ciWorkflow, /sdk_sha:/);
+  assert.match(
+    ciWorkflow,
+    /full:\r?\n        description: Run release-grade workspace and cross-platform qualification/,
+  );
+  assert.match(ciWorkflow, /default: true/);
   assert.match(ciWorkflow, /git merge-base --is-ancestor/);
+  assert.match(
+    ciWorkflow,
+    /SDK_CI_BASE_SHA: \$\{\{ github\.event\.before \|\| format\('\{0\}\^', steps\.source\.outputs\.sha\) \}\}/,
+  );
   assert.match(ciWorkflow, /SDK_CI_HEAD_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
+  assert.match(ciWorkflow, /SDK_CI_FORCE_ALL: \$\{\{ env\.SDK_CI_FULL \}\}/);
+  assert.match(ciWorkflow, /-f "inputs\[full\]=\$SDK_CI_FULL"/);
   assert.match(ciWorkflow, /SDK_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
 });
 
