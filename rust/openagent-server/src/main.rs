@@ -1,24 +1,28 @@
 use openagent_app::{
-    bootstrap_runtime, load_installed_embedding_model,
-    run_native_process_sandbox_helper_if_requested,
+    bootstrap_runtime, load_embedding_model, load_installed_embedding_model,
+    run_native_process_sandbox_helper_if_requested, EmbeddingResourceManager,
 };
 #[cfg(debug_assertions)]
 use openagent_runtime::commands::start_dev_api;
 use openagent_runtime::commands::{
     effective_mcp_servers, set_workspace, start_headless_gateway, start_remote_gateway,
-    RemoteGatewayOptions,
+    HeadlessWorkspaceAuthorization, RemoteGatewayOptions,
 };
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
 use serde_json::json;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-struct StandaloneHost;
+struct StandaloneHost {
+    embedding_resource: EmbeddingResourceManager,
+    embedding_seed: Option<PathBuf>,
+}
 
+#[async_trait::async_trait]
 impl RuntimeHost for StandaloneHost {
     fn translate(&self, _key: &str, fallback: &str) -> String {
         fallback.to_string()
@@ -30,6 +34,35 @@ impl RuntimeHost for StandaloneHost {
 
     fn activate_workspace_window(&self, _context: serde_json::Value) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn embedding_resource_status(
+        &self,
+        runtime: Arc<openagent_runtime::state::OpenAgentRuntime>,
+    ) -> Result<openagent_runtime::state::EmbeddingResourceStatus, String> {
+        let resource = self.embedding_resource.status().await;
+        if resource.ready() && runtime.state().embedding_model.lock().await.is_none() {
+            load_embedding_model(runtime, self.embedding_resource.model_dir().to_path_buf())
+                .await?;
+        }
+        Ok(resource)
+    }
+
+    async fn prepare_embedding_resource(
+        &self,
+        runtime: Arc<openagent_runtime::state::OpenAgentRuntime>,
+    ) -> Result<openagent_runtime::state::EmbeddingResourceStatus, String> {
+        let events = runtime.state().events.clone();
+        let installed = self
+            .embedding_resource
+            .prepare(self.embedding_seed.clone(), move |progress| {
+                if let Err(error) = events.emit("embedding-resource-progress", progress) {
+                    tracing::warn!(%error, "failed to emit embedding resource progress");
+                }
+            })
+            .await?;
+        load_embedding_model(runtime, self.embedding_resource.model_dir().to_path_buf()).await?;
+        Ok(installed)
     }
 }
 
@@ -88,7 +121,13 @@ async fn run() -> Result<(), String> {
     if let Err(error) = load_installed_embedding_model(runtime.clone()).await {
         eprintln!("[openagent] Failed to load verified embedding resource: {error}");
     }
-    if !runtime.set_host(Arc::new(StandaloneHost)) {
+    let embedding_seed = argument_value("--embedding-seed")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
+    if !runtime.set_host(Arc::new(StandaloneHost {
+        embedding_resource: EmbeddingResourceManager::default(),
+        embedding_seed,
+    })) {
         return Err("Runtime host was already initialized".to_string());
     }
     tokio::spawn(openagent_runtime::commands::watch_config(runtime.clone()));
@@ -117,7 +156,11 @@ async fn run() -> Result<(), String> {
         RemoteGatewayOptions {
             listen,
             bearer_token,
-            allowed_workspaces: vec![workspace],
+            workspace_authorization: if expose_product_api {
+                HeadlessWorkspaceAuthorization::RuntimeSelected
+            } else {
+                HeadlessWorkspaceAuthorization::Fixed(vec![workspace])
+            },
             expose_product_api,
         },
     )

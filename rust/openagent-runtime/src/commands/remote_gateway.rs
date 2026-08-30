@@ -63,7 +63,7 @@ static REMOTE_ACTIVE_CONVERSATIONS: OnceLock<Arc<Mutex<HashSet<String>>>> = Once
 struct GatewayState {
     runtime: Arc<OpenAgentRuntime>,
     headless_token_hash: Option<String>,
-    allowed_workspaces: Option<Arc<Vec<String>>>,
+    workspace_authorization: WorkspaceAuthorization,
     allow_browser_api: bool,
     require_remote_enabled: bool,
     allow_lan_access: Option<bool>,
@@ -77,6 +77,13 @@ struct GatewayState {
     draining: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+enum WorkspaceAuthorization {
+    RemoteConfig,
+    Fixed(Arc<Vec<String>>),
+    RuntimeSelected,
+}
+
 /// Runtime options for an embedded, authenticated HTTP gateway. Desktop callers
 /// use [`start_remote_gateway`]; headless hosts use these options to bind an
 /// ephemeral loopback port without changing the user's Remote Gateway settings.
@@ -84,8 +91,17 @@ struct GatewayState {
 pub struct RemoteGatewayOptions {
     pub listen: SocketAddr,
     pub bearer_token: String,
-    pub allowed_workspaces: Vec<String>,
+    pub workspace_authorization: HeadlessWorkspaceAuthorization,
     pub expose_product_api: bool,
+}
+
+/// Workspace boundary for a loopback headless gateway. External harnesses use
+/// a fixed canonical allowlist, while the supervised desktop server follows
+/// the workspace selected by its Runtime.
+#[derive(Clone, Debug)]
+pub enum HeadlessWorkspaceAuthorization {
+    Fixed(Vec<String>),
+    RuntimeSelected,
 }
 
 /// A running headless gateway. Dropping the handle does not stop the server;
@@ -510,7 +526,14 @@ impl IntoResponse for GatewayError {
 }
 
 pub fn start_remote_gateway(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
-    let state = gateway_state(runtime, None, None, true, true, None);
+    let state = gateway_state(
+        runtime,
+        None,
+        WorkspaceAuthorization::RemoteConfig,
+        true,
+        true,
+        None,
+    );
     GATEWAY
         .set(state.clone())
         .map_err(|_| "Remote gateway is already initialized".to_string())?;
@@ -545,14 +568,19 @@ pub async fn start_headless_gateway(
     if options.bearer_token.len() < 32 {
         return Err("Harness bearer token must contain at least 32 bytes".to_string());
     }
-    let allowed_workspaces = options
-        .allowed_workspaces
-        .iter()
-        .map(|workspace| canonical_workspace(workspace))
-        .collect::<Result<Vec<_>, _>>()?;
-    if allowed_workspaces.is_empty() {
-        return Err("At least one harness workspace is required".to_string());
-    }
+    let workspace_authorization = match options.workspace_authorization {
+        HeadlessWorkspaceAuthorization::Fixed(workspaces) => {
+            let allowed_workspaces = workspaces
+                .iter()
+                .map(|workspace| canonical_workspace(workspace))
+                .collect::<Result<Vec<_>, _>>()?;
+            if allowed_workspaces.is_empty() {
+                return Err("At least one harness workspace is required".to_string());
+            }
+            WorkspaceAuthorization::Fixed(Arc::new(allowed_workspaces))
+        }
+        HeadlessWorkspaceAuthorization::RuntimeSelected => WorkspaceAuthorization::RuntimeSelected,
+    };
     if !options.listen.ip().is_loopback() {
         return Err("Headless gateway must listen on a loopback address".to_string());
     }
@@ -563,7 +591,7 @@ pub async fn start_headless_gateway(
     let state = gateway_state(
         runtime,
         Some(hash_secret(&options.bearer_token)),
-        Some(allowed_workspaces),
+        workspace_authorization,
         false,
         false,
         Some(false),
@@ -597,7 +625,7 @@ pub async fn start_headless_gateway(
 fn gateway_state(
     runtime: Arc<OpenAgentRuntime>,
     headless_token_hash: Option<String>,
-    allowed_workspaces: Option<Vec<String>>,
+    workspace_authorization: WorkspaceAuthorization,
     allow_browser_api: bool,
     require_remote_enabled: bool,
     allow_lan_access: Option<bool>,
@@ -605,7 +633,7 @@ fn gateway_state(
     GatewayState {
         runtime,
         headless_token_hash,
-        allowed_workspaces: allowed_workspaces.map(Arc::new),
+        workspace_authorization,
         allow_browser_api,
         require_remote_enabled,
         allow_lan_access,
@@ -1028,6 +1056,12 @@ async fn desktop_product_operation(
             }
             "get_workspace_launch_context" => {
                 desktop_operation_value(super::get_workspace_launch_context())
+            }
+            "get_embedding_resource_status" => {
+                desktop_operation_value(state.runtime.embedding_resource_status().await?)
+            }
+            "prepare_embedding_resource" => {
+                desktop_operation_value(state.runtime.prepare_embedding_resource().await?)
             }
             "resolve_open_path" => {
                 let path = desktop_operation_arg(&request.args, "path")?;
@@ -4166,23 +4200,25 @@ async fn ensure_workspace_allowed(
 }
 
 async fn allowed_workspace_paths(state: &GatewayState) -> Result<Vec<String>, GatewayError> {
-    let mut paths = if let Some(paths) = state.allowed_workspaces.as_ref() {
-        paths.as_ref().clone()
-    } else {
-        load_remote_gateway_config()
+    match &state.workspace_authorization {
+        WorkspaceAuthorization::Fixed(paths) => Ok(paths.as_ref().clone()),
+        WorkspaceAuthorization::RuntimeSelected => {
+            let current = state
+                .runtime
+                .state()
+                .current_workspace
+                .lock()
+                .await
+                .clone()
+                .filter(|path| Path::new(path).is_dir())
+                .ok_or_else(|| GatewayError::forbidden("Runtime workspace is not available"))?;
+            Ok(vec![current])
+        }
+        WorkspaceAuthorization::RemoteConfig => Ok(load_remote_gateway_config()
             .await
             .map_err(GatewayError::unavailable)?
-            .allowed_workspaces
-    };
-    // Desktop workspace switches update the Runtime's current workspace while
-    // the gateway stays alive. Keep that selected, existing directory within
-    // the same bounded allowlist without exposing arbitrary local paths.
-    if let Some(current) = state.runtime.state().current_workspace.lock().await.clone() {
-        if Path::new(&current).is_dir() && !paths.iter().any(|path| path == &current) {
-            paths.push(current);
-        }
+            .allowed_workspaces),
     }
-    Ok(paths)
 }
 
 fn canonical_workspace(path: &str) -> Result<String, String> {
@@ -4301,6 +4337,7 @@ async fn apply_security_headers(response: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
 
     #[test]
     fn lan_access_keeps_loopback_open_and_gates_remote_peers() {
@@ -4499,6 +4536,66 @@ mod tests {
         let id = workspace_id("C:/private/project");
         assert_eq!(id.len(), 24);
         assert!(!id.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn desktop_workspace_authorization_follows_the_runtime_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .workspace(first.to_string_lossy())
+            .build()
+            .unwrap()
+            .runtime;
+        let state = gateway_state(
+            runtime.clone(),
+            None,
+            WorkspaceAuthorization::RuntimeSelected,
+            false,
+            false,
+            Some(false),
+        );
+
+        assert_eq!(
+            allowed_workspace_paths(&state).await.unwrap(),
+            vec![first.to_string_lossy().into_owned()]
+        );
+        *runtime.state().current_workspace.lock().await =
+            Some(second.to_string_lossy().into_owned());
+        assert_eq!(
+            allowed_workspace_paths(&state).await.unwrap(),
+            vec![second.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_workspace_authorization_stays_fixed_after_runtime_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let first = canonical_workspace(&first.to_string_lossy()).unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .workspace(first.clone())
+            .build()
+            .unwrap()
+            .runtime;
+        let state = gateway_state(
+            runtime.clone(),
+            None,
+            WorkspaceAuthorization::Fixed(Arc::new(vec![first.clone()])),
+            false,
+            false,
+            Some(false),
+        );
+        *runtime.state().current_workspace.lock().await =
+            Some(second.to_string_lossy().into_owned());
+
+        assert_eq!(allowed_workspace_paths(&state).await.unwrap(), vec![first]);
     }
 
     #[test]

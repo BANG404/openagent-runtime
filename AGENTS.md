@@ -93,11 +93,11 @@ touches the host application's transcript UI, read the host repository's
 
 - `submit_agent_input` is the single route for ordinary chat, `/compact`,
   `/goal`, and `/graph`. Adapters must not choose the flow themselves.
-- One registered application process owns each workspace route and
-  `current_workspace`. Reuse/focus that process for workspace- and
-  conversation-targeted navigation. An explicit user-created duplicate window
-  may share its workspace without replacing the registered route; only the
-  primary process owns scheduled hooks and the development inspector/API.
+- Each desktop window owns one supervised Runtime and one mutable
+  `current_workspace`. Ordinary workspace- and conversation-targeted navigation
+  switches that Runtime and current shell in place. Only an explicit user-created
+  New window launches another process; only the primary process owns scheduled
+  hooks and the development inspector/API.
 - Treat a workspace as actionable only while its path is an existing directory.
   Startup falls back from a removed or renamed configured path, omits unavailable
   recent entries, and still recovers every existing workspace represented by

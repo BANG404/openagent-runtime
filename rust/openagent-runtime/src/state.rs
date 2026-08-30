@@ -25,8 +25,38 @@ pub struct RuntimeAsset {
     pub mime_type: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingResourceState {
+    Ready,
+    Missing,
+    Corrupt,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EmbeddingResourceStatus {
+    pub state: EmbeddingResourceState,
+    pub model_id: String,
+    pub version: String,
+    pub total_bytes: u64,
+}
+
+impl EmbeddingResourceStatus {
+    pub fn ready(&self) -> bool {
+        self.state == EmbeddingResourceState::Ready
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EmbeddingResourceProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub current_file: String,
+}
+
 /// Host-only capabilities used by the transport-independent execution core.
 /// Desktop integrations implement this trait outside the runtime boundary.
+#[async_trait::async_trait]
 pub trait RuntimeHost: Send + Sync + 'static {
     fn translate(&self, _key: &str, fallback: &str) -> String {
         fallback.to_string()
@@ -42,6 +72,20 @@ pub trait RuntimeHost: Send + Sync + 'static {
 
     fn frontend_asset(&self, _path: &str) -> Option<RuntimeAsset> {
         None
+    }
+
+    async fn embedding_resource_status(
+        &self,
+        _runtime: Arc<OpenAgentRuntime>,
+    ) -> Result<EmbeddingResourceStatus, String> {
+        Err("The runtime host does not manage embedding resources".to_string())
+    }
+
+    async fn prepare_embedding_resource(
+        &self,
+        _runtime: Arc<OpenAgentRuntime>,
+    ) -> Result<EmbeddingResourceStatus, String> {
+        Err("The runtime host does not manage embedding resources".to_string())
     }
 }
 
@@ -108,6 +152,26 @@ impl OpenAgentRuntime {
 
     pub fn frontend_asset(&self, path: &str) -> Option<RuntimeAsset> {
         self.host.get()?.frontend_asset(path)
+    }
+
+    pub async fn embedding_resource_status(
+        self: &Arc<Self>,
+    ) -> Result<EmbeddingResourceStatus, String> {
+        self.host
+            .get()
+            .ok_or_else(|| "No runtime host is attached".to_string())?
+            .embedding_resource_status(self.clone())
+            .await
+    }
+
+    pub async fn prepare_embedding_resource(
+        self: &Arc<Self>,
+    ) -> Result<EmbeddingResourceStatus, String> {
+        self.host
+            .get()
+            .ok_or_else(|| "No runtime host is attached".to_string())?
+            .prepare_embedding_resource(self.clone())
+            .await
     }
 }
 

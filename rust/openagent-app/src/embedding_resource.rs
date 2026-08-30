@@ -1,6 +1,8 @@
 use openagent_runtime::config;
+pub use openagent_runtime::state::{
+    EmbeddingResourceProgress, EmbeddingResourceState, EmbeddingResourceStatus,
+};
 use reqwest::Client;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,35 +57,6 @@ const RESOURCE_FILES: [ResourceFile; 6] = [
 ];
 
 const TOTAL_BYTES: u64 = 23_695_490;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EmbeddingResourceState {
-    Ready,
-    Missing,
-    Corrupt,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct EmbeddingResourceStatus {
-    pub state: EmbeddingResourceState,
-    pub model_id: &'static str,
-    pub version: &'static str,
-    pub total_bytes: u64,
-}
-
-impl EmbeddingResourceStatus {
-    pub fn ready(&self) -> bool {
-        self.state == EmbeddingResourceState::Ready
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct EmbeddingResourceProgress {
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-    pub current_file: String,
-}
 
 #[derive(Clone)]
 pub struct EmbeddingResourceManager {
@@ -331,8 +304,8 @@ fn progress(downloaded_bytes: u64, current_file: &str) -> EmbeddingResourceProgr
 fn status(state: EmbeddingResourceState) -> EmbeddingResourceStatus {
     EmbeddingResourceStatus {
         state,
-        model_id: EMBEDDING_MODEL_ID,
-        version: EMBEDDING_MODEL_VERSION,
+        model_id: EMBEDDING_MODEL_ID.to_string(),
+        version: EMBEDDING_MODEL_VERSION.to_string(),
         total_bytes: TOTAL_BYTES,
     }
 }

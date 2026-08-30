@@ -26,12 +26,14 @@ thin binary entry points. It consumes `rust/openagent-app` only for product
 bootstrap and `rust/openagent-runtime` for execution APIs, while backend
 implementation and history remain in this private repository.
 
-`openagent-app` also owns installation of the versioned embedding resource
-beneath the selected OpenAgent application-data root. Product hosts may supply
-a packaged seed directory and project progress to their UI, but resource
-identity, GitHub download location, byte counts, SHA-256 verification, staging,
-and atomic activation remain Tauri-independent product composition behavior.
-The runtime loads only a fully verified immutable model directory.
+`openagent-app` owns the Tauri-independent versioned embedding resource manager:
+resource identity, GitHub download location, byte counts, SHA-256 verification,
+staging, and atomic activation beneath the selected application-data root. The
+supervised `openagent-server` owns the complete desktop lifecycle around that
+manager, including status, preparation, Runtime progress events, and loading the
+verified model without restarting. Tauri supplies only an optional packaged seed
+path and proxies the finite operation and event contract. The explicit embedded
+debug adapter preserves that same contract for Runtime-local diagnosis.
 
 Non-Rust clients run `openagent-server` and use the same authenticated Remote
 Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
@@ -148,12 +150,14 @@ initial locale plus the exact conversation, message, or explicit-new-conversatio
 navigation context without opening SQLite or constructing an in-process Runtime.
 The supervisor forwards that context unchanged to `openagent-server`. A supervised
 desktop may change the Runtime's selected workspace through the typed product
-operation; the gateway then admits that selected existing directory alongside its
-startup allowlist, while standalone Harness authorization remains fixed.
+operation; the desktop gateway authorizes exactly that selected existing
+directory rather than a startup allowlist. Standalone Harness authorization
+remains a fixed canonical allowlist and never expands after launch.
 Cross-workspace navigation can therefore remain in the current desktop shell. A
 fresh `openagent-server` loads the verified persistent embedding resource when
 available; a missing or corrupt resource remains an onboarding repair state and
-never falls back to unverified model bytes.
+never falls back to unverified model bytes. The same server handles repair and
+loads the verified replacement into its live Runtime without process restart.
 
 ## Transport capabilities
 

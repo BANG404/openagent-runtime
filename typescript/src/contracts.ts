@@ -214,7 +214,28 @@ export interface FrontendDiagnosticRequest {
   errorKind: string;
 }
 
+export interface EmbeddingResourceStatus {
+  state: "ready" | "missing" | "corrupt";
+  model_id: string;
+  version: string;
+  total_bytes: number;
+}
+
+export interface EmbeddingResourceProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  current_file: string;
+}
+
 export interface DesktopProductCommandMap {
+  get_embedding_resource_status: {
+    request: Record<string, never>;
+    response: EmbeddingResourceStatus;
+  };
+  prepare_embedding_resource: {
+    request: Record<string, never>;
+    response: EmbeddingResourceStatus;
+  };
   resolve_agent_input: { request: { text: string }; response: ResolvedAgentInput };
   get_conversations: { request: { workspace?: string | null }; response: unknown };
   get_conversation_page: {
@@ -388,6 +409,8 @@ export interface DesktopProductCommandMap {
 export type DesktopProductCommand = keyof DesktopProductCommandMap;
 
 export const DESKTOP_PRODUCT_COMMANDS = [
+  "get_embedding_resource_status",
+  "prepare_embedding_resource",
   "resolve_agent_input",
   "get_conversations",
   "get_conversation_page",

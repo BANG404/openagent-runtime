@@ -104,14 +104,24 @@ pub async fn load_installed_embedding_model(
     if !manager.status().await.ready() {
         return Ok(false);
     }
-    let model_dir = manager.model_dir().to_path_buf();
+    load_embedding_model(runtime, manager.model_dir().to_path_buf()).await?;
+    Ok(true)
+}
+
+/// Load a verified host-managed embedding resource into an existing Runtime.
+/// Resource installation and verification remain the product host's policy;
+/// this helper only swaps the ready model into the transport-independent core.
+pub async fn load_embedding_model(
+    runtime: Arc<OpenAgentRuntime>,
+    model_dir: PathBuf,
+) -> Result<(), String> {
     let model = tokio::task::spawn_blocking(move || {
         openagent_runtime::embedding::load_bundled_model(model_dir).map(Arc::new)
     })
     .await
     .map_err(|error| format!("embedding task failed: {error}"))??;
     *runtime.state().embedding_model.lock().await = Some(model);
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
