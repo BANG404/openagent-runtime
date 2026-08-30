@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const ciWorkflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
@@ -11,4 +12,12 @@ test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /ref: \$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(workflow, /SDK publication requires an immutable sdk-v\* tag/);
   assert.doesNotMatch(workflow, /GITHUB_REF_NAME#sdk-v/);
+});
+
+test("SDK CI qualifies an explicit immutable revision with current automation", () => {
+  assert.match(ciWorkflow, /run-name: SDK CI \$\{\{ inputs\.sdk_sha \|\| github\.sha \}\}/);
+  assert.match(ciWorkflow, /sdk_sha:/);
+  assert.match(ciWorkflow, /git merge-base --is-ancestor/);
+  assert.match(ciWorkflow, /SDK_CI_HEAD_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
+  assert.match(ciWorkflow, /SDK_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
 });

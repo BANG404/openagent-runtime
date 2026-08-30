@@ -188,10 +188,11 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   tags and explicit workflow dispatches send the immutable SDK commit to the
   public host repository's trusted `sdk-ci.yml` workflow with every capability
   and the full cross-platform tier selected. Host-driven releases explicitly
-  dispatch SDK CI against the immutable `sdk-v*` tag and dispatch SDK
-  publication from the current `main` workflow with that tag as an explicit
-  input. Publication checks out and verifies the immutable tag, so automation
-  fixes can safely retry an older unpublished tag. Never rely on a tag pushed
+  dispatch current `main` SDK CI with the immutable commit SHA and dispatch SDK
+  publication with the immutable `sdk-v*` tag as explicit inputs. CI validates
+  that the requested commit belongs to `main`; publication checks out and
+  verifies the immutable tag. Automation fixes can therefore safely retry an
+  older unpublished tag without rewriting it. Never rely on a tag pushed
   by `GITHUB_TOKEN` to start another workflow.
   Nightly schedules continue to dispatch qualification for the current private
   `main` commit.
