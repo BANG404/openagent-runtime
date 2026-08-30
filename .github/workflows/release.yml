@@ -52,6 +52,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.21
+      - name: Stamp release artifact versions
+        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "${{ github.ref_name }}"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features
@@ -85,6 +87,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Stamp release artifact versions
+        shell: bash
+        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - run: cargo build --release -p openagent-server
@@ -108,6 +113,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.21
+      - name: Stamp release artifact versions
+        shell: bash
+        run: node scripts/release.mjs --set "${GITHUB_REF_NAME#sdk-v}"
       - run: bun install --frozen-lockfile && bun run build
         working-directory: harness-typescript
       - run: bun install --frozen-lockfile && bun run build
@@ -163,7 +171,8 @@ jobs:
             --artifacts release-artifacts \
             --output release-artifacts/openagent-sdk-manifest.json \
             --version "$version" \
-            --protocol "$protocol"
+            --protocol "$protocol" \
+            --sdk-sha "$(git rev-parse HEAD)"
       - name: Publish private core binaries
         env:
           GH_TOKEN: ${{ github.token }}

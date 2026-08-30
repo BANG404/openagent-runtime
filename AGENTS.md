@@ -180,7 +180,12 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 - This private repository uses direct, focused pushes to `main`; it does not use
   pull requests or run CI for ordinary `main` updates. Local verification is the
   authoring gate, so run the affected commands above before each push.
-- SDK release tags, the nightly schedule, and explicit workflow dispatches send
+- Host-driven SDK releases calculate the next independent SDK SemVer from
+  Conventional Commits after the newest ancestor `sdk-v*` tag, then tag the
+  exact immutable gitlink commit without creating a version-only source commit.
+  Release jobs stamp package metadata in their build worktrees; a SHA with no
+  release-worthy SDK commits reuses its newest ancestor release. SDK release
+  tags, the nightly schedule, and explicit workflow dispatches send
   the immutable SDK commit to the public host repository's trusted `sdk-ci.yml`
   workflow with every capability and the full cross-platform tier selected.
   The SDK Release workflow must observe the exact commit's successful

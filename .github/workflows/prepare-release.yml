@@ -3,8 +3,8 @@ name: Prepare SDK Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Exact SemVer without sdk-v prefix
+      sdk_sha:
+        description: Exact immutable SDK commit requested by a host release
         required: true
         type: string
 
@@ -19,42 +19,44 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - name: Update synchronized versions
+      - name: Resolve exact SDK release plan
+        id: release
         env:
-          VERSION: ${{ inputs.version }}
+          SDK_SHA: ${{ inputs.sdk_sha }}
         run: |
-          node scripts/release.mjs --set "$VERSION"
-          cargo check --workspace
-          node scripts/release.mjs --verify-tag "sdk-v$VERSION"
-          git diff --check
-      - name: Push synchronized release commit
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          tag="sdk-v$VERSION"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "Immutable tag $tag already exists" >&2
+          if [[ ! "$SDK_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "sdk_sha must be a full lowercase commit SHA." >&2
             exit 1
+          fi
+          if ! git merge-base --is-ancestor "$SDK_SHA" origin/main; then
+            echo "$SDK_SHA is not an ancestor of the private SDK main branch." >&2
+            exit 1
+          fi
+          plan="$(node scripts/release-version.mjs --sha "$SDK_SHA")"
+          echo "tag=$(jq -r '.tag' <<<"$plan")" >> "$GITHUB_OUTPUT"
+          echo "release_required=$(jq -r '.releaseRequired' <<<"$plan")" >> "$GITHUB_OUTPUT"
+      - name: Push immutable SDK release tag
+        if: steps.release.outputs.release_required == 'true'
+        env:
+          SDK_SHA: ${{ inputs.sdk_sha }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          existing="$(git rev-list -n 1 "$TAG" 2>/dev/null || true)"
+          if [[ -n "$existing" ]]; then
+            if [[ "$existing" != "$SDK_SHA" ]]; then
+              echo "Immutable tag $TAG already points to $existing, not $SDK_SHA." >&2
+              exit 1
+            fi
+            exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.lock \
-            rust/openagent-runtime/Cargo.toml \
-            rust/openagent-app/Cargo.toml \
-            rust/openagent-server/Cargo.toml \
-            harness-typescript/package.json \
-            harness-typescript/openapi.yaml \
-            typescript/package.json
-          git commit -m "chore(release): prepare $tag"
-          git push origin "HEAD:refs/heads/main"
+          git tag -a "$TAG" "$SDK_SHA" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
           {
             echo "### SDK release source ready"
             echo
-            echo "- Commit: \`$(git rev-parse HEAD)\`"
-            echo "- Release tag: \`$tag\`"
-            echo "- Next: push the immutable tag; release qualification runs before any build or publish job"
+            echo "- Commit: \`$SDK_SHA\`"
+            echo "- Release tag: \`$TAG\`"
+            echo "- Full public qualification now gates artifact publication"
           } >> "$GITHUB_STEP_SUMMARY"
