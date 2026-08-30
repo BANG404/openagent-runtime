@@ -3,6 +3,11 @@ name: Publish SDK Release
 on:
   push:
     tags: ["sdk-v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: sdk-release-${{ github.sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -15,6 +20,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
+      - name: Require an immutable SDK tag ref
+        env:
+          SDK_REF_NAME: ${{ github.ref_name }}
+          SDK_REF_TYPE: ${{ github.ref_type }}
+        shell: bash
+        run: |
+          if [[ "$SDK_REF_TYPE" != "tag" || "$SDK_REF_NAME" != sdk-v* ]]; then
+            echo "SDK publication must run from an immutable sdk-v* tag." >&2
+            exit 1
+          fi
+
       - name: Require successful full SDK status
         env:
           GH_TOKEN: ${{ github.token }}
