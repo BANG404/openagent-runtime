@@ -146,9 +146,11 @@ desktop supervisors. It validates the configured data root and compatibility
 boundary, resolves an existing launch/configured/home workspace, and returns the
 initial locale plus the exact conversation, message, or explicit-new-conversation
 navigation context without opening SQLite or constructing an in-process Runtime.
-The supervisor forwards that context unchanged to `openagent-server`; it never
-changes the server's single-workspace authorization after startup. Cross-workspace
-navigation focuses or launches the registered process that owns the target route. A
+The supervisor forwards that context unchanged to `openagent-server`. A supervised
+desktop may change the Runtime's selected workspace through the typed product
+operation; the gateway then admits that selected existing directory alongside its
+startup allowlist, while standalone Harness authorization remains fixed.
+Cross-workspace navigation can therefore remain in the current desktop shell. A
 fresh `openagent-server` loads the verified persistent embedding resource when
 available; a missing or corrupt resource remains an onboarding repair state and
 never falls back to unverified model bytes.
