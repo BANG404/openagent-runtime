@@ -82,10 +82,15 @@ adapter remains authoritative during extraction.
 The Bearer-only `POST /api/desktop/operations` route carries the finite
 `DesktopProductCommandMap` used by the desktop client for product-owned state.
 Both the TypeScript client and Rust gateway enumerate supported operation names;
-unknown names are rejected rather than dispatched dynamically. In embedded
-debug composition the same typed calls map to their existing Tauri commands.
-The endpoint is unavailable to browser Cookie/CSRF sessions and contains no
-native-window, updater, dialog, shell, Inspector, or process-lifecycle actions.
+unknown names are rejected rather than dispatched dynamically. Ordinary debug
+and release desktop composition both use the supervised external Runtime and
+authenticated transport. An explicit embedded debug mode keeps the same typed
+calls mapped to their existing Tauri commands for Runtime-local diagnosis.
+Development-only Inspector operations cross the authenticated product transport
+when the debug Runtime is external and remain unavailable in release Runtime
+binaries. The endpoint is unavailable to browser Cookie/CSRF sessions and
+contains no native-window, updater, dialog, shell, or process-lifecycle
+actions; its finite Inspector operations exist only in debug Runtime binaries.
 Path opening preserves that boundary: the Runtime resolves the path against its
 active workspace through a finite desktop operation, while the Tauri transport
 performs the native OS open. Runtime-issued media and HTML asset grants are

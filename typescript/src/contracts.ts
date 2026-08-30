@@ -262,6 +262,29 @@ export interface DesktopProductCommandMap {
   get_active_branch_tip: { request: { convId: string }; response: string | null };
   delete_conversation: { request: { convId: string }; response: void };
   get_task_traces: { request: Record<string, never>; response: unknown };
+  debug_disconnect_model_requests: {
+    request: Record<string, never>;
+    response: string[];
+  };
+  debug_create_context_compaction_diagnostic: {
+    request: Record<string, never>;
+    response: string;
+  };
+  inspector_database_overview: {
+    request: Record<string, never>;
+    response: unknown;
+  };
+  inspector_table_data: {
+    request: {
+      tableName: string;
+      search?: string | null;
+      sortColumn?: string | null;
+      sortDirection?: string | null;
+      offset?: number | null;
+      limit?: number | null;
+    };
+    response: unknown;
+  };
   get_chat_task_usages: { request: { convId: string }; response: ChatTaskUsage[] };
   get_renderable_checkpoints: {
     request: { convId: string };
@@ -378,6 +401,10 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_active_branch_tip",
   "delete_conversation",
   "get_task_traces",
+  "debug_disconnect_model_requests",
+  "debug_create_context_compaction_diagnostic",
+  "inspector_database_overview",
+  "inspector_table_data",
   "get_chat_task_usages",
   "get_renderable_checkpoints",
   "rollback_to_checkpoint",

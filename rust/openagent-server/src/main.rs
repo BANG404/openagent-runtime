@@ -2,6 +2,8 @@ use openagent_app::{
     bootstrap_runtime, load_installed_embedding_model,
     run_native_process_sandbox_helper_if_requested,
 };
+#[cfg(debug_assertions)]
+use openagent_runtime::commands::start_dev_api;
 use openagent_runtime::commands::{
     effective_mcp_servers, set_workspace, start_headless_gateway, start_remote_gateway,
     RemoteGatewayOptions,
@@ -97,6 +99,10 @@ async fn run() -> Result<(), String> {
     let expose_product_api = has_argument("--desktop-api");
     if has_argument("--desktop-primary") {
         start_primary_desktop_services(runtime.clone()).await;
+        #[cfg(debug_assertions)]
+        if let Err(error) = start_dev_api(runtime.clone()) {
+            tracing::warn!(%error, "OpenAgent dev API did not start");
+        }
     }
     let listen = argument_value("--listen")
         .unwrap_or_else(|| "127.0.0.1:0".to_string())

@@ -894,6 +894,57 @@ async fn desktop_product_operation(
             "get_task_traces" => {
                 desktop_operation_value(super::get_task_traces(runtime_state).await?)
             }
+            "debug_disconnect_model_requests" => {
+                if !cfg!(debug_assertions) {
+                    return Err(
+                        "Debug model controls are unavailable in release builds".to_string()
+                    );
+                }
+                desktop_operation_value(
+                    super::debug_disconnect_model_requests(runtime_state).await?,
+                )
+            }
+            "debug_create_context_compaction_diagnostic" => {
+                if !cfg!(debug_assertions) {
+                    return Err("Debug diagnostics are unavailable in release builds".to_string());
+                }
+                desktop_operation_value(
+                    super::create_context_compaction_diagnostic(
+                        state.runtime.clone(),
+                        runtime_state,
+                    )
+                    .await?,
+                )
+            }
+            "inspector_database_overview" => {
+                if !cfg!(debug_assertions) {
+                    return Err("Database inspection is unavailable in release builds".to_string());
+                }
+                desktop_operation_value(super::inspector_database_overview(runtime_state).await?)
+            }
+            "inspector_table_data" => {
+                if !cfg!(debug_assertions) {
+                    return Err("Database inspection is unavailable in release builds".to_string());
+                }
+                let table_name = desktop_operation_arg(&request.args, "tableName")?;
+                let search = desktop_operation_arg(&request.args, "search")?;
+                let sort_column = desktop_operation_arg(&request.args, "sortColumn")?;
+                let sort_direction = desktop_operation_arg(&request.args, "sortDirection")?;
+                let offset = desktop_operation_arg(&request.args, "offset")?;
+                let limit = desktop_operation_arg(&request.args, "limit")?;
+                desktop_operation_value(
+                    super::inspector_table_data(
+                        runtime_state,
+                        table_name,
+                        search,
+                        sort_column,
+                        sort_direction,
+                        offset,
+                        limit,
+                    )
+                    .await?,
+                )
+            }
             "get_chat_task_usages" => {
                 let conv_id = desktop_operation_arg(&request.args, "convId")?;
                 desktop_operation_value(super::get_chat_task_usages(runtime_state, conv_id).await?)

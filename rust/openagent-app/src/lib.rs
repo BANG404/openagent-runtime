@@ -70,6 +70,14 @@ pub fn prepare_external_runtime_launch() -> anyhow::Result<ExternalRuntimeLaunch
     })
 }
 
+/// Resolve an external desktop Runtime launch while keeping development state
+/// isolated from an installed release. An explicit `OPENAGENT_HOME` still
+/// takes precedence for task-specific fixtures.
+pub fn prepare_development_external_runtime_launch() -> anyhow::Result<ExternalRuntimeLaunch> {
+    ensure_development_data_root()?;
+    prepare_external_runtime_launch()
+}
+
 fn resolve_external_workspace(
     launch_workspace: Option<&str>,
     configured_workspace: Option<&str>,
