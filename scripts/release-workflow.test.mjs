@@ -4,6 +4,10 @@ import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
 const ciWorkflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+const prepareWorkflow = readFileSync(
+  new URL("../.github/workflows/prepare-release.yml", import.meta.url),
+  "utf8",
+);
 
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
@@ -20,4 +24,12 @@ test("SDK CI qualifies an explicit immutable revision with current automation", 
   assert.match(ciWorkflow, /git merge-base --is-ancestor/);
   assert.match(ciWorkflow, /SDK_CI_HEAD_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
   assert.match(ciWorkflow, /SDK_SHA: \$\{\{ steps\.source\.outputs\.sha \}\}/);
+});
+
+test("SDK tags are created only after full public qualification", () => {
+  const qualification = prepareWorkflow.indexOf("Require successful full SDK qualification");
+  const tagPush = prepareWorkflow.indexOf("Push immutable SDK release tag");
+  assert.ok(qualification >= 0);
+  assert.ok(tagPush > qualification);
+  assert.match(prepareWorkflow, /Public SDK full validation passed/);
 });

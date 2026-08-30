@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  statuses: read
 
 jobs:
   prepare:
@@ -35,6 +36,24 @@ jobs:
           plan="$(node scripts/release-version.mjs --sha "$SDK_SHA")"
           echo "tag=$(jq -r '.tag' <<<"$plan")" >> "$GITHUB_OUTPUT"
           echo "release_required=$(jq -r '.releaseRequired' <<<"$plan")" >> "$GITHUB_OUTPUT"
+      - name: Require successful full SDK qualification
+        if: steps.release.outputs.release_required == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_SHA: ${{ inputs.sdk_sha }}
+          SDK_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          status="$(
+            gh api "repos/$SDK_REPOSITORY/commits/$SDK_SHA/status" \
+              --jq '[.statuses[] | select(.context == "Public SDK CI")][0]
+                | if . == null then "missing\t" else [.state, .description] | @tsv end'
+          )"
+          IFS=$'\t' read -r state description <<<"$status"
+          if [[ "$state" != "success" || "$description" != "Public SDK full validation passed" ]]; then
+            echo "Refusing to create an immutable SDK tag before full qualification passes for $SDK_SHA." >&2
+            exit 1
+          fi
       - name: Push immutable SDK release tag
         if: steps.release.outputs.release_required == 'true'
         env:

@@ -4072,19 +4072,17 @@ async fn runtime_events(
     authorize_read(&state, &headers).await?;
     let receiver = state.runtime.subscribe();
     let events = futures::stream::unfold(receiver, |mut receiver| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    let data = serde_json::to_string(&event).unwrap_or_else(|_| {
-                        "{\"name\":\"runtime-event-error\",\"payload\":null}".to_string()
-                    });
-                    return Some((Ok(Event::default().event("runtime").data(data)), receiver));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    return Some((Ok(Event::default().event("resync").data("{}")), receiver));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        match receiver.recv().await {
+            Ok(event) => {
+                let data = serde_json::to_string(&event).unwrap_or_else(|_| {
+                    "{\"name\":\"runtime-event-error\",\"payload\":null}".to_string()
+                });
+                Some((Ok(Event::default().event("runtime").data(data)), receiver))
             }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Some((Ok(Event::default().event("resync").data("{}")), receiver))
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     });
     Ok(Sse::new(events)
