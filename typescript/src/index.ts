@@ -38,6 +38,7 @@ export type {
   AskUserField,
   BranchMeta,
   ChatAttachment,
+  ChatTaskUsage,
   CheckpointMetadataFields,
   CheckpointMessage,
   CheckpointTurnMetadata,
@@ -46,6 +47,7 @@ export type {
   ConvPatch,
   FileChange,
   RenderableCheckpoint,
+  TaskTokenUsage,
   UserInputRequest,
 } from "./types";
 

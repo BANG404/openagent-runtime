@@ -2,6 +2,7 @@ import type {
   AgentRole,
   AskUserField,
   CheckpointMessage,
+  ChatTaskUsage,
   ChatAttachment,
   BranchMeta,
   ConvPatch,
@@ -261,6 +262,7 @@ export interface DesktopProductCommandMap {
   get_active_branch_tip: { request: { convId: string }; response: string | null };
   delete_conversation: { request: { convId: string }; response: void };
   get_task_traces: { request: Record<string, never>; response: unknown };
+  get_chat_task_usages: { request: { convId: string }; response: ChatTaskUsage[] };
   get_renderable_checkpoints: {
     request: { convId: string };
     response: RenderableCheckpoint[];
@@ -376,6 +378,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_active_branch_tip",
   "delete_conversation",
   "get_task_traces",
+  "get_chat_task_usages",
   "get_renderable_checkpoints",
   "rollback_to_checkpoint",
   "restore_agent_history",

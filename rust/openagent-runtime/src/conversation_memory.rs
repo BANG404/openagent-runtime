@@ -1,7 +1,7 @@
 use crate::checkpoint::{
-    checkpoint_turn_metadata, finalize_cancelled_checkpoint, BranchMeta, CheckpointData,
-    CheckpointMeta, CheckpointMetadataFields, CheckpointPhase, ConvPatch, ConversationMeta,
-    FileChange, RenderableCheckpoint, TaskTrace,
+    checkpoint_turn_metadata, finalize_cancelled_checkpoint, BranchMeta, ChatTaskUsage,
+    CheckpointData, CheckpointMeta, CheckpointMetadataFields, CheckpointPhase, ConvPatch,
+    ConversationMeta, FileChange, RenderableCheckpoint, TaskTrace,
 };
 use anyhow::{bail, Context, Result};
 use hnsw_rs::prelude::*;
@@ -1719,6 +1719,36 @@ impl ConversationMemory {
         }).await?
     }
 
+    pub async fn get_chat_task_usages(&self, conv_id: String) -> Result<Vec<ChatTaskUsage>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT checkpoint_id, usage, created_at
+                 FROM task_traces
+                 WHERE conv_id = ?1 AND task_kind = 'chat_request' AND usage IS NOT NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let usages = stmt
+                .query_map(params![conv_id], |row| {
+                    let usage: String = row.get(1)?;
+                    let checkpoint_id = row.get(0)?;
+                    let created_at = row.get(2)?;
+                    Ok(serde_json::from_str(&usage)
+                        .ok()
+                        .map(|usage| ChatTaskUsage {
+                            checkpoint_id,
+                            usage,
+                            created_at,
+                        }))
+                })?
+                .filter_map(|row| row.ok().flatten())
+                .collect();
+            Ok::<_, anyhow::Error>(usages)
+        })
+        .await?
+    }
+
     pub async fn save_task_trace(&self, trace: TaskTrace) -> Result<()> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -3063,6 +3093,103 @@ mod tests {
             flow_status: None,
             role_id: None,
         }
+    }
+
+    fn test_task_trace(
+        id: &str,
+        conv_id: &str,
+        task_kind: &str,
+        usage: Option<crate::checkpoint::TaskTokenUsage>,
+        created_at: i64,
+    ) -> TaskTrace {
+        TaskTrace {
+            id: id.into(),
+            conv_id: Some(conv_id.into()),
+            session_id: Some("session".into()),
+            checkpoint_id: Some(format!("checkpoint-{id}")),
+            task_kind: task_kind.into(),
+            model: "model".into(),
+            system_prompt: "sensitive system prompt".into(),
+            tools: "sensitive tools".into(),
+            prompt: "sensitive prompt".into(),
+            completion: Some("sensitive completion".into()),
+            status: "completed".into(),
+            error: None,
+            usage,
+            created_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_task_usages_are_bounded_and_scoped_to_one_conversation() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-chat-task-usages-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let usage = crate::checkpoint::TaskTokenUsage {
+            input_tokens: 100,
+            output_tokens: 10,
+            total_tokens: 110,
+            cached_input_tokens: 80,
+            ..crate::checkpoint::TaskTokenUsage::default()
+        };
+
+        memory
+            .save_task_trace(test_task_trace(
+                "selected",
+                "conversation-a",
+                "chat_request",
+                Some(usage),
+                2,
+            ))
+            .await
+            .unwrap();
+        memory
+            .save_task_trace(test_task_trace(
+                "other-conversation",
+                "conversation-b",
+                "chat_request",
+                Some(usage),
+                1,
+            ))
+            .await
+            .unwrap();
+        memory
+            .save_task_trace(test_task_trace(
+                "flash",
+                "conversation-a",
+                "flash_title",
+                Some(usage),
+                3,
+            ))
+            .await
+            .unwrap();
+        memory
+            .save_task_trace(test_task_trace(
+                "missing-usage",
+                "conversation-a",
+                "chat_request",
+                None,
+                4,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory
+                .get_chat_task_usages("conversation-a".into())
+                .await
+                .unwrap(),
+            vec![ChatTaskUsage {
+                checkpoint_id: Some("checkpoint-selected".into()),
+                usage,
+                created_at: 2,
+            }]
+        );
+
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

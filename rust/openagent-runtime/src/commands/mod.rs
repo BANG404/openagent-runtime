@@ -3,7 +3,7 @@ use crate::checkpoint::{
     checkpoint_turn_metadata, checkpoint_user_authored_texts,
     messages_for_provider_from_serializable, messages_from_checkpoint, messages_from_serializable,
     request_for_provider_from_checkpoint_with_roles, serializable_request_for_provider_with_roles,
-    to_serializable, AgentMessageTag, AttachmentKind, BranchMeta, ChatMessageRecord,
+    to_serializable, AgentMessageTag, AttachmentKind, BranchMeta, ChatMessageRecord, ChatTaskUsage,
     CheckpointData, CheckpointMessage, CheckpointMetadataFields, CheckpointPhase, ConvPatch,
     ConversationMeta, FileChange, ProviderRoleReference, SerializableContent, SerializableMessage,
     TaskTrace,

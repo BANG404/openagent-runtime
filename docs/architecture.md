@@ -139,7 +139,11 @@ HTTP authorization or durable-data boundary.
 The product composition also exposes a pre-Runtime launch descriptor for thin
 desktop supervisors. It validates the configured data root and compatibility
 boundary, resolves an existing launch/configured/home workspace, and returns the
-initial locale without opening SQLite or constructing an in-process Runtime. A
+initial locale plus the exact conversation, message, or explicit-new-conversation
+navigation context without opening SQLite or constructing an in-process Runtime.
+The supervisor forwards that context unchanged to `openagent-server`; it never
+changes the server's single-workspace authorization after startup. Cross-workspace
+navigation focuses or launches the registered process that owns the target route. A
 fresh `openagent-server` loads the verified persistent embedding resource when
 available; a missing or corrupt resource remains an onboarding repair state and
 never falls back to unverified model bytes.
@@ -153,6 +157,9 @@ The shared cross-transport surface currently covers:
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
   history, branch selection, edit-and-fork, and file-change rollback;
+- conversation-scoped chat task usage for transcript cache-utilization footers;
+  the complete prompt, completion, tool, and system-prompt trace remains an
+  Inspector-only diagnostic surface;
 - attachment upload, bounded image and lightweight-text previews, and
   hash-verified blob repair; PDF remains uploadable but has no content preview;
 - workspace-scoped file snippets, OS path opening, local media, and HTML

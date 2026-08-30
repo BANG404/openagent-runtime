@@ -894,6 +894,10 @@ async fn desktop_product_operation(
             "get_task_traces" => {
                 desktop_operation_value(super::get_task_traces(runtime_state).await?)
             }
+            "get_chat_task_usages" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(super::get_chat_task_usages(runtime_state, conv_id).await?)
+            }
             "get_renderable_checkpoints" => {
                 let conv_id = desktop_operation_arg(&request.args, "convId")?;
                 desktop_operation_value(

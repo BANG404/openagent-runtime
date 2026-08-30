@@ -125,6 +125,22 @@ export interface RenderableCheckpoint {
   follow_up_suggestions?: string[];
 }
 
+export interface TaskTokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cached_input_tokens: number;
+  cache_creation_input_tokens: number;
+  tool_use_prompt_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface ChatTaskUsage {
+  checkpoint_id: string | null;
+  usage: TaskTokenUsage;
+  created_at: number;
+}
+
 export interface FileChange {
   id: string;
   conv_id: string;

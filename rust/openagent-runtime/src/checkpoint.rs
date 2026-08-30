@@ -99,6 +99,16 @@ pub struct TaskTokenUsage {
     pub reasoning_tokens: u64,
 }
 
+/// Minimal persisted usage projection for one chat-model request. Product
+/// transcript surfaces consume this instead of transferring the sensitive,
+/// potentially unbounded task-trace payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatTaskUsage {
+    pub checkpoint_id: Option<String>,
+    pub usage: TaskTokenUsage,
+    pub created_at: i64,
+}
+
 impl From<rig::completion::Usage> for TaskTokenUsage {
     fn from(usage: rig::completion::Usage) -> Self {
         Self {

@@ -226,6 +226,20 @@ pub async fn get_task_traces(state: &AppState) -> Result<Vec<TaskTrace>, String>
     }
 }
 
+pub async fn get_chat_task_usages(
+    state: &AppState,
+    conv_id: String,
+) -> Result<Vec<ChatTaskUsage>, String> {
+    let mem = state.conversation_memory.lock().await;
+    if let Some(ref cm) = *mem {
+        cm.get_chat_task_usages(conv_id)
+            .await
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 // ─── Checkpoint Commands ──────────────────────────────────────────────────────
 
 pub async fn get_latest_checkpoint(

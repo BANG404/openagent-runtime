@@ -34,6 +34,9 @@ pub use runtime_resource::{
 pub struct ExternalRuntimeLaunch {
     pub openagent_home: PathBuf,
     pub workspace: PathBuf,
+    pub conversation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub new_conversation: bool,
     pub initial_locale: String,
 }
 
@@ -50,9 +53,9 @@ pub fn prepare_external_runtime_launch() -> anyhow::Result<ExternalRuntimeLaunch
         );
     }
     let config = load_config().context("Failed to load persisted OpenAgent configuration")?;
-    let launch_workspace = get_workspace_launch_context().workspace;
+    let launch_context = get_workspace_launch_context();
     let workspace = resolve_external_workspace(
-        launch_workspace.as_deref(),
+        launch_context.workspace.as_deref(),
         (!config.workspace.is_empty()).then_some(config.workspace.as_str()),
         dirs::home_dir().as_deref(),
     )
@@ -60,6 +63,9 @@ pub fn prepare_external_runtime_launch() -> anyhow::Result<ExternalRuntimeLaunch
     Ok(ExternalRuntimeLaunch {
         openagent_home: config::config_dir(),
         workspace,
+        conversation_id: launch_context.conversation_id,
+        message_id: launch_context.message_id,
+        new_conversation: launch_context.new_conversation,
         initial_locale: config.language,
     })
 }

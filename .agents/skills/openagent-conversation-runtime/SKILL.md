@@ -79,6 +79,11 @@ state transition over reconciliation or reconstruction heuristics.
   failures with a stable task/tool/model/attempt/error category; exact prompts,
   completions, and errors remain in the access-controlled task trace rather
   than becoming required log fields.
+- Product transcript surfaces load only the conversation-scoped chat usage
+  projection needed for cache-utilization footers. Keep full task traces,
+  prompts, completions, tools, and system prompts confined to Inspector
+  diagnostics; their unbounded payload must not cross the ordinary desktop
+  product-operation path.
 - During startup restoration, scan only conversations owned by the starting
   workspace and atomically recover a run whose latest checkpoint is a linear
   `before_completion` tail descending from the selected branch head. This

@@ -11,6 +11,7 @@ pub struct WorkspaceLaunchContext {
     pub workspace: Option<String>,
     pub conversation_id: Option<String>,
     pub message_id: Option<String>,
+    pub new_conversation: bool,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +250,18 @@ fn startup_conversation_candidates(
     candidates
 }
 
+fn startup_conversation_candidates_for_launch(
+    new_conversation: bool,
+    launch_id: Option<&str>,
+    durable_id: Option<&str>,
+) -> Vec<String> {
+    if new_conversation {
+        Vec::new()
+    } else {
+        startup_conversation_candidates(launch_id, durable_id)
+    }
+}
+
 fn append_recoverable_workspaces(
     recent_workspaces: &mut Vec<RecentWorkspace>,
     recoverable_paths: Vec<String>,
@@ -368,7 +381,8 @@ pub async fn get_startup_bootstrap(
     };
     let mut active_meta = None;
     if let Some(memory) = memory.as_ref() {
-        for candidate in startup_conversation_candidates(
+        for candidate in startup_conversation_candidates_for_launch(
+            launch_context.new_conversation,
             launch_context.conversation_id.as_deref(),
             durable_active_id.as_deref(),
         ) {
@@ -411,7 +425,9 @@ pub async fn get_startup_bootstrap(
         }
     }
 
-    if launch_context.conversation_id.is_some() && active_conv_id != durable_active_id {
+    if (launch_context.new_conversation || launch_context.conversation_id.is_some())
+        && active_conv_id != durable_active_id
+    {
         if let Some(memory) = memory.as_ref() {
             memory
                 .set_active_conversation(workspace_path.clone(), active_conv_id.clone())
@@ -528,6 +544,7 @@ pub fn get_workspace_launch_context() -> WorkspaceLaunchContext {
         workspace: launch_arg("--openagent-workspace"),
         conversation_id: launch_arg("--openagent-conversation"),
         message_id: launch_arg("--openagent-message"),
+        new_conversation: std::env::args().any(|arg| arg == "--openagent-new-conversation"),
     }
 }
 
@@ -535,6 +552,7 @@ pub async fn open_workspace_window(
     path: String,
     conversation_id: Option<String>,
     message_id: Option<String>,
+    new_conversation: bool,
 ) -> Result<(), String> {
     let workspace = std::path::Path::new(&path);
     if !workspace.is_dir() {
@@ -546,12 +564,19 @@ pub async fn open_workspace_window(
         workspace: Some(path.clone()),
         conversation_id: conversation_id.filter(|value| !value.is_empty()),
         message_id: message_id.filter(|value| !value.is_empty()),
+        new_conversation,
     };
     if activate_registered_workspace(&workspace_identity, &request).await {
         return Ok(());
     }
 
-    spawn_workspace_window(path, request.conversation_id, request.message_id, false)
+    spawn_workspace_window(
+        path,
+        request.conversation_id,
+        request.message_id,
+        request.new_conversation,
+        false,
+    )
 }
 
 pub fn create_workspace_window(path: String) -> Result<(), String> {
@@ -559,13 +584,14 @@ pub fn create_workspace_window(path: String) -> Result<(), String> {
         return Err("Workspace path is not a directory".to_string());
     }
 
-    spawn_workspace_window(path, None, None, true)
+    spawn_workspace_window(path, None, None, false, true)
 }
 
 fn spawn_workspace_window(
     path: String,
     conversation_id: Option<String>,
     message_id: Option<String>,
+    new_conversation: bool,
     detached: bool,
 ) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -582,6 +608,9 @@ fn spawn_workspace_window(
     }
     if let Some(message_id) = message_id {
         command.arg("--openagent-message").arg(message_id);
+    }
+    if new_conversation {
+        command.arg("--openagent-new-conversation");
     }
 
     #[cfg(target_os = "windows")]
@@ -684,7 +713,7 @@ pub async fn submit_quick_chat(
         },
     )
     .await?;
-    open_workspace_window(workspace, Some(conv_id.clone()), None).await?;
+    open_workspace_window(workspace, Some(conv_id.clone()), None, false).await?;
     Ok(conv_id)
 }
 
@@ -958,7 +987,7 @@ async fn registered_or_open_workspace(
         return Ok(connected);
     }
 
-    open_workspace_window(path.to_string(), None, None).await?;
+    open_workspace_window(path.to_string(), None, None, false).await?;
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         if let Ok(connected) = connect_registered_workspace_at(&identity, &registration_path).await
@@ -1113,7 +1142,10 @@ mod tests {
 
     #[test]
     fn startup_selection_preserves_explicit_new_conversation_state() {
-        assert!(startup_conversation_candidates(None, None).is_empty());
+        assert!(
+            startup_conversation_candidates_for_launch(true, Some("launch"), Some("active"),)
+                .is_empty()
+        );
     }
 
     #[test]
