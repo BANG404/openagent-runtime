@@ -4166,13 +4166,23 @@ async fn ensure_workspace_allowed(
 }
 
 async fn allowed_workspace_paths(state: &GatewayState) -> Result<Vec<String>, GatewayError> {
-    if let Some(paths) = state.allowed_workspaces.as_ref() {
-        return Ok(paths.as_ref().clone());
+    let mut paths = if let Some(paths) = state.allowed_workspaces.as_ref() {
+        paths.as_ref().clone()
+    } else {
+        load_remote_gateway_config()
+            .await
+            .map_err(GatewayError::unavailable)?
+            .allowed_workspaces
+    };
+    // Desktop workspace switches update the Runtime's current workspace while
+    // the gateway stays alive. Keep that selected, existing directory within
+    // the same bounded allowlist without exposing arbitrary local paths.
+    if let Some(current) = state.runtime.state().current_workspace.lock().await.clone() {
+        if Path::new(&current).is_dir() && !paths.iter().any(|path| path == &current) {
+            paths.push(current);
+        }
     }
-    Ok(load_remote_gateway_config()
-        .await
-        .map_err(GatewayError::unavailable)?
-        .allowed_workspaces)
+    Ok(paths)
 }
 
 fn canonical_workspace(path: &str) -> Result<String, String> {
