@@ -118,6 +118,9 @@ jobs:
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
+      - name: Prepare pinned Linux sandbox helper
+        if: matrix.os == 'ubuntu-latest'
+        run: node scripts/prepare-linux-sandbox-helper.mjs --profile release --github-env
       - run: cargo build --release -p openagent-server
       - run: node scripts/package-server.mjs "${{ matrix.source }}" "${{ matrix.artifact }}"
       - uses: actions/upload-artifact@v4

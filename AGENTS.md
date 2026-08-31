@@ -206,6 +206,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   formatting, lint, workspace tests, or client tests. Its initial verification
   stamps and validates release metadata only; the downstream platform server
   builds and npm package builds remain the release-artifact validation gates.
+  Linux server publication builds the pinned Codex Bubblewrap helper first,
+  embeds the SHA-256 of those exact stripped bytes, and publishes the helper and
+  checksum beside the server artifact. A release Linux build without that digest
+  remains a compile-time failure.
   Nightly and explicit full runs may additionally refresh public development
   Runtime and TypeScript-client artifacts for external frontend debugging; each
   manifest must identify the exact immutable SDK commit, and tag-triggered

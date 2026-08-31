@@ -57,3 +57,11 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /cargo test --workspace/);
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
 });
+
+test("Linux SDK publication embeds and ships the pinned Bubblewrap helper", () => {
+  const prepare = workflow.indexOf("name: Prepare pinned Linux sandbox helper");
+  const build = workflow.indexOf("cargo build --release -p openagent-server", prepare);
+  assert.ok(prepare >= 0);
+  assert.ok(build > prepare);
+  assert.match(workflow, /prepare-linux-sandbox-helper\.mjs --profile release --github-env/);
+});
