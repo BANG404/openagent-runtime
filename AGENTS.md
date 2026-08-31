@@ -203,9 +203,13 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   The SDK Release workflow must observe the exact commit's successful
   `Public SDK full validation passed` status before any build or publish job.
   Publication reuses that exact-SHA source qualification instead of rerunning
-  formatting, lint, workspace tests, or client tests. Its initial verification
-  stamps and validates release metadata only; the downstream platform server
-  builds and npm package builds remain the release-artifact validation gates.
+  formatting, lint, workspace tests, or client tests. The private control,
+  preparation, client-publication, and release-finalization jobs run on the
+  repository-scoped `openagent-sdk` self-hosted runner. The public full workflow
+  owns the four platform server builds; private publication waits for that exact
+  workflow run to complete successfully and downloads its short-lived Runtime
+  artifacts instead of rebuilding them in the private repository. Metadata and
+  npm package builds remain private publication gates.
   Linux server publication builds the pinned Codex Bubblewrap helper first,
   embeds the SHA-256 of those exact stripped bytes, and publishes the helper and
   checksum beside the server artifact. Linux artifact jobs must install

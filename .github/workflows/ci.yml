@@ -29,7 +29,7 @@ concurrency:
 jobs:
   dispatch:
     name: Dispatch public SDK CI
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     timeout-minutes: 5
     env:
       SDK_CI_FULL: ${{ github.event_name != 'workflow_dispatch' || inputs.full }}

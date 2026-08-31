@@ -26,8 +26,10 @@ permissions:
 jobs:
   qualify:
     name: Wait for complete public qualification
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     timeout-minutes: 95
+    outputs:
+      public_run_id: ${{ steps.public-run.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,22 +54,57 @@ jobs:
           fi
           echo "sha=$release_sha" >> "$GITHUB_OUTPUT"
 
-      - name: Require successful full SDK status
+      - name: Create public CI reader token
+        id: public-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.OPENAGENT_CI_DISPATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.OPENAGENT_CI_DISPATCHER_PRIVATE_KEY }}
+          owner: BANG404
+          repositories: openagent
+          permission-actions: read
+          permission-contents: read
+
+      - name: Require successful full SDK status and artifacts
+        id: public-run
         env:
-          GH_TOKEN: ${{ github.token }}
+          PRIVATE_GH_TOKEN: ${{ github.token }}
+          PUBLIC_GH_TOKEN: ${{ steps.public-token.outputs.token }}
           SDK_SHA: ${{ steps.source.outputs.sha }}
           SDK_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           for attempt in {1..180}; do
             status="$(
-              gh api "repos/$SDK_REPOSITORY/commits/$SDK_SHA/status" \
+              GH_TOKEN="$PRIVATE_GH_TOKEN" gh api "repos/$SDK_REPOSITORY/commits/$SDK_SHA/status" \
                 --jq '[.statuses[] | select(.context == "Public SDK CI")][0]
-                  | if . == null then "missing\t" else [.state, .description] | @tsv end'
+                  | if . == null then "missing\t\t" else [.state, .description, .target_url] | @tsv end'
             )"
-            IFS=$'\t' read -r state description <<< "$status"
+            IFS=$'\t' read -r state description target_url <<< "$status"
             if [[ "$state" == "success" && "$description" == "Public SDK full validation passed" ]]; then
-              exit 0
+              if [[ ! "$target_url" =~ /actions/runs/([0-9]+)$ ]]; then
+                echo "Public SDK status does not identify its immutable workflow run." >&2
+                exit 1
+              fi
+              run_id="${BASH_REMATCH[1]}"
+              for run_attempt in {1..180}; do
+                run_status="$(
+                  GH_TOKEN="$PUBLIC_GH_TOKEN" gh api "repos/BANG404/openagent/actions/runs/$run_id" \
+                    --jq '[.status, (.conclusion // "")] | @tsv'
+                )"
+                IFS=$'\t' read -r workflow_status conclusion <<< "$run_status"
+                if [[ "$workflow_status" == "completed" ]]; then
+                  if [[ "$conclusion" != "success" ]]; then
+                    echo "Public SDK artifact run $run_id completed with $conclusion." >&2
+                    exit 1
+                  fi
+                  echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                sleep 30
+              done
+              echo "Timed out waiting for public SDK artifact run $run_id." >&2
+              exit 1
             fi
             if [[ "$state" == "failure" && "$description" == "Public SDK full validation failed" ]]; then
               echo "Complete public SDK qualification failed for $SDK_SHA." >&2
@@ -81,7 +118,7 @@ jobs:
   verify:
     name: Verify release metadata
     needs: qualify
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -90,53 +127,9 @@ jobs:
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
 
-  build-server:
-    needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            source: target/release/openagent-server
-            artifact: openagent-server-linux-x64
-          - os: windows-latest
-            source: target/release/openagent-server.exe
-            artifact: openagent-server-windows-x64.exe
-          - os: macos-14
-            source: target/release/openagent-server
-            artifact: openagent-server-macos-arm64
-          - os: macos-15-intel
-            source: target/release/openagent-server
-            artifact: openagent-server-macos-x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SDK_RELEASE_TAG }}
-      - name: Stamp release artifact versions
-        shell: bash
-        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux Runtime build dependencies
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update >/dev/null
-          sudo apt-get install -y binutils libcap-dev pkg-config >/dev/null
-      - uses: swatinem/rust-cache@v2
-      - name: Prepare pinned Linux sandbox helper
-        if: matrix.os == 'ubuntu-latest'
-        run: node scripts/prepare-linux-sandbox-helper.mjs --profile release --github-env
-      - run: cargo build --release -p openagent-server
-      - run: node scripts/package-server.mjs "${{ matrix.source }}" "${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: release-artifacts/*
-          if-no-files-found: error
-
   publish-client:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     environment: npm
     steps:
       - uses: actions/checkout@v4
@@ -189,14 +182,28 @@ jobs:
           npm dist-tag add "@bang404/openagent-sdk@$version" "$DISTRIBUTION_TAG"
 
   github-release:
-    needs: [verify, build-server, publish-client]
-    runs-on: ubuntu-latest
+    needs: [qualify, verify, publish-client]
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SDK_RELEASE_TAG }}
+      - name: Create public CI reader token
+        id: public-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.OPENAGENT_CI_DISPATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.OPENAGENT_CI_DISPATCHER_PRIVATE_KEY }}
+          owner: BANG404
+          repositories: openagent
+          permission-actions: read
+          permission-contents: read
       - uses: actions/download-artifact@v4
         with:
+          repository: BANG404/openagent
+          run-id: ${{ needs.qualify.outputs.public_run_id }}
+          github-token: ${{ steps.public-token.outputs.token }}
+          pattern: sdk-development-runtime-*
           path: release-artifacts
           merge-multiple: true
       - name: Create machine-readable server manifest

@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     steps:
       - uses: actions/checkout@v4
         with:
