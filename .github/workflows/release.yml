@@ -79,31 +79,16 @@ jobs:
           exit 1
 
   verify:
+    name: Verify release metadata
     needs: qualify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SDK_RELEASE_TAG }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
       - name: Stamp release artifact versions
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features
-      - run: cargo test --workspace --all-features
-      - run: cargo build -p openagent-server
-      - run: bun install --frozen-lockfile && bun run check && bun run check:openapi && bun test && bun run build
-        working-directory: harness-typescript
-        env:
-          OPENAGENT_SERVER_BINARY: ${{ github.workspace }}/target/debug/openagent-server
-      - run: bun install --frozen-lockfile && bun run check && bun test && bun run build
-        working-directory: typescript
 
   build-server:
     needs: verify

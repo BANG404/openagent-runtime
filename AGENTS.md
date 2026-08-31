@@ -202,6 +202,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   `main` commit.
   The SDK Release workflow must observe the exact commit's successful
   `Public SDK full validation passed` status before any build or publish job.
+  Publication reuses that exact-SHA source qualification instead of rerunning
+  formatting, lint, workspace tests, or client tests. Its initial verification
+  stamps and validates release metadata only; the downstream platform server
+  builds and npm package builds remain the release-artifact validation gates.
   Nightly and explicit full runs may additionally refresh public development
   Runtime and TypeScript-client artifacts for external frontend debugging; each
   manifest must identify the exact immutable SDK commit, and tag-triggered

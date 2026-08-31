@@ -44,3 +44,16 @@ test("SDK tags are created only after full public qualification", () => {
   assert.ok(tagPush > qualification);
   assert.match(prepareWorkflow, /Public SDK full validation passed/);
 });
+
+test("SDK publication reuses full qualification instead of repeating source validation", () => {
+  const metadataVerification = workflow.indexOf("name: Verify release metadata");
+  const serverBuild = workflow.indexOf("build-server:");
+  const clientPublish = workflow.indexOf("publish-client:");
+  assert.ok(metadataVerification >= 0);
+  assert.ok(serverBuild > metadataVerification);
+  assert.ok(clientPublish > metadataVerification);
+  assert.match(workflow, /node scripts\/release\.mjs --verify-tag/);
+  assert.doesNotMatch(workflow, /cargo clippy --workspace/);
+  assert.doesNotMatch(workflow, /cargo test --workspace/);
+  assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
+});
