@@ -59,9 +59,13 @@ test("SDK publication reuses full qualification instead of repeating source vali
 });
 
 test("Linux SDK publication embeds and ships the pinned Bubblewrap helper", () => {
+  const installDependencies = workflow.indexOf("name: Install Linux Runtime build dependencies");
   const prepare = workflow.indexOf("name: Prepare pinned Linux sandbox helper");
   const build = workflow.indexOf("cargo build --release -p openagent-server", prepare);
+  assert.ok(installDependencies >= 0);
+  assert.ok(prepare > installDependencies);
   assert.ok(prepare >= 0);
   assert.ok(build > prepare);
+  assert.match(workflow, /sudo apt-get install -y binutils libcap-dev pkg-config/);
   assert.match(workflow, /prepare-linux-sandbox-helper\.mjs --profile release --github-env/);
 });
