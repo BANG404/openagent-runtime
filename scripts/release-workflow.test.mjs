@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const releaseScript = readFileSync(new URL("./release.mjs", import.meta.url), "utf8");
 const ciWorkflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
 const prepareWorkflow = readFileSync(
   new URL("../.github/workflows/prepare-release.yml", import.meta.url),
@@ -56,6 +57,15 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /cargo clippy --workspace/);
   assert.doesNotMatch(workflow, /cargo test --workspace/);
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
+});
+
+test("release artifact stamping keeps the locked Rust workspace consistent", () => {
+  assert.match(releaseScript, /const lockPath = "Cargo\.lock"/);
+  assert.match(
+    releaseScript,
+    /const cargoPackages = \["openagent-runtime", "openagent-app", "openagent-server"\]/,
+  );
+  assert.match(releaseScript, /Missing Cargo\.lock package/);
 });
 
 test("Linux SDK publication embeds and ships the pinned Bubblewrap helper", () => {

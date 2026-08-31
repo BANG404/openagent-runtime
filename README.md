@@ -110,8 +110,9 @@ the public host's trusted runners.
 Run **Prepare SDK Release** with an exact SemVer to push the synchronized
 version commit directly to `main`, then create immutable tag `sdk-vX.Y.Z` at
 that commit. The tag dispatches complete public qualification. The Release
-workflow waits for that exact full result before it rebuilds and tests the
-source, publishes the thin npm client through npm Trusted Publishing, builds
+workflow waits for that exact full result before it stamps the artifact
+versions, synchronizes the workspace package entries in `Cargo.lock`,
+publishes the two thin npm clients through npm Trusted Publishing, builds
 checksummed private server binaries for Windows, Linux, and macOS, and creates
 a release in this private repository. Each release includes
 `openagent-sdk-manifest.json`, which records the protocol range, target files,
@@ -119,9 +120,9 @@ byte sizes, and SHA-256 digests used by the Node installer and other supervised
 hosts. Windows x64, Linux x64, macOS arm64, and macOS x64 are first-class binary
 targets.
 
-Before the first automated npm release, reserve
-`@bang404/openagent-harness` with one manual publish, create the `npm` GitHub
-environment, and configure npm Trusted Publishing for
+Before the first automated npm release, reserve both
+`@bang404/openagent-harness` and `@bang404/openagent-sdk` with one manual publish
+each, create the `npm` GitHub environment, and configure npm Trusted Publishing for
 `.github/workflows/release.yml`. Remove any long-lived publish token after the
 OIDC relationship succeeds.
 

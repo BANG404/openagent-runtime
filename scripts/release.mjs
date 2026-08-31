@@ -5,6 +5,7 @@ const manifests = [
   "rust/openagent-app/Cargo.toml",
   "rust/openagent-server/Cargo.toml",
 ];
+const cargoPackages = ["openagent-runtime", "openagent-app", "openagent-server"];
 const packagePaths = ["harness-typescript/package.json", "typescript/package.json"];
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
@@ -59,6 +60,16 @@ if (setVersion) {
     const content = await readFile(path, "utf8");
     await writeFile(path, content.replace(/^version = "[^"]+"/m, `version = "${setVersion}"`));
   }
+  const lockPath = "Cargo.lock";
+  let lock = await readFile(lockPath, "utf8");
+  for (const packageName of cargoPackages) {
+    const packagePattern = new RegExp(
+      `(\\[\\[package\\]\\]\\r?\\nname = "${packageName}"\\r?\\nversion = ")[^"]+(")`,
+    );
+    if (!packagePattern.test(lock)) throw new Error(`Missing Cargo.lock package ${packageName}`);
+    lock = lock.replace(packagePattern, (_, prefix, suffix) => prefix + setVersion + suffix);
+  }
+  await writeFile(lockPath, lock);
   for (const path of packagePaths) {
     const packageJson = JSON.parse(await readFile(path, "utf8"));
     packageJson.version = setVersion;
