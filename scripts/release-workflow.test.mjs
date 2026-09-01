@@ -72,11 +72,13 @@ test("SDK publication reuses full qualification instead of repeating source vali
 
 test("host-driven staging validates release artifacts without publishing them", () => {
   assert.match(workflow, /SDK_RELEASE_OPERATION:/);
+  assert.match(workflow, /verify-harness:/);
+  assert.match(workflow, /npm pack --dry-run --json/);
   assert.match(workflow, /name: Upload staged SDK manifest/);
   assert.match(workflow, /name: sdk-release-manifest-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(
     workflow,
-    /name: Publish public Harness client\r?\n        if: env\.SDK_RELEASE_OPERATION == 'publish'/,
+    /publish-harness:[\s\S]*?if: env\.SDK_RELEASE_OPERATION == 'publish'/,
   );
   assert.match(
     workflow,
@@ -94,6 +96,10 @@ test("SDK publication uses npm Trusted Publishing only for the Harness client", 
   assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN|secrets\.NPM_TOKEN/);
   assert.doesNotMatch(workflow, /npm dist-tag add/);
   assert.match(workflow, /npm publish --tag "\$DISTRIBUTION_TAG"/);
+  assert.doesNotMatch(
+    workflow.match(/verify-harness:[\s\S]*?\n {2}publish-harness:/)?.[0] ?? "",
+    /environment: npm|id-token: write/,
+  );
   assert.doesNotMatch(workflow, /npm view "@bang404\/openagent-sdk/);
   assert.doesNotMatch(workflow, /working-directory: typescript/);
   assert.equal(internalClientPackage.private, true);
