@@ -310,32 +310,41 @@ impl OfflineNetworkBoundary {
 }
 
 fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
+    let diagnostic_root =
+        std::env::var_os("OPENAGENT_WINDOWS_WFP_DIAGNOSTIC_ROOT").map(std::path::PathBuf::from);
     let mut temp_guard = None;
-    let temp_root =
-        if let Some(diagnostic_root) = std::env::var_os("OPENAGENT_WINDOWS_WFP_DIAGNOSTIC_ROOT") {
-            let diagnostic_root = std::path::PathBuf::from(diagnostic_root);
-            std::fs::create_dir_all(&diagnostic_root).unwrap();
-            tempfile::Builder::new()
-                .prefix(&format!("{}-", boundary.label()))
-                .tempdir_in(diagnostic_root)
-                .unwrap()
-                .keep()
-        } else {
-            let temp = tempfile::tempdir().unwrap();
-            let path = temp.path().to_path_buf();
-            temp_guard = Some(temp);
-            path
-        };
+    let temp_root = if let Some(diagnostic_root) = &diagnostic_root {
+        std::fs::create_dir_all(&diagnostic_root).unwrap();
+        tempfile::Builder::new()
+            .prefix(&format!("{}-", boundary.label()))
+            .tempdir_in(diagnostic_root)
+            .unwrap()
+            .keep()
+    } else {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_path_buf();
+        temp_guard = Some(temp);
+        path
+    };
     let _temp_guard = temp_guard;
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
     // explicit child allow ACE cannot override. Codex's elevated integration
     // path operates on a normal checkout/workspace root, so keep this fixture
     // under the checkout as well while leaving sandbox state in RUNNER_TEMP.
     let workspace_temp = tempfile::Builder::new()
-        .prefix(".openagent-wfp-workspace-")
+        .prefix(&format!(".openagent-wfp-workspace-{}-", boundary.label()))
         .tempdir_in(std::env::current_dir().unwrap())
         .unwrap();
-    let workspace = workspace_temp.path().join("workspace");
+    let mut workspace_guard = None;
+    let workspace_root = if diagnostic_root.is_some() {
+        workspace_temp.keep()
+    } else {
+        let path = workspace_temp.path().to_path_buf();
+        workspace_guard = Some(workspace_temp);
+        path
+    };
+    let _workspace_guard = workspace_guard;
+    let workspace = workspace_root.join("workspace");
     let state_root = temp_root.join("state");
     let sandbox_temp = temp_root.join("sandbox-temp");
     std::fs::create_dir(&workspace).unwrap();
