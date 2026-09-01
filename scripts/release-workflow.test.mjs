@@ -78,7 +78,7 @@ test("host-driven staging validates release artifacts without publishing them", 
   assert.match(workflow, /name: sdk-release-manifest-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(
     workflow,
-    /publish-harness:[\s\S]*?if: env\.SDK_RELEASE_OPERATION == 'publish'/,
+    /publish-harness:[\s\S]*?if: github\.event_name != 'workflow_dispatch' \|\| inputs\.operation == 'publish'/,
   );
   assert.match(
     workflow,

@@ -156,7 +156,7 @@ jobs:
 
   publish-harness:
     needs: verify-harness
-    if: env.SDK_RELEASE_OPERATION == 'publish'
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'publish'
     runs-on: ubuntu-latest
     environment: npm
     permissions:
