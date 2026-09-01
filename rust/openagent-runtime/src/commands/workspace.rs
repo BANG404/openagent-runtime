@@ -1,10 +1,18 @@
 use super::*;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::io::Write;
+use std::process::{Child, Stdio};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OnceCell;
 
 static WORKSPACE_WINDOW_ENDPOINT: OnceCell<Arc<WorkspaceWindowEndpoint>> = OnceCell::const_new();
+static CHILD_WORKSPACE_WINDOWS: LazyLock<StdMutex<Vec<Child>>> =
+    LazyLock::new(|| StdMutex::new(Vec::new()));
+
+const PARENT_CONTROLLED_WORKSPACE_WINDOW_ARG: &str =
+    "--openagent-parent-controlled-workspace-window";
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 pub struct WorkspaceLaunchContext {
@@ -150,6 +158,10 @@ fn launch_arg(name: &str) -> Option<String> {
 
 pub fn is_workspace_window_process() -> bool {
     std::env::args_os().any(|arg| arg == "--openagent-workspace-window")
+}
+
+pub fn is_parent_controlled_workspace_window_process() -> bool {
+    std::env::args_os().any(|arg| arg == PARENT_CONTROLLED_WORKSPACE_WINDOW_ARG)
 }
 
 fn is_detached_workspace_window_process() -> bool {
@@ -598,8 +610,10 @@ fn spawn_workspace_window(
     let mut command = std::process::Command::new(executable);
     command
         .arg("--openagent-workspace-window")
+        .arg(PARENT_CONTROLLED_WORKSPACE_WINDOW_ARG)
         .arg("--openagent-workspace")
-        .arg(&path);
+        .arg(&path)
+        .stdin(Stdio::piped());
     if detached {
         command.arg("--openagent-detached-workspace-window");
     }
@@ -619,10 +633,78 @@ fn spawn_workspace_window(
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
 
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let child = command.spawn().map_err(|error| error.to_string())?;
+    CHILD_WORKSPACE_WINDOWS
+        .lock()
+        .map_err(|_| "Workspace child process lock was poisoned".to_string())?
+        .push(child);
+    Ok(())
+}
+
+pub fn request_child_workspace_window_shutdown() -> Result<(), String> {
+    let mut children = CHILD_WORKSPACE_WINDOWS
+        .lock()
+        .map_err(|_| "Workspace child process lock was poisoned".to_string())?;
+    let mut failures = Vec::new();
+    for child in children.iter_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            Err(error) => {
+                failures.push(format!("failed to inspect workspace process: {error}"));
+                continue;
+            }
+        }
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(error) = stdin.write_all(b"shutdown\n") {
+                failures.push(format!("failed to signal workspace process: {error}"));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+pub fn finish_child_workspace_window_shutdown(timeout: Duration) -> Result<(), String> {
+    let mut children = {
+        let mut registered = CHILD_WORKSPACE_WINDOWS
+            .lock()
+            .map_err(|_| "Workspace child process lock was poisoned".to_string())?;
+        std::mem::take(&mut *registered)
+    };
+    let deadline = Instant::now() + timeout;
+    while !children.is_empty() && Instant::now() < deadline {
+        let mut running = Vec::new();
+        for mut child in children {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => running.push(child),
+            }
+        }
+        children = running;
+        if !children.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let mut failures = Vec::new();
+    for mut child in children {
+        if let Err(error) = child.kill() {
+            failures.push(format!("failed to terminate workspace process: {error}"));
+            continue;
+        }
+        if let Err(error) = child.wait() {
+            failures.push(format!("failed to wait for workspace process: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 pub async fn submit_quick_chat(

@@ -99,7 +99,11 @@ touches the host application's transcript UI, read the host repository's
   `current_workspace`. Ordinary workspace- and conversation-targeted navigation
   switches that Runtime and current shell in place. Only an explicit user-created
   New window launches another process; only the primary process owns scheduled
-  hooks and the development inspector/API.
+  hooks and the development inspector/API. Workspace processes launched by another
+  desktop process retain a private parent-control pipe. Closing the primary process
+  through the product quit path signals every descendant window to run its own
+  bounded Runtime cleanup, then reaps any child that does not exit in time. EOF on
+  the same pipe also closes descendants after an abnormal parent exit.
 - Treat a workspace as actionable only while its path is an existing directory.
   Startup falls back from a removed or renamed configured path, omits unavailable
   recent entries, and still recovers every existing workspace represented by
