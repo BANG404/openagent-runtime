@@ -198,8 +198,14 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   its first parent so unrelated platform sandboxes are skipped. Keep `full`
   enabled by default until every external release caller passes it explicitly.
   Host-driven releases explicitly dispatch current `main` SDK CI with the
-  immutable commit SHA and `full=true`, then dispatch SDK
-  publication with the immutable `sdk-v*` tag as explicit inputs. CI validates
+  immutable commit SHA and `full=true`, then dispatch SDK release staging with
+  the immutable `sdk-v*` tag as explicit input. Staging builds and validates the
+  release metadata and Harness package but publishes neither npm nor a GitHub
+  Release; it exposes only the machine-readable manifest as a short-lived
+  private workflow artifact. After every desktop candidate is attached to its
+  draft and the remaining desktop publication gates pass, the host explicitly
+  dispatches SDK publication for the same tag. Independent SDK tag and manual
+  releases continue to publish directly. CI validates
   that the requested commit belongs to `main`; publication checks out and
   verifies the immutable tag. Automation fixes can therefore safely retry an
   older unpublished tag without rewriting it. Never rely on a tag pushed

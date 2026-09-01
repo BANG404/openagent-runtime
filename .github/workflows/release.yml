@@ -1,5 +1,5 @@
 name: Publish SDK Release
-run-name: Publish SDK Release ${{ inputs.sdk_tag || github.ref_name }}
+run-name: ${{ inputs.operation == 'stage' && 'Stage' || 'Publish' }} SDK Release ${{ inputs.sdk_tag || github.ref_name }}
 
 on:
   push:
@@ -10,6 +10,14 @@ on:
         description: Existing immutable sdk-v* tag to publish
         required: true
         type: string
+      operation:
+        description: Stage a private manifest or publish the public SDK release
+        required: true
+        default: publish
+        type: choice
+        options:
+          - publish
+          - stage
 
 concurrency:
   group: sdk-release-${{ inputs.sdk_tag || github.sha }}
@@ -17,6 +25,7 @@ concurrency:
 
 env:
   SDK_RELEASE_TAG: ${{ inputs.sdk_tag || github.ref_name }}
+  SDK_RELEASE_OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'publish' }}
 
 permissions:
   contents: write
@@ -162,6 +171,7 @@ jobs:
             echo "tag=latest" >> "$GITHUB_OUTPUT"
           fi
       - name: Publish public Harness client
+        if: env.SDK_RELEASE_OPERATION == 'publish'
         working-directory: harness-typescript
         env:
           DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
@@ -209,7 +219,16 @@ jobs:
             --version "$version" \
             --protocol "$protocol" \
             --sdk-sha "$(git rev-parse HEAD)"
+      - name: Upload staged SDK manifest
+        if: env.SDK_RELEASE_OPERATION == 'stage'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-release-manifest-${{ env.SDK_RELEASE_TAG }}
+          path: release-artifacts/openagent-sdk-manifest.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Publish private core binaries
+        if: env.SDK_RELEASE_OPERATION == 'publish'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ env.SDK_RELEASE_TAG }}

@@ -19,6 +19,8 @@ const harnessPackage = JSON.parse(
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
   assert.match(workflow, /sdk_tag:/);
+  assert.match(workflow, /operation:/);
+  assert.match(workflow, /- publish\r?\n          - stage/);
   assert.match(workflow, /group: sdk-release-\$\{\{ inputs\.sdk_tag \|\| github\.sha \}\}/);
   assert.match(workflow, /ref: \$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(workflow, /SDK publication requires an immutable sdk-v\* tag/);
@@ -66,6 +68,20 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /cargo test --workspace/);
   assert.doesNotMatch(workflow, /cargo build --release -p openagent-server/);
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
+});
+
+test("host-driven staging validates release artifacts without publishing them", () => {
+  assert.match(workflow, /SDK_RELEASE_OPERATION:/);
+  assert.match(workflow, /name: Upload staged SDK manifest/);
+  assert.match(workflow, /name: sdk-release-manifest-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
+  assert.match(
+    workflow,
+    /name: Publish public Harness client\r?\n        if: env\.SDK_RELEASE_OPERATION == 'publish'/,
+  );
+  assert.match(
+    workflow,
+    /name: Publish private core binaries\r?\n        if: env\.SDK_RELEASE_OPERATION == 'publish'/,
+  );
 });
 
 test("SDK publication uses npm Trusted Publishing only for the Harness client", () => {
