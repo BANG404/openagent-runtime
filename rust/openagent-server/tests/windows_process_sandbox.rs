@@ -297,17 +297,36 @@ enum OfflineNetworkBoundary {
 }
 
 impl OfflineNetworkBoundary {
-    fn fail(self, code: &str) -> ! {
-        let layer = match self {
+    fn label(self) -> &'static str {
+        match self {
             Self::Firewall => "firewall",
             Self::WfpDns => "wfp-dns",
-        };
-        fail_wfp_diagnostic(&format!("{layer}-{code}"))
+        }
+    }
+
+    fn fail(self, code: &str) -> ! {
+        fail_wfp_diagnostic(&format!("{}-{code}", self.label()))
     }
 }
 
 fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
-    let temp = tempfile::tempdir().unwrap();
+    let mut temp_guard = None;
+    let temp_root =
+        if let Some(diagnostic_root) = std::env::var_os("OPENAGENT_WINDOWS_WFP_DIAGNOSTIC_ROOT") {
+            let diagnostic_root = std::path::PathBuf::from(diagnostic_root);
+            std::fs::create_dir_all(&diagnostic_root).unwrap();
+            tempfile::Builder::new()
+                .prefix(&format!("{}-", boundary.label()))
+                .tempdir_in(diagnostic_root)
+                .unwrap()
+                .keep()
+        } else {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().to_path_buf();
+            temp_guard = Some(temp);
+            path
+        };
+    let _temp_guard = temp_guard;
     // GitHub's RUNNER_TEMP can inherit runner-account-only deny ACEs that an
     // explicit child allow ACE cannot override. Codex's elevated integration
     // path operates on a normal checkout/workspace root, so keep this fixture
@@ -317,8 +336,8 @@ fn assert_offline_account_blocks_network(boundary: OfflineNetworkBoundary) {
         .tempdir_in(std::env::current_dir().unwrap())
         .unwrap();
     let workspace = workspace_temp.path().join("workspace");
-    let state_root = temp.path().join("state");
-    let sandbox_temp = temp.path().join("sandbox-temp");
+    let state_root = temp_root.join("state");
+    let sandbox_temp = temp_root.join("sandbox-temp");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::create_dir(&state_root).unwrap();
     std::fs::create_dir(&sandbox_temp).unwrap();

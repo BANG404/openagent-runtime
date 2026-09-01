@@ -387,7 +387,10 @@ state transition over reconciliation or reconstruction heuristics.
   categories for an empty wrapper stderr, an unmatched wrapper error, common
   path/ACL/pipe/logon-session/handle failures, protocol, credential, permission,
   token, capability, wrapper-request errors, and setup artifacts; do not
-  collapse those states into a generic handshake code.
+  collapse those states into a generic handshake code. For private runner
+  diagnosis, set `OPENAGENT_WINDOWS_WFP_DIAGNOSTIC_ROOT` to an operator-owned
+  directory to preserve a unique fixture root for each boundary invocation;
+  ordinary tests must continue using automatically deleted temporary roots.
   Prefix network-test categories with `firewall-` or `wfp-dns-` so the failing
   enforcement layer is unambiguous. Detailed wrapper output and
   `setup_error.json` may be emitted only when the private-only
