@@ -198,10 +198,13 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   verifies the immutable tag. Automation fixes can therefore safely retry an
   older unpublished tag without rewriting it. Never rely on a tag pushed
   by `GITHUB_TOKEN` to start another workflow.
-  The npm publication job must bind `secrets.NPM_TOKEN` explicitly as
-  `NODE_AUTH_TOKEN`; never inherit a publisher credential from the self-hosted
-  runner process environment. The token must cover every package published by
-  the job, including future packages under the selected scope.
+  Publish npm clients only through npm Trusted Publishing from the dedicated
+  GitHub-hosted publication job. Grant `id-token: write` only to that job, pin an
+  npm CLI version that supports OIDC, and retain no `NODE_AUTH_TOKEN` or npm
+  publication secret. Use `npm publish --tag` as the sole registry mutation;
+  retries of an existing version verify its dist-tag instead of attempting a
+  token-authenticated `npm dist-tag` write. Every published package must declare
+  the exact private GitHub repository URL required by the npm trust relationship.
   Nightly schedules continue to dispatch qualification for the current private
   `main` commit.
   The SDK Release workflow must observe the exact commit's successful

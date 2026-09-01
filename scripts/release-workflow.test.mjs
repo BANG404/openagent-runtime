@@ -9,6 +9,12 @@ const prepareWorkflow = readFileSync(
   new URL("../.github/workflows/prepare-release.yml", import.meta.url),
   "utf8",
 );
+const clientPackage = JSON.parse(
+  readFileSync(new URL("../typescript/package.json", import.meta.url), "utf8"),
+);
+const harnessPackage = JSON.parse(
+  readFileSync(new URL("../harness-typescript/package.json", import.meta.url), "utf8"),
+);
 
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
@@ -62,11 +68,19 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
 });
 
-test("SDK publication binds the repository npm credential explicitly", () => {
+test("SDK publication uses npm Trusted Publishing without a long-lived credential", () => {
   assert.match(
     workflow,
-    /publish-client:[\s\S]*?environment: npm\r?\n    env:\r?\n      NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/,
+    /publish-client:[\s\S]*?runs-on: ubuntu-latest\r?\n    environment: npm\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write/,
   );
+  assert.match(workflow, /node-version: 24\.15\.0/);
+  assert.match(workflow, /npm install --global npm@12\.0\.2/);
+  assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN|secrets\.NPM_TOKEN/);
+  assert.doesNotMatch(workflow, /npm dist-tag add/);
+  assert.match(workflow, /npm publish --tag "\$DISTRIBUTION_TAG"/);
+  for (const manifest of [clientPackage, harnessPackage]) {
+    assert.equal(manifest.repository.url, "git+https://github.com/BANG404/openagent-sdk.git");
+  }
 });
 
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {

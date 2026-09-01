@@ -20,7 +20,6 @@ env:
 
 permissions:
   contents: write
-  id-token: write
   statuses: read
 
 jobs:
@@ -127,18 +126,22 @@ jobs:
 
   publish-client:
     needs: verify
-    runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
+    runs-on: ubuntu-latest
     environment: npm
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SDK_RELEASE_TAG }}
       - uses: actions/setup-node@v6
         with:
-          node-version: 24
+          node-version: 24.15.0
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Install Trusted Publishing-compatible npm
+        run: npm install --global npm@12.0.2
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.2.21
@@ -168,8 +171,10 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           if ! npm view "@bang404/openagent-harness@$version" version >/dev/null 2>&1; then
             npm publish --tag "$DISTRIBUTION_TAG"
+          elif [[ "$(npm view "@bang404/openagent-harness" "dist-tags.$DISTRIBUTION_TAG")" != "$version" ]]; then
+            echo "Existing @bang404/openagent-harness@$version does not own dist-tag $DISTRIBUTION_TAG." >&2
+            exit 1
           fi
-          npm dist-tag add "@bang404/openagent-harness@$version" "$DISTRIBUTION_TAG"
       - name: Publish public typed client
         working-directory: typescript
         env:
@@ -178,8 +183,10 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           if ! npm view "@bang404/openagent-sdk@$version" version >/dev/null 2>&1; then
             npm publish --tag "$DISTRIBUTION_TAG"
+          elif [[ "$(npm view "@bang404/openagent-sdk" "dist-tags.$DISTRIBUTION_TAG")" != "$version" ]]; then
+            echo "Existing @bang404/openagent-sdk@$version does not own dist-tag $DISTRIBUTION_TAG." >&2
+            exit 1
           fi
-          npm dist-tag add "@bang404/openagent-sdk@$version" "$DISTRIBUTION_TAG"
 
   github-release:
     needs: [qualify, verify, publish-client]

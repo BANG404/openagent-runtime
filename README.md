@@ -123,8 +123,12 @@ targets.
 Before the first automated npm release, reserve both
 `@bang404/openagent-harness` and `@bang404/openagent-sdk` with one manual publish
 each, create the `npm` GitHub environment, and configure npm Trusted Publishing for
-`.github/workflows/release.yml`. Remove any long-lived publish token after the
-OIDC relationship succeeds.
+`.github/workflows/release.yml`. The npm publication job runs on a GitHub-hosted
+runner with a pinned Trusted Publishing-compatible npm CLI, grants OIDC only to
+that job, and uses `npm publish --tag` as the sole npm mutation. Existing-version
+retries verify the expected dist-tag instead of requiring token-authenticated
+`npm dist-tag` writes. Package publishing access disallows bypass tokens, and no
+long-lived npm publish secret is retained after the OIDC relationship succeeds.
 
 The three Rust crates remain non-publishable. External distribution of core
 binaries must use the project's existing GPL/commercial-license policy. Because
