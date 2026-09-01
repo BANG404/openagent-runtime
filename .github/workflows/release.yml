@@ -129,6 +129,8 @@ jobs:
     needs: verify
     runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     environment: npm
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:

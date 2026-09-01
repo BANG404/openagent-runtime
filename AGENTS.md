@@ -198,6 +198,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   verifies the immutable tag. Automation fixes can therefore safely retry an
   older unpublished tag without rewriting it. Never rely on a tag pushed
   by `GITHUB_TOKEN` to start another workflow.
+  The npm publication job must bind `secrets.NPM_TOKEN` explicitly as
+  `NODE_AUTH_TOKEN`; never inherit a publisher credential from the self-hosted
+  runner process environment. The token must cover every package published by
+  the job, including future packages under the selected scope.
   Nightly schedules continue to dispatch qualification for the current private
   `main` commit.
   The SDK Release workflow must observe the exact commit's successful

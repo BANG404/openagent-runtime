@@ -62,6 +62,13 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
 });
 
+test("SDK publication binds the repository npm credential explicitly", () => {
+  assert.match(
+    workflow,
+    /publish-client:[\s\S]*?environment: npm\r?\n    env:\r?\n      NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/,
+  );
+});
+
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {
   assert.match(releaseScript, /const lockPath = "Cargo\.lock"/);
   assert.match(
