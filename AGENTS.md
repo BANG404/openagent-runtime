@@ -209,7 +209,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   owns the four platform server builds; private publication waits for that exact
   workflow run to complete successfully and downloads its short-lived Runtime
   artifacts instead of rebuilding them in the private repository. Metadata and
-  npm package builds remain private publication gates.
+  npm package builds remain private publication gates. The cross-repository
+  reader token inherits the dispatcher App installation permissions for the
+  explicitly selected public host repository; do not request a narrower
+  permission override that can disagree with the installed App grant.
   Linux server publication builds the pinned Codex Bubblewrap helper first,
   embeds the SHA-256 of those exact stripped bytes, and publishes the helper and
   checksum beside the server artifact. Linux artifact jobs must install

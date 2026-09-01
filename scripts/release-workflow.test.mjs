@@ -76,5 +76,8 @@ test("SDK publication waits for the exact successful public artifact run", () =>
   assert.match(workflow, /\/actions\/runs\/\(\[0-9\]\+\)\$/);
   assert.match(workflow, /repos\/BANG404\/openagent\/actions\/runs\/\$run_id/);
   assert.match(workflow, /Public SDK artifact run \$run_id completed with \$conclusion/);
-  assert.match(workflow, /permission-actions: read/);
+  const readerTokens = workflow.match(/name: Create public CI reader token/g) ?? [];
+  assert.equal(readerTokens.length, 2);
+  assert.doesNotMatch(workflow, /permission-actions:/);
+  assert.doesNotMatch(workflow, /permission-contents:/);
 });

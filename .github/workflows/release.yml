@@ -62,8 +62,6 @@ jobs:
           private-key: ${{ secrets.OPENAGENT_CI_DISPATCHER_PRIVATE_KEY }}
           owner: BANG404
           repositories: openagent
-          permission-actions: read
-          permission-contents: read
 
       - name: Require successful full SDK status and artifacts
         id: public-run
@@ -196,8 +194,6 @@ jobs:
           private-key: ${{ secrets.OPENAGENT_CI_DISPATCHER_PRIVATE_KEY }}
           owner: BANG404
           repositories: openagent
-          permission-actions: read
-          permission-contents: read
       - uses: actions/download-artifact@v4
         with:
           repository: BANG404/openagent
