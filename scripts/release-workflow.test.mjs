@@ -9,7 +9,7 @@ const prepareWorkflow = readFileSync(
   new URL("../.github/workflows/prepare-release.yml", import.meta.url),
   "utf8",
 );
-const clientPackage = JSON.parse(
+const internalClientPackage = JSON.parse(
   readFileSync(new URL("../typescript/package.json", import.meta.url), "utf8"),
 );
 const harnessPackage = JSON.parse(
@@ -54,9 +54,9 @@ test("SDK tags are created only after full public qualification", () => {
 
 test("SDK publication reuses full qualification instead of repeating source validation", () => {
   const metadataVerification = workflow.indexOf("name: Verify release metadata");
-  const clientPublish = workflow.indexOf("publish-client:");
+  const harnessPublish = workflow.indexOf("publish-harness:");
   assert.ok(metadataVerification >= 0);
-  assert.ok(clientPublish > metadataVerification);
+  assert.ok(harnessPublish > metadataVerification);
   assert.match(workflow, /node scripts\/release\.mjs --verify-tag/);
   assert.match(workflow, /repository: BANG404\/openagent/);
   assert.match(workflow, /pattern: sdk-development-runtime-\*/);
@@ -68,19 +68,21 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
 });
 
-test("SDK publication uses npm Trusted Publishing without a long-lived credential", () => {
+test("SDK publication uses npm Trusted Publishing only for the Harness client", () => {
   assert.match(
     workflow,
-    /publish-client:[\s\S]*?runs-on: ubuntu-latest\r?\n    environment: npm\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write/,
+    /publish-harness:[\s\S]*?runs-on: ubuntu-latest\r?\n    environment: npm\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write/,
   );
   assert.match(workflow, /node-version: 24\.15\.0/);
   assert.match(workflow, /npm install --global npm@12\.0\.2/);
   assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN|secrets\.NPM_TOKEN/);
   assert.doesNotMatch(workflow, /npm dist-tag add/);
   assert.match(workflow, /npm publish --tag "\$DISTRIBUTION_TAG"/);
-  for (const manifest of [clientPackage, harnessPackage]) {
-    assert.equal(manifest.repository.url, "git+https://github.com/BANG404/openagent-sdk.git");
-  }
+  assert.doesNotMatch(workflow, /npm view "@bang404\/openagent-sdk/);
+  assert.doesNotMatch(workflow, /working-directory: typescript/);
+  assert.equal(internalClientPackage.private, true);
+  assert.equal(internalClientPackage.publishConfig, undefined);
+  assert.equal(harnessPackage.repository.url, "git+https://github.com/BANG404/openagent-sdk.git");
 });
 
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {

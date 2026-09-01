@@ -1,6 +1,7 @@
 {
   "name": "@bang404/openagent-sdk",
   "version": "0.1.1",
+  "private": true,
   "description": "Typed OpenAgent client and browser/Tauri transports",
   "license": "MIT",
   "repository": {
@@ -41,9 +42,6 @@
     "check": "tsc --noEmit",
     "test": "bun test",
     "prepack": "bun run build"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "dependencies": {
     "@tauri-apps/api": "^2"

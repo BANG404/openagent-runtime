@@ -1,12 +1,13 @@
-# OpenAgent TypeScript SDK
+# OpenAgent Internal TypeScript Client
 
-Typed, behavior-free clients and transports for OpenAgent frontends. Runtime
+Private typed, behavior-free clients and transports for pinned OpenAgent
+frontends. This source is not published as `@bang404/openagent-sdk`. Runtime
 execution, prompts, providers, persistence, and checkpoints remain in the
 private OpenAgent Runtime process.
 
 ```ts
-import { OpenAgentClient } from "@bang404/openagent-sdk";
-import { HttpTransport } from "@bang404/openagent-sdk/httpTransport";
+import { OpenAgentClient } from "./src/client";
+import { HttpTransport } from "./src/httpTransport";
 
 const client = new OpenAgentClient(new HttpTransport());
 ```

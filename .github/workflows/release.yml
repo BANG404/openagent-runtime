@@ -124,7 +124,7 @@ jobs:
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
 
-  publish-client:
+  publish-harness:
     needs: verify
     runs-on: ubuntu-latest
     environment: npm
@@ -150,8 +150,6 @@ jobs:
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: bun install --frozen-lockfile && bun run build
         working-directory: harness-typescript
-      - run: bun install --frozen-lockfile && bun run build
-        working-directory: typescript
       - name: Select npm distribution tag
         id: distribution
         env:
@@ -163,7 +161,7 @@ jobs:
           else
             echo "tag=latest" >> "$GITHUB_OUTPUT"
           fi
-      - name: Publish public thin client
+      - name: Publish public Harness client
         working-directory: harness-typescript
         env:
           DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
@@ -175,21 +173,9 @@ jobs:
             echo "Existing @bang404/openagent-harness@$version does not own dist-tag $DISTRIBUTION_TAG." >&2
             exit 1
           fi
-      - name: Publish public typed client
-        working-directory: typescript
-        env:
-          DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if ! npm view "@bang404/openagent-sdk@$version" version >/dev/null 2>&1; then
-            npm publish --tag "$DISTRIBUTION_TAG"
-          elif [[ "$(npm view "@bang404/openagent-sdk" "dist-tags.$DISTRIBUTION_TAG")" != "$version" ]]; then
-            echo "Existing @bang404/openagent-sdk@$version does not own dist-tag $DISTRIBUTION_TAG." >&2
-            exit 1
-          fi
 
   github-release:
-    needs: [qualify, verify, publish-client]
+    needs: [qualify, verify, publish-harness]
     runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     steps:
       - uses: actions/checkout@v4

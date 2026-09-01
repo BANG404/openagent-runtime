@@ -76,11 +76,13 @@ touches the host application's transcript UI, read the host repository's
   tool selection. Runtime lifecycle invariants such as approval allow/deny,
   cancellation, checkpoint persistence, branch ownership, and compaction
   belong to `openagent-runtime` software tests and must not affect model scores.
-- `typescript/` owns the publishable, behavior-free typed client plus Tauri and
+- `typescript/` owns the private, behavior-free typed client plus Tauri and
   authenticated HTTP transports. Product frontends call this client instead of
   selecting native commands, HTTP routes, or event sources themselves. Its
-  public package may expose contracts and transport adapters but never runtime
-  implementation, prompts, persistence, provider payloads, or diagnostics.
+  source may expose contracts and transport adapters to pinned product builds
+  and development snapshots but must not be published as
+  `@bang404/openagent-sdk`. It never contains runtime implementation, prompts,
+  persistence, provider payloads, or diagnostics.
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
@@ -198,8 +200,9 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   verifies the immutable tag. Automation fixes can therefore safely retry an
   older unpublished tag without rewriting it. Never rely on a tag pushed
   by `GITHUB_TOKEN` to start another workflow.
-  Publish npm clients only through npm Trusted Publishing from the dedicated
-  GitHub-hosted publication job. Grant `id-token: write` only to that job, pin an
+  Publish only `@bang404/openagent-harness` through npm Trusted Publishing
+  from the dedicated GitHub-hosted publication job. Grant `id-token: write`
+  only to that job, pin an
   npm CLI version that supports OIDC, and retain no `NODE_AUTH_TOKEN` or npm
   publication secret. Use `npm publish --tag` as the sole registry mutation;
   retries of an existing version verify its dist-tag instead of attempting a
@@ -211,8 +214,9 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   `Public SDK full validation passed` status before any build or publish job.
   Publication reuses that exact-SHA source qualification instead of rerunning
   formatting, lint, workspace tests, or client tests. The private control,
-  preparation, client-publication, and release-finalization jobs run on the
-  repository-scoped `openagent-sdk` self-hosted runner. The public full workflow
+  preparation, and release-finalization jobs run on the repository-scoped
+  `openagent-sdk` self-hosted runner. Harness npm publication runs on the
+  dedicated GitHub-hosted OIDC job. The public full workflow
   owns the four platform server builds; private publication waits for that exact
   workflow run to complete successfully and downloads its short-lived Runtime
   artifacts instead of rebuilding them in the private repository. Metadata and

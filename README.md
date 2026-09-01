@@ -19,7 +19,8 @@ public application repository.
   runtime with product defaults.
 - `rust/openagent-server`: standalone authenticated HTTP/JSON runtime binary for
   Python, JavaScript, Java, Go, and other non-Rust clients.
-- `typescript`: typed client plus Tauri and authenticated HTTP transports.
+- `typescript`: private typed client source plus Tauri and authenticated HTTP
+  transports consumed by pinned OpenAgent frontends; it is not published to npm.
 - `harness-typescript`: publishable, Tauri-free `@bang404/openagent-harness`
   client. It contains protocol DTOs, SSE parsing, and Node/Bun process lifecycle
   helpers, but no agent execution logic.
@@ -53,11 +54,12 @@ contract. Provider requests, prompts, reasoning, tool payload history,
 checkpoints, persistence schemas, and Inspector records are never part of that
 contract.
 
-Release desktop applications run one supervised `openagent-server` process as
+Ordinary debug and release desktop applications run one supervised
+`openagent-server` process as
 the sole durable-state Runtime. The typed Tauri transport keeps native
 capabilities local and routes product operations through a Rust-owned
-authenticated proxy. Debug desktop builds retain the source-level embedded
-adapter for development. The paired Remote Gateway keeps the existing
+authenticated proxy. The source-level embedded adapter is available only via
+the explicit diagnostic command. The paired Remote Gateway keeps the existing
 cookie/CSRF authentication flow; the process Bearer token is retained by the
 host and is never exposed to WebView JavaScript.
 Runtime resource verification accepts the Base64-wrapped minisign detached
@@ -112,7 +114,7 @@ version commit directly to `main`, then create immutable tag `sdk-vX.Y.Z` at
 that commit. The tag dispatches complete public qualification. The Release
 workflow waits for that exact full result before it stamps the artifact
 versions, synchronizes the workspace package entries in `Cargo.lock`,
-publishes the two thin npm clients through npm Trusted Publishing, builds
+publishes only `@bang404/openagent-harness` through npm Trusted Publishing, builds
 checksummed private server binaries for Windows, Linux, and macOS, and creates
 a release in this private repository. Each release includes
 `openagent-sdk-manifest.json`, which records the protocol range, target files,
@@ -120,9 +122,9 @@ byte sizes, and SHA-256 digests used by the Node installer and other supervised
 hosts. Windows x64, Linux x64, macOS arm64, and macOS x64 are first-class binary
 targets.
 
-Before the first automated npm release, reserve both
-`@bang404/openagent-harness` and `@bang404/openagent-sdk` with one manual publish
-each, create the `npm` GitHub environment, and configure npm Trusted Publishing for
+Before the first automated npm release, reserve
+`@bang404/openagent-harness` with one manual publish, create the `npm` GitHub
+environment, and configure npm Trusted Publishing for
 `.github/workflows/release.yml`. The npm publication job runs on a GitHub-hosted
 runner with a pinned Trusted Publishing-compatible npm CLI, grants OIDC only to
 that job, and uses `npm publish --tag` as the sole npm mutation. Existing-version
