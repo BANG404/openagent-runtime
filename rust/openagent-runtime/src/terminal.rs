@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 
@@ -66,23 +66,47 @@ impl TerminalStatus {
 pub struct TerminalBuffer {
     pub data: Vec<u8>,
     pub dropped_prefix: usize,
+    start: usize,
+    len: usize,
 }
 
 impl TerminalBuffer {
     fn new() -> Self {
         Self {
-            data: Vec::new(),
+            data: vec![0; MAX_OUTPUT_BYTES],
             dropped_prefix: 0,
+            start: 0,
+            len: 0,
         }
     }
 
     fn append(&mut self, bytes: &[u8]) {
-        self.data.extend_from_slice(bytes);
-        if self.data.len() > MAX_OUTPUT_BYTES {
-            let drop = self.data.len() - MAX_OUTPUT_BYTES;
-            self.data.drain(..drop);
-            self.dropped_prefix += drop;
+        if bytes.is_empty() {
+            return;
         }
+        if bytes.len() >= MAX_OUTPUT_BYTES {
+            self.dropped_prefix += self.len + bytes.len() - MAX_OUTPUT_BYTES;
+            self.data
+                .copy_from_slice(&bytes[bytes.len() - MAX_OUTPUT_BYTES..]);
+            self.start = 0;
+            self.len = MAX_OUTPUT_BYTES;
+            return;
+        }
+
+        let overflow = (self.len + bytes.len()).saturating_sub(MAX_OUTPUT_BYTES);
+        if overflow > 0 {
+            self.start = (self.start + overflow) % MAX_OUTPUT_BYTES;
+            self.len -= overflow;
+            self.dropped_prefix += overflow;
+        }
+
+        let write_at = (self.start + self.len) % MAX_OUTPUT_BYTES;
+        let first = bytes.len().min(MAX_OUTPUT_BYTES - write_at);
+        self.data[write_at..write_at + first].copy_from_slice(&bytes[..first]);
+        if first < bytes.len() {
+            self.data[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+        }
+        self.len += bytes.len();
     }
 
     /// Total bytes ever written, including those that were trimmed.
@@ -97,12 +121,19 @@ impl TerminalBuffer {
         let start = from.max(self.dropped_prefix);
         let rel = start - self.dropped_prefix;
         let truncated = from < self.dropped_prefix;
-        let slice = if rel >= self.data.len() {
-            &[][..]
-        } else {
-            &self.data[rel..]
-        };
-        (String::from_utf8_lossy(slice).to_string(), total, truncated)
+        if rel >= self.len {
+            return (String::new(), total, truncated);
+        }
+
+        let read_start = (self.start + rel) % MAX_OUTPUT_BYTES;
+        let read_len = self.len - rel;
+        let first = read_len.min(MAX_OUTPUT_BYTES - read_start);
+        let mut output =
+            String::from_utf8_lossy(&self.data[read_start..read_start + first]).into_owned();
+        if first < read_len {
+            output.push_str(&String::from_utf8_lossy(&self.data[..read_len - first]));
+        }
+        (output, total, truncated)
     }
 }
 
@@ -653,29 +684,51 @@ impl Tool for TerminalExecTool {
         )
         .await?;
         configure_terminal_child_for_spawn(&mut cmd, Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| ToolCallError(format!("spawn failed: {error}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ToolCallError("Failed to capture stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ToolCallError("Failed to capture stderr".into()))?;
 
-        let exec = cmd.output();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), exec).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+            let (status, stdout, stderr) = tokio::join!(
+                child.wait(),
+                read_limited_output(stdout, MAX_FG_OUTPUT_BYTES),
+                read_limited_output(stderr, MAX_FG_OUTPUT_BYTES),
+            );
+            Ok::<_, std::io::Error>((status?, stdout?, stderr?))
+        })
+        .await;
 
         match result {
-            Err(_) => Ok(serde_json::to_string(&TerminalExecOutput {
-                stdout: String::new(),
-                stderr: format!("[terminal_exec] timed out after {timeout_secs}s"),
-                exit_code: None,
-                timed_out: true,
-                truncated: false,
-            })
-            .map_err(|e| ToolCallError(e.to_string()))?),
-            Ok(Err(e)) => Err(ToolCallError(format!("spawn failed: {e}"))),
-            Ok(Ok(out)) => {
-                let (stdout, t1) = truncate_utf8(&out.stdout, MAX_FG_OUTPUT_BYTES);
-                let (stderr, t2) = truncate_utf8(&out.stderr, MAX_FG_OUTPUT_BYTES);
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Ok(serde_json::to_string(&TerminalExecOutput {
+                    stdout: String::new(),
+                    stderr: format!("[terminal_exec] timed out after {timeout_secs}s"),
+                    exit_code: None,
+                    timed_out: true,
+                    truncated: false,
+                })
+                .map_err(|e| ToolCallError(e.to_string()))?)
+            }
+            Ok(Err(e)) => Err(ToolCallError(format!("command failed: {e}"))),
+            Ok(Ok((status, stdout, stderr))) => {
+                let (stdout, stdout_truncated) = stdout;
+                let (stderr, stderr_truncated) = stderr;
                 serde_json::to_string(&TerminalExecOutput {
                     stdout,
                     stderr,
-                    exit_code: out.status.code(),
+                    exit_code: status.code(),
                     timed_out: false,
-                    truncated: t1 || t2,
+                    truncated: stdout_truncated || stderr_truncated,
                 })
                 .map_err(|e| ToolCallError(e.to_string()))
             }
@@ -683,16 +736,35 @@ impl Tool for TerminalExecTool {
     }
 }
 
-fn truncate_utf8(bytes: &[u8], max: usize) -> (String, bool) {
-    if bytes.len() <= max {
-        (String::from_utf8_lossy(bytes).to_string(), false)
-    } else {
-        let s = String::from_utf8_lossy(&bytes[..max]).to_string();
-        (
-            format!("{s}\n[...{} bytes truncated]", bytes.len() - max),
-            true,
-        )
+async fn read_limited_output<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max: usize,
+) -> std::io::Result<(String, bool)> {
+    let mut retained = Vec::with_capacity(max.min(8192));
+    let mut discarded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        if retained.len() < max {
+            let keep = (max - retained.len()).min(read);
+            retained.extend_from_slice(&chunk[..keep]);
+            discarded |= keep < read;
+        } else {
+            discarded = true;
+        }
     }
+    let output = if discarded {
+        format!(
+            "{}\n[...output truncated at {max} bytes]",
+            String::from_utf8_lossy(&retained)
+        )
+    } else {
+        String::from_utf8_lossy(&retained).into_owned()
+    };
+    Ok((output, discarded))
 }
 
 // ─── terminal_start (background) ─────────────────────────────────────────────
@@ -1236,7 +1308,8 @@ impl Tool for TerminalListTool {
 mod tests {
     use super::{
         build_shell_command, command_requires_approval, start_background_session, ShellKind,
-        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions, TerminalStatus,
+        TerminalBuffer, TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions,
+        TerminalStatus, MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]
@@ -1297,6 +1370,35 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "command": "echo ok", "background": true }))
                 .unwrap();
         assert!(args.background);
+    }
+
+    #[test]
+    fn terminal_buffer_appends_without_reallocating_or_copying_the_prefix() {
+        let mut buffer = TerminalBuffer::new();
+        buffer.append(&vec![b'a'; MAX_OUTPUT_BYTES]);
+        let capacity = buffer.data.capacity();
+
+        buffer.append(b"bc");
+
+        assert_eq!(buffer.data.capacity(), capacity);
+        assert_eq!(buffer.dropped_prefix, 2);
+        assert_eq!(buffer.total(), MAX_OUTPUT_BYTES + 2);
+        let (output, next_cursor, truncated) = buffer.read_from(MAX_OUTPUT_BYTES);
+        assert_eq!(output, "bc");
+        assert_eq!(next_cursor, MAX_OUTPUT_BYTES + 2);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn terminal_buffer_keeps_the_latest_bytes_when_a_chunk_exceeds_capacity() {
+        let mut buffer = TerminalBuffer::new();
+        let bytes = vec![b'x'; MAX_OUTPUT_BYTES + 7];
+
+        buffer.append(&bytes);
+
+        assert_eq!(buffer.dropped_prefix, 7);
+        assert_eq!(buffer.read_from(0).0.len(), MAX_OUTPUT_BYTES);
+        assert!(buffer.read_from(0).2);
     }
 
     #[cfg(windows)]
