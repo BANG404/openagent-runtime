@@ -111,7 +111,7 @@ impl TerminalBuffer {
 
     /// Total bytes ever written, including those that were trimmed.
     fn total(&self) -> usize {
-        self.dropped_prefix + self.data.len()
+        self.dropped_prefix + self.len
     }
 
     /// Read from `from` (absolute byte offset). Returns the slice plus the new
@@ -1386,6 +1386,18 @@ mod tests {
         let (output, next_cursor, truncated) = buffer.read_from(MAX_OUTPUT_BYTES);
         assert_eq!(output, "bc");
         assert_eq!(next_cursor, MAX_OUTPUT_BYTES + 2);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn terminal_buffer_cursor_tracks_only_written_bytes() {
+        let mut buffer = TerminalBuffer::new();
+
+        buffer.append(b"cargo");
+
+        let (output, next_cursor, truncated) = buffer.read_from(0);
+        assert_eq!(output, "cargo");
+        assert_eq!(next_cursor, 5);
         assert!(!truncated);
     }
 
