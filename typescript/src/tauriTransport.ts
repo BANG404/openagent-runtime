@@ -2,6 +2,10 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { OpenAgentEventMap, OpenAgentOperationMap } from "./contracts";
 import { HttpTransport } from "./httpTransport";
+import {
+  createRuntimeProxyResponse,
+  type RuntimeProxyResponse,
+} from "./runtimeProxyResponse";
 import type {
   OpenAgentEvent,
   OpenAgentOperation,
@@ -39,13 +43,6 @@ const eventNames = {
   "chat.cancelled": "chat-cancelled",
 } as const satisfies Partial<Record<OpenAgentEvent, string>>;
 
-interface RuntimeProxyResponse {
-  status: number;
-  statusText: string;
-  contentType?: string | null;
-  body: string;
-}
-
 const RUNTIME_PROXY_ORIGIN = "http://openagent.runtime";
 const RUNTIME_ASSET_ORIGIN = "openagent-runtime://localhost";
 
@@ -76,11 +73,7 @@ async function runtimeProxyFetch(input: RequestInfo | URL, init: RequestInit = {
       body: typeof init.body === "string" ? init.body : null,
     },
   });
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.contentType ? { "content-type": response.contentType } : undefined,
-  });
+  return createRuntimeProxyResponse(response);
 }
 
 export class TauriTransport implements OpenAgentTransport {

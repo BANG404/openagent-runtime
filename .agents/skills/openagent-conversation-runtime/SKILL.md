@@ -13,6 +13,11 @@ state transition over reconciliation or reconstruction heuristics.
 - Durable conversation behavior and live event production belong in
   `rust/openagent-runtime`; never implement a second execution path in
   `openagent-app`, Tauri, HTTP, or TypeScript adapters.
+- Preserve HTTP no-body semantics through the Tauri Runtime proxy. Responses
+  with status 204, 205, or 304 must construct the frontend `Response` with a
+  null body even when the native proxy represents the empty payload as a
+  string; otherwise successful branch and conversation mutations throw before
+  the typed HTTP transport can reconcile durable state.
 - Serializable request and command-routing types belong in
   `rust/openagent-protocol`. Keep cancellation state, event buses, storage,
   providers, tools, and workspace behavior out of the protocol crate.
