@@ -196,11 +196,11 @@ pub(super) async fn compact_history_middleware(
     force: bool,
     context_compaction_threshold: usize,
     cancellation: Option<Arc<crate::state::ChatCancellation>>,
-) -> (Vec<Message>, bool, bool) {
+) -> (Vec<Message>, bool, bool, Option<String>) {
     let runtime_messages = history.iter().map(to_serializable).collect::<Vec<_>>();
     let provider_history = messages_for_provider_from_serializable(&runtime_messages);
     if !force && !config.context_compaction_enabled {
-        return (provider_history, false, false);
+        return (provider_history, false, false, None);
     }
     let threshold = if force {
         1
@@ -226,7 +226,7 @@ pub(super) async fn compact_history_middleware(
         if force {
             emit_compaction_progress(events, conv_id, "skipped", None);
         }
-        return (provider_history, false, false);
+        return (provider_history, false, false, None);
     };
     if !force {
         emit_compaction_progress(events, conv_id, "checking", None);
@@ -241,7 +241,12 @@ pub(super) async fn compact_history_middleware(
             "failed",
             Some("No compaction model configured"),
         );
-        return (history, false, false);
+        return (
+            history,
+            false,
+            false,
+            Some("No compaction model configured".to_string()),
+        );
     }
 
     emit_compaction_progress(events, conv_id, "summarizing", None);
@@ -254,7 +259,7 @@ pub(super) async fn compact_history_middleware(
         let error = "Context compaction has no room after the system prompt";
         tracing::warn!("{error}");
         emit_compaction_progress(events, conv_id, "failed", Some(error));
-        return (provider_history, false, false);
+        return (provider_history, false, false, Some(error.to_string()));
     }
     let task = format!(
         "{}\n\nMaximum summary size: {summary_budget} estimated tokens.",
@@ -265,8 +270,8 @@ pub(super) async fn compact_history_middleware(
         )
     );
     let preamble = crate::context_compaction::build_summary_preamble(&config.language);
-    let result = await_compaction_request(
-        request_flash_structured_tool_output::<CompactionSummaryResponse, _>(
+    let compaction_request = async {
+        let request = request_flash_structured_tool_output::<CompactionSummaryResponse, _>(
             config,
             &summary_agent,
             preamble,
@@ -276,15 +281,22 @@ pub(super) async fn compact_history_middleware(
             },
             crate::context_compaction::SubmitCompactionSummaryTool::NAME,
             crate::context_compaction::validate_compaction_summary_response,
-        ),
-        cancellation.as_ref(),
-    )
-    .await;
+        );
+        match conv_id {
+            Some(conv_id) => {
+                crate::tools::ACTIVE_CONV_ID
+                    .scope(conv_id.to_string(), request)
+                    .await
+            }
+            None => request.await,
+        }
+    };
+    let result = await_compaction_request(compaction_request, cancellation.as_ref()).await;
 
     match result {
         CompactionRequestOutcome::Cancelled => {
             emit_compaction_progress(events, conv_id, "done", None);
-            (provider_history, false, true)
+            (provider_history, false, true, None)
         }
         CompactionRequestOutcome::Completed(Ok(response)) => {
             match parse_summary_response(&response.summary) {
@@ -292,19 +304,20 @@ pub(super) async fn compact_history_middleware(
                     messages_from_serializable(&build_compacted_history(summary)),
                     true,
                     false,
+                    None,
                 ),
                 None => {
                     let error = "Compaction model returned an empty summary";
                     tracing::warn!("{error}");
                     emit_compaction_progress(events, conv_id, "failed", Some(error));
-                    (provider_history, false, false)
+                    (provider_history, false, false, Some(error.to_string()))
                 }
             }
         }
         CompactionRequestOutcome::Completed(Err(error)) => {
             tracing::warn!("Context compaction failed: {error}");
             emit_compaction_progress(events, conv_id, "failed", Some(&error));
-            (provider_history, false, false)
+            (provider_history, false, false, Some(error))
         }
     }
 }
@@ -419,7 +432,7 @@ pub(super) async fn compact_conversation(
         active_role.as_ref(),
     )
     .await;
-    let (history, was_compacted, was_cancelled) = compact_history_middleware(
+    let (history, was_compacted, was_cancelled, compaction_error) = compact_history_middleware(
         Some(&state.events),
         Some(&conv_id),
         &config,
@@ -434,6 +447,9 @@ pub(super) async fn compact_conversation(
     .await;
     if was_cancelled {
         return Ok(false);
+    }
+    if let Some(error) = compaction_error {
+        return Err(error);
     }
     if !was_compacted {
         return Ok(false);

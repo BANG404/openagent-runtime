@@ -662,7 +662,7 @@ macro_rules! stream_chat_agent_tracked {
                                 history_to_compact.push(boundary_prompt);
                             }
                             let durable_uncompacted = history_to_compact.clone();
-                            let (compacted, did_compact, compaction_was_cancelled) = compact_history_middleware(
+                            let (compacted, did_compact, compaction_was_cancelled, compaction_error) = compact_history_middleware(
                                 Some(&runtime_events),
                                 Some($cid),
                                 $config,
@@ -676,6 +676,10 @@ macro_rules! stream_chat_agent_tracked {
                             ).await;
                             if compaction_was_cancelled {
                                 was_cancelled = true;
+                                break 'after_compaction;
+                            }
+                            if let Some(error) = compaction_error {
+                                stream_error = Some(format!("Context compaction failed: {error}"));
                                 break 'after_compaction;
                             }
                             if !did_compact || compacted.is_empty() {

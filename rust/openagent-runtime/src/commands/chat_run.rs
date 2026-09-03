@@ -633,19 +633,20 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // compaction has written its recovery checkpoint. The compacted return
     // value below is only the provider projection.
     let history_before_compaction = stored_history.clone();
-    let (mut history, was_compacted, compaction_was_cancelled) = compact_history_middleware(
-        Some(&state.events),
-        Some(&conv_id),
-        &config,
-        &chat_agent,
-        stored_history,
-        &system_prompt,
-        &text,
-        false,
-        context_compaction_threshold,
-        Some(cancel_flag.clone()),
-    )
-    .await;
+    let (mut history, was_compacted, compaction_was_cancelled, _compaction_error) =
+        compact_history_middleware(
+            Some(&state.events),
+            Some(&conv_id),
+            &config,
+            &chat_agent,
+            stored_history,
+            &system_prompt,
+            &text,
+            false,
+            context_compaction_threshold,
+            Some(cancel_flag.clone()),
+        )
+        .await;
 
     {
         let span = tracing::Span::current();
