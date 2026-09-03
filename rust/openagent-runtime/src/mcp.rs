@@ -25,7 +25,12 @@ use rmcp::ServiceExt;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{oneshot, Mutex};
+
+const EXECUTION_TIMEOUT_PARAMETER: &str = "execution_timeout_secs";
+const DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 60;
+const MAX_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 600;
 
 #[derive(serde::Serialize)]
 pub struct McpProbeResult {
@@ -336,26 +341,101 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
         .collect()
 }
 
+fn tool_uses_runtime_execution_timeout(name: &str) -> bool {
+    !name.starts_with("terminal_") && !matches!(name, "ask_user" | "render_mermaid")
+}
+
+fn add_execution_timeout_parameter(
+    definition: &mut rig::completion::ToolDefinition,
+) -> Result<(), String> {
+    if !tool_uses_runtime_execution_timeout(&definition.name) {
+        return Ok(());
+    }
+    let parameters = definition
+        .parameters
+        .as_object_mut()
+        .ok_or_else(|| format!("tool '{}' parameters must be an object", definition.name))?;
+    let properties = parameters
+        .entry("properties")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| format!("tool '{}' properties must be an object", definition.name))?;
+    properties.insert(
+        EXECUTION_TIMEOUT_PARAMETER.to_string(),
+        serde_json::json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MAX_TOOL_EXECUTION_TIMEOUT_SECS,
+            "description": format!(
+                "Stop this tool if it has not completed after this many seconds (default {DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS}, max {MAX_TOOL_EXECUTION_TIMEOUT_SECS})."
+            )
+        }),
+    );
+    Ok(())
+}
+
+fn take_execution_timeout(
+    arguments: &mut serde_json::Value,
+) -> Result<Duration, ToolExecutionError> {
+    let value = arguments
+        .as_object_mut()
+        .and_then(|arguments| arguments.remove(EXECUTION_TIMEOUT_PARAMETER));
+    let seconds = match value {
+        None => DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS,
+        Some(serde_json::Value::Number(value)) => value.as_u64().ok_or_else(|| {
+            ToolExecutionError::invalid_args(format!(
+                "{EXECUTION_TIMEOUT_PARAMETER} must be an integer between 1 and {MAX_TOOL_EXECUTION_TIMEOUT_SECS}"
+            ))
+        })?,
+        Some(_) => {
+            return Err(ToolExecutionError::invalid_args(format!(
+                "{EXECUTION_TIMEOUT_PARAMETER} must be an integer between 1 and {MAX_TOOL_EXECUTION_TIMEOUT_SECS}"
+            )))
+        }
+    };
+    if !(1..=MAX_TOOL_EXECUTION_TIMEOUT_SECS).contains(&seconds) {
+        return Err(ToolExecutionError::invalid_args(format!(
+            "{EXECUTION_TIMEOUT_PARAMETER} must be between 1 and {MAX_TOOL_EXECUTION_TIMEOUT_SECS}"
+        )));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 fn proxy_tool(
-    definition: rig::completion::ToolDefinition,
+    mut definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
-) -> DynamicTool {
+) -> Result<DynamicTool, String> {
+    add_execution_timeout_parameter(&mut definition)?;
     let name = definition.name.clone();
-    DynamicTool::new(
+    let uses_runtime_timeout = tool_uses_runtime_execution_timeout(&name);
+    Ok(DynamicTool::new(
         definition.name,
         definition.description,
         definition.parameters,
-        move |context, arguments| {
+        move |context, mut arguments| {
             let source = source.clone();
             let name = name.clone();
             Box::pin(async move {
+                let timeout = uses_runtime_timeout
+                    .then(|| take_execution_timeout(&mut arguments))
+                    .transpose()?;
                 let arguments = serde_json::to_string(&arguments).map_err(|error| {
                     ToolExecutionError::invalid_args(format!(
                         "failed to serialize MCP tool arguments: {error}"
                     ))
                     .with_source(error)
                 })?;
-                let result = source.execute(&name, &arguments, context).await;
+                let execute = source.execute(&name, &arguments, context);
+                let result = if let Some(timeout) = timeout {
+                    tokio::time::timeout(timeout, execute).await.map_err(|_| {
+                        ToolExecutionError::timeout(format!(
+                            "Tool '{name}' timed out after {} seconds",
+                            timeout.as_secs()
+                        ))
+                    })?
+                } else {
+                    execute.await
+                };
                 if let Some(error) = result.error().or_else(|| result.refusal()) {
                     Err(error.clone())
                 } else {
@@ -363,7 +443,7 @@ fn proxy_tool(
                 }
             })
         },
-    )
+    ))
 }
 
 /// Build a turn-scoped tool registry from the current built-ins and live MCP
@@ -376,7 +456,10 @@ pub async fn compose_tool_server(
 ) -> ToolServerHandle {
     let mut composed = ToolServer::new();
     for definition in base.get_tool_defs(None).await.unwrap_or_default() {
-        composed = composed.dynamic_tool(proxy_tool(definition, base.clone()));
+        match proxy_tool(definition, base.clone()) {
+            Ok(tool) => composed = composed.dynamic_tool(tool),
+            Err(error) => tracing::warn!(error, "skipping invalid built-in tool definition"),
+        }
     }
     for connection in connections {
         let source = &connection.tool_source;
@@ -389,7 +472,10 @@ pub async fn compose_tool_server(
             if source.disabled_tools.contains(&definition.name) {
                 continue;
             }
-            composed = composed.dynamic_tool(proxy_tool(definition, source.tool_server.clone()));
+            match proxy_tool(definition, source.tool_server.clone()) {
+                Ok(tool) => composed = composed.dynamic_tool(tool),
+                Err(error) => tracing::warn!(error, "skipping invalid MCP tool definition"),
+            }
         }
     }
     composed.run()
@@ -451,7 +537,10 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 
 #[cfg(test)]
 mod tests {
-    use super::{build_base_tool_server, compose_tool_server, McpConnectionHandle, McpToolSource};
+    use super::{
+        build_base_tool_server, compose_tool_server, McpConnectionHandle, McpToolSource,
+        EXECUTION_TIMEOUT_PARAMETER,
+    };
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
     use rig::tool::rmcp::McpClientHandler;
@@ -465,6 +554,7 @@ mod tests {
     use rmcp::{ErrorData, ServerHandler, ServiceExt};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::Mutex;
 
     fn assert_portable_schema(schema: &serde_json::Value, path: &str) {
@@ -614,6 +704,104 @@ mod tests {
             .execute("blocked_tool", "{}", &mut ToolContext::new())
             .await;
         assert!(blocked.is_error());
+    }
+
+    #[tokio::test]
+    async fn composed_tool_server_strips_execution_timeout_before_dispatch() {
+        let observed = Arc::new(Mutex::new(None));
+        let tool_observed = observed.clone();
+        let base = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "bounded_tool",
+                "Bounded",
+                serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "value": { "type": "string" } }
+                }),
+                move |_context, arguments| {
+                    let observed = tool_observed.clone();
+                    Box::pin(async move {
+                        *observed.lock().await = Some(arguments);
+                        Ok(ToolOutput::text("done"))
+                    })
+                },
+            ))
+            .run();
+
+        let composed = compose_tool_server(base, &[]).await;
+        let definitions = composed.get_tool_defs(None).await.expect("definitions");
+        assert!(definitions[0]
+            .parameters
+            .get("properties")
+            .and_then(|value| value.get(EXECUTION_TIMEOUT_PARAMETER))
+            .is_some());
+
+        let result = composed
+            .execute(
+                "bounded_tool",
+                r#"{"value":"kept","execution_timeout_secs":1}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+        assert!(result.is_success());
+        assert_eq!(
+            observed.lock().await.as_ref(),
+            Some(&serde_json::json!({ "value": "kept" }))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn composed_tool_server_stops_a_tool_at_its_selected_timeout() {
+        let base = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "slow_tool",
+                "Slow",
+                serde_json::json!({"type": "object", "properties": {}}),
+                |_context, _arguments| {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Ok(ToolOutput::text("too late"))
+                    })
+                },
+            ))
+            .run();
+        let composed = compose_tool_server(base, &[]).await;
+
+        let result = composed
+            .execute(
+                "slow_tool",
+                r#"{"execution_timeout_secs":1}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+
+        assert!(result.is_error());
+        assert!(result
+            .error()
+            .is_some_and(|error| error.to_string().contains("timed out after 1 seconds")));
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_terminal_tools_keep_their_own_waiting_contracts() {
+        let mut server = ToolServer::new();
+        for name in ["ask_user", "render_mermaid", "terminal_read"] {
+            server = server.dynamic_tool(DynamicTool::new(
+                name,
+                name,
+                serde_json::json!({"type": "object", "properties": {}}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("done")) }),
+            ));
+        }
+        let composed = compose_tool_server(server.run(), &[]).await;
+
+        for definition in composed.get_tool_defs(None).await.expect("definitions") {
+            assert!(definition
+                .parameters
+                .get("properties")
+                .and_then(|value| value.get(EXECUTION_TIMEOUT_PARAMETER))
+                .is_none());
+        }
     }
 
     #[tokio::test]

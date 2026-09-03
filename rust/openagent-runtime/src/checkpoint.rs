@@ -542,6 +542,7 @@ pub(crate) fn append_serializable_message(
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageTag {
     ContextCompaction,
+    TerminalPoll,
     GoalBootstrap,
     GraphBootstrap,
     GoalContinuation,
@@ -2738,6 +2739,42 @@ mod checkpoint_message_tests {
         let rig_messages = messages_from_serializable(&[tagged]);
         let provider_message = to_serializable(&rig_messages[0]);
         assert_eq!(provider_message.tag(), None);
+    }
+
+    #[test]
+    fn terminal_poll_tag_survives_checkpoint_json_and_frontend_projection() {
+        let poll = CheckpointMessage::from_provider(SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: "poll-1".to_string(),
+                call_id: None,
+                content: vec![ToolResultContent::json(serde_json::json!({
+                    "output": "still running",
+                    "status": "running",
+                    "temporary": true,
+                    "metadata": { "kind": "terminal_poll" }
+                }))],
+            }],
+            tag: Some(AgentMessageTag::TerminalPoll),
+        });
+        let encoded = serde_json::to_value(CheckpointData {
+            messages: vec![poll],
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        })
+        .expect("serialize checkpoint");
+
+        assert_eq!(encoded["messages"][0]["tags"][0], "terminal_poll");
+        let restored: CheckpointData =
+            serde_json::from_value(encoded).expect("deserialize checkpoint");
+        assert_eq!(
+            restored.messages[0].tags,
+            vec![AgentMessageTag::TerminalPoll]
+        );
+        assert_eq!(
+            checkpoint_agent_messages(&restored.messages)[0].tag(),
+            Some(AgentMessageTag::TerminalPoll)
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
+use crate::mcp::compose_tool_server;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{
     TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
@@ -544,6 +545,7 @@ impl Tool for DispatchRoleTool {
                     sessions: tool.terminal_sessions.clone(),
                 })
                 .run();
+            let tool_server = compose_tool_server(tool_server, &[]).await;
             let state = run_app.state();
             let outcome = send_chat_message_inner_with_profile(
                 run_app.clone(),

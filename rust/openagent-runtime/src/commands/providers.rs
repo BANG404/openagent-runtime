@@ -565,6 +565,7 @@ macro_rules! stream_chat_agent_tracked {
             let mut interrupt: Option<ChatInterrupt> = None;
             let mut usage = rig::completion::Usage::default();
             let mut in_tagged_thinking = false;
+            let mut temporary_terminal_poll = false;
             let mut stream_items: Vec<serde_json::Value> = Vec::new();
             let mut cancel_rx = $cancel.subscribe();
             let mut pause_rx = $cancel.subscribe_stream_pause();
@@ -763,7 +764,9 @@ macro_rules! stream_chat_agent_tracked {
                                         text: part.clone(),
                                         provider_content: Vec::new(),
                                     }],
-                                        tag: None,
+                                        tag: temporary_terminal_poll.then_some(
+                                            crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                        ),
                                     },
                                 ).await;
                                 if let Some(last) = stream_items.last_mut() {
@@ -798,7 +801,9 @@ macro_rules! stream_chat_agent_tracked {
                                         content: vec![crate::checkpoint::SerializableContent::Text {
                                             text: part.clone(),
                                         }],
-                                        tag: None,
+                                        tag: temporary_terminal_poll.then_some(
+                                            crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                        ),
                                     },
                                 ).await;
                                 if let Some(last) = stream_items.last_mut() {
@@ -844,7 +849,9 @@ macro_rules! stream_chat_agent_tracked {
                                         text: chunk.clone(),
                                         provider_content: reasoning.content.clone(),
                                     }],
-                                    tag: None,
+                                    tag: temporary_terminal_poll.then_some(
+                                        crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                    ),
                                 },
                             ).await;
                         }
@@ -888,7 +895,9 @@ macro_rules! stream_chat_agent_tracked {
                                         text: reasoning.clone(),
                                         provider_content: Vec::new(),
                                     }],
-                                    tag: None,
+                                    tag: temporary_terminal_poll.then_some(
+                                        crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                    ),
                                 },
                             ).await;
                             if let Some(last) = stream_items.last_mut() {
@@ -947,7 +956,9 @@ macro_rules! stream_chat_agent_tracked {
                                     signature: tool_call.signature.clone(),
                                     additional_params: tool_call.additional_params.clone(),
                                 }],
-                                tag: None,
+                                tag: temporary_terminal_poll.then_some(
+                                    crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                ),
                             },
                         ).await;
                         if tc_name != "ask_user" {
@@ -1006,6 +1017,8 @@ macro_rules! stream_chat_agent_tracked {
                         let call_id = tool_result.call_id.clone();
                         let result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
                         let content = crate::checkpoint::tool_result_text(&result_content);
+                        let is_temporary_terminal_poll =
+                            crate::terminal::is_temporary_terminal_result(&result_content);
                         $checkpoint_writer.append_stream_message(
                             crate::checkpoint::SerializableMessage::User {
                                 content: vec![crate::checkpoint::SerializableContent::ToolResult {
@@ -1013,9 +1026,12 @@ macro_rules! stream_chat_agent_tracked {
                                     call_id,
                                     content: result_content,
                                 }],
-                                tag: None,
+                                tag: is_temporary_terminal_poll.then_some(
+                                    crate::checkpoint::AgentMessageTag::TerminalPoll,
+                                ),
                             },
                         ).await;
+                        temporary_terminal_poll = is_temporary_terminal_poll;
                         if let Ok(envelope) =
                             serde_json::from_str::<AskUserInterruptEnvelope>(&content)
                         {

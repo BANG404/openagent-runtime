@@ -126,6 +126,12 @@ state transition over reconciliation or reconstruction heuristics.
   unconstrained node that a provider adapter can serialize as an invalid type.
   Exercise the complete built-in registry through each distinct Rig provider
   schema converter so a new tool cannot bypass this contract.
+- Add the optional `execution_timeout_secs` argument to every composed Agent
+  tool except terminal and interrupt tools. Default it to 60 seconds, reject
+  values outside 1 through 600 seconds, remove it before dispatch, and bound the
+  underlying tool future. `ask_user` and `render_mermaid` are interrupt tools;
+  every `terminal_*` tool keeps its own execution and waiting contract. Apply
+  the same composition to primary, resumed, MCP, and delegated-role registries.
 - Keep `ask_user` option schemas as portable string arrays while normalizing the
   common provider-emitted `{ value }`, `{ label }`, and `{ text }` option-object
   shapes into that same string representation before execution. Provider
@@ -145,6 +151,20 @@ state transition over reconciliation or reconstruction heuristics.
   keep each durable source message unchanged.
 - Never send an orphaned `ToolCall` or `ToolResult`. A compacted request may
   contain a ToolResult only when its matching ToolCall remains in that request.
+- `terminal_read` is the background-terminal long poll. When its cursor is
+  current, wait up to `wait_secs` (default 10, maximum 60) for output or process
+  completion. Every observation includes command/session metadata and elapsed
+  execution time; a running observation has `temporary: true` and the
+  `terminal_poll` kind. Persist temporary results and every following Agent
+  message with the durable `terminal_poll` tag so frontends can project the
+  complete activity. A write to a running session continues the same temporary
+  contract. While the newest prompt is temporary, require another
+  `terminal_read`, `terminal_write`, or `terminal_kill`, keep the provider prefix
+  cache-stable by omitting older completed polling call/result rounds only from
+  that request, retain the current matching pair without its display-only Agent
+  text/reasoning, and skip compaction. Do not trim mixed tool-call batches. A
+  terminal-status observation or `terminal_kill` result restores the complete
+  persisted chain to subsequent provider requests.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
 - Keep recalled memory in a typed `memory` item on the triggering user message.

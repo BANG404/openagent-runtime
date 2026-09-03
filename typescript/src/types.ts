@@ -38,6 +38,7 @@ export type ContextCompactionStage =
 
 export type AgentMessageTag =
   | "context_compaction"
+  | "terminal_poll"
   | "goal_bootstrap"
   | "graph_bootstrap"
   | "goal_continuation"
@@ -185,4 +186,3 @@ export interface UserInputRequest {
   submit_label?: string;
   cancel_label?: string;
 }
-

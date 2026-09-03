@@ -15,6 +15,7 @@ use rig::agent::{
     ObservationAction, RequestPatch, StepEventKind, TextDelta, ToolCall, ToolCallAction,
     ToolCallDelta,
 };
+use rig::message::ToolChoice;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1123,8 +1124,11 @@ impl AgentHook for ChatLifecycleHook {
             .ok();
         let prompt = event.prompt;
         let history = event.history;
+        let terminal_poll_history =
+            crate::terminal::cache_stable_terminal_poll_history(history, prompt);
+        let provider_history = terminal_poll_history.as_deref().unwrap_or(history);
         let config = self.config.lock().await.clone();
-        let mut messages = history.to_vec();
+        let mut messages = provider_history.to_vec();
         if !messages.last().is_some_and(|message| {
             crate::checkpoint::to_serializable(message)
                 .has_same_payload(&crate::checkpoint::to_serializable(prompt))
@@ -1163,7 +1167,9 @@ impl AgentHook for ChatLifecycleHook {
                 }
                 crate::checkpoint::SerializableMessage::Assistant { .. } => false,
             });
-        let should_compact = if force_after_tool_result {
+        let should_compact = if terminal_poll_history.is_some() {
+            false
+        } else if force_after_tool_result {
             self.force_compaction_after_tool_result
                 .store(false, Ordering::SeqCst);
             true
@@ -1198,10 +1204,28 @@ impl AgentHook for ChatLifecycleHook {
                 ));
             }
         }
-        if let Some(active_tools) = self.active_tools.as_ref() {
-            return CompletionCallAction::patch(
-                RequestPatch::new().active_tools(active_tools.iter().cloned()),
-            );
+        let mut request_patch = RequestPatch::new();
+        let mut has_request_patch = false;
+        let is_terminal_poll = terminal_poll_history.is_some();
+        if let Some(history) = terminal_poll_history {
+            request_patch = request_patch.history(history);
+            request_patch = request_patch.tool_choice(ToolChoice::Required);
+            has_request_patch = true;
+        }
+        let active_tools = self.active_tools.as_deref().map(Vec::as_slice);
+        if is_terminal_poll {
+            let terminal_tools = ["terminal_read", "terminal_write", "terminal_kill"];
+            let active_terminal_tools = terminal_tools.into_iter().filter(|tool| {
+                active_tools.is_none_or(|active_tools| active_tools.iter().any(|name| name == tool))
+            });
+            request_patch = request_patch.active_tools(active_terminal_tools);
+            has_request_patch = true;
+        } else if let Some(active_tools) = active_tools {
+            request_patch = request_patch.active_tools(active_tools.iter().cloned());
+            has_request_patch = true;
+        }
+        if has_request_patch {
+            return CompletionCallAction::patch(request_patch);
         }
         CompletionCallAction::continue_run()
     }

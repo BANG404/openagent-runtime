@@ -56,6 +56,19 @@ interrupts, retries, or terminal snapshot persistence. See
 [`rust-embedding.md`](rust-embedding.md) for the supported source-integration
 contract and current distribution limits.
 
+The runtime composes built-in, MCP, and delegated-role Agent tools through one
+execution boundary. Non-terminal, non-interrupt tools expose an optional
+`execution_timeout_secs` argument (60 seconds by default, 600 seconds maximum),
+which the runtime removes before dispatch and enforces around the tool future.
+Terminal tools retain their process-oriented lifecycle. `terminal_read`
+long-polls a background session and returns elapsed execution metadata with each
+observation. Running reads and writes, plus the Agent messages they trigger,
+remain in durable checkpoints for frontend projection; the next model request
+must continue through a read, write, or kill. Older polling rounds and
+display-only Agent content are omitted only from active provider requests to
+preserve their stable cache prefix. Terminal completion or an explicit kill
+restores the complete durable chain to the provider projection.
+
 External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
 sessions, runs, text-only run projections, interrupts, cancellation, and SSE.

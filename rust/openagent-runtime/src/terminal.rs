@@ -18,6 +18,8 @@ use crate::tools::{
     AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload, ToolCallError, WorkspaceArc,
     ACTIVE_CONV_ID,
 };
+use rig::completion::Message;
+use rig::message::{AssistantContent, ToolResultContent, UserContent};
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -40,6 +42,9 @@ const MAX_FG_OUTPUT_BYTES: usize = 200 * 1024;
 const MAX_ACTIVE_SESSIONS: usize = 20;
 const DEFAULT_FG_TIMEOUT_SECS: u64 = 30;
 const MAX_FG_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_READ_WAIT_SECS: u64 = 10;
+const MAX_READ_WAIT_SECS: u64 = 60;
+const TERMINAL_POLL_METADATA_KIND: &str = "terminal_poll";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -153,6 +158,13 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1047,14 +1059,39 @@ pub struct TerminalReadArgs {
     pub session_id: String,
     #[serde(default)]
     pub from_byte: Option<usize>,
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalReadOutput {
     pub output: String,
     pub next_cursor: usize,
     pub truncated: bool,
     pub status: String,
+    pub temporary: bool,
+    pub metadata: TerminalPollMetadata,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalPollMetadata {
+    pub kind: String,
+    pub session_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub started_at: i64,
+    pub execution_time_ms: i64,
+}
+
+fn terminal_poll_metadata(session: &TerminalSession) -> TerminalPollMetadata {
+    TerminalPollMetadata {
+        kind: TERMINAL_POLL_METADATA_KIND.to_string(),
+        session_id: session.id.clone(),
+        command: session.command.clone(),
+        cwd: session.cwd.clone(),
+        started_at: session.started_at,
+        execution_time_ms: now_millis().saturating_sub(session.started_at.saturating_mul(1_000)),
+    }
 }
 
 pub struct TerminalReadTool {
@@ -1068,7 +1105,7 @@ impl Tool for TerminalReadTool {
     type Output = TerminalReadOutput;
 
     fn description(&self) -> String {
-        "Read accumulated output from a background terminal session. Pass `from_byte` (the previous call's `next_cursor`) for incremental reads — omit it to get the whole buffer. `truncated=true` means the buffer overflowed and the earliest bytes were dropped.".to_string()
+        "Wait for and read output from a background terminal session. Pass `from_byte` (the previous call's `next_cursor`) for incremental reads; when no newer output is available and the process is still running, the call waits up to `wait_secs` before returning the latest observation. A running observation is a temporary ToolResult: inspect it, then call terminal_read again or use terminal_write / terminal_kill. `truncated=true` means the buffer overflowed and the earliest bytes were dropped.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1077,7 +1114,8 @@ impl Tool for TerminalReadTool {
             "additionalProperties": false,
             "properties": {
                 "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." },
-                "from_byte": { "type": "integer", "description": "Absolute byte offset to start from (use next_cursor from the previous read)." }
+                "from_byte": { "type": "integer", "description": "Absolute byte offset to start from (use next_cursor from the previous read)." },
+                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_READ_WAIT_SECS, "description": "Wait up to this many seconds for new output or process completion when the cursor is current (default 10, max 60). Use 0 for an immediate snapshot." }
             },
             "required": ["session_id"]
         })
@@ -1093,16 +1131,151 @@ impl Tool for TerminalReadTool {
                 .cloned()
                 .ok_or_else(|| ToolCallError(format!("Unknown session_id: {}", args.session_id)))?
         };
-        let buf = session.output.lock().await;
-        let (output, total, truncated) = buf.read_from(args.from_byte.unwrap_or(0));
-        let status = session.status.lock().await.short();
-        Ok(TerminalReadOutput {
-            output,
-            next_cursor: total,
-            truncated,
-            status,
-        })
+        let from_byte = args.from_byte.unwrap_or(0);
+        let wait_secs = args
+            .wait_secs
+            .unwrap_or(DEFAULT_READ_WAIT_SECS)
+            .min(MAX_READ_WAIT_SECS);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        loop {
+            let (output, next_cursor, truncated) = session.output.lock().await.read_from(from_byte);
+            let status = session.status.lock().await.short();
+            if !output.is_empty() || status != "running" || tokio::time::Instant::now() >= deadline
+            {
+                let temporary = status == "running";
+                return Ok(TerminalReadOutput {
+                    output,
+                    next_cursor,
+                    truncated,
+                    status,
+                    temporary,
+                    metadata: terminal_poll_metadata(&session),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
+}
+
+fn terminal_poll_output_value(content: &ToolResultContent) -> Option<serde_json::Value> {
+    match content {
+        ToolResultContent::Json { value } => Some(value.clone()),
+        ToolResultContent::Text(text) => serde_json::from_str(&text.text).ok(),
+        ToolResultContent::Image(_) => None,
+    }
+}
+
+/// Temporary terminal observations remain durable for transcript projection,
+/// while the active Rig run omits completed polling pairs from later requests.
+pub(crate) fn is_temporary_terminal_result(content: &[ToolResultContent]) -> bool {
+    content.iter().any(|content| {
+        let Some(value) = terminal_poll_output_value(content) else {
+            return false;
+        };
+        value.get("temporary").and_then(serde_json::Value::as_bool) == Some(true)
+            && value
+                .get("metadata")
+                .and_then(|metadata| metadata.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                == Some(TERMINAL_POLL_METADATA_KIND)
+    })
+}
+
+fn temporary_terminal_result_ids(message: &Message) -> Option<std::collections::HashSet<String>> {
+    let Message::User { content } = message else {
+        return None;
+    };
+    let mut ids = std::collections::HashSet::new();
+    for item in content.iter() {
+        let UserContent::ToolResult(result) = item else {
+            return None;
+        };
+        let result_content = result.content.iter().cloned().collect::<Vec<_>>();
+        if !is_temporary_terminal_result(&result_content) {
+            return None;
+        }
+        ids.insert(result.id.clone());
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn projected_terminal_poll_call(
+    message: &Message,
+    result_ids: &std::collections::HashSet<String>,
+) -> Option<Message> {
+    let Message::Assistant { id, content } = message else {
+        return None;
+    };
+    let calls = content
+        .iter()
+        .filter_map(|item| match item {
+            AssistantContent::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if calls.is_empty()
+        || calls.len() != result_ids.len()
+        || calls.iter().any(|call| {
+            !matches!(
+                call.function.name.as_str(),
+                "terminal_read" | "terminal_write"
+            ) || !result_ids.contains(call.id.as_str())
+        })
+    {
+        return None;
+    }
+    Some(Message::Assistant {
+        id: id.clone(),
+        content: rig::OneOrMany::many(calls.into_iter().map(AssistantContent::ToolCall)).ok()?,
+    })
+}
+
+fn is_matching_terminal_poll_call(
+    message: &Message,
+    result_ids: &std::collections::HashSet<String>,
+) -> bool {
+    projected_terminal_poll_call(message, result_ids).is_some()
+}
+
+/// Keep the prefix before terminal polling byte-stable. The newest temporary
+/// ToolResult remains the request prompt with its matching terminal management
+/// ToolCall in history; only older polling pairs are omitted. Once the prompt
+/// reports a terminal status, this returns `None` and Rig sends the complete
+/// durable chain again.
+pub(crate) fn cache_stable_terminal_poll_history(
+    history: &[Message],
+    prompt: &Message,
+) -> Option<Vec<Message>> {
+    let current_result_ids = temporary_terminal_result_ids(prompt)?;
+    let current_call = projected_terminal_poll_call(history.last()?, &current_result_ids)?;
+
+    let mut omit = vec![false; history.len()];
+    for index in 1..history.len() {
+        let Some(result_ids) = temporary_terminal_result_ids(&history[index]) else {
+            continue;
+        };
+        if is_matching_terminal_poll_call(&history[index - 1], &result_ids) {
+            omit[index - 1] = true;
+            omit[index] = true;
+        }
+    }
+    let current_index = history.len() - 1;
+    Some(
+        history
+            .iter()
+            .zip(omit)
+            .enumerate()
+            .filter_map(|(index, (message, omit))| {
+                if omit {
+                    None
+                } else if index == current_index {
+                    Some(current_call.clone())
+                } else {
+                    Some(message.clone())
+                }
+            })
+            .collect(),
+    )
 }
 
 // ─── terminal_write ──────────────────────────────────────────────────────────
@@ -1118,6 +1291,9 @@ pub struct TerminalWriteArgs {
 #[derive(Serialize)]
 pub struct TerminalWriteOutput {
     pub bytes_written: usize,
+    pub status: String,
+    pub temporary: bool,
+    pub metadata: TerminalPollMetadata,
 }
 
 pub struct TerminalWriteTool {
@@ -1131,7 +1307,7 @@ impl Tool for TerminalWriteTool {
     type Output = TerminalWriteOutput;
 
     fn description(&self) -> String {
-        "Write data to a background session's stdin. Set `append_newline=true` (default) to submit a line.".to_string()
+        "Write data to a background session's stdin. Set `append_newline=true` (default) to submit a line. Writing to a running process remains a temporary terminal observation; follow it with terminal_read or terminal_kill.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1173,8 +1349,12 @@ impl Tool for TerminalWriteTool {
             .flush()
             .await
             .map_err(|e| ToolCallError(format!("flush failed: {e}")))?;
+        let status = session.status.lock().await.short();
         Ok(TerminalWriteOutput {
             bytes_written: bytes.len(),
+            temporary: status == "running",
+            status,
+            metadata: terminal_poll_metadata(&session),
         })
     }
 }
@@ -1307,9 +1487,10 @@ impl Tool for TerminalListTool {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_shell_command, command_requires_approval, start_background_session, ShellKind,
-        TerminalBuffer, TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalSessions,
-        TerminalStatus, MAX_OUTPUT_BYTES,
+        build_shell_command, cache_stable_terminal_poll_history, command_requires_approval,
+        now_secs, start_background_session, ShellKind, TerminalBuffer, TerminalExecArgs,
+        TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool, TerminalSession,
+        TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]
@@ -1317,7 +1498,12 @@ mod tests {
         ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
         SharedProcessSandbox,
     };
-    use rig::tool::Tool;
+    use rig::completion::Message;
+    use rig::message::{
+        AssistantContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
+    };
+    use rig::tool::{Tool, ToolContext};
+    use rig::OneOrMany;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -1411,6 +1597,197 @@ mod tests {
         assert_eq!(buffer.dropped_prefix, 7);
         assert_eq!(buffer.read_from(0).0.len(), MAX_OUTPUT_BYTES);
         assert!(buffer.read_from(0).2);
+    }
+
+    #[tokio::test]
+    async fn terminal_read_returns_temporary_observation_metadata_while_running() {
+        let mut output = TerminalBuffer::new();
+        output.append(b"latest output");
+        let session = Arc::new(TerminalSession {
+            id: "session-1".to_string(),
+            command: "cargo test".to_string(),
+            cwd: "/workspace".to_string(),
+            started_at: now_secs().saturating_sub(2),
+            status: Mutex::new(TerminalStatus::Running),
+            output: Mutex::new(output),
+            stdin: Mutex::new(None),
+            child: Mutex::new(None),
+        });
+        let sessions = Arc::new(Mutex::new(HashMap::from([(session.id.clone(), session)])));
+
+        let result = TerminalReadTool { sessions }
+            .call(
+                &mut ToolContext::new(),
+                TerminalReadArgs {
+                    session_id: "session-1".to_string(),
+                    from_byte: Some(0),
+                    wait_secs: Some(0),
+                },
+            )
+            .await
+            .expect("terminal read");
+
+        assert_eq!(result.output, "latest output");
+        assert!(result.temporary);
+        assert_eq!(result.metadata.kind, "terminal_poll");
+        assert_eq!(result.metadata.session_id, "session-1");
+        assert!(result.metadata.execution_time_ms >= 2_000);
+    }
+
+    fn terminal_call(id: &str, name: &str) -> Message {
+        Message::Assistant {
+            id: None,
+            content: OneOrMany::one(AssistantContent::ToolCall(ToolCall {
+                id: id.to_string(),
+                call_id: None,
+                function: ToolFunction {
+                    name: name.to_string(),
+                    arguments: serde_json::json!({ "session_id": "session-1" }),
+                },
+                signature: None,
+                additional_params: None,
+            })),
+        }
+    }
+
+    fn terminal_poll_call(id: &str) -> Message {
+        terminal_call(id, "terminal_read")
+    }
+
+    fn terminal_call_with_text(id: &str, name: &str) -> Message {
+        let Message::Assistant { content, .. } = terminal_call(id, name) else {
+            unreachable!();
+        };
+        Message::Assistant {
+            id: None,
+            content: OneOrMany::many(
+                std::iter::once(AssistantContent::Text(Text::new("still waiting"))).chain(content),
+            )
+            .expect("assistant content"),
+        }
+    }
+
+    fn terminal_poll_result(id: &str, temporary: bool) -> Message {
+        Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: id.to_string(),
+                call_id: None,
+                content: OneOrMany::one(ToolResultContent::json(serde_json::json!({
+                    "output": "progress",
+                    "status": if temporary { "running" } else { "exited:0" },
+                    "temporary": temporary,
+                    "metadata": {
+                        "kind": "terminal_poll",
+                        "session_id": "session-1"
+                    }
+                }))),
+            })),
+        }
+    }
+
+    #[test]
+    fn temporary_terminal_poll_keeps_only_the_latest_observation_in_provider_history() {
+        let original_prompt = Message::User {
+            content: OneOrMany::one(UserContent::Text(Text::new("run the tests"))),
+        };
+        let history = vec![
+            original_prompt.clone(),
+            terminal_poll_call("poll-1"),
+            terminal_poll_result("poll-1", true),
+            terminal_call_with_text("poll-2", "terminal_read"),
+            terminal_poll_result("poll-2", true),
+            terminal_call_with_text("poll-3", "terminal_read"),
+        ];
+
+        let projected =
+            cache_stable_terminal_poll_history(&history, &terminal_poll_result("poll-3", true))
+                .expect("temporary prompt");
+
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0], original_prompt);
+        assert_eq!(projected[1], terminal_poll_call("poll-3"));
+    }
+
+    #[test]
+    fn terminal_write_to_a_running_session_continues_the_temporary_projection() {
+        let original_prompt = Message::User {
+            content: OneOrMany::one(UserContent::Text(Text::new("run the server"))),
+        };
+        let history = vec![
+            original_prompt.clone(),
+            terminal_poll_call("poll-1"),
+            terminal_poll_result("poll-1", true),
+            terminal_call_with_text("write-1", "terminal_write"),
+        ];
+
+        let projected =
+            cache_stable_terminal_poll_history(&history, &terminal_poll_result("write-1", true))
+                .expect("temporary write prompt");
+
+        assert_eq!(
+            projected,
+            [original_prompt, terminal_call("write-1", "terminal_write")]
+        );
+    }
+
+    #[test]
+    fn temporary_terminal_poll_does_not_trim_a_mixed_tool_batch() {
+        let mixed_call = Message::Assistant {
+            id: None,
+            content: OneOrMany::many([
+                match terminal_poll_call("poll-2") {
+                    Message::Assistant { content, .. } => content.first().clone(),
+                    _ => unreachable!(),
+                },
+                AssistantContent::ToolCall(ToolCall {
+                    id: "read-1".to_string(),
+                    call_id: None,
+                    function: ToolFunction {
+                        name: "read_file".to_string(),
+                        arguments: serde_json::json!({ "file_path": "README.md" }),
+                    },
+                    signature: None,
+                    additional_params: None,
+                }),
+            ])
+            .expect("mixed tool calls"),
+        };
+        let mixed_result = Message::User {
+            content: OneOrMany::many([
+                match terminal_poll_result("poll-2", true) {
+                    Message::User { content } => content.first().clone(),
+                    _ => unreachable!(),
+                },
+                UserContent::ToolResult(ToolResult {
+                    id: "read-1".to_string(),
+                    call_id: None,
+                    content: OneOrMany::one(ToolResultContent::text("contents")),
+                }),
+            ])
+            .expect("mixed tool results"),
+        };
+        let history = vec![
+            terminal_poll_call("poll-1"),
+            terminal_poll_result("poll-1", true),
+            mixed_call,
+        ];
+
+        assert!(cache_stable_terminal_poll_history(&history, &mixed_result).is_none());
+    }
+
+    #[test]
+    fn completed_terminal_observation_restores_the_complete_provider_history() {
+        let history = vec![
+            terminal_poll_call("poll-1"),
+            terminal_poll_result("poll-1", true),
+            terminal_poll_call("poll-2"),
+        ];
+
+        assert!(cache_stable_terminal_poll_history(
+            &history,
+            &terminal_poll_result("poll-2", false),
+        )
+        .is_none());
     }
 
     #[cfg(windows)]
