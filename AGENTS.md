@@ -161,7 +161,7 @@ cd harness-typescript && bun run check && bun run check:openapi && bun test
 The SDK workspace supplies the application package and dependencies:
 
 ```bash
-cargo fmt --workspace -- --check
+cargo fmt --all -- --check
 cargo test --workspace
 cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl --cases rust/openagent-benchmark/fixtures/chat-regression.jsonl
 bun scripts/test-agent-runtime-model.mjs --base origin/main
@@ -183,6 +183,8 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 
 ## Safety and verification
 
+- Keep platform-specific helpers behind the same `cfg` boundary as their
+  consumers so native builds remain warning-free on every host platform.
 - This private repository uses direct, focused pushes to `main`; it does not use
   pull requests or run CI for ordinary `main` updates. Local verification is the
   authoring gate, so run the affected commands above before each push.

@@ -109,6 +109,7 @@ pub fn std_command_in_workspace(workspace: &str, program: &str, args: &[&str]) -
     command
 }
 
+#[cfg(any(windows, test))]
 fn decode_windows_command_output(bytes: &[u8]) -> String {
     let looks_utf16 =
         bytes.len() >= 2 && bytes.len() % 2 == 0 && bytes.chunks_exact(2).any(|pair| pair[1] == 0);
@@ -170,6 +171,7 @@ pub async fn list_distributions() -> Result<Vec<WslDistribution>, String> {
         .collect())
 }
 
+#[cfg(windows)]
 async fn ensure_distribution_exists(distribution: &str) -> Result<(), String> {
     let distributions = installed_distribution_names().await?;
     if distributions.iter().any(|name| name == distribution) {

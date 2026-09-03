@@ -141,7 +141,7 @@ impl CommandSnapshot {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub(super) fn append_to(&self, command: &mut Command) {
         command.arg(&self.program).args(&self.args);
     }

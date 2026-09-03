@@ -114,7 +114,15 @@ export async function prepareLinuxSandboxHelper({
       "--target-dir",
       resolvedTargetDirectory,
     ],
-    { stdio: "inherit" },
+    {
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        CFLAGS: [process.env.CFLAGS, "-Wno-missing-field-initializers"]
+          .filter(Boolean)
+          .join(" "),
+      },
+    },
   );
 
   const profileDirectory = profile === "dev" ? "debug" : "release";
