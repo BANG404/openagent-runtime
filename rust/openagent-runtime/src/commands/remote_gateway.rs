@@ -3805,25 +3805,41 @@ async fn validate_fork_point(
     let memory = memory
         .as_ref()
         .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
-    let metas = memory
-        .get_checkpoint_metas(conv_id.to_string())
+    let checkpoints = memory
+        .get_renderable_checkpoints(conv_id.to_string())
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     let branches = memory
         .get_branches(conv_id.to_string())
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    validate_renderable_fork_point(
+        &checkpoints,
+        &branches,
+        source_checkpoint_id,
+        message_id,
+        requested_parent,
+    )
+}
+
+fn validate_renderable_fork_point(
+    checkpoints: &[crate::checkpoint::RenderableCheckpoint],
+    branches: &[BranchMeta],
+    source_checkpoint_id: &str,
+    message_id: &str,
+    requested_parent: Option<&str>,
+) -> Result<String, GatewayError> {
     let parent_branch_id = branches
         .iter()
         .find(|branch| branch.head_checkpoint_id.as_deref() == Some(source_checkpoint_id))
         .map(|branch| branch.id.clone())
         .ok_or_else(|| GatewayError::bad_request("Fork source is not a branch head"))?;
-    let parents = metas
+    let parents = checkpoints
         .iter()
-        .map(|meta| {
+        .map(|checkpoint| {
             (
-                meta.checkpoint_id.clone(),
-                meta.parent_checkpoint_id.clone(),
+                checkpoint.meta.checkpoint_id.clone(),
+                checkpoint.meta.parent_checkpoint_id.clone(),
             )
         })
         .collect::<HashMap<_, _>>();
@@ -3835,19 +3851,19 @@ async fn validate_fork_point(
     }
     path.reverse();
     for checkpoint_id in path {
-        let Some((meta, snapshot)) = memory
-            .get_checkpoint(checkpoint_id)
-            .await
-            .map_err(|error| GatewayError::bad_request(error.to_string()))?
+        let Some(checkpoint) = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.meta.checkpoint_id == checkpoint_id)
         else {
             continue;
         };
-        if snapshot
+        if checkpoint
+            .data
             .messages
             .iter()
             .any(|message| message.role == "user" && message.id == message_id)
         {
-            if meta.parent_checkpoint_id.as_deref() == requested_parent {
+            if checkpoint.meta.parent_checkpoint_id.as_deref() == requested_parent {
                 return Ok(parent_branch_id);
             }
             return Err(GatewayError::bad_request(
@@ -4464,6 +4480,66 @@ mod tests {
             .unwrap()
             .remove("source_checkpoint_id");
         assert!(serde_json::from_value::<ForkRunRequest>(missing_source).is_err());
+    }
+
+    #[test]
+    fn fork_validation_uses_the_renderable_parent_after_recovery_nodes_are_collapsed() {
+        let checkpoints = vec![crate::checkpoint::RenderableCheckpoint {
+            meta: crate::checkpoint::CheckpointMeta {
+                thread_id: "conversation".into(),
+                checkpoint_id: "visible-final".into(),
+                parent_checkpoint_id: None,
+                metadata: "{}".into(),
+                created_at: 2,
+            },
+            data: CheckpointData {
+                messages: vec![CheckpointMessage {
+                    id: "edited-message".into(),
+                    role: "user".into(),
+                    content: Vec::new(),
+                    items: None,
+                    status: crate::checkpoint::CheckpointMessageStatus::Completed,
+                    timestamp: 1,
+                    first_token_at: None,
+                    completed_at: Some(1),
+                    tags: Vec::new(),
+                }],
+                file_change_ids: Vec::new(),
+                phase: Some(CheckpointPhase::FinalCompleted),
+                flow: None,
+            },
+            follow_up_suggestions: Vec::new(),
+        }];
+        let branches = vec![BranchMeta {
+            id: "selected-branch".into(),
+            conv_id: "conversation".into(),
+            parent_branch_id: None,
+            forked_from_checkpoint_id: None,
+            forked_from_message_id: None,
+            head_checkpoint_id: Some("visible-final".into()),
+            created_at: 1,
+            updated_at: 2,
+        }];
+
+        assert_eq!(
+            validate_renderable_fork_point(
+                &checkpoints,
+                &branches,
+                "visible-final",
+                "edited-message",
+                None,
+            )
+            .unwrap(),
+            "selected-branch"
+        );
+        assert!(validate_renderable_fork_point(
+            &checkpoints,
+            &branches,
+            "visible-final",
+            "edited-message",
+            Some("hidden-before-completion"),
+        )
+        .is_err());
     }
 
     #[test]

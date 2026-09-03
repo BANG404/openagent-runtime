@@ -246,7 +246,10 @@ state transition over reconciliation or reconstruction heuristics.
   `forked_from_message_id`. Carry the selected branch-head checkpoint in the
   fork request and use that explicit source for ancestry validation and parent
   branch selection; do not re-read the independently mutable global active tip
-  to infer which path the user edited.
+  to infer which path the user edited. Validate both message ancestry and its
+  parent against the same renderable checkpoint projection sent to clients;
+  never reintroduce collapsed recovery-node parents from raw checkpoint rows
+  while checking a client-selected fork point.
 
 ## Filesystem authorization
 
