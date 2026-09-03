@@ -118,9 +118,7 @@ export async function prepareLinuxSandboxHelper({
       stdio: "inherit",
       env: {
         ...process.env,
-        CFLAGS: [process.env.CFLAGS, "-Wno-missing-field-initializers"]
-          .filter(Boolean)
-          .join(" "),
+        CFLAGS: [process.env.CFLAGS, "-Wno-missing-field-initializers"].filter(Boolean).join(" "),
       },
     },
   );
