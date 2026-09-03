@@ -60,7 +60,9 @@ External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
 sessions, runs, text-only run projections, interrupts, cancellation, and SSE.
 It never exposes the desktop local-capability bridge or durable runtime
-records. The publishable TypeScript package owns no runtime behavior and does
+records. Its Windows executable embeds the OpenAgent product icon so supervised
+and standalone server processes retain the product identity in native process
+surfaces. The publishable TypeScript package owns no runtime behavior and does
 not depend on Tauri.
 
 The supervised desktop process may use the product `/api` routes through the
