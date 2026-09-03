@@ -113,6 +113,7 @@ export class HttpTransport implements OpenAgentTransport {
         const input = request as OpenAgentOperationMap["conversation.fork_remote_run"]["request"];
         await this.write(`/api/conversations/${encodeURIComponent(input.convId)}/fork-runs`, {
           text: input.text,
+          source_checkpoint_id: input.sourceCheckpointId,
           parent_checkpoint_id: input.parentCheckpointId,
           forked_from_message_id: input.forkedFromMessageId,
           attachments: input.attachments,

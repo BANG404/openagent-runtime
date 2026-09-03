@@ -158,6 +158,7 @@ export interface RepairAttachmentBlobRequest {
 export interface ForkRemoteRunRequest {
   convId: string;
   text: string;
+  sourceCheckpointId: string;
   parentCheckpointId: string | null;
   forkedFromMessageId: string;
   attachments: Array<{ locator: string; name: string }>;

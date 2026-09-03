@@ -243,7 +243,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Editing a historical user message branches from the parent of the first
   checkpoint on the selected recovery path containing that message ID.
   `forked_from_checkpoint_id` must not already contain
-  `forked_from_message_id`.
+  `forked_from_message_id`. Carry the selected branch-head checkpoint in the
+  fork request and use that explicit source for ancestry validation and parent
+  branch selection; do not re-read the independently mutable global active tip
+  to infer which path the user edited.
 
 ## Filesystem authorization
 

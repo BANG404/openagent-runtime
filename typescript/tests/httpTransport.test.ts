@@ -149,6 +149,7 @@ describe("HttpTransport", () => {
     await expect(client.forkRemoteConversationRun({
       convId: "conversation-1",
       text: "edited",
+      sourceCheckpointId: "checkpoint-1",
       parentCheckpointId: "checkpoint-0",
       forkedFromMessageId: "message-0",
       attachments: [{ locator: "sha256:abc", name: "file.png" }],
@@ -200,6 +201,7 @@ describe("HttpTransport", () => {
     });
     const forkCall = calls.find((call) => call.url.endsWith("/fork-runs"));
     expect(JSON.parse(forkCall.init.body)).toMatchObject({
+      source_checkpoint_id: "checkpoint-1",
       parent_checkpoint_id: "checkpoint-0",
       forked_from_message_id: "message-0",
       contexts: [{ type: "quote", text: "earlier answer", sourceMessageId: "assistant-0" }],

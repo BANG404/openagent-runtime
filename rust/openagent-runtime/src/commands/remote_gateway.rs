@@ -312,6 +312,7 @@ struct HarnessEventEnvelope {
 #[derive(Deserialize)]
 struct ForkRunRequest {
     text: String,
+    source_checkpoint_id: String,
     #[serde(default)]
     parent_checkpoint_id: Option<String>,
     forked_from_message_id: String,
@@ -2533,11 +2534,11 @@ async fn fork_run(
         validate_model_binding(&state, binding).await?;
     }
 
-    let (workspace, parent_branch_id, active_tip) = conversation_route(&state, &conv_id).await?;
-    validate_fork_point(
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let parent_branch_id = validate_fork_point(
         &state,
         &conv_id,
-        active_tip.as_deref(),
+        &request.source_checkpoint_id,
         &request.forked_from_message_id,
         request.parent_checkpoint_id.as_deref(),
     )
@@ -3795,12 +3796,10 @@ fn validate_message_id(value: &str) -> Result<(), GatewayError> {
 async fn validate_fork_point(
     state: &GatewayState,
     conv_id: &str,
-    active_tip: Option<&str>,
+    source_checkpoint_id: &str,
     message_id: &str,
     requested_parent: Option<&str>,
-) -> Result<(), GatewayError> {
-    let active_tip = active_tip
-        .ok_or_else(|| GatewayError::bad_request("Conversation has no active checkpoint"))?;
+) -> Result<String, GatewayError> {
     let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
@@ -3810,6 +3809,15 @@ async fn validate_fork_point(
         .get_checkpoint_metas(conv_id.to_string())
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let branches = memory
+        .get_branches(conv_id.to_string())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    let parent_branch_id = branches
+        .iter()
+        .find(|branch| branch.head_checkpoint_id.as_deref() == Some(source_checkpoint_id))
+        .map(|branch| branch.id.clone())
+        .ok_or_else(|| GatewayError::bad_request("Fork source is not a branch head"))?;
     let parents = metas
         .iter()
         .map(|meta| {
@@ -3820,7 +3828,7 @@ async fn validate_fork_point(
         })
         .collect::<HashMap<_, _>>();
     let mut path = Vec::new();
-    let mut current = Some(active_tip.to_string());
+    let mut current = Some(source_checkpoint_id.to_string());
     while let Some(checkpoint_id) = current {
         path.push(checkpoint_id.clone());
         current = parents.get(&checkpoint_id).cloned().flatten();
@@ -3840,7 +3848,7 @@ async fn validate_fork_point(
             .any(|message| message.role == "user" && message.id == message_id)
         {
             if meta.parent_checkpoint_id.as_deref() == requested_parent {
-                return Ok(());
+                return Ok(parent_branch_id);
             }
             return Err(GatewayError::bad_request(
                 "Fork checkpoint does not match the selected message",
@@ -4434,6 +4442,28 @@ mod tests {
         };
         assert_eq!(response.status, "ok");
         assert_eq!(response.pid, std::process::id());
+    }
+
+    #[test]
+    fn fork_request_requires_the_selected_source_checkpoint() {
+        let request = serde_json::json!({
+            "text": "edited",
+            "source_checkpoint_id": "selected-tip",
+            "parent_checkpoint_id": "fork-parent",
+            "forked_from_message_id": "edited-message",
+            "user_message_id": "new-user",
+            "assistant_message_id": "new-assistant"
+        });
+
+        let parsed: ForkRunRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(parsed.source_checkpoint_id, "selected-tip");
+
+        let mut missing_source = request;
+        missing_source
+            .as_object_mut()
+            .unwrap()
+            .remove("source_checkpoint_id");
+        assert!(serde_json::from_value::<ForkRunRequest>(missing_source).is_err());
     }
 
     #[test]
