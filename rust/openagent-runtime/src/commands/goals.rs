@@ -360,8 +360,36 @@ pub(crate) async fn execute_goal_graph_from_tool(
                     .collect::<std::collections::HashMap<_, _>>()
             })
             .unwrap_or_default();
+        let mut runnable = Vec::new();
+        {
+            let graph = checkpoint_graph_state(&state, &conv_id)
+                .await
+                .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
+            for node in level {
+                let Some(current) = graph.nodes.iter().find(|current| current.id == node.id) else {
+                    continue;
+                };
+                if current.started || current.status != RunStatus::Running {
+                    continue;
+                }
+                if node.depends_on.iter().all(|dependency| {
+                    graph.nodes.iter().any(|candidate| {
+                        candidate.id == *dependency && candidate.status == RunStatus::Completed
+                    })
+                }) {
+                    runnable.push(node);
+                }
+            }
+        }
+        if runnable.is_empty() {
+            continue;
+        }
+        mark_graph_nodes_started(&state, &conv_id, &runnable).await?;
+        if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
+            writer.persist_current_snapshot_and_select().await?;
+        }
         let mut handles = Vec::new();
-        for node in level {
+        for node in runnable {
             let app_clone = app.clone();
             let model_binding = model_binding.clone();
             let objective = objective.clone();
@@ -425,6 +453,26 @@ pub(crate) async fn execute_goal_graph_from_tool(
         .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
     emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
     Ok(graph_tool_result(&conv_id, &graph, &completed_outputs))
+}
+
+async fn mark_graph_nodes_started(
+    state: &AppState,
+    conv_id: &str,
+    nodes: &[crate::goal::GraphNode],
+) -> Result<(), String> {
+    let mut snapshots = state.conversation_snapshots.lock().await;
+    let snapshot = snapshots
+        .get_mut(conv_id)
+        .ok_or_else(|| "The parent Graph checkpoint is unavailable".to_string())?;
+    let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
+        return Err("The parent checkpoint does not contain a Graph".to_string());
+    };
+    for node in nodes {
+        if let Some(current) = graph.nodes.iter_mut().find(|current| current.id == node.id) {
+            current.started = true;
+        }
+    }
+    Ok(())
 }
 
 struct GraphNodeResult {

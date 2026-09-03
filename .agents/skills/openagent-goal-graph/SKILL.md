@@ -52,6 +52,13 @@ service or event-derived state machine.
   conversation/checkpoint references; do not duplicate child Goal state.
 - Reduce parallel node results through one serialized parent reducer so they
   cannot create competing parent states.
+- Goal To-Dos may be added, updated, or explicitly removed by `update_goal`.
+  Graph topology may be mutated through `update_goal_graph`, but only nodes
+  that have not started may be changed or removed; every mutation revalidates
+  the DAG and is checkpointed before more nested work starts.
+- Graph execution marks nodes started before spawning child conversations and
+  skips completed/started nodes when a mutated graph is executed again. This
+  preserves completed work while allowing newly discovered nodes to run.
 - Persist each Graph advance to both the selected branch head and conversation
   active tip before starting more nested work.
 - Emit `subagent-started` with the node's preallocated assistant message ID and

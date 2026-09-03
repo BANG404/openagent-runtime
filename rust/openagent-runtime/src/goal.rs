@@ -26,6 +26,7 @@ pub fn build_graph_planning_prompt(objective: &str) -> String {
 Create and execute an executable graph by calling create_goal_graph. The graph must include a nodes array. \
 Each node should have id and task; depends_on is optional. Independent nodes may share the same dependency level. \
 Graph status defaults to running; if you cannot create the graph in this turn, explain what is missing and the host will continue the planning context. \
+Use update_goal_graph when execution discovers additional work or an obsolete not-yet-started node. \
 Do not create a fallback, collector, or summarizer node solely to gather outputs: create_goal_graph blocks until all graph nodes finish and returns every node's final output as the tool result. \
 After the tool result returns, summarize the graph execution briefly from that result. Do not implement graph nodes directly in this planning turn."
     )
@@ -145,6 +146,8 @@ pub struct GraphNodeState {
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub status: RunStatus,
+    #[serde(default)]
+    pub started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_conv_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +188,7 @@ impl GraphState {
                 task: node.task.clone(),
                 depends_on: node.depends_on.clone(),
                 status: RunStatus::Running,
+                started: false,
                 child_conv_id: None,
                 child_checkpoint_id: None,
                 result: None,
@@ -512,6 +516,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![vec!["a", "b"], vec!["c"]]
         );
+    }
+
+    #[test]
+    fn graph_nodes_default_to_unstarted_and_legacy_payloads_restore() {
+        let config = GraphConfig {
+            nodes: vec![node("a", &[])],
+        };
+        let mut graph = GraphState::new("execute graph");
+        graph.configure(&config);
+        assert!(!graph.nodes[0].started);
+
+        let legacy = serde_json::json!({
+            "objective": "legacy",
+            "nodes": [{"id": "a", "task": "task a", "depends_on": [], "status": "running"}],
+            "status": "running"
+        });
+        let restored: GraphState = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.nodes[0].started);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::tools::{
     AskUserTool, CreateGoalGraphTool, CreateGoalTool, EditFileTool, GetSkillDescriptionsTool,
     GlobTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool, RenderMermaidTool,
     ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
-    UpdateAgentMemoryTool, UpdateGoalTool, WorkspaceArc, WriteFileTool,
+    UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, WorkspaceArc, WriteFileTool,
 };
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
@@ -107,6 +107,9 @@ pub fn build_base_tool_server(
             runtime_handle: runtime_handle.clone(),
         })
         .tool(UpdateGoalTool {
+            runtime_handle: runtime_handle.clone(),
+        })
+        .tool(UpdateGoalGraphTool {
             runtime_handle: runtime_handle.clone(),
         })
         .tool(CreateGoalGraphTool {

@@ -16,6 +16,7 @@ use glob::Pattern;
 use rig::tool::{Tool, ToolExecutionError};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -244,6 +245,8 @@ pub struct GoalTodoUpdate {
 pub struct UpdateGoalArgs {
     #[serde(default)]
     pub todos: Vec<GoalTodoUpdate>,
+    #[serde(default)]
+    pub remove_todos: Vec<String>,
     pub status: Option<String>,
     pub summary: Option<String>,
 }
@@ -273,7 +276,6 @@ impl Tool for UpdateGoalTool {
         serde_json::json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["todos"],
             "properties": {
                 "todos": {
                     "type": "array",
@@ -297,6 +299,11 @@ impl Tool for UpdateGoalTool {
                         }
                     }
                 },
+                "remove_todos": {
+                    "type": "array",
+                    "description": "Remove existing To-Dos by id.",
+                    "items": { "type": "string", "minLength": 1 }
+                },
                 "status": {
                     "type": "string",
                     "enum": ["running", "completed", "failed", "blocked"],
@@ -314,7 +321,11 @@ impl Tool for UpdateGoalTool {
         _context: &mut rig::tool::ToolContext,
         args: UpdateGoalArgs,
     ) -> Result<String, ToolCallError> {
-        if args.todos.is_empty() && args.status.is_none() && args.summary.is_none() {
+        if args.todos.is_empty()
+            && args.remove_todos.is_empty()
+            && args.status.is_none()
+            && args.summary.is_none()
+        {
             return Err(ToolCallError(
                 "Provide at least one To-Do update, status, or summary".to_string(),
             ));
@@ -347,6 +358,22 @@ impl Tool for UpdateGoalTool {
                 ));
             };
             let mut next = current.clone();
+            let mut removed = HashSet::new();
+            for id in args.remove_todos {
+                if id.trim().is_empty() || id.trim() != id {
+                    return Err(ToolCallError(
+                        "To-Do id must be non-empty without surrounding whitespace".to_string(),
+                    ));
+                }
+                if !removed.insert(id.clone()) {
+                    return Err(ToolCallError(format!(
+                        "To-Do '{id}' is listed more than once"
+                    )));
+                }
+                if !next.todos.iter().any(|todo| todo.id == id) {
+                    return Err(ToolCallError(format!("To-Do '{id}' does not exist")));
+                }
+            }
             for update in args.todos {
                 let id = update.id.trim();
                 if id.is_empty() || id != update.id {
@@ -391,6 +418,7 @@ impl Tool for UpdateGoalTool {
                     });
                 }
             }
+            next.todos.retain(|todo| !removed.contains(&todo.id));
             if let Some(summary) = args.summary {
                 next.summary = Some(summary);
             }
@@ -439,6 +467,241 @@ impl Tool for UpdateGoalTool {
         })
         .to_string())
     }
+}
+
+#[derive(Deserialize)]
+pub struct GraphNodeMutation {
+    pub id: String,
+    pub task: Option<String>,
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct UpdateGoalGraphArgs {
+    #[serde(default)]
+    pub add_nodes: Vec<GraphNodeMutation>,
+    #[serde(default)]
+    pub update_nodes: Vec<GraphNodeMutation>,
+    #[serde(default)]
+    pub remove_node_ids: Vec<String>,
+    pub summary: Option<String>,
+}
+
+pub struct UpdateGoalGraphTool {
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+impl Tool for UpdateGoalGraphTool {
+    const NAME: &'static str = "update_goal_graph";
+    type Error = ToolCallError;
+    type Args = UpdateGoalGraphArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Add, update, or remove not-yet-started nodes in the active Graph. The graph is revalidated and persisted after each mutation. Use this when new work is discovered during execution.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "add_nodes": { "type": "array", "items": {
+                    "type": "object", "required": ["id", "task"], "additionalProperties": false,
+                    "properties": { "id": { "type": "string", "minLength": 1 }, "task": { "type": "string", "minLength": 1 }, "depends_on": { "type": "array", "items": { "type": "string" } } }
+                }},
+                "update_nodes": { "type": "array", "items": {
+                    "type": "object", "required": ["id"], "additionalProperties": false,
+                    "properties": { "id": { "type": "string", "minLength": 1 }, "task": { "type": "string", "minLength": 1 }, "depends_on": { "type": "array", "items": { "type": "string" } } }
+                }},
+                "remove_node_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                "summary": { "type": "string", "minLength": 1 }
+            }
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: UpdateGoalGraphArgs,
+    ) -> Result<String, ToolCallError> {
+        if args.add_nodes.is_empty()
+            && args.update_nodes.is_empty()
+            && args.remove_node_ids.is_empty()
+            && args.summary.is_none()
+        {
+            return Err(ToolCallError(
+                "Provide at least one graph mutation or summary".to_string(),
+            ));
+        }
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let app = self
+            .runtime_handle
+            .get()
+            .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?
+            .clone();
+        let state = app.state();
+        let graph = {
+            let mut snapshots = state.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&conv_id)
+                .ok_or_else(|| ToolCallError("The active checkpoint is unavailable".to_string()))?;
+            let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
+                return Err(ToolCallError(
+                    "The active checkpoint does not contain a Graph".to_string(),
+                ));
+            };
+            let mut next = graph.clone();
+            if let Some(summary) = args.summary {
+                if summary.trim().is_empty() {
+                    return Err(ToolCallError("summary must not be empty".to_string()));
+                }
+                next.summary = Some(summary);
+            }
+            let mut touched = HashSet::new();
+            for id in &args.remove_node_ids {
+                validate_graph_id(id)?;
+                if !touched.insert(id.clone()) {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{id}' is listed more than once"
+                    )));
+                }
+                let node = next
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *id)
+                    .ok_or_else(|| ToolCallError(format!("Graph node '{id}' does not exist")))?;
+                if node.started {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{id}' has already started"
+                    )));
+                }
+                if next.nodes.iter().any(|candidate| {
+                    candidate
+                        .depends_on
+                        .iter()
+                        .any(|dep| dep == id && candidate.id != *id)
+                }) {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{id}' is still required by another node"
+                    )));
+                }
+            }
+            next.nodes
+                .retain(|node| !args.remove_node_ids.iter().any(|id| id == &node.id));
+            for node in args.add_nodes {
+                validate_graph_id(&node.id)?;
+                if node
+                    .task
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|task| !task.is_empty())
+                    .is_none()
+                {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{}' requires a non-empty task",
+                        node.id
+                    )));
+                }
+                if !touched.insert(node.id.clone()) {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{}' is listed more than once",
+                        node.id
+                    )));
+                }
+                next.nodes.push(crate::goal::GraphNodeState {
+                    id: node.id,
+                    task: node.task.unwrap().trim().to_string(),
+                    depends_on: node.depends_on.unwrap_or_default(),
+                    status: RunStatus::Running,
+                    started: false,
+                    child_conv_id: None,
+                    child_checkpoint_id: None,
+                    result: None,
+                });
+            }
+            for node in args.update_nodes {
+                validate_graph_id(&node.id)?;
+                if !touched.insert(node.id.clone()) {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{}' is listed more than once",
+                        node.id
+                    )));
+                }
+                let current = next
+                    .nodes
+                    .iter_mut()
+                    .find(|candidate| candidate.id == node.id)
+                    .ok_or_else(|| {
+                        ToolCallError(format!("Graph node '{}' does not exist", node.id))
+                    })?;
+                if current.started {
+                    return Err(ToolCallError(format!(
+                        "Graph node '{}' has already started",
+                        node.id
+                    )));
+                }
+                if let Some(task) = node.task {
+                    if task.trim().is_empty() {
+                        return Err(ToolCallError(format!(
+                            "Graph node '{}' task must not be empty",
+                            node.id
+                        )));
+                    }
+                    current.task = task.trim().to_string();
+                }
+                if let Some(depends_on) = node.depends_on {
+                    current.depends_on = depends_on;
+                }
+            }
+            let config = GraphConfig {
+                nodes: next
+                    .nodes
+                    .iter()
+                    .map(|node| crate::goal::GraphNode {
+                        id: node.id.clone(),
+                        task: node.task.clone(),
+                        depends_on: node.depends_on.clone(),
+                    })
+                    .collect(),
+            };
+            validate_graph(&config).map_err(ToolCallError)?;
+            next.status = RunStatus::Running;
+            snapshot.flow = Some(FlowState::Graph(next.clone()));
+            next
+        };
+        let writer = ACTIVE_CHECKPOINT_WRITER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ToolCallError("No active checkpoint writer for Graph mutation".to_string())
+            })?;
+        writer
+            .persist_current_snapshot_and_select()
+            .await
+            .map_err(ToolCallError)?;
+        crate::commands::emit_goal_run_updated(
+            state,
+            &conv_id,
+            "graph",
+            FlowState::Graph(graph.clone()),
+        );
+        let graph_json = serde_json::json!({ "nodes": graph.nodes.iter().map(|node| serde_json::json!({"id": node.id, "task": node.task, "depends_on": node.depends_on})).collect::<Vec<_>>() }).to_string();
+        crate::commands::execute_goal_graph_from_tool(app, conv_id, graph_json)
+            .await
+            .map_err(ToolCallError)
+    }
+}
+
+fn validate_graph_id(id: &str) -> Result<(), ToolCallError> {
+    if id.trim().is_empty() || id.trim() != id {
+        return Err(ToolCallError(
+            "Graph node id must be non-empty without surrounding whitespace".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
