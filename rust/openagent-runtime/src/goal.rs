@@ -1,6 +1,133 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub type GraphRuns = Arc<Mutex<HashMap<String, Arc<GraphRunSession>>>>;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GraphProgressUpdate {
+    pub cursor: usize,
+    pub kind: String,
+    pub status: RunStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub node_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<GraphNodeState>,
+}
+
+#[derive(Debug)]
+pub struct GraphRunObservation {
+    pub updates: Vec<GraphProgressUpdate>,
+    pub next_cursor: usize,
+    pub status: RunStatus,
+    pub graph: GraphState,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+struct GraphRunProgress {
+    updates: Vec<GraphProgressUpdate>,
+    status: RunStatus,
+    graph: GraphState,
+    error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct GraphRunSession {
+    pub id: String,
+    pub conv_id: String,
+    pub started_at: i64,
+    progress: Mutex<GraphRunProgress>,
+}
+
+impl GraphRunSession {
+    pub fn new(id: String, conv_id: String, started_at: i64, graph: GraphState) -> Self {
+        Self {
+            id,
+            conv_id,
+            started_at,
+            progress: Mutex::new(GraphRunProgress {
+                updates: Vec::new(),
+                status: RunStatus::Running,
+                graph,
+                error: None,
+            }),
+        }
+    }
+
+    pub async fn record_nodes_started(&self, graph: GraphState, node_ids: Vec<String>) {
+        self.push_update("nodes_started", graph, node_ids, None)
+            .await;
+    }
+
+    pub async fn record_node_finished(&self, graph: GraphState, node: GraphNodeState) {
+        self.push_update("node_finished", graph, Vec::new(), Some(node))
+            .await;
+    }
+
+    pub async fn finish(&self, graph: GraphState) {
+        self.push_update("graph_finished", graph, Vec::new(), None)
+            .await;
+    }
+
+    pub async fn fail(&self, error: String) {
+        let mut progress = self.progress.lock().await;
+        progress.status = RunStatus::Failed;
+        progress.error = Some(error);
+        let cursor = progress.updates.len() + 1;
+        progress.updates.push(GraphProgressUpdate {
+            cursor,
+            kind: "graph_failed".to_string(),
+            status: RunStatus::Failed,
+            node_ids: Vec::new(),
+            node: None,
+        });
+    }
+
+    async fn push_update(
+        &self,
+        kind: &str,
+        graph: GraphState,
+        node_ids: Vec<String>,
+        node: Option<GraphNodeState>,
+    ) {
+        let mut progress = self.progress.lock().await;
+        let cursor = progress.updates.len() + 1;
+        progress.status = graph.status;
+        progress.graph = graph;
+        let status = progress.status;
+        progress.updates.push(GraphProgressUpdate {
+            cursor,
+            kind: kind.to_string(),
+            status,
+            node_ids,
+            node,
+        });
+    }
+
+    pub async fn observe(&self, from_cursor: usize) -> Result<GraphRunObservation, String> {
+        let progress = self.progress.lock().await;
+        if from_cursor > progress.updates.len() {
+            return Err(format!(
+                "from_cursor {from_cursor} is beyond the latest cursor {}",
+                progress.updates.len()
+            ));
+        }
+        Ok(GraphRunObservation {
+            updates: progress.updates[from_cursor..].to_vec(),
+            next_cursor: progress.updates.len(),
+            status: progress.status,
+            graph: progress.graph.clone(),
+            error: progress.error.clone(),
+        })
+    }
+
+    pub async fn is_terminal(&self) -> bool {
+        self.progress.lock().await.status.is_terminal()
+    }
+}
 
 pub fn build_goal_prompt(objective: &str, previous_output: Option<&str>) -> String {
     let mut prompt = format!(
@@ -27,8 +154,8 @@ Create and execute an executable graph by calling create_goal_graph. The graph m
 Each node should have id and task; depends_on is optional. Independent nodes may share the same dependency level. \
 Graph status defaults to running; if you cannot create the graph in this turn, explain what is missing and the host will continue the planning context. \
 Use update_goal_graph when execution discovers additional work or an obsolete not-yet-started node. \
-Do not create a fallback, collector, or summarizer node solely to gather outputs: create_goal_graph blocks until all graph nodes finish and returns every node's final output as the tool result. \
-After the tool result returns, summarize the graph execution briefly from that result. Do not implement graph nodes directly in this planning turn."
+Do not create a fallback, collector, or summarizer node solely to gather outputs: create_goal_graph starts the Graph in the background and graph_read returns its incremental node results. \
+After create_goal_graph returns, call graph_read with the returned run id and cursor until the Graph reaches a terminal status, then summarize the execution briefly. Do not implement graph nodes directly in this planning turn."
     )
 }
 
@@ -487,6 +614,40 @@ mod tests {
         graph.nodes[1].status = RunStatus::Completed;
         graph.reconcile_status();
         assert_eq!(graph.status, RunStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn graph_run_observation_returns_only_updates_after_its_cursor() {
+        let config = GraphConfig {
+            nodes: vec![node("a", &[])],
+        };
+        let mut graph = GraphState::new("execute graph");
+        graph.configure(&config);
+        let session =
+            GraphRunSession::new("run-1".to_string(), "conv-1".to_string(), 0, graph.clone());
+
+        graph.nodes[0].started = true;
+        session
+            .record_nodes_started(graph.clone(), vec!["a".to_string()])
+            .await;
+        let first = session.observe(0).await.unwrap();
+        assert_eq!(first.next_cursor, 1);
+        assert_eq!(first.updates[0].kind, "nodes_started");
+
+        graph.nodes[0].status = RunStatus::Completed;
+        graph.nodes[0].result = Some("done".to_string());
+        graph.reconcile_status();
+        session
+            .record_node_finished(graph.clone(), graph.nodes[0].clone())
+            .await;
+        session.finish(graph).await;
+
+        let incremental = session.observe(first.next_cursor).await.unwrap();
+        assert_eq!(incremental.next_cursor, 3);
+        assert_eq!(incremental.updates.len(), 2);
+        assert_eq!(incremental.updates[0].kind, "node_finished");
+        assert_eq!(incremental.updates[1].kind, "graph_finished");
+        assert_eq!(incremental.status, RunStatus::Completed);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::conversation_memory::{
     normalize_agent_memory_content, AgentMemoryEntry, AgentMemorySaveOutcome, ConversationMemory,
 };
 use crate::goal::{
-    parse_graph_value, validate_graph, FlowState, GoalState, GoalTodo, GraphConfig, GraphState,
-    RunStatus, TodoStatus,
+    parse_graph_value, validate_graph, FlowState, GoalState, GoalTodo, GraphConfig,
+    GraphRunSession, GraphState, RunStatus, TodoStatus,
 };
 use crate::permissions::FileSystemAccess;
 use crate::state::{
@@ -689,7 +689,7 @@ impl Tool for UpdateGoalGraphTool {
             FlowState::Graph(graph.clone()),
         );
         let graph_json = serde_json::json!({ "nodes": graph.nodes.iter().map(|node| serde_json::json!({"id": node.id, "task": node.task, "depends_on": node.depends_on})).collect::<Vec<_>>() }).to_string();
-        crate::commands::execute_goal_graph_from_tool(app, conv_id, graph_json)
+        crate::commands::execute_goal_graph_from_tool(app, conv_id, graph_json, None)
             .await
             .map_err(ToolCallError)
     }
@@ -721,7 +721,7 @@ impl Tool for CreateGoalGraphTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Create and execute an OpenAgent /graph run. Use this proactively when the agent determines the task should be decomposed into dependency-aware graph nodes, even when the user did not type /graph. This call blocks until every dependency level has finished. The tool result contains the final output from every graph node, so do not add fallback/summarizer nodes just to collect results."
+        "Create and start an OpenAgent /graph run in the background. Use this proactively when the agent determines the task should be decomposed into dependency-aware graph nodes, even when the user did not type /graph. The call returns a run id immediately; use graph_read with its cursor to wait for incremental node progress until the Graph finishes. Do not add fallback/summarizer nodes just to collect results."
                 .to_string()
     }
 
@@ -836,11 +836,164 @@ impl Tool for CreateGoalGraphTool {
             state,
             &conv_id,
             "graph",
-            FlowState::Graph(graph_state),
+            FlowState::Graph(graph_state.clone()),
         );
-        crate::commands::execute_goal_graph_from_tool(app, conv_id, graph)
+        let writer = ACTIVE_CHECKPOINT_WRITER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ToolCallError("No active checkpoint writer for Graph execution".to_string())
+            })?;
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let session = Arc::new(GraphRunSession::new(
+            run_id.clone(),
+            conv_id.clone(),
+            unix_now_secs(),
+            graph_state.clone(),
+        ));
+        state
+            .graph_runs
+            .lock()
             .await
-            .map_err(ToolCallError)
+            .insert(run_id.clone(), session.clone());
+        let background_conv_id = conv_id.clone();
+        tokio::spawn(ACTIVE_CONV_ID.scope(
+            background_conv_id.clone(),
+            ACTIVE_CHECKPOINT_WRITER.scope(writer, async move {
+                if let Err(error) = crate::commands::execute_goal_graph_from_tool(
+                    app,
+                    background_conv_id,
+                    graph,
+                    Some(session.clone()),
+                )
+                .await
+                {
+                    session.fail(error).await;
+                }
+            }),
+        ));
+        Ok(serde_json::json!({
+            "run_id": run_id,
+            "conv_id": conv_id,
+            "status": "running",
+            "next_cursor": 0,
+            "graph": graph_state
+        })
+        .to_string())
+    }
+}
+
+const DEFAULT_GRAPH_READ_WAIT_SECS: u64 = 10;
+const MAX_GRAPH_READ_WAIT_SECS: u64 = 60;
+
+#[derive(Deserialize)]
+pub struct GraphReadArgs {
+    pub run_id: String,
+    #[serde(default)]
+    pub from_cursor: Option<usize>,
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct GraphReadOutput {
+    pub run_id: String,
+    pub conv_id: String,
+    pub updates: Vec<crate::goal::GraphProgressUpdate>,
+    pub next_cursor: usize,
+    pub status: RunStatus,
+    pub temporary: bool,
+    pub graph: GraphState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub metadata: GraphPollMetadata,
+}
+
+#[derive(Serialize)]
+pub struct GraphPollMetadata {
+    pub kind: String,
+    pub run_id: String,
+    pub started_at: i64,
+    pub execution_time_ms: i64,
+}
+
+pub struct GraphReadTool {
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+async fn wait_for_graph_session(session: &GraphRunSession, wait_secs: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+    while !session.is_terminal().await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+impl Tool for GraphReadTool {
+    const NAME: &'static str = "graph_read";
+    type Error = ToolCallError;
+    type Args = GraphReadArgs;
+    type Output = GraphReadOutput;
+
+    fn description(&self) -> String {
+        "Wait for incremental progress from a background Graph run. Pass `from_cursor` from the previous `next_cursor`. While the Graph is running, the call waits for the full `wait_secs` even when nodes update; it returns early only when the Graph completes, fails, or blocks. A running observation is temporary and must be followed by another graph_read.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "run_id": { "type": "string", "description": "Run id returned by create_goal_graph." },
+                "from_cursor": { "type": "integer", "minimum": 0, "description": "Incremental event cursor (use next_cursor from the previous read)." },
+                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_GRAPH_READ_WAIT_SECS, "description": "While the Graph is running, wait this full duration before returning accumulated updates (default 10, max 60). A terminal Graph returns early. Use 0 for an immediate snapshot." }
+            },
+            "required": ["run_id"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GraphReadArgs,
+    ) -> Result<GraphReadOutput, ToolCallError> {
+        let app = self
+            .runtime_handle
+            .get()
+            .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?;
+        let session = app
+            .state()
+            .graph_runs
+            .lock()
+            .await
+            .get(&args.run_id)
+            .cloned()
+            .ok_or_else(|| ToolCallError(format!("Unknown graph run_id: {}", args.run_id)))?;
+        let from_cursor = args.from_cursor.unwrap_or(0);
+        session.observe(from_cursor).await.map_err(ToolCallError)?;
+        let wait_secs = args
+            .wait_secs
+            .unwrap_or(DEFAULT_GRAPH_READ_WAIT_SECS)
+            .min(MAX_GRAPH_READ_WAIT_SECS);
+        wait_for_graph_session(&session, wait_secs).await;
+        let observation = session.observe(from_cursor).await.map_err(ToolCallError)?;
+        let temporary = observation.status == RunStatus::Running;
+        Ok(GraphReadOutput {
+            run_id: session.id.clone(),
+            conv_id: session.conv_id.clone(),
+            updates: observation.updates,
+            next_cursor: observation.next_cursor,
+            status: observation.status,
+            temporary,
+            graph: observation.graph,
+            error: observation.error,
+            metadata: GraphPollMetadata {
+                kind: "graph_poll".to_string(),
+                run_id: session.id.clone(),
+                started_at: session.started_at,
+                execution_time_ms: unix_now_secs()
+                    .saturating_sub(session.started_at)
+                    .saturating_mul(1_000),
+            },
+        })
     }
 }
 
@@ -857,7 +1010,10 @@ fn parse_todo_status(status: &str) -> Result<TodoStatus, ToolCallError> {
 
 #[cfg(test)]
 mod goal_tool_tests {
-    use super::normalize_goal_result;
+    use super::{normalize_goal_result, wait_for_graph_session};
+    use crate::goal::{GraphRunSession, GraphState};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn blank_todo_results_are_treated_as_omitted() {
@@ -871,6 +1027,57 @@ mod goal_tool_tests {
             normalize_goal_result(Some("  Three sources verified.  ".to_string())).as_deref(),
             Some("Three sources verified.")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_wait_ignores_incremental_updates_until_the_requested_deadline() {
+        let graph = GraphState::new("test graph");
+        let session = Arc::new(GraphRunSession::new(
+            "run-1".to_string(),
+            "conv-1".to_string(),
+            0,
+            graph.clone(),
+        ));
+        session
+            .record_nodes_started(graph, vec!["node-1".to_string()])
+            .await;
+
+        let waiting = tokio::spawn({
+            let session = session.clone();
+            async move { wait_for_graph_session(&session, 5).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        waiting.await.expect("graph wait task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_wait_returns_when_the_run_finishes() {
+        let graph = GraphState::new("test graph");
+        let session = Arc::new(GraphRunSession::new(
+            "run-1".to_string(),
+            "conv-1".to_string(),
+            0,
+            graph.clone(),
+        ));
+        let waiting = tokio::spawn({
+            let session = session.clone();
+            async move { wait_for_graph_session(&session, 60).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        let mut completed = graph;
+        completed.status = crate::goal::RunStatus::Completed;
+        session.finish(completed).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        waiting.await.expect("graph wait task");
     }
 }
 

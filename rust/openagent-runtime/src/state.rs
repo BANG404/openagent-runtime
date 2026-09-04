@@ -2,6 +2,7 @@ use crate::agent_plugins::AgentPluginRoots;
 use crate::checkpoint::{CheckpointData, SerializableMessage};
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
+use crate::goal::GraphRuns;
 use crate::model::SharedModelBackend;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
@@ -358,6 +359,9 @@ pub struct AppState {
     pub runtime_handle: SharedRuntimeHandle,
     /// Background terminal sessions started via `terminal_start`.
     pub terminal_sessions: TerminalSessions,
+    /// Ephemeral observers for Graph executions. Checkpoint flow remains the
+    /// durable authority; these sessions only provide incremental polling.
+    pub graph_runs: GraphRuns,
     pub terminal_approval_grants: TerminalApprovalGrants,
     pub process_sandbox: Option<SharedProcessSandbox>,
     pub scheduled_chat_hooks: Arc<Mutex<HashMap<String, ScheduledChatHookState>>>,
@@ -412,6 +416,7 @@ impl AppState {
             interrupt_channels,
             runtime_handle,
             terminal_sessions,
+            graph_runs: Arc::new(Mutex::new(HashMap::new())),
             terminal_approval_grants,
             process_sandbox,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),

@@ -154,10 +154,11 @@ state transition over reconciliation or reconstruction heuristics.
   keep each durable source message unchanged.
 - Never send an orphaned `ToolCall` or `ToolResult`. A compacted request may
   contain a ToolResult only when its matching ToolCall remains in that request.
-- `terminal_read` is the background-terminal long poll. When its cursor is
-  current, wait up to `wait_secs` (default 10, maximum 60) for output or process
-  completion. Every observation includes command/session metadata and elapsed
-  execution time; a running observation has `temporary: true` and the
+- `terminal_read` is the background-terminal timed incremental read. While its
+  process is running, wait the full `wait_secs` (default 10, maximum 60) even
+  when output arrives, accumulating bytes from the requested cursor; return
+  early only on process completion. Every observation includes command/session
+  metadata and elapsed execution time; a running observation has `temporary: true` and the
   `terminal_poll` kind. Persist temporary results and every following Agent
   message with the durable `terminal_poll` tag so frontends can project the
   complete activity. A write to a running session continues the same temporary

@@ -292,6 +292,7 @@ fn bypasses_approval(tool_name: &str) -> bool {
             | "update_goal"
             | "create_goal_graph"
             | "update_goal_graph"
+            | "graph_read"
     )
 }
 

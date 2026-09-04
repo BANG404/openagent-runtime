@@ -932,19 +932,17 @@ async fn start_background_session(
         child: Mutex::new(Some(child)),
     });
 
-    // Reader tasks: stream stdout/stderr into the shared buffer.
-    {
+    // Reader tasks stream both pipes into the shared buffer. The process
+    // monitor joins them before publishing a terminal status so a read that
+    // returns on completion includes the process's trailing output.
+    let stdout_reader = {
         let session = session.clone();
-        tokio::spawn(async move {
-            pipe_into_buffer(stdout, &session.output).await;
-        });
-    }
-    {
+        tokio::spawn(async move { pipe_into_buffer(stdout, &session.output).await })
+    };
+    let stderr_reader = {
         let session = session.clone();
-        tokio::spawn(async move {
-            pipe_into_buffer(stderr, &session.output).await;
-        });
-    }
+        tokio::spawn(async move { pipe_into_buffer(stderr, &session.output).await })
+    };
     // Poll without holding the child lock across its lifetime. `terminal_kill`
     // must be able to acquire the same lock and call `start_kill`.
     {
@@ -969,6 +967,8 @@ async fn start_background_session(
                     }
                 };
                 if let Some(result) = result {
+                    let _ = stdout_reader.await;
+                    let _ = stderr_reader.await;
                     let mut status = session.status.lock().await;
                     if !matches!(*status, TerminalStatus::Killed) {
                         *status = match result {
@@ -1105,7 +1105,7 @@ impl Tool for TerminalReadTool {
     type Output = TerminalReadOutput;
 
     fn description(&self) -> String {
-        "Wait for and read output from a background terminal session. Pass `from_byte` (the previous call's `next_cursor`) for incremental reads; when no newer output is available and the process is still running, the call waits up to `wait_secs` before returning the latest observation. A running observation is a temporary ToolResult: inspect it, then call terminal_read again or use terminal_write / terminal_kill. `truncated=true` means the buffer overflowed and the earliest bytes were dropped.".to_string()
+        "Wait for and read incremental output from a background terminal session. Pass `from_byte` (the previous call's `next_cursor`). While the process is running, the call waits for the full `wait_secs` even when output arrives; it returns early only when the process exits. A running observation is a temporary ToolResult: inspect it, then call terminal_read again or use terminal_write / terminal_kill. `truncated=true` means the buffer overflowed and the earliest bytes were dropped.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1115,7 +1115,7 @@ impl Tool for TerminalReadTool {
             "properties": {
                 "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." },
                 "from_byte": { "type": "integer", "description": "Absolute byte offset to start from (use next_cursor from the previous read)." },
-                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_READ_WAIT_SECS, "description": "Wait up to this many seconds for new output or process completion when the cursor is current (default 10, max 60). Use 0 for an immediate snapshot." }
+                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_READ_WAIT_SECS, "description": "While the process is running, wait this full duration before returning accumulated incremental output (default 10, max 60). Process completion returns early. Use 0 for an immediate snapshot." }
             },
             "required": ["session_id"]
         })
@@ -1138,10 +1138,10 @@ impl Tool for TerminalReadTool {
             .min(MAX_READ_WAIT_SECS);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         loop {
-            let (output, next_cursor, truncated) = session.output.lock().await.read_from(from_byte);
             let status = session.status.lock().await.short();
-            if !output.is_empty() || status != "running" || tokio::time::Instant::now() >= deadline
-            {
+            if status != "running" || tokio::time::Instant::now() >= deadline {
+                let (output, next_cursor, truncated) =
+                    session.output.lock().await.read_from(from_byte);
                 let temporary = status == "running";
                 return Ok(TerminalReadOutput {
                     output,
@@ -1172,12 +1172,15 @@ pub(crate) fn is_temporary_terminal_result(content: &[ToolResultContent]) -> boo
         let Some(value) = terminal_poll_output_value(content) else {
             return false;
         };
+        let metadata_kind = value
+            .get("metadata")
+            .and_then(|metadata| metadata.get("kind"))
+            .and_then(serde_json::Value::as_str);
         value.get("temporary").and_then(serde_json::Value::as_bool) == Some(true)
-            && value
-                .get("metadata")
-                .and_then(|metadata| metadata.get("kind"))
-                .and_then(serde_json::Value::as_str)
-                == Some(TERMINAL_POLL_METADATA_KIND)
+            && matches!(
+                metadata_kind,
+                Some(TERMINAL_POLL_METADATA_KIND | "graph_poll")
+            )
     })
 }
 
@@ -1218,7 +1221,7 @@ fn projected_terminal_poll_call(
         || calls.iter().any(|call| {
             !matches!(
                 call.function.name.as_str(),
-                "terminal_read" | "terminal_write"
+                "terminal_read" | "terminal_write" | "graph_read"
             ) || !result_ids.contains(call.id.as_str())
         })
     {
@@ -1634,6 +1637,89 @@ mod tests {
         assert!(result.metadata.execution_time_ms >= 2_000);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn terminal_read_waits_the_requested_duration_despite_available_output() {
+        let mut output = TerminalBuffer::new();
+        output.append(b"available immediately");
+        let session = Arc::new(TerminalSession {
+            id: "session-wait".to_string(),
+            command: "watch".to_string(),
+            cwd: "/workspace".to_string(),
+            started_at: now_secs(),
+            status: Mutex::new(TerminalStatus::Running),
+            output: Mutex::new(output),
+            stdin: Mutex::new(None),
+            child: Mutex::new(None),
+        });
+        let sessions = Arc::new(Mutex::new(HashMap::from([(session.id.clone(), session)])));
+        let waiting = tokio::spawn(async move {
+            TerminalReadTool { sessions }
+                .call(
+                    &mut ToolContext::new(),
+                    TerminalReadArgs {
+                        session_id: "session-wait".to_string(),
+                        from_byte: Some(0),
+                        wait_secs: Some(5),
+                    },
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let result = waiting
+            .await
+            .expect("terminal read task")
+            .expect("terminal read");
+        assert_eq!(result.output, "available immediately");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_read_returns_when_the_process_exits() {
+        let session = Arc::new(TerminalSession {
+            id: "session-exit".to_string(),
+            command: "build".to_string(),
+            cwd: "/workspace".to_string(),
+            started_at: now_secs(),
+            status: Mutex::new(TerminalStatus::Running),
+            output: Mutex::new(TerminalBuffer::new()),
+            stdin: Mutex::new(None),
+            child: Mutex::new(None),
+        });
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            session.id.clone(),
+            session.clone(),
+        )])));
+        let waiting = tokio::spawn(async move {
+            TerminalReadTool { sessions }
+                .call(
+                    &mut ToolContext::new(),
+                    TerminalReadArgs {
+                        session_id: "session-exit".to_string(),
+                        from_byte: Some(0),
+                        wait_secs: Some(60),
+                    },
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+
+        *session.status.lock().await = TerminalStatus::Exited { code: 0 };
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        let result = waiting
+            .await
+            .expect("terminal read task")
+            .expect("terminal read");
+        assert_eq!(result.status, "exited:0");
+        assert!(!result.temporary);
+    }
+
     fn terminal_call(id: &str, name: &str) -> Message {
         Message::Assistant {
             id: None,
@@ -1685,6 +1771,24 @@ mod tests {
         }
     }
 
+    fn graph_poll_result(id: &str, temporary: bool) -> Message {
+        Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: id.to_string(),
+                call_id: None,
+                content: OneOrMany::one(ToolResultContent::json(serde_json::json!({
+                    "updates": [],
+                    "status": if temporary { "running" } else { "completed" },
+                    "temporary": temporary,
+                    "metadata": {
+                        "kind": "graph_poll",
+                        "run_id": "run-1"
+                    }
+                }))),
+            })),
+        }
+    }
+
     #[test]
     fn temporary_terminal_poll_keeps_only_the_latest_observation_in_provider_history() {
         let original_prompt = Message::User {
@@ -1706,6 +1810,27 @@ mod tests {
         assert_eq!(projected.len(), 2);
         assert_eq!(projected[0], original_prompt);
         assert_eq!(projected[1], terminal_poll_call("poll-3"));
+    }
+
+    #[test]
+    fn temporary_graph_poll_uses_the_same_required_follow_up_projection() {
+        let original_prompt = Message::User {
+            content: OneOrMany::one(UserContent::Text(Text::new("run the graph"))),
+        };
+        let history = vec![
+            original_prompt.clone(),
+            terminal_call("graph-1", "graph_read"),
+            graph_poll_result("graph-1", true),
+            terminal_call_with_text("graph-2", "graph_read"),
+        ];
+
+        let projected =
+            cache_stable_terminal_poll_history(&history, &graph_poll_result("graph-2", true))
+                .expect("temporary graph prompt");
+
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0], original_prompt);
+        assert_eq!(projected[1], terminal_call("graph-2", "graph_read"));
     }
 
     #[test]

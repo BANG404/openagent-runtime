@@ -10,7 +10,7 @@ use crate::terminal::{
 };
 use crate::tools::{
     AskUserTool, CreateGoalGraphTool, CreateGoalTool, EditFileTool, GetSkillDescriptionsTool,
-    GlobTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool, RenderMermaidTool,
+    GlobTool, GraphReadTool, GrepTool, LsTool, ReadFileTool, RenderHtmlTool, RenderMermaidTool,
     ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
     UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, WorkspaceArc, WriteFileTool,
 };
@@ -118,6 +118,9 @@ pub fn build_base_tool_server(
             runtime_handle: runtime_handle.clone(),
         })
         .tool(CreateGoalGraphTool {
+            runtime_handle: runtime_handle.clone(),
+        })
+        .tool(GraphReadTool {
             runtime_handle: runtime_handle.clone(),
         })
         .tool(AskUserTool {
@@ -342,7 +345,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
 }
 
 fn tool_uses_runtime_execution_timeout(name: &str) -> bool {
-    !name.starts_with("terminal_") && !matches!(name, "ask_user" | "render_mermaid")
+    !name.starts_with("terminal_") && !matches!(name, "ask_user" | "render_mermaid" | "graph_read")
 }
 
 fn add_execution_timeout_parameter(
@@ -785,7 +788,7 @@ mod tests {
     #[tokio::test]
     async fn interrupt_and_terminal_tools_keep_their_own_waiting_contracts() {
         let mut server = ToolServer::new();
-        for name in ["ask_user", "render_mermaid", "terminal_read"] {
+        for name in ["ask_user", "render_mermaid", "terminal_read", "graph_read"] {
             server = server.dynamic_tool(DynamicTool::new(
                 name,
                 name,

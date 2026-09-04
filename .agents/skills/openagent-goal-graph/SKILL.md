@@ -48,10 +48,19 @@ service or event-derived state machine.
 
 - Start each graph node in its own child conversation/branch with its own
   checkpoint Goal and hidden tagged bootstrap message.
+- `create_goal_graph` starts node execution in a runtime-owned background task
+  and returns its run id immediately. `graph_read` observes the ephemeral run
+  incrementally by cursor while `CheckpointData.flow` remains the only durable
+  Graph authority. A running read waits its full requested duration even when
+  node updates arrive, and returns early only when the Graph becomes terminal.
+  Treat running `graph_read` results as temporary polling rounds: require a
+  follow-up read and omit older polling pairs only from the active provider
+  request while preserving them in checkpoints.
 - The parent Graph stores topology, node status, dependency results, and child
   conversation/checkpoint references; do not duplicate child Goal state.
 - Reduce parallel node results through one serialized parent reducer so they
-  cannot create competing parent states.
+  cannot create competing parent states. Persist each reduced node before
+  exposing its incremental `graph_read` update.
 - Goal To-Dos may be added, updated, or explicitly removed by `update_goal`.
   Graph topology may be mutated through `update_goal_graph`, but only nodes
   that have not started may be changed or removed; every mutation revalidates

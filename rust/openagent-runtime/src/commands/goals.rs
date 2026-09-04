@@ -332,6 +332,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
     app: Arc<OpenAgentRuntime>,
     conv_id: String,
     graph_json: String,
+    graph_run: Option<Arc<crate::goal::GraphRunSession>>,
 ) -> Result<String, String> {
     let state = app.state();
     let graph_config = parse_graph_config(&graph_json)?;
@@ -347,8 +348,6 @@ pub(crate) async fn execute_goal_graph_from_tool(
         .clone()
         .unwrap_or_default();
     let model_binding: Option<ChatModelBinding> = None;
-    let mut completed_outputs: Vec<(String, String)> = Vec::new();
-
     for level in levels {
         let dependency_outputs = checkpoint_graph_state(&state, &conv_id)
             .await
@@ -388,7 +387,15 @@ pub(crate) async fn execute_goal_graph_from_tool(
         if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
             writer.persist_current_snapshot_and_select().await?;
         }
-        let mut handles = Vec::new();
+        if let Some(session) = graph_run.as_ref() {
+            let graph = checkpoint_graph_state(&state, &conv_id)
+                .await
+                .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
+            session
+                .record_nodes_started(graph, runnable.iter().map(|node| node.id.clone()).collect())
+                .await;
+        }
+        let mut handles = tokio::task::JoinSet::new();
         for node in runnable {
             let app_clone = app.clone();
             let model_binding = model_binding.clone();
@@ -408,7 +415,7 @@ pub(crate) async fn execute_goal_graph_from_tool(
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            handles.push(tokio::spawn(async move {
+            handles.spawn(async move {
                 run_graph_node(
                     app_clone,
                     parent_conv_id,
@@ -421,15 +428,27 @@ pub(crate) async fn execute_goal_graph_from_tool(
                     model_binding,
                 )
                 .await
-            }));
+            });
         }
 
         let mut level_stops_graph = false;
-        for handle in handles {
-            let result = handle.await.map_err(|error| error.to_string())??;
-            completed_outputs.push((result.node_id.clone(), result.output.clone()));
+        while let Some(result) = handles.join_next().await {
+            let result = result.map_err(|error| error.to_string())??;
             update_graph_node_state(&state, &conv_id, &result).await?;
             if let Some(graph) = checkpoint_graph_state(&state, &conv_id).await {
+                if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
+                    writer.persist_current_snapshot_and_select().await?;
+                }
+                if let Some(session) = graph_run.as_ref() {
+                    if let Some(node) = graph
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == result.node_id)
+                        .cloned()
+                    {
+                        session.record_node_finished(graph.clone(), node).await;
+                    }
+                }
                 emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph));
             }
             if result.status.stops_graph() {
@@ -444,7 +463,10 @@ pub(crate) async fn execute_goal_graph_from_tool(
         }
         emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
         if level_stops_graph {
-            return Ok(graph_tool_result(&conv_id, &graph, &completed_outputs));
+            if let Some(session) = graph_run.as_ref() {
+                session.finish(graph.clone()).await;
+            }
+            return Ok(graph_tool_result(&conv_id, &graph));
         }
     }
 
@@ -452,7 +474,10 @@ pub(crate) async fn execute_goal_graph_from_tool(
         .await
         .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
     emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
-    Ok(graph_tool_result(&conv_id, &graph, &completed_outputs))
+    if let Some(session) = graph_run.as_ref() {
+        session.finish(graph.clone()).await;
+    }
+    Ok(graph_tool_result(&conv_id, &graph))
 }
 
 async fn mark_graph_nodes_started(
@@ -722,18 +747,16 @@ fn build_goal_continuation_prompt(goal: &GoalState, previous_output: &str) -> St
     )
 }
 
-fn graph_tool_result(
-    conv_id: &str,
-    graph: &GraphState,
-    completed_outputs: &[(String, String)],
-) -> String {
+fn graph_tool_result(conv_id: &str, graph: &GraphState) -> String {
     serde_json::json!({
         "conv_id": conv_id,
         "status": graph.status.as_str(),
         "graph": graph,
-        "node_outputs": completed_outputs
+        "node_outputs": graph.nodes
             .iter()
-            .map(|(id, output)| serde_json::json!({ "id": id, "output": output }))
+            .filter_map(|node| node.result.as_ref().map(|output| {
+                serde_json::json!({ "id": node.id, "output": output })
+            }))
             .collect::<Vec<_>>()
     })
     .to_string()
