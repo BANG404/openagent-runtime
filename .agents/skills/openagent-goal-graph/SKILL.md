@@ -48,6 +48,10 @@ service or event-derived state machine.
 
 - Start each graph node in its own child conversation/branch with its own
   checkpoint Goal and hidden tagged bootstrap message.
+- Register every Graph node with the shared inherited child-cancellation path
+  before emitting `subagent-started` or starting its run. Stopping the parent
+  Graph conversation must therefore cancel active nodes and nodes concurrently
+  entering execution through the same descendant cascade as delegated roles.
 - `create_goal_graph` starts node execution in a runtime-owned background task
   and returns its run id immediately. `graph_read` observes the ephemeral run
   incrementally by cursor while `CheckpointData.flow` remains the only durable

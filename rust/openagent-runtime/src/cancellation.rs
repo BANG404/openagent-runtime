@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 
 /// Cancellation and transport-disconnect state for one active Agent turn.
 ///
@@ -145,10 +146,60 @@ impl ChatCancellation {
     }
 }
 
+/// Register a child conversation before its run starts. Holding the shared
+/// map lock while inspecting the parent closes the race with recursive parent
+/// cancellation: either the parent cancellation sees the child, or the child
+/// inherits the parent's already-cancelled state.
+pub(crate) async fn register_child_cancellation(
+    cancel_flags: &Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
+    parent_conv_id: Option<&str>,
+    child_conv_id: &str,
+) -> Arc<ChatCancellation> {
+    let cancellation = Arc::new(ChatCancellation::new());
+    let mut flags = cancel_flags.lock().await;
+    if parent_conv_id
+        .and_then(|parent_id| flags.get(parent_id))
+        .is_some_and(|parent| parent.is_cancelled())
+    {
+        cancellation.cancel();
+    }
+    flags.insert(child_conv_id.to_string(), cancellation.clone());
+    cancellation
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ChatCancellation;
+    use super::{register_child_cancellation, ChatCancellation};
+    use std::collections::HashMap;
     use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn child_cancellation_inherits_an_already_cancelled_parent() {
+        let parent = Arc::new(ChatCancellation::new());
+        parent.cancel();
+        let flags = Arc::new(Mutex::new(HashMap::from([("parent".to_string(), parent)])));
+
+        let child = register_child_cancellation(&flags, Some("parent"), "child").await;
+
+        assert!(child.is_cancelled());
+        assert!(Arc::ptr_eq(
+            &child,
+            flags.lock().await.get("child").expect("registered child")
+        ));
+    }
+
+    #[tokio::test]
+    async fn child_cancellation_remains_active_when_parent_is_active() {
+        let flags = Arc::new(Mutex::new(HashMap::from([(
+            "parent".to_string(),
+            Arc::new(ChatCancellation::new()),
+        )])));
+
+        let child = register_child_cancellation(&flags, Some("parent"), "child").await;
+
+        assert!(!child.is_cancelled());
+    }
 
     #[tokio::test]
     async fn debug_disconnect_wakes_model_request_without_cancelling_chat() {

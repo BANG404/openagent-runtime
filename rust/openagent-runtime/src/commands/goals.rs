@@ -1,4 +1,5 @@
 use super::*;
+use crate::cancellation::register_child_cancellation;
 
 const MAX_AUTONOMOUS_ITERATIONS: u32 = 50;
 
@@ -569,6 +570,8 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
                 .map_err(|error| error.to_string())?;
         }
     }
+    let child_cancellation =
+        register_child_cancellation(&state.cancel_flags, Some(&parent_conv_id), &conv_id).await;
     let mut parent_checkpoint_id = None;
     let mut final_output = String::new();
 
@@ -621,7 +624,7 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             );
         }
 
-        let outcome = send_chat_message_inner(
+        let outcome = send_chat_message_inner_with_profile(
             app.clone(),
             &state,
             conv_id.clone(),
@@ -640,6 +643,10 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             Some(user_msg_id),
             Some(FlowState::Goal(goal.clone())),
             None,
+            ChatRunProfile {
+                cancellation: Some(child_cancellation.clone()),
+                ..ChatRunProfile::default()
+            },
         )
         .await?;
         conv_id = outcome.conv_id.clone();

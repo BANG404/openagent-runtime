@@ -1,3 +1,4 @@
+use crate::cancellation::register_child_cancellation;
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
@@ -185,23 +186,6 @@ fn dispatch_role_result(return_output: bool, sub_conv_id: &str, output: String) 
 
 fn is_self_role_dispatch(parent_role_id: Option<&str>, role_id: &str) -> bool {
     parent_role_id == Some(role_id)
-}
-
-async fn register_delegated_cancellation(
-    cancel_flags: &Arc<Mutex<std::collections::HashMap<String, Arc<ChatCancellation>>>>,
-    parent_conv_id: Option<&str>,
-    sub_conv_id: &str,
-) -> Arc<ChatCancellation> {
-    let cancellation = Arc::new(ChatCancellation::new());
-    let mut flags = cancel_flags.lock().await;
-    if parent_conv_id
-        .and_then(|parent_id| flags.get(parent_id))
-        .is_some_and(|parent| parent.is_cancelled())
-    {
-        cancellation.cancel();
-    }
-    flags.insert(sub_conv_id.to_string(), cancellation.clone());
-    cancellation
 }
 
 #[derive(Clone)]
@@ -415,7 +399,7 @@ impl Tool for DispatchRoleTool {
         // cancellation discovers descendants through persistence, while this
         // inherited flag also closes the race where cancellation completed
         // just before the child registered its own run.
-        let child_cancellation = register_delegated_cancellation(
+        let child_cancellation = register_child_cancellation(
             &self.cancel_flags,
             parent_conv_id.as_deref(),
             &sub_conv_id,
@@ -632,24 +616,6 @@ impl Tool for DispatchRoleTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn delegated_cancellation_inherits_an_already_cancelled_parent() {
-        let parent = Arc::new(ChatCancellation::new());
-        parent.cancel();
-        let flags = Arc::new(Mutex::new(std::collections::HashMap::from([(
-            "parent".to_string(),
-            parent,
-        )])));
-
-        let child = register_delegated_cancellation(&flags, Some("parent"), "child").await;
-
-        assert!(child.is_cancelled());
-        assert!(Arc::ptr_eq(
-            &child,
-            flags.lock().await.get("child").expect("registered child")
-        ));
-    }
 
     #[test]
     fn dispatch_role_result_can_keep_output_in_child_conversation() {

@@ -108,6 +108,12 @@ state transition over reconciliation or reconstruction heuristics.
   trailing assistant records aborted, and append the durable UI-only
   `runtime_interrupted` record. Failure appends `runtime_error`, retaining all
   retry/fallback attempts in order.
+- Cancelling a conversation must cancel every active descendant identified by
+  the persisted `parent_conv_id` tree. Register each child cancellation while
+  atomically inspecting its parent's cancellation state before exposing or
+  starting the child, so a child created concurrently with Stop cannot escape
+  the cascade. Detached child tasks must retain ownership long enough to persist
+  their normal cancelled terminal checkpoint and emit `chat-cancelled`.
 - Automatic model recovery retries each configured model three times by default
   and waits the configured delay between failed attempts; the default delay is
   30 seconds. Keep that wait cancellation-aware, retain explicit user settings,
