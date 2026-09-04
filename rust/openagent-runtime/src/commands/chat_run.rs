@@ -1111,20 +1111,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         now_millis(),
     );
 
-    // File changes belong to the terminal snapshot selected by the branch tree.
-    // The tracking ID allocated before streaming is only a temporary correlation
-    // value and must not leak into durable branch-scoped records.
-    for change in &mut pending_fc {
-        change.checkpoint_id.clone_from(&emitted_checkpoint_id);
-    }
-    {
-        let mem = state.conversation_memory.lock().await;
-        if let Some(ref cm) = *mem {
-            for change in &pending_fc {
-                let _ = cm.insert_file_change(change.clone()).await;
-            }
-        }
-    }
+    persist_terminal_file_changes(state, &mut pending_fc, &emitted_checkpoint_id).await;
 
     let checkpoint_agent_snapshot = checkpoint_agent_messages(&checkpoint_data.messages);
 

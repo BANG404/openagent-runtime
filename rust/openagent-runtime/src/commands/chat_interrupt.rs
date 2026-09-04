@@ -650,14 +650,6 @@ pub(super) async fn resume_interrupted_chat_impl(
     tracing::Span::current().record("gen_ai.completion", persisted_response.as_str());
 
     let file_change_ids: Vec<String> = pending_fc.iter().map(|c| c.id.clone()).collect();
-    {
-        let mem = state.conversation_memory.lock().await;
-        if let Some(ref cm) = *mem {
-            for change in &pending_fc {
-                let _ = cm.insert_file_change(change.clone()).await;
-            }
-        }
-    }
 
     // StreamItems have already appended the resumed response to the snapshot.
     let phase = if interrupt.is_some() {
@@ -690,6 +682,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             tools_used.clone(),
         )
         .await?;
+    persist_terminal_file_changes(state, &mut pending_fc, &emitted_checkpoint_id).await;
 
     {
         let mem = state.conversation_memory.lock().await;

@@ -51,6 +51,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Use the same terminal-snapshot path for success, interruption, cancellation,
   and failure. Preserve completed tool rounds even if no `FinalResponse`
   arrives.
+- Persist file changes only after the terminal checkpoint ID exists. Every
+  `file_change_ids` entry in a terminal snapshot must resolve to a durable file
+  change whose `checkpoint_id` is that same terminal checkpoint, including
+  turns resumed after `ask_user` or approval interrupts.
 - Emit `chat-done`, `chat-cancelled`, and `chat-interrupted` only after the
   canonical in-memory snapshot is current and the per-conversation run guard is
   released. Clients use terminal events to dispatch queued follow-up turns, so

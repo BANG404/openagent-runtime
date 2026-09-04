@@ -657,6 +657,36 @@ pub(super) async fn revert_uncommitted_file_changes(changes: &[FileChange]) {
     }
 }
 
+fn bind_file_changes_to_checkpoint(changes: &mut [FileChange], checkpoint_id: &str) {
+    // Tool execution starts before the terminal checkpoint exists, so its
+    // tracking ID must be replaced before branch-scoped records become durable.
+    for change in changes.iter_mut() {
+        change.checkpoint_id = checkpoint_id.to_string();
+    }
+}
+
+pub(super) async fn persist_terminal_file_changes(
+    state: &AppState,
+    changes: &mut [FileChange],
+    checkpoint_id: &str,
+) {
+    bind_file_changes_to_checkpoint(changes, checkpoint_id);
+
+    let memory = state.conversation_memory.lock().await;
+    if let Some(memory) = memory.as_ref() {
+        for change in changes {
+            if let Err(error) = memory.insert_file_change(change.clone()).await {
+                tracing::warn!(
+                    change_id = %change.id,
+                    checkpoint_id,
+                    error = %error,
+                    "failed to persist terminal file change"
+                );
+            }
+        }
+    }
+}
+
 pub(super) struct BuiltUserPrompt {
     pub provider_message: Message,
     pub durable_message: SerializableMessage,
@@ -1063,10 +1093,11 @@ pub(super) async fn load_mentioned_drafts_context(
 #[cfg(test)]
 mod draft_mention_tests {
     use super::{
-        await_compaction_request, chat_model_attempt_plan, chat_model_attempt_queue,
-        pending_interrupt_call, unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
+        await_compaction_request, bind_file_changes_to_checkpoint, chat_model_attempt_plan,
+        chat_model_attempt_queue, pending_interrupt_call, unresolved_tool_calls,
+        CompactionRequestOutcome, PendingToolCall,
     };
-    use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable};
+    use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable, FileChange};
     use rig::completion::Message;
     use rig::message::{AssistantContent, Text, UserContent};
     use rig::OneOrMany;
@@ -1166,6 +1197,27 @@ mod draft_mention_tests {
 
         assert!(matches!(result, CompactionRequestOutcome::Cancelled));
         assert!(!cancellation.is_model_request_active());
+    }
+
+    #[test]
+    fn terminal_file_changes_replace_temporary_tracking_checkpoint() {
+        let mut changes = vec![FileChange {
+            id: "change-1".into(),
+            conv_id: "conversation-1".into(),
+            checkpoint_id: "request-tracking-id".into(),
+            path: "/workspace/example.md".into(),
+            operation: "write_file".into(),
+            old_patch: None,
+            old_content_z: None,
+            new_content_z: None,
+            new_hash: None,
+            seq: 0,
+            created_at: 1,
+        }];
+
+        bind_file_changes_to_checkpoint(&mut changes, "terminal-checkpoint");
+
+        assert_eq!(changes[0].checkpoint_id, "terminal-checkpoint");
     }
 
     #[test]
