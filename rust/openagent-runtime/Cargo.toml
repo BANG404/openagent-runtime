@@ -80,6 +80,9 @@ codex-utils-absolute-path = { git = "https://github.com/openai/codex.git", rev =
 codex-linux-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }
 codex-sandboxing = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1"
 
