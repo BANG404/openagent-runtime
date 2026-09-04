@@ -2546,6 +2546,32 @@ async fn run_new_conversation_suggestions_flash_agent(
         }
     };
     if let Some(runtime) = runtime_handle.get() {
+        let language = config.language.clone();
+        let persistence = {
+            let memory = runtime.state().conversation_memory.lock().await;
+            match memory.as_ref() {
+                Some(memory) => {
+                    memory
+                        .save_new_conversation_suggestions(
+                            workspace.to_string(),
+                            language.clone(),
+                            suggestions.clone(),
+                        )
+                        .await
+                }
+                None => Ok(()),
+            }
+        };
+        if let Err(error) = persistence {
+            tracing::warn!(
+                workspace,
+                task_kind = "suggestions",
+                error_kind = "persistence",
+                "new-conversation suggestions persistence failed"
+            );
+            emit_flash_task_failed(&runtime_handle, "suggestions", None, error.to_string());
+            return;
+        }
         runtime
             .state()
             .events
@@ -2553,6 +2579,7 @@ async fn run_new_conversation_suggestions_flash_agent(
                 "new-conversation-suggestions-updated",
                 serde_json::json!({
                     "workspace": workspace,
+                    "language": language,
                     "suggestions": suggestions,
                 }),
             )

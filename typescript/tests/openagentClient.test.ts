@@ -232,6 +232,7 @@ describe("OpenAgentClient", () => {
     });
     transport.emit("conversation.new_suggestions", {
       workspace: "/workspace",
+      language: "en",
       suggestions: ["alpha", "beta", "gamma"],
     });
 
@@ -245,7 +246,7 @@ describe("OpenAgentClient", () => {
       ["conversation-1", "assistant-1", ["one", "two", "three"]],
     ]);
     expect(newConversationSuggestions).toEqual([
-      ["/workspace", ["alpha", "beta", "gamma"]],
+      ["/workspace", "en", ["alpha", "beta", "gamma"]],
     ]);
 
     unsubscribe();

@@ -204,6 +204,7 @@ pub struct StartupBootstrap {
     pub conversation_next_cursor: Option<ConversationPageCursor>,
     pub active_conv_id: Option<String>,
     pub active_conversation: Option<StartupConversationBundle>,
+    pub new_conversation_suggestions: Vec<String>,
 }
 
 async fn workspace_context_for_path(workspace: Option<String>) -> WorkspaceContext {
@@ -373,9 +374,14 @@ pub async fn get_startup_bootstrap(
             );
         }
     }
-    let (mut conversations, conversation_next_cursor, durable_active_id) = match memory.as_ref() {
+    let (
+        mut conversations,
+        conversation_next_cursor,
+        durable_active_id,
+        new_conversation_suggestions,
+    ) = match memory.as_ref() {
         Some(memory) => {
-            let (page, active_id) = tokio::try_join!(
+            let (page, active_id, suggestions) = tokio::try_join!(
                 memory.get_conversation_page(
                     (!workspace_path.is_empty()).then(|| workspace_path.clone()),
                     None,
@@ -385,11 +391,15 @@ pub async fn get_startup_bootstrap(
                     None,
                 ),
                 memory.get_active_conv_id(workspace_path.clone()),
+                memory.get_new_conversation_suggestions(
+                    workspace_path.clone(),
+                    config.language.clone(),
+                ),
             )
             .map_err(|error| error.to_string())?;
-            (page.items, page.next_cursor, active_id)
+            (page.items, page.next_cursor, active_id, suggestions)
         }
-        None => (Vec::new(), None, None),
+        None => (Vec::new(), None, None, Vec::new()),
     };
     let mut active_meta = None;
     if let Some(memory) = memory.as_ref() {
@@ -517,7 +527,23 @@ pub async fn get_startup_bootstrap(
         conversation_next_cursor,
         active_conv_id,
         active_conversation,
+        new_conversation_suggestions,
     })
+}
+
+pub async fn get_new_conversation_suggestions(
+    state: &AppState,
+    workspace: String,
+    language: String,
+) -> Result<Vec<String>, String> {
+    let memory = state.conversation_memory.lock().await;
+    match memory.as_ref() {
+        Some(memory) => memory
+            .get_new_conversation_suggestions(workspace, language)
+            .await
+            .map_err(|error| error.to_string()),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub async fn set_workspace(

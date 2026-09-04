@@ -1048,6 +1048,14 @@ async fn desktop_product_operation(
                 let workspace = desktop_operation_arg(&request.args, "workspace")?;
                 desktop_operation_value(super::get_active_conv_id(runtime_state, workspace).await?)
             }
+            "get_new_conversation_suggestions" => {
+                let workspace = desktop_operation_arg(&request.args, "workspace")?;
+                let language = desktop_operation_arg(&request.args, "language")?;
+                desktop_operation_value(
+                    super::get_new_conversation_suggestions(runtime_state, workspace, language)
+                        .await?,
+                )
+            }
             "set_workspace" => {
                 let path = desktop_operation_arg(&request.args, "path")?;
                 desktop_operation_value(super::set_workspace(state.runtime.clone(), path).await?)

@@ -264,8 +264,8 @@ export class OpenAgentClient {
       ),
       this.transport.subscribe(
         "conversation.new_suggestions",
-        ({ workspace, suggestions }) =>
-          handlers.onNewConversationSuggestions(workspace, suggestions),
+        ({ workspace, language, suggestions }) =>
+          handlers.onNewConversationSuggestions(workspace, language, suggestions),
       ),
       this.transport.subscribe("chat.interrupted", ({ conv_id, request_id }) =>
         handlers.onInterrupted(conv_id, request_id),

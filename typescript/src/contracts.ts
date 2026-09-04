@@ -338,6 +338,10 @@ export interface DesktopProductCommandMap {
     response: void;
   };
   get_active_conv_id: { request: { workspace: string }; response: string | null };
+  get_new_conversation_suggestions: {
+    request: { workspace: string; language: "zh" | "en" };
+    response: string[];
+  };
   set_workspace: { request: { path?: string | null }; response: void };
   get_workspace_context: { request: Record<string, never>; response: unknown };
   get_workspace_launch_context: { request: Record<string, never>; response: unknown };
@@ -442,6 +446,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "save_workspace_prefs",
   "set_active_conversation",
   "get_active_conv_id",
+  "get_new_conversation_suggestions",
   "set_workspace",
   "get_workspace_context",
   "get_workspace_launch_context",
@@ -666,6 +671,7 @@ export interface OpenAgentEventMap {
   };
   "conversation.new_suggestions": {
     workspace: string;
+    language: "zh" | "en";
     suggestions: string[];
   };
   "chat.interrupted": { conv_id: string; request_id: string };
@@ -720,7 +726,11 @@ export interface ChatEventHandlers {
     assistantMessageId: string,
     suggestions: string[],
   ) => void;
-  onNewConversationSuggestions: (workspace: string, suggestions: string[]) => void;
+  onNewConversationSuggestions: (
+    workspace: string,
+    language: "zh" | "en",
+    suggestions: string[],
+  ) => void;
   onInterrupted: (convId: string, requestId: string) => void;
   onCancelled: (convId: string) => void;
 }

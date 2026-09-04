@@ -76,7 +76,10 @@ state transition over reconciliation or reconstruction heuristics.
   checkpoints so reloads, branch switches, and remote history share one durable
   source. After a committed
   title update, derive the new-conversation suggestions from at most the five
-  most recently updated top-level titles in that workspace.
+  most recently updated top-level titles in that workspace. Persist a successful
+  result by workspace and language before emitting its live event so startup,
+  workspace switching, locale switching, and paired clients share one durable
+  source.
 - Keep local lifecycle logs sufficient to diagnose terminal handoff latency
   without inspecting model content: correlate conversation, checkpoint, turn,
   terminal status/event, Flash trigger, queue-lock wait, queue wait, memory-lock

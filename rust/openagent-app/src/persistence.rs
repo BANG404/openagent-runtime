@@ -58,6 +58,7 @@ pub fn pending_persistence_transition() -> anyhow::Result<Option<PersistenceTran
         ConversationSchemaCompatibility::MissingOrEmpty
             | ConversationSchemaCompatibility::Current
             | ConversationSchemaCompatibility::Legacy(1)
+            | ConversationSchemaCompatibility::Legacy(2)
     );
     if !reset_config && !reset_conversations {
         return Ok(None);
@@ -187,7 +188,26 @@ mod tests {
             let conn = Connection::open(&memory.db_path).unwrap();
             conn.execute_batch(
                 "DROP TABLE follow_up_suggestions;
+                 DROP TABLE new_conversation_suggestions;
                  PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            drop(conn);
+            drop(memory);
+
+            assert!(pending_persistence_transition().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn valid_schema_v2_is_left_for_the_registered_automatic_migration() {
+        with_data_root(|root| {
+            config::save_config(&Config::default()).unwrap();
+            let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
+            let conn = Connection::open(&memory.db_path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE new_conversation_suggestions;
+                 PRAGMA user_version = 2;",
             )
             .unwrap();
             drop(conn);

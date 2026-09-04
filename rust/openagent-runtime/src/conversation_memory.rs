@@ -69,7 +69,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -175,7 +175,11 @@ fn require_schema_object(conn: &Connection, object_type: &str, name: &str) -> Re
     Ok(())
 }
 
-fn validate_schema(conn: &Connection, require_follow_up_suggestions: bool) -> Result<()> {
+fn validate_schema(
+    conn: &Connection,
+    require_follow_up_suggestions: bool,
+    require_new_conversation_suggestions: bool,
+) -> Result<()> {
     require_columns(
         conn,
         "agent_memories",
@@ -308,6 +312,13 @@ fn validate_schema(conn: &Connection, require_follow_up_suggestions: bool) -> Re
             ],
         )?;
     }
+    if require_new_conversation_suggestions {
+        require_columns(
+            conn,
+            "new_conversation_suggestions",
+            &["workspace", "language", "suggestions", "updated_at"],
+        )?;
+    }
 
     for table in ["agent_memories_fts", "agent_roles_fts"] {
         require_schema_object(conn, "table", table)?;
@@ -343,7 +354,7 @@ fn validate_schema(conn: &Connection, require_follow_up_suggestions: bool) -> Re
 }
 
 fn validate_current_schema(conn: &Connection) -> Result<()> {
-    validate_schema(conn, true)
+    validate_schema(conn, true, true)
 }
 
 fn contains_application_tables(conn: &Connection) -> Result<bool> {
@@ -355,7 +366,7 @@ fn contains_application_tables(conn: &Connection) -> Result<bool> {
                AND name IN (
                    'agent_memories', 'agent_roles', 'conversations', 'branches',
                    'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes',
-                   'follow_up_suggestions'
+                   'follow_up_suggestions', 'new_conversation_suggestions'
                )
          )",
         [],
@@ -425,9 +436,14 @@ pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompati
             ConversationSchemaCompatibility::Invalid
         };
     }
-    if version == 1 {
-        return if validate_schema(&conn, false).is_ok() {
-            ConversationSchemaCompatibility::Legacy(1)
+    if version == 1 || version == 2 {
+        let valid = if version == 1 {
+            validate_schema(&conn, false, false)
+        } else {
+            validate_schema(&conn, true, false)
+        };
+        return if valid.is_ok() {
+            ConversationSchemaCompatibility::Legacy(version)
         } else {
             ConversationSchemaCompatibility::Invalid
         };
@@ -829,25 +845,43 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if version == 1 {
+        if version == 1 || version == 2 {
+            if version == 1 {
+                validate_schema(&transaction, false, false)?;
+            } else {
+                validate_schema(&transaction, true, false)?;
+            }
+            if version == 1 {
+                transaction
+                    .execute_batch(
+                        "CREATE TABLE follow_up_suggestions (
+                             conv_id             TEXT NOT NULL,
+                             response_message_id TEXT PRIMARY KEY,
+                             suggestions         TEXT NOT NULL,
+                             created_at          INTEGER NOT NULL
+                         );
+                         CREATE INDEX idx_follow_up_suggestions_conv
+                             ON follow_up_suggestions(conv_id);",
+                    )
+                    .context("Failed to migrate durable follow-up suggestions")?;
+            }
             transaction
                 .execute_batch(
-                    "CREATE TABLE follow_up_suggestions (
-                         conv_id             TEXT NOT NULL,
-                         response_message_id TEXT PRIMARY KEY,
-                         suggestions         TEXT NOT NULL,
-                         created_at          INTEGER NOT NULL
-                     );
-                     CREATE INDEX idx_follow_up_suggestions_conv
-                         ON follow_up_suggestions(conv_id);",
+                    "CREATE TABLE new_conversation_suggestions (
+                         workspace   TEXT NOT NULL,
+                         language    TEXT NOT NULL,
+                         suggestions TEXT NOT NULL,
+                         updated_at  INTEGER NOT NULL,
+                         PRIMARY KEY (workspace, language)
+                     );",
                 )
-                .context("Failed to migrate durable follow-up suggestions")?;
+                .context("Failed to migrate durable new-conversation suggestions")?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
-            transaction
-                .commit()
-                .context("Failed to migrate SQLite schema from version 1 to 2")?;
+            transaction.commit().with_context(|| {
+                format!("Failed to migrate SQLite schema from version {version} to 3")
+            })?;
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
@@ -991,6 +1025,14 @@ impl ConversationMemory {
              );
              CREATE INDEX IF NOT EXISTS idx_follow_up_suggestions_conv
                  ON follow_up_suggestions(conv_id);
+
+             CREATE TABLE IF NOT EXISTS new_conversation_suggestions (
+                 workspace   TEXT NOT NULL,
+                 language    TEXT NOT NULL,
+                 suggestions TEXT NOT NULL,
+                 updated_at  INTEGER NOT NULL,
+                 PRIMARY KEY (workspace, language)
+             );
 
              -- Content-addressed attachment payloads. Checkpoint messages keep
              -- only stable blob references and display metadata.
@@ -2004,6 +2046,67 @@ impl ConversationMemory {
             if changed == 0 {
                 bail!("Conversation no longer exists");
             }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_new_conversation_suggestions(
+        &self,
+        workspace: String,
+        language: String,
+    ) -> Result<Vec<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let suggestions = conn
+                .query_row(
+                    "SELECT suggestions FROM new_conversation_suggestions
+                     WHERE workspace = ?1 AND language = ?2",
+                    params![workspace, language],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|value| serde_json::from_str::<Vec<String>>(&value))
+                .transpose()?;
+            Ok::<_, anyhow::Error>(suggestions.unwrap_or_default())
+        })
+        .await?
+    }
+
+    pub async fn save_new_conversation_suggestions(
+        &self,
+        workspace: String,
+        language: String,
+        suggestions: Vec<String>,
+    ) -> Result<()> {
+        if suggestions.len() != 3 {
+            bail!("New-conversation suggestions must contain exactly three items");
+        }
+        let mut unique = HashSet::new();
+        for suggestion in &suggestions {
+            if suggestion.is_empty()
+                || suggestion.chars().count() > 120
+                || suggestion.contains(['\n', '\r'])
+                || !unique.insert(suggestion.to_lowercase())
+            {
+                bail!("New-conversation suggestions contain an invalid item");
+            }
+        }
+        let suggestions_json = serde_json::to_string(&suggestions)?;
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO new_conversation_suggestions
+                     (workspace, language, suggestions, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace, language) DO UPDATE SET
+                     suggestions = excluded.suggestions,
+                     updated_at = excluded.updated_at",
+                params![workspace, language, suggestions_json, now_secs()],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -3766,7 +3869,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_v1_is_backed_up_and_migrated_to_durable_suggestions() {
+    fn schema_v1_is_backed_up_and_migrated_to_current_suggestions() {
         let dir = std::env::temp_dir().join(format!(
             "openagent-schema-v1-migration-{}",
             uuid::Uuid::new_v4()
@@ -3778,7 +3881,36 @@ mod tests {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "DROP TABLE follow_up_suggestions;
+             DROP TABLE new_conversation_suggestions;
              PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&migrated.db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_v2_is_backed_up_and_migrated_to_new_conversation_suggestions() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v2-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE new_conversation_suggestions;
+             PRAGMA user_version = 2;",
         )
         .unwrap();
         drop(conn);
@@ -3806,6 +3938,7 @@ mod tests {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "DROP TABLE follow_up_suggestions;
+             DROP TABLE new_conversation_suggestions;
              CREATE TABLE follow_up_suggestions (legacy_value TEXT NOT NULL);
              INSERT INTO follow_up_suggestions VALUES ('preserve me');
              PRAGMA user_version = 1;",
@@ -3928,6 +4061,49 @@ mod tests {
             .unwrap();
         assert_eq!(remaining, 0);
         drop(conn);
+        drop(memory);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_conversation_suggestions_are_scoped_by_workspace_and_language() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-new-conversation-suggestions-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let suggestions = vec![
+            "Continue with tests".to_string(),
+            "Review the design".to_string(),
+            "Summarize the result".to_string(),
+        ];
+        memory
+            .save_new_conversation_suggestions(
+                "/workspace-a".into(),
+                "en".into(),
+                suggestions.clone(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory
+                .get_new_conversation_suggestions("/workspace-a".into(), "en".into())
+                .await
+                .unwrap(),
+            suggestions
+        );
+        assert!(memory
+            .get_new_conversation_suggestions("/workspace-a".into(), "zh".into())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(memory
+            .get_new_conversation_suggestions("/workspace-b".into(), "en".into())
+            .await
+            .unwrap()
+            .is_empty());
+
         drop(memory);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4100,7 +4276,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE future_data (value TEXT NOT NULL);
              INSERT INTO future_data VALUES ('untouched');
-             PRAGMA user_version = 3;",
+             PRAGMA user_version = 4;",
         )
         .unwrap();
         drop(conn);
@@ -4112,7 +4288,7 @@ mod tests {
             .to_string()
             .contains("newer than this OpenAgent build"));
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 3);
+        assert_eq!(schema_version(&conn).unwrap(), 4);
         let value: String = conn
             .query_row("SELECT value FROM future_data", [], |row| row.get(0))
             .unwrap();
