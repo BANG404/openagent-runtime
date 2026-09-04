@@ -70,11 +70,7 @@ export interface SubmitInterruptResponseRequest {
 }
 
 export type ChatMemoryRetrievalStage =
-  | "query_rewrite"
-  | "embedding"
-  | "searching"
-  | "completed"
-  | "skipped";
+  "query_rewrite" | "embedding" | "searching" | "completed" | "skipped";
 
 export interface RemoteWorkspace {
   id: string;
@@ -379,6 +375,19 @@ export interface DesktopProductCommandMap {
     request: { workspace: string };
     response: AgentRole[];
   };
+  list_skills: { request: Record<string, never>; response: unknown[] };
+  save_agent_role: {
+    request: {
+      id: string | null;
+      scope: "global" | "local";
+      name: string;
+      description: string;
+      skillIds: string[];
+      mcpServerIds: string[];
+    };
+    response: AgentRole;
+  };
+  delete_agent_role: { request: { id: string }; response: void };
   get_memory_status: { request: Record<string, never>; response: boolean };
   export_memory_backup: { request: { scope: string }; response: string };
   import_memory_backup: {
@@ -469,6 +478,9 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "update_scheduled_chat_hook",
   "list_agent_roles",
   "list_agent_roles_for_workspace",
+  "list_skills",
+  "save_agent_role",
+  "delete_agent_role",
   "get_memory_status",
   "export_memory_backup",
   "import_memory_backup",
