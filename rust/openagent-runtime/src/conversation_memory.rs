@@ -31,6 +31,10 @@ pub struct AgentRole {
     pub scope: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
     pub usage_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -69,7 +73,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -354,7 +358,8 @@ fn validate_schema(
 }
 
 fn validate_current_schema(conn: &Connection) -> Result<()> {
-    validate_schema(conn, true, true)
+    validate_schema(conn, true, true)?;
+    require_columns(conn, "agent_roles", &["skill_ids", "mcp_server_ids"])
 }
 
 fn contains_application_tables(conn: &Connection) -> Result<bool> {
@@ -670,15 +675,27 @@ fn row_to_agent_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMemoryE
 }
 
 fn row_to_agent_role(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRole> {
+    let skill_ids = row
+        .get::<_, String>(4)
+        .ok()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default();
+    let mcp_server_ids = row
+        .get::<_, String>(5)
+        .ok()
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default();
     Ok(AgentRole {
         id: row.get(0)?,
         scope: row.get(1)?,
         name: row.get(2)?,
         description: row.get(3)?,
-        usage_count: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
-        last_used_at: row.get(7)?,
+        skill_ids,
+        mcp_server_ids,
+        usage_count: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        last_used_at: row.get(9)?,
     })
 }
 
@@ -845,7 +862,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if version == 1 || version == 2 {
+        if (1..=3).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -865,22 +882,36 @@ impl ConversationMemory {
                     )
                     .context("Failed to migrate durable follow-up suggestions")?;
             }
-            transaction
-                .execute_batch(
-                    "CREATE TABLE new_conversation_suggestions (
+            if version <= 2 {
+                transaction
+                    .execute_batch(
+                        "CREATE TABLE new_conversation_suggestions (
                          workspace   TEXT NOT NULL,
                          language    TEXT NOT NULL,
                          suggestions TEXT NOT NULL,
                          updated_at  INTEGER NOT NULL,
                          PRIMARY KEY (workspace, language)
                      );",
-                )
-                .context("Failed to migrate durable new-conversation suggestions")?;
+                    )
+                    .context("Failed to migrate durable new-conversation suggestions")?;
+            }
+            add_column_if_missing(
+                &transaction,
+                "agent_roles",
+                "skill_ids",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )?;
+            add_column_if_missing(
+                &transaction,
+                "agent_roles",
+                "mcp_server_ids",
+                "TEXT NOT NULL DEFAULT '[]'",
+            )?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
             transaction.commit().with_context(|| {
-                format!("Failed to migrate SQLite schema from version {version} to 3")
+                format!("Failed to migrate SQLite schema from version {version} to 4")
             })?;
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
@@ -933,6 +964,8 @@ impl ConversationMemory {
                  scope TEXT NOT NULL,
                  name TEXT NOT NULL COLLATE NOCASE,
                  description TEXT NOT NULL,
+                 skill_ids TEXT NOT NULL DEFAULT '[]',
+                 mcp_server_ids TEXT NOT NULL DEFAULT '[]',
                  vector BLOB,
                  usage_count INTEGER NOT NULL DEFAULT 0,
                  created_at INTEGER NOT NULL,
@@ -1178,6 +1211,18 @@ impl ConversationMemory {
         let flow_status_added =
             add_column_if_missing(&transaction, "conversations", "flow_status", "TEXT")?;
         add_column_if_missing(&transaction, "conversations", "role_id", "TEXT")?;
+        add_column_if_missing(
+            &transaction,
+            "agent_roles",
+            "skill_ids",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "agent_roles",
+            "mcp_server_ids",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         if flow_kind_added || flow_status_added {
             let active_checkpoints = {
                 let mut stmt = transaction.prepare(
@@ -2872,7 +2917,7 @@ impl ConversationMemory {
                 )?;
                 return conn
                     .query_row(
-                        "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                        "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
                          FROM agent_roles
                          WHERE scope = ?1 AND name = ?2 COLLATE NOCASE",
                         params![scope, name],
@@ -2898,7 +2943,7 @@ impl ConversationMemory {
                         )?;
                         return conn
                             .query_row(
-                                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                                "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
                                  FROM agent_roles WHERE id = ?1",
                                 params![role_id],
                                 row_to_agent_role,
@@ -2927,7 +2972,7 @@ impl ConversationMemory {
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
-                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
                  FROM agent_roles WHERE scope IN ({placeholders})
                  ORDER BY usage_count DESC, last_used_at DESC, name COLLATE NOCASE"
             );
@@ -2946,7 +2991,7 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
             conn.query_row(
-                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
                  FROM agent_roles WHERE id = ?1",
                 params![id],
                 row_to_agent_role,
@@ -3035,11 +3080,15 @@ impl ConversationMemory {
         scope: String,
         name: String,
         description: String,
+        skill_ids: Vec<String>,
+        mcp_server_ids: Vec<String>,
         vector: Option<Vec<u8>>,
     ) -> Result<AgentRole> {
         let scope = scope.trim().to_string();
         let name = name.trim().to_string();
         let description = description.trim().to_string();
+        let skill_ids = serde_json::to_string(&skill_ids)?;
+        let mcp_server_ids = serde_json::to_string(&mcp_server_ids)?;
         if scope.is_empty() {
             anyhow::bail!("Role scope is empty");
         }
@@ -3059,9 +3108,10 @@ impl ConversationMemory {
             let role_id = if let Some(role_id) = id {
                 let updated = conn.execute(
                     "UPDATE agent_roles
-                     SET name = ?1, description = ?2, vector = ?3, updated_at = ?4
-                     WHERE id = ?5 AND scope = ?6",
-                    params![name, description, vector, now, role_id, scope],
+                     SET name = ?1, description = ?2, skill_ids = ?3, mcp_server_ids = ?4,
+                         vector = ?5, updated_at = ?6
+                     WHERE id = ?7 AND scope = ?8",
+                    params![name, description, skill_ids, mcp_server_ids, vector, now, role_id, scope],
                 )?;
                 if updated == 0 {
                     anyhow::bail!("Role does not exist in the selected scope");
@@ -3071,14 +3121,14 @@ impl ConversationMemory {
                 let role_id = uuid::Uuid::new_v4().to_string();
                 conn.execute(
                     "INSERT INTO agent_roles
-                         (id, scope, name, description, vector, usage_count, created_at, updated_at, last_used_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, 0)",
-                    params![role_id, scope, name, description, vector, now],
+                         (id, scope, name, description, skill_ids, mcp_server_ids, vector, usage_count, created_at, updated_at, last_used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?8, 0)",
+                    params![role_id, scope, name, description, skill_ids, mcp_server_ids, vector, now],
                 )?;
                 role_id
             };
             conn.query_row(
-                "SELECT id, scope, name, description, usage_count, created_at, updated_at, last_used_at
+                "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
                  FROM agent_roles WHERE id = ?1",
                 params![role_id],
                 row_to_agent_role,
@@ -3777,12 +3827,28 @@ mod tests {
             )
             .await
             .unwrap();
+        let configured_reviewer = memory
+            .save_agent_role(
+                Some(project_reviewer.id.clone()),
+                project_scope.clone(),
+                "Release reviewer".into(),
+                "Review only this project's release automation.".into(),
+                vec!["local:release-checks".into()],
+                vec!["release-mcp".into()],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(configured_reviewer.skill_ids, ["local:release-checks"]);
+        assert_eq!(configured_reviewer.mcp_server_ids, ["release-mcp"]);
         let wrong_scope_update = memory
             .save_agent_role(
                 Some(project_reviewer.id.clone()),
                 global_scope.clone(),
                 "Release reviewer".into(),
                 "Must not move across scopes through an update.".into(),
+                Vec::new(),
+                Vec::new(),
                 None,
             )
             .await;
@@ -3911,6 +3977,35 @@ mod tests {
         conn.execute_batch(
             "DROP TABLE new_conversation_suggestions;
              PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&migrated.db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_v3_is_backed_up_and_migrated_to_role_resources() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v3-migration-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE agent_roles DROP COLUMN skill_ids;
+             ALTER TABLE agent_roles DROP COLUMN mcp_server_ids;
+             PRAGMA user_version = 3;",
         )
         .unwrap();
         drop(conn);
@@ -4276,7 +4371,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE future_data (value TEXT NOT NULL);
              INSERT INTO future_data VALUES ('untouched');
-             PRAGMA user_version = 4;",
+             PRAGMA user_version = 5;",
         )
         .unwrap();
         drop(conn);
@@ -4288,7 +4383,7 @@ mod tests {
             .to_string()
             .contains("newer than this OpenAgent build"));
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 4);
+        assert_eq!(schema_version(&conn).unwrap(), 5);
         let value: String = conn
             .query_row("SELECT value FROM future_data", [], |row| row.get(0))
             .unwrap();

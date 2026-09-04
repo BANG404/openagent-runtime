@@ -73,6 +73,8 @@ pub async fn save_agent_role(
     scope: String,
     name: String,
     description: String,
+    skill_ids: Vec<String>,
+    mcp_server_ids: Vec<String>,
 ) -> Result<AgentRole, String> {
     let scope = resolve_role_scope(&state, &scope).await?;
     let vector = role_vector(&state, name.trim(), description.trim()).await;
@@ -82,7 +84,15 @@ pub async fn save_agent_role(
     }
     .ok_or_else(|| "Role storage is not initialized".to_string())?;
     crate::conversation_memory::ConversationMemory::from_path(db_path)
-        .save_agent_role(id, scope, name, description, vector)
+        .save_agent_role(
+            id,
+            scope,
+            name,
+            description,
+            skill_ids,
+            mcp_server_ids,
+            vector,
+        )
         .await
         .map_err(|error| error.to_string())
 }

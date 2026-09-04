@@ -294,7 +294,15 @@ print('hello')\n\
         parts.push(branch_info);
     }
 
-    let loaded_skills = skills::load_all_skills_with_plugins(workspace_path, plugin_roots).await;
+    let mut loaded_skills =
+        skills::load_all_skills_with_plugins(workspace_path, plugin_roots).await;
+    if let Some(role) = active_role.filter(|role| !role.skill_ids.is_empty()) {
+        loaded_skills.retain(|skill| {
+            role.skill_ids
+                .iter()
+                .any(|id| id == &format!("{}:{}", skill.scope, skill.dir_name))
+        });
+    }
     let skills_section = skills::format_skills_for_prompt(&loaded_skills, language);
     if !skills_section.is_empty() {
         parts.push(skills_section);
@@ -758,6 +766,8 @@ mod title_tests {
             scope: "global".into(),
             name: "Research lead".into(),
             description: "Investigate sources, compare evidence, and state uncertainty.".into(),
+            skill_ids: Vec::new(),
+            mcp_server_ids: Vec::new(),
             usage_count: 0,
             created_at: 0,
             updated_at: 0,

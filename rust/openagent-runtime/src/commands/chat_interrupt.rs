@@ -187,7 +187,12 @@ pub(super) async fn resume_interrupted_chat_impl(
                 .map_err(|error| format!("Failed to serialize approved tool arguments: {error}"))?;
             let base = state.tool_server.lock().await.clone();
             let connections = state.mcp_join_handles.lock().await;
-            let tool_server = crate::mcp::compose_tool_server(base, &connections).await;
+            let allowed_mcp = active_role
+                .as_ref()
+                .filter(|role| !role.mcp_server_ids.is_empty())
+                .map(|role| role.mcp_server_ids.as_slice());
+            let tool_server =
+                crate::mcp::compose_tool_server_for_role(base, &connections, allowed_mcp).await;
             match crate::tools::ACTIVE_CONV_ID
                 .scope(conv_id.clone(), async {
                     let result = tool_server
@@ -495,7 +500,12 @@ pub(super) async fn resume_interrupted_chat_impl(
         state.tool_server.lock().await.clone()
     };
     let connections = state.mcp_join_handles.lock().await;
-    let tool_server_handle = crate::mcp::compose_tool_server(base_tool_server, &connections).await;
+    let allowed_mcp = active_role
+        .as_ref()
+        .filter(|role| !role.mcp_server_ids.is_empty())
+        .map(|role| role.mcp_server_ids.as_slice());
+    let tool_server_handle =
+        crate::mcp::compose_tool_server_for_role(base_tool_server, &connections, allowed_mcp).await;
     let prompt_checkpoint_writer = crate::chat_lifecycle::PromptCheckpointWriter::new(
         state.conversation_memory.clone(),
         state.conversation_histories.clone(),

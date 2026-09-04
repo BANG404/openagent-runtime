@@ -246,6 +246,10 @@ desktop access.
 - A delegated role cannot dispatch the same saved role again. The runtime
   rejects that self-delegation before creating a child conversation, while a
   primary conversation or a different delegated role may still dispatch it.
+- Saved roles may narrow their execution resources to selected skills and MCP
+  servers. An empty association preserves the default catalog and tool set for
+  existing roles; a non-empty association filters the role's skill prompt and
+  live MCP registry without changing built-in tools.
 - Product hosts explicitly start channel supervisors after runtime construction.
   Channel adapters use `OpenAgentFacade` for conversation creation and raw input,
   persist only transport login/routing state beneath the product root, and never

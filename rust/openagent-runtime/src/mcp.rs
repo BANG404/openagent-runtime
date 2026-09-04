@@ -244,6 +244,7 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
 }
 
 pub struct McpConnectionHandle {
+    server_id: String,
     tool_source: McpToolSource,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
@@ -278,6 +279,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
         .filter(|s| s.enabled)
         .map(|cfg| {
             let cfg = cfg.clone();
+            let server_id = cfg.id.clone();
             let tool_server = ToolServer::new().run();
             let tool_source = McpToolSource {
                 tool_server: tool_server.clone(),
@@ -336,6 +338,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
             });
 
             McpConnectionHandle {
+                server_id,
                 tool_source,
                 shutdown_tx: Some(shutdown_tx),
                 task,
@@ -457,6 +460,14 @@ pub async fn compose_tool_server(
     base: ToolServerHandle,
     connections: &[McpConnectionHandle],
 ) -> ToolServerHandle {
+    compose_tool_server_for_role(base, connections, None).await
+}
+
+pub async fn compose_tool_server_for_role(
+    base: ToolServerHandle,
+    connections: &[McpConnectionHandle],
+    allowed_server_ids: Option<&[String]>,
+) -> ToolServerHandle {
     let mut composed = ToolServer::new();
     for definition in base.get_tool_defs(None).await.unwrap_or_default() {
         match proxy_tool(definition, base.clone()) {
@@ -465,6 +476,9 @@ pub async fn compose_tool_server(
         }
     }
     for connection in connections {
+        if allowed_server_ids.is_some_and(|ids| !ids.contains(&connection.server_id)) {
+            continue;
+        }
         let source = &connection.tool_source;
         for definition in source
             .tool_server
@@ -541,8 +555,8 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 #[cfg(test)]
 mod tests {
     use super::{
-        build_base_tool_server, compose_tool_server, McpConnectionHandle, McpToolSource,
-        EXECUTION_TIMEOUT_PARAMETER,
+        build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
+        McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER,
     };
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
@@ -677,6 +691,7 @@ mod tests {
             ))
             .run();
         let connection = McpConnectionHandle {
+            server_id: "test-server".into(),
             tool_source: McpToolSource {
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
@@ -684,6 +699,23 @@ mod tests {
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
+
+        let filtered = compose_tool_server_for_role(
+            base.clone(),
+            std::slice::from_ref(&connection),
+            Some(&["other-server".into()]),
+        )
+        .await;
+        assert_eq!(
+            filtered
+                .get_tool_defs(None)
+                .await
+                .expect("filtered definitions")
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["built_in"]
+        );
 
         let composed = compose_tool_server(base, &[connection]).await;
         let definitions = composed
