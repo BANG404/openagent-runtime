@@ -667,6 +667,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/desktop/operations", post(desktop_product_operation))
         .route("/api/desktop/drain", post(desktop_drain))
+        .route("/api/desktop/resume", post(desktop_resume))
         .route("/api/events", get(runtime_events))
         .route("/api/attachments", post(upload_attachment))
         .route(
@@ -1750,6 +1751,7 @@ async fn reject_writes_while_draining(
 fn write_blocked_while_draining(method: &Method, path: &str, draining: bool) -> bool {
     draining
         && path != "/api/desktop/drain"
+        && path != "/api/desktop/resume"
         && matches!(
             *method,
             Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -4097,6 +4099,15 @@ async fn desktop_drain(
     }))
 }
 
+async fn desktop_resume(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, GatewayError> {
+    authorize_harness(&state, &headers)?;
+    state.draining.store(false, Ordering::Release);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn runtime_events(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -4565,6 +4576,11 @@ mod tests {
         assert!(!write_blocked_while_draining(
             &Method::POST,
             "/api/desktop/drain",
+            true,
+        ));
+        assert!(!write_blocked_while_draining(
+            &Method::POST,
+            "/api/desktop/resume",
             true,
         ));
         assert!(!write_blocked_while_draining(
