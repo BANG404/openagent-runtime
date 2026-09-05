@@ -5,7 +5,7 @@ use crate::conversation_memory::{
 };
 use crate::goal::{
     parse_graph_value, validate_graph, FlowState, GoalState, GoalTodo, GraphConfig,
-    GraphRunSession, GraphState, RunStatus, TodoStatus,
+    GraphRunSession, GraphRuns, GraphState, RunStatus, TodoStatus,
 };
 use crate::permissions::FileSystemAccess;
 use crate::state::{
@@ -809,6 +809,7 @@ impl Tool for CreateGoalGraphTool {
                     .collect::<Vec<_>>()
                     .join("\n")
             });
+        let run_id = uuid::Uuid::new_v4().to_string();
         let graph_state = {
             let mut snapshots = state.conversation_snapshots.lock().await;
             let snapshot = snapshots
@@ -819,6 +820,7 @@ impl Tool for CreateGoalGraphTool {
                 _ => 0,
             };
             let mut graph_state = GraphState::new(objective);
+            graph_state.run_id = Some(run_id.clone());
             graph_state.iteration = iteration;
             graph_state.configure(&graph_config);
             snapshot.flow = Some(FlowState::Graph(graph_state.clone()));
@@ -843,7 +845,6 @@ impl Tool for CreateGoalGraphTool {
             .map_err(|_| {
                 ToolCallError("No active checkpoint writer for Graph execution".to_string())
             })?;
-        let run_id = uuid::Uuid::new_v4().to_string();
         let session = Arc::new(GraphRunSession::new(
             run_id.clone(),
             conv_id.clone(),
@@ -856,6 +857,8 @@ impl Tool for CreateGoalGraphTool {
             .await
             .insert(run_id.clone(), session.clone());
         let background_conv_id = conv_id.clone();
+        let cleanup_run_id = run_id.clone();
+        let graph_runs = state.graph_runs.clone();
         tokio::spawn(ACTIVE_CONV_ID.scope(
             background_conv_id.clone(),
             ACTIVE_CHECKPOINT_WRITER.scope(writer, async move {
@@ -869,6 +872,7 @@ impl Tool for CreateGoalGraphTool {
                 {
                     session.fail(error).await;
                 }
+                schedule_terminal_graph_session_cleanup(graph_runs, cleanup_run_id, session);
             }),
         ));
         Ok(serde_json::json!({
@@ -877,6 +881,214 @@ impl Tool for CreateGoalGraphTool {
             "status": "running",
             "next_cursor": 0,
             "graph": graph_state
+        })
+        .to_string())
+    }
+}
+
+const TERMINAL_GRAPH_SESSION_RETENTION_SECS: u64 = 300;
+
+async fn remove_graph_session_if_same(
+    graph_runs: &GraphRuns,
+    run_id: &str,
+    expected: &Arc<GraphRunSession>,
+) -> bool {
+    let mut graph_runs = graph_runs.lock().await;
+    let should_remove = graph_runs
+        .get(run_id)
+        .is_some_and(|current| Arc::ptr_eq(current, expected));
+    if should_remove {
+        graph_runs.remove(run_id);
+    }
+    should_remove
+}
+
+fn schedule_terminal_graph_session_cleanup(
+    graph_runs: GraphRuns,
+    run_id: String,
+    session: Arc<GraphRunSession>,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(TERMINAL_GRAPH_SESSION_RETENTION_SECS)).await;
+        if session.is_terminal().await {
+            remove_graph_session_if_same(&graph_runs, &run_id, &session).await;
+        }
+    });
+}
+
+async fn scoped_graph_session(
+    runtime_handle: &SharedRuntimeHandle,
+    run_id: &str,
+    conv_id: &str,
+) -> Result<(Arc<crate::OpenAgentRuntime>, Arc<GraphRunSession>), ToolCallError> {
+    let app = runtime_handle
+        .get()
+        .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?
+        .clone();
+    let session = app
+        .state()
+        .graph_runs
+        .lock()
+        .await
+        .get(run_id)
+        .filter(|session| session.conv_id == conv_id)
+        .cloned()
+        .ok_or_else(|| ToolCallError(format!("Unknown graph run_id: {run_id}")))?;
+    Ok((app, session))
+}
+
+#[derive(Deserialize)]
+pub struct GraphRunArgs {
+    pub run_id: String,
+}
+
+pub struct CancelGoalGraphTool {
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+impl Tool for CancelGoalGraphTool {
+    const NAME: &'static str = "cancel_goal_graph";
+    type Error = ToolCallError;
+    type Args = GraphRunArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Cancel the active background Graph run and all of its running node conversations. The Graph and every unfinished node are durably marked cancelled."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "run_id": { "type": "string", "description": "Run id returned by create_goal_graph." }
+            },
+            "required": ["run_id"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GraphRunArgs,
+    ) -> Result<String, ToolCallError> {
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let (app, session) =
+            scoped_graph_session(&self.runtime_handle, &args.run_id, &conv_id).await?;
+        if session.is_terminal().await {
+            return Err(ToolCallError(format!(
+                "Graph run {} is already terminal",
+                args.run_id
+            )));
+        }
+        session.request_cancel();
+        crate::commands::cancel_descendant_chat_messages(app.state(), &conv_id)
+            .await
+            .map_err(ToolCallError)?;
+        let graph = crate::commands::cancel_goal_graph_state(app.state(), &conv_id, &args.run_id)
+            .await
+            .map_err(ToolCallError)?;
+        ACTIVE_CHECKPOINT_WRITER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ToolCallError("No active checkpoint writer for Graph cancellation".to_string())
+            })?
+            .persist_current_snapshot_and_select()
+            .await
+            .map_err(ToolCallError)?;
+        Ok(serde_json::json!({
+            "run_id": args.run_id,
+            "conv_id": conv_id,
+            "status": graph.status,
+            "graph": graph
+        })
+        .to_string())
+    }
+}
+
+pub struct DeleteGoalGraphTool {
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+impl Tool for DeleteGoalGraphTool {
+    const NAME: &'static str = "delete_goal_graph";
+    type Error = ToolCallError;
+    type Args = GraphRunArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Remove a terminal Graph from the active checkpoint and release its temporary run session. Earlier checkpoints remain available in conversation history."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "run_id": { "type": "string", "description": "Terminal run id returned by create_goal_graph." }
+            },
+            "required": ["run_id"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: GraphRunArgs,
+    ) -> Result<String, ToolCallError> {
+        let conv_id = ACTIVE_CONV_ID
+            .try_with(Clone::clone)
+            .map_err(|_| ToolCallError("No active conversation".to_string()))?;
+        let (app, session) =
+            scoped_graph_session(&self.runtime_handle, &args.run_id, &conv_id).await?;
+        if !session.is_terminal().await {
+            return Err(ToolCallError(format!(
+                "Graph run {} is still running; cancel it before deletion",
+                args.run_id
+            )));
+        }
+        {
+            let mut snapshots = app.state().conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&conv_id)
+                .ok_or_else(|| ToolCallError("The active checkpoint is unavailable".to_string()))?;
+            let Some(FlowState::Graph(graph)) = snapshot.flow.as_ref() else {
+                return Err(ToolCallError(
+                    "The active checkpoint does not contain a Graph".to_string(),
+                ));
+            };
+            if graph.run_id.as_deref() != Some(args.run_id.as_str()) {
+                return Err(ToolCallError(format!(
+                    "Graph run {} is no longer active",
+                    args.run_id
+                )));
+            }
+            if !graph.status.is_terminal() {
+                return Err(ToolCallError(format!(
+                    "Graph run {} is still running; cancel it before deletion",
+                    args.run_id
+                )));
+            }
+            snapshot.flow = None;
+        }
+        ACTIVE_CHECKPOINT_WRITER
+            .try_with(Clone::clone)
+            .map_err(|_| {
+                ToolCallError("No active checkpoint writer for Graph deletion".to_string())
+            })?
+            .persist_current_snapshot_and_select()
+            .await
+            .map_err(ToolCallError)?;
+        remove_graph_session_if_same(&app.state().graph_runs, &args.run_id, &session).await;
+        Ok(serde_json::json!({
+            "run_id": args.run_id,
+            "conv_id": conv_id,
+            "deleted": true,
+            "history_preserved": true
         })
         .to_string())
     }
@@ -1010,8 +1222,9 @@ fn parse_todo_status(status: &str) -> Result<TodoStatus, ToolCallError> {
 
 #[cfg(test)]
 mod goal_tool_tests {
-    use super::{normalize_goal_result, wait_for_graph_session};
-    use crate::goal::{GraphRunSession, GraphState};
+    use super::{normalize_goal_result, remove_graph_session_if_same, wait_for_graph_session};
+    use crate::goal::{GraphRunSession, GraphRuns, GraphState};
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1078,6 +1291,35 @@ mod goal_tool_tests {
         session.finish(completed).await;
         tokio::time::advance(Duration::from_millis(100)).await;
         waiting.await.expect("graph wait task");
+    }
+
+    #[tokio::test]
+    async fn graph_session_cleanup_does_not_remove_a_replacement_run() {
+        let graph = GraphState::new("test graph");
+        let original = Arc::new(GraphRunSession::new(
+            "run-1".to_string(),
+            "conv-1".to_string(),
+            0,
+            graph.clone(),
+        ));
+        let replacement = Arc::new(GraphRunSession::new(
+            "run-1".to_string(),
+            "conv-1".to_string(),
+            1,
+            graph,
+        ));
+        let graph_runs: GraphRuns = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+            "run-1".to_string(),
+            replacement.clone(),
+        )])));
+
+        assert!(!remove_graph_session_if_same(&graph_runs, "run-1", &original).await);
+        assert!(Arc::ptr_eq(
+            graph_runs.lock().await.get("run-1").unwrap(),
+            &replacement
+        ));
+        assert!(remove_graph_session_if_same(&graph_runs, "run-1", &replacement).await);
+        assert!(graph_runs.lock().await.is_empty());
     }
 }
 

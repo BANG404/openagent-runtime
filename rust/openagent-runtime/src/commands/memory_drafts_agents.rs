@@ -40,10 +40,18 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
         flag.cancel();
     }
 
+    super::cancel_active_goal_graph(state, &conv_id).await?;
+    cancel_descendant_chat_messages(state, &conv_id).await
+}
+
+pub(crate) async fn cancel_descendant_chat_messages(
+    state: &AppState,
+    conv_id: &str,
+) -> Result<(), String> {
     // Sub-agent conversations are persisted with their parent id.  Resolve the
     // complete descendant tree so cancelling a parent cannot leave any active
     // delegated work running in the background.
-    let mut cancelled_ids = std::collections::HashSet::from([conv_id.clone()]);
+    let mut cancelled_ids = std::collections::HashSet::from([conv_id.to_string()]);
     if let Some(cm) = state.conversation_memory.lock().await.as_ref() {
         let conversations = cm
             .get_conversations(None)

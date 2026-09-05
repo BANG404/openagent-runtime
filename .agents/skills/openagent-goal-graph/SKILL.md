@@ -53,13 +53,25 @@ service or event-derived state machine.
   Graph conversation must therefore cancel active nodes and nodes concurrently
   entering execution through the same descendant cascade as delegated roles.
 - `create_goal_graph` starts node execution in a runtime-owned background task
-  and returns its run id immediately. `graph_read` observes the ephemeral run
-  incrementally by cursor while `CheckpointData.flow` remains the only durable
-  Graph authority. A running read waits its full requested duration even when
-  node updates arrive, and returns early only when the Graph becomes terminal.
+  and returns its run id immediately. It does not expose the generic tool
+  execution timeout because that timeout cannot bound the detached Graph.
+  `graph_read` observes the ephemeral run incrementally by cursor while
+  `CheckpointData.flow` remains the only durable Graph authority. A running
+  read waits its full requested duration even when node updates arrive, and
+  returns early only when the Graph becomes terminal.
   Treat running `graph_read` results as temporary polling rounds: require a
   follow-up read and omit older polling pairs only from the active provider
   request while preserving them in checkpoints.
+- Persist the runtime-local run id in the active Graph flow so lifecycle tools
+  cannot mutate a newer run in the same conversation. `cancel_goal_graph`
+  cancels descendant node conversations and atomically marks the Graph plus
+  every unfinished node `cancelled`; late node reductions must not overwrite
+  that terminal state. Parent-conversation Stop uses the same transition.
+- `delete_goal_graph` accepts only a terminal active run. It removes the Graph
+  from the new active checkpoint and releases the ephemeral session without
+  deleting earlier checkpoints. Retain terminal sessions for a short final-read
+  window, then remove them by identity so delayed cleanup cannot delete a newer
+  session with the same key.
 - The parent Graph stores topology, node status, dependency results, and child
   conversation/checkpoint references; do not duplicate child Goal state.
 - Reduce parallel node results through one serialized parent reducer so they

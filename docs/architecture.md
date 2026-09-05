@@ -60,6 +60,8 @@ The runtime composes built-in, MCP, and delegated-role Agent tools through one
 execution boundary. Non-terminal, non-interrupt tools expose an optional
 `execution_timeout_secs` argument (60 seconds by default, 600 seconds maximum),
 which the runtime removes before dispatch and enforces around the tool future.
+Background-start tools such as `create_goal_graph` omit this argument because
+their detached work has a separate lifecycle.
 Terminal tools retain their process-oriented lifecycle. `terminal_read` waits
 for its model-selected duration while a background process is running, returns
 early when the process exits, and accumulates output from the supplied cursor.
@@ -76,6 +78,10 @@ returns a runtime-local run id immediately, and `graph_read` waits for a
 model-selected duration or terminal Graph status before returning node updates
 since its cursor. The polling session is ephemeral; checkpoint Graph flow is
 still the durable state and is persisted before each incremental update appears.
+`cancel_goal_graph` cancels active node conversations and persists `cancelled`
+on the Graph and unfinished nodes. `delete_goal_graph` releases a terminal
+session and removes the Graph only from the new active checkpoint, preserving
+earlier history. Terminal sessions expire after a short final-read window.
 
 External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes

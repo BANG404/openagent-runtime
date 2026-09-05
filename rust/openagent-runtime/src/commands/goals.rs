@@ -329,6 +329,101 @@ pub(super) async fn run_graph_loop(
     Ok(())
 }
 
+pub(crate) async fn cancel_goal_graph_state(
+    state: &AppState,
+    conv_id: &str,
+    run_id: &str,
+) -> Result<GraphState, String> {
+    let session = state
+        .graph_runs
+        .lock()
+        .await
+        .get(run_id)
+        .filter(|session| session.conv_id == conv_id)
+        .cloned();
+    if let Some(session) = session.as_ref() {
+        session.request_cancel();
+    }
+
+    let graph = {
+        let mut snapshots = state.conversation_snapshots.lock().await;
+        let snapshot = snapshots
+            .get_mut(conv_id)
+            .ok_or_else(|| "The active checkpoint is unavailable".to_string())?;
+        let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
+            return Err("The active checkpoint does not contain a Graph".to_string());
+        };
+        if graph.run_id.as_deref() != Some(run_id) {
+            return Err(format!("Graph run {run_id} is no longer active"));
+        }
+        if graph.status.is_terminal() {
+            return Ok(graph.clone());
+        }
+        for node in &mut graph.nodes {
+            if !node.status.is_terminal() {
+                node.status = RunStatus::Cancelled;
+            }
+        }
+        graph.status = RunStatus::Cancelled;
+        graph.clone()
+    };
+    if let Some(session) = session {
+        session.cancel(graph.clone()).await;
+    }
+    emit_goal_run_updated(state, conv_id, "graph", FlowState::Graph(graph.clone()));
+    Ok(graph)
+}
+
+pub(crate) async fn cancel_active_goal_graph(
+    state: &AppState,
+    conv_id: &str,
+) -> Result<Option<GraphState>, String> {
+    let run_id = state
+        .conversation_snapshots
+        .lock()
+        .await
+        .get(conv_id)
+        .and_then(|snapshot| match snapshot.flow.as_ref() {
+            Some(FlowState::Graph(graph)) if !graph.status.is_terminal() => graph.run_id.clone(),
+            _ => None,
+        });
+    match run_id {
+        Some(run_id) => cancel_goal_graph_state(state, conv_id, &run_id)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn graph_run_should_stop(
+    state: &AppState,
+    conv_id: &str,
+    graph_run: Option<&crate::goal::GraphRunSession>,
+) -> bool {
+    let Some(session) = graph_run else {
+        return false;
+    };
+    if session.is_cancel_requested() {
+        return true;
+    }
+    let remains_active = state
+        .conversation_snapshots
+        .lock()
+        .await
+        .get(conv_id)
+        .is_some_and(|snapshot| {
+            matches!(
+                snapshot.flow.as_ref(),
+                Some(FlowState::Graph(graph))
+                    if graph.run_id.as_deref() == Some(session.id.as_str())
+            )
+        });
+    if !remains_active {
+        session.request_cancel();
+    }
+    !remains_active
+}
+
 pub(crate) async fn execute_goal_graph_from_tool(
     app: Arc<OpenAgentRuntime>,
     conv_id: String,
@@ -350,6 +445,9 @@ pub(crate) async fn execute_goal_graph_from_tool(
         .unwrap_or_default();
     let model_binding: Option<ChatModelBinding> = None;
     for level in levels {
+        if graph_run_should_stop(&state, &conv_id, graph_run.as_deref()).await {
+            break;
+        }
         let dependency_outputs = checkpoint_graph_state(&state, &conv_id)
             .await
             .map(|graph| {
@@ -385,6 +483,9 @@ pub(crate) async fn execute_goal_graph_from_tool(
             continue;
         }
         let graph = mark_graph_nodes_started(&state, &conv_id, &runnable).await?;
+        if graph_run_should_stop(&state, &conv_id, graph_run.as_deref()).await {
+            break;
+        }
         if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
             writer.persist_current_snapshot_and_select().await?;
         }
@@ -432,6 +533,10 @@ pub(crate) async fn execute_goal_graph_from_tool(
 
         let mut level_stops_graph = false;
         while let Some(result) = handles.join_next().await {
+            if graph_run_should_stop(&state, &conv_id, graph_run.as_deref()).await {
+                handles.abort_all();
+                break;
+            }
             let result = result.map_err(|error| error.to_string())??;
             update_graph_node_state(&state, &conv_id, &result).await?;
             if let Some(graph) = checkpoint_graph_state(&state, &conv_id).await {
@@ -454,6 +559,9 @@ pub(crate) async fn execute_goal_graph_from_tool(
                 level_stops_graph = true;
             }
         }
+        if graph_run_should_stop(&state, &conv_id, graph_run.as_deref()).await {
+            break;
+        }
         let graph = checkpoint_graph_state(&state, &conv_id)
             .await
             .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
@@ -472,6 +580,9 @@ pub(crate) async fn execute_goal_graph_from_tool(
     let graph = checkpoint_graph_state(&state, &conv_id)
         .await
         .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
+    if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
+        writer.persist_current_snapshot_and_select().await?;
+    }
     emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
     if let Some(session) = graph_run.as_ref() {
         session.finish(graph.clone()).await;
@@ -491,6 +602,9 @@ async fn mark_graph_nodes_started(
     let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
         return Err("The parent checkpoint does not contain a Graph".to_string());
     };
+    if graph.status == RunStatus::Cancelled {
+        return Ok(graph.clone());
+    }
     for node in nodes {
         if let Some(current) = graph.nodes.iter_mut().find(|current| current.id == node.id) {
             current.started = true;
@@ -698,6 +812,9 @@ async fn update_graph_node_state(
     let Some(FlowState::Graph(graph)) = snapshot.flow.as_mut() else {
         return Err("The parent checkpoint does not contain a Graph".to_string());
     };
+    if graph.status == RunStatus::Cancelled {
+        return Ok(());
+    }
     let node = graph
         .nodes
         .iter_mut()

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -39,6 +40,7 @@ pub struct GraphRunSession {
     pub id: String,
     pub conv_id: String,
     pub started_at: i64,
+    cancel_requested: AtomicBool,
     progress: Mutex<GraphRunProgress>,
 }
 
@@ -48,6 +50,7 @@ impl GraphRunSession {
             id,
             conv_id,
             started_at,
+            cancel_requested: AtomicBool::new(false),
             progress: Mutex::new(GraphRunProgress {
                 updates: Vec::new(),
                 status: RunStatus::Running,
@@ -72,8 +75,25 @@ impl GraphRunSession {
             .await;
     }
 
+    pub fn request_cancel(&self) {
+        self.cancel_requested.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel_requested.load(Ordering::Acquire)
+    }
+
+    pub async fn cancel(&self, graph: GraphState) {
+        self.request_cancel();
+        self.push_update("graph_cancelled", graph, Vec::new(), None)
+            .await;
+    }
+
     pub async fn fail(&self, error: String) {
         let mut progress = self.progress.lock().await;
+        if progress.status == RunStatus::Cancelled {
+            return;
+        }
         progress.status = RunStatus::Failed;
         progress.error = Some(error);
         let cursor = progress.updates.len() + 1;
@@ -94,6 +114,9 @@ impl GraphRunSession {
         node: Option<GraphNodeState>,
     ) {
         let mut progress = self.progress.lock().await;
+        if progress.status == RunStatus::Cancelled {
+            return;
+        }
         let cursor = progress.updates.len() + 1;
         progress.status = graph.status;
         progress.graph = graph;
@@ -166,6 +189,7 @@ pub enum RunStatus {
     Completed,
     Failed,
     Blocked,
+    Cancelled,
 }
 
 impl RunStatus {
@@ -175,6 +199,7 @@ impl RunStatus {
             "completed" => Some(Self::Completed),
             "failed" => Some(Self::Failed),
             "blocked" => Some(Self::Blocked),
+            "cancelled" => Some(Self::Cancelled),
             _ => None,
         }
     }
@@ -185,15 +210,22 @@ impl RunStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Blocked => "blocked",
+            Self::Cancelled => "cancelled",
         }
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Blocked)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Blocked | Self::Cancelled
+        )
     }
 
     pub fn stops_graph(self) -> bool {
-        matches!(self, Self::Failed | Self::Blocked | Self::Running)
+        matches!(
+            self,
+            Self::Failed | Self::Blocked | Self::Cancelled | Self::Running
+        )
     }
 }
 
@@ -250,7 +282,10 @@ impl GoalState {
     }
 
     pub fn reconcile_status(&mut self) {
-        if matches!(self.status, RunStatus::Failed | RunStatus::Blocked) {
+        if matches!(
+            self.status,
+            RunStatus::Failed | RunStatus::Blocked | RunStatus::Cancelled
+        ) {
             return;
         }
         self.status = if !self.todos.is_empty()
@@ -285,6 +320,8 @@ pub struct GraphNodeState {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GraphState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub objective: String,
     #[serde(default)]
     pub nodes: Vec<GraphNodeState>,
@@ -298,6 +335,7 @@ pub struct GraphState {
 impl GraphState {
     pub fn new(objective: impl Into<String>) -> Self {
         Self {
+            run_id: None,
             objective: objective.into(),
             nodes: Vec::new(),
             status: RunStatus::Running,
@@ -325,6 +363,9 @@ impl GraphState {
     }
 
     pub fn reconcile_status(&mut self) {
+        if self.status == RunStatus::Cancelled {
+            return;
+        }
         self.status = if self.nodes.is_empty() {
             RunStatus::Running
         } else if self
@@ -650,6 +691,46 @@ mod tests {
         assert_eq!(incremental.status, RunStatus::Completed);
     }
 
+    #[tokio::test]
+    async fn graph_cancellation_is_terminal_and_cannot_be_overwritten() {
+        let config = GraphConfig {
+            nodes: vec![node("a", &[])],
+        };
+        let mut graph = GraphState::new("execute graph");
+        graph.run_id = Some("run-1".to_string());
+        graph.configure(&config);
+        graph.nodes[0].status = RunStatus::Cancelled;
+        graph.status = RunStatus::Cancelled;
+        let session =
+            GraphRunSession::new("run-1".to_string(), "conv-1".to_string(), 0, graph.clone());
+
+        session.cancel(graph.clone()).await;
+        let mut completed = graph;
+        completed.status = RunStatus::Completed;
+        session.finish(completed).await;
+
+        let observation = session.observe(0).await.unwrap();
+        assert!(session.is_cancel_requested());
+        assert_eq!(observation.status, RunStatus::Cancelled);
+        assert_eq!(observation.updates.len(), 1);
+        assert_eq!(observation.updates[0].kind, "graph_cancelled");
+    }
+
+    #[test]
+    fn graph_reconciliation_preserves_cancelled_status() {
+        let config = GraphConfig {
+            nodes: vec![node("a", &[])],
+        };
+        let mut graph = GraphState::new("cancelled graph");
+        graph.configure(&config);
+        graph.status = RunStatus::Cancelled;
+
+        graph.reconcile_status();
+
+        assert_eq!(graph.status, RunStatus::Cancelled);
+        assert!(RunStatus::parse("cancelled").unwrap().is_terminal());
+    }
+
     #[test]
     fn flow_state_serializes_with_an_explicit_kind() {
         let encoded = serde_json::to_value(FlowState::Goal(GoalState::new("persist me"))).unwrap();
@@ -695,6 +776,7 @@ mod tests {
         });
         let restored: GraphState = serde_json::from_value(legacy).unwrap();
         assert!(!restored.nodes[0].started);
+        assert_eq!(restored.run_id, None);
     }
 
     #[test]
