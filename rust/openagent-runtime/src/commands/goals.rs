@@ -384,14 +384,12 @@ pub(crate) async fn execute_goal_graph_from_tool(
         if runnable.is_empty() {
             continue;
         }
-        mark_graph_nodes_started(&state, &conv_id, &runnable).await?;
+        let graph = mark_graph_nodes_started(&state, &conv_id, &runnable).await?;
         if let Ok(writer) = crate::tools::ACTIVE_CHECKPOINT_WRITER.try_with(Clone::clone) {
             writer.persist_current_snapshot_and_select().await?;
         }
+        emit_goal_run_updated(&state, &conv_id, "graph", FlowState::Graph(graph.clone()));
         if let Some(session) = graph_run.as_ref() {
-            let graph = checkpoint_graph_state(&state, &conv_id)
-                .await
-                .ok_or_else(|| "Graph state disappeared from the active checkpoint".to_string())?;
             session
                 .record_nodes_started(graph, runnable.iter().map(|node| node.id.clone()).collect())
                 .await;
@@ -485,7 +483,7 @@ async fn mark_graph_nodes_started(
     state: &AppState,
     conv_id: &str,
     nodes: &[crate::goal::GraphNode],
-) -> Result<(), String> {
+) -> Result<GraphState, String> {
     let mut snapshots = state.conversation_snapshots.lock().await;
     let snapshot = snapshots
         .get_mut(conv_id)
@@ -498,7 +496,7 @@ async fn mark_graph_nodes_started(
             current.started = true;
         }
     }
-    Ok(())
+    Ok(graph.clone())
 }
 
 struct GraphNodeResult {
@@ -795,7 +793,7 @@ pub(super) async fn latest_checkpoint_id(state: &AppState, conv_id: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::goal::{GoalTodo, TodoStatus};
+    use crate::goal::{GoalTodo, GraphConfig, TodoStatus};
 
     #[test]
     fn goal_run_update_serializes_the_complete_live_flow() {
@@ -823,6 +821,30 @@ mod tests {
             payload["flow"]["state"]["todos"][0]["status"],
             "in_progress"
         );
+    }
+
+    #[test]
+    fn graph_run_update_serializes_nodes_as_started_before_execution() {
+        let mut graph = GraphState::new("show active nodes");
+        graph.configure(&GraphConfig {
+            nodes: vec![crate::goal::GraphNode {
+                id: "frontend".into(),
+                task: "Refresh the panel".into(),
+                depends_on: Vec::new(),
+            }],
+        });
+        graph.nodes[0].started = true;
+        let event = GoalRunUpdatedEvent {
+            conv_id: "conversation",
+            kind: "graph",
+            status: graph.status.as_str(),
+            flow: FlowState::Graph(graph),
+        };
+
+        let payload = serde_json::to_value(event).unwrap();
+
+        assert_eq!(payload["flow"]["state"]["nodes"][0]["status"], "running");
+        assert_eq!(payload["flow"]["state"]["nodes"][0]["started"], true);
     }
 
     #[test]

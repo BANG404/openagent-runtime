@@ -70,7 +70,10 @@ service or event-derived state machine.
   that have not started may be changed or removed; every mutation revalidates
   the DAG and is checkpointed before more nested work starts.
 - Graph execution marks nodes started before spawning child conversations and
-  skips completed/started nodes when a mutated graph is executed again. This
+  skips completed/started nodes when a mutated graph is executed again. Persist
+  and emit the complete parent Graph immediately after marking a runnable batch
+  started and before spawning its child conversations, so live clients can
+  distinguish active nodes from pending nodes throughout execution. This
   preserves completed work while allowing newly discovered nodes to run.
 - Persist each Graph advance to both the selected branch head and conversation
   active tip before starting more nested work.
