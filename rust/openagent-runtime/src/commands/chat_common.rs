@@ -217,6 +217,10 @@ pub(super) async fn compact_history_middleware(
         .iter()
         .map(to_serializable)
         .collect::<Vec<_>>();
+    let recent_timeline = crate::context_compaction::format_recent_checkpoint_timeline(
+        &provider_messages,
+        config.context_compaction_recent_message_count,
+    );
     let plan = if force {
         plan_forced_compaction(&provider_messages)
     } else {
@@ -253,6 +257,7 @@ pub(super) async fn compact_history_middleware(
     let summary_budget = crate::context_compaction::summary_token_budget(
         system_prompt,
         pending_text,
+        &recent_timeline,
         context_compaction_threshold,
     );
     if summary_budget == 0 {
@@ -301,7 +306,7 @@ pub(super) async fn compact_history_middleware(
         CompactionRequestOutcome::Completed(Ok(response)) => {
             match parse_summary_response(&response.summary) {
                 Some(summary) => (
-                    messages_from_serializable(&build_compacted_history(summary)),
+                    messages_from_serializable(&build_compacted_history(summary, recent_timeline)),
                     true,
                     false,
                     None,

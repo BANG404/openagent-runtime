@@ -229,13 +229,19 @@ state transition over reconciliation or reconstruction heuristics.
   threshold override it for that model.
 - Compaction summaries are concise continuation briefs with four ordered
   sections: current progress, key decisions, constraints and user preferences,
-  and next steps. Preserve operationally relevant exact details, merge
+  and next steps. Preserve operationally relevant exact details, connect active
+  goals and decisions to recent concrete implementation or verification, merge
   duplicates, and omit obsolete or merely chronological transcript detail.
 - A new compaction boundary is one tagged user message containing the compacted
-  context followed by the replayed prompt content. Keep the current system
-  prompt exclusively in the provider preamble; never persist a new compaction
-  system message. Continue reading legacy `system summary + tagged user replay`
-  boundaries without emitting that shape again.
+  context followed by the replayed prompt content and a final untrusted recent
+  checkpoint timeline. The timeline retains the configured number of newest
+  user-text, tool-call, and assistant-text events, defaults to five, and excludes
+  tool results, reasoning, UI-only records, and earlier compaction boundaries.
+  Bound oversized individual event fields with an explicit truncation marker so
+  supplemental raw context cannot consume the summary budget.
+  Keep the current system prompt exclusively in the provider preamble; never
+  persist a new compaction system message. Continue reading legacy `system
+  summary + tagged user replay` boundaries without emitting that shape again.
 - The combined boundary is a new application message with its own UUID.
   Preserve the replay's attachment references; never replace or deduplicate the
   original user message.

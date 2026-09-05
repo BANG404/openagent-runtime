@@ -552,6 +552,7 @@ pub enum AgentMessageTag {
 }
 
 pub const CONTEXT_COMPACTION_MARKER: &str = "## Compacted Conversation Context";
+pub const RECENT_CHECKPOINT_TIMELINE_MARKER: &str = "## Recent Checkpoint Timeline";
 const LEGACY_CONTEXT_COMPACTION_PREFIX: &str = "This summary replaces older checkpoint messages.";
 
 pub fn is_context_compaction_system_message(content: &str) -> bool {
@@ -714,7 +715,11 @@ pub fn merge_context_compaction_with_prompt(
     else {
         return None;
     };
-    summary_content.extend(replay_content);
+    let timeline_index = summary_content
+        .iter()
+        .position(is_recent_checkpoint_timeline_content)
+        .unwrap_or(summary_content.len());
+    summary_content.splice(timeline_index..timeline_index, replay_content);
     Some(SerializableMessage::User {
         content: summary_content,
         tag: Some(AgentMessageTag::ContextCompaction),
@@ -737,7 +742,12 @@ pub(crate) fn replay_from_inline_compaction_boundary(
                 if is_context_compaction_system_message(text)
         )
     })?;
-    let replay = content.get(summary_index + 1..)?.to_vec();
+    let replay = content
+        .get(summary_index + 1..)?
+        .iter()
+        .filter(|item| !is_recent_checkpoint_timeline_content(item))
+        .cloned()
+        .collect::<Vec<_>>();
     replay
         .iter()
         .any(|item| matches!(item, SerializableContent::Text { .. }))
@@ -745,6 +755,14 @@ pub(crate) fn replay_from_inline_compaction_boundary(
             content: replay,
             tag: None,
         })
+}
+
+fn is_recent_checkpoint_timeline_content(content: &SerializableContent) -> bool {
+    matches!(
+        content,
+        SerializableContent::Text { text }
+            if text.starts_with(RECENT_CHECKPOINT_TIMELINE_MARKER)
+    )
 }
 
 pub fn is_text_user_message(message: &SerializableMessage) -> bool {
@@ -3037,9 +3055,16 @@ mod checkpoint_message_tests {
     #[test]
     fn compaction_summary_merges_into_the_tagged_user_prompt() {
         let summary = SerializableMessage::User {
-            content: vec![SerializableContent::Text {
-                text: "## Compacted Conversation Context\n\nA concise summary.".into(),
-            }],
+            content: vec![
+                SerializableContent::Text {
+                    text: "## Compacted Conversation Context\n\nA concise summary.".into(),
+                },
+                SerializableContent::Text {
+                    text: format!(
+                        "{RECENT_CHECKPOINT_TIMELINE_MARKER}\n\n[{{\"type\":\"assistant_text\",\"text\":\"done\"}}]"
+                    ),
+                },
+            ],
             tag: Some(AgentMessageTag::ContextCompaction),
         };
         let replay = SerializableMessage::User {
@@ -3064,7 +3089,7 @@ mod checkpoint_message_tests {
             panic!("expected user boundary");
         };
         assert_eq!(*tag, Some(AgentMessageTag::ContextCompaction));
-        assert_eq!(content.len(), 3);
+        assert_eq!(content.len(), 4);
         assert!(
             matches!(content[0], SerializableContent::Text { ref text } if text.contains(CONTEXT_COMPACTION_MARKER))
         );
@@ -3072,6 +3097,27 @@ mod checkpoint_message_tests {
             matches!(content[1], SerializableContent::Text { ref text } if text == "continue the request")
         );
         assert!(matches!(content[2], SerializableContent::Attachment { .. }));
+        assert!(
+            matches!(content[3], SerializableContent::Text { ref text } if text.starts_with(RECENT_CHECKPOINT_TIMELINE_MARKER))
+        );
+
+        let replay = replay_from_inline_compaction_boundary(&boundary)
+            .expect("replayed prompt without timeline");
+        let SerializableMessage::User {
+            content: replay_content,
+            ..
+        } = replay
+        else {
+            panic!("expected replayed user message");
+        };
+        assert_eq!(replay_content.len(), 2);
+        assert!(
+            matches!(replay_content[0], SerializableContent::Text { ref text } if text == "continue the request")
+        );
+        assert!(matches!(
+            replay_content[1],
+            SerializableContent::Attachment { .. }
+        ));
 
         let (history, prompt) = serializable_request_for_provider(&[boundary])
             .expect("provider request from inline compaction boundary");

@@ -518,6 +518,8 @@ pub struct Config {
     pub context_compaction_threshold: usize,
     #[serde(default)]
     pub context_compaction_prompt: String,
+    #[serde(default = "default_context_compaction_recent_message_count")]
+    pub context_compaction_recent_message_count: usize,
     /// Automatically use the flash model to turn every latest user message
     /// into a focused semantic query before retrieving structured agent
     /// memory. Disabled by default so the chat agent can call
@@ -728,6 +730,10 @@ fn default_context_compaction_threshold() -> usize {
     200_000
 }
 
+fn default_context_compaction_recent_message_count() -> usize {
+    5
+}
+
 fn default_html_preview_fixed_height() -> usize {
     480
 }
@@ -762,6 +768,8 @@ pub fn normalize_config(config: &mut Config) {
     }
     config.context_compaction_threshold =
         config.context_compaction_threshold.clamp(1_000, 1_000_000);
+    config.context_compaction_recent_message_count =
+        config.context_compaction_recent_message_count.min(20);
     if config.html_preview.fixed_height == 0 {
         config.html_preview.fixed_height = default_html_preview_fixed_height();
     }
@@ -922,6 +930,8 @@ impl Default for Config {
             context_compaction_enabled: default_context_compaction_enabled(),
             context_compaction_threshold: default_context_compaction_threshold(),
             context_compaction_prompt: String::new(),
+            context_compaction_recent_message_count:
+                default_context_compaction_recent_message_count(),
             memory_retrieval_enabled: default_memory_retrieval_enabled(),
             // A fresh install should not imply that a provider or model exists.
             // Users add only the services they actually have credentials for.
@@ -1226,6 +1236,15 @@ mod tests {
     #[test]
     fn context_compaction_defaults_to_two_hundred_thousand_tokens() {
         assert_eq!(Config::default().context_compaction_threshold, 200_000);
+        assert_eq!(Config::default().context_compaction_recent_message_count, 5);
+
+        let missing: Config = toml::from_str("").expect("missing field should use default");
+        assert_eq!(missing.context_compaction_recent_message_count, 5);
+
+        let mut configured = Config::default();
+        configured.context_compaction_recent_message_count = 99;
+        normalize_config(&mut configured);
+        assert_eq!(configured.context_compaction_recent_message_count, 20);
     }
 
     #[test]
