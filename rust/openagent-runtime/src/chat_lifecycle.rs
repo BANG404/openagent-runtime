@@ -24,6 +24,8 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+const TERMINAL_POLL_TOOL_CHOICE: ToolChoice = ToolChoice::Auto;
+
 /// A private control-flow reason used by the chat runner to restart Rig after
 /// replacing older in-flight messages with a compact summary.
 pub(crate) const CONTEXT_COMPACTION_INTERRUPT_REASON: &str = "openagent:context-compaction";
@@ -1224,7 +1226,7 @@ impl AgentHook for ChatLifecycleHook {
         let is_terminal_poll = terminal_poll_history.is_some();
         if let Some(history) = terminal_poll_history {
             request_patch = request_patch.history(history);
-            request_patch = request_patch.tool_choice(ToolChoice::Required);
+            request_patch = request_patch.tool_choice(TERMINAL_POLL_TOOL_CHOICE);
             has_request_patch = true;
         }
         let active_tools = self.active_tools.as_deref().map(Vec::as_slice);
@@ -1280,7 +1282,7 @@ mod tests {
     use super::{
         is_interrupt_tool_result, is_observable_model_response, latest_context_compaction_boundary,
         latest_text_user_prompt, request_from_checkpoint, ChatLifecycleHook,
-        PromptCheckpointWriter,
+        PromptCheckpointWriter, TERMINAL_POLL_TOOL_CHOICE,
     };
     use crate::checkpoint::{
         checkpoint_agent_messages, messages_from_serializable, AgentMessageTag, AttachmentKind,
@@ -1292,6 +1294,11 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, sync::Arc};
     use tokio::sync::Mutex;
+
+    #[test]
+    fn terminal_poll_allows_provider_compatible_automatic_tool_choice() {
+        assert_eq!(TERMINAL_POLL_TOOL_CHOICE, rig::message::ToolChoice::Auto);
+    }
 
     #[test]
     fn first_response_accepts_text_reasoning_and_tool_use() {
