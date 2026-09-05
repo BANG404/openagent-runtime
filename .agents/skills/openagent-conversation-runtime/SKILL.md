@@ -125,6 +125,13 @@ state transition over reconciliation or reconstruction heuristics.
   of accumulating attempts across the whole logical turn. Keep the wait
   cancellation-aware, retain explicit user settings, and emit each failed
   attempt in order within the same logical assistant turn.
+- When a provider explicitly rejects a request for exceeding its context window,
+  force one checkpoint-backed compaction for that oversized projection and
+  replay it immediately. Do not compact its immediate replay again when the
+  summary is still too large; require a successfully persisted provider/tool
+  advance before another emergency compaction. Do not spend the ordinary delayed
+  retry budget resending the original projection, and do not classify unrelated
+  provider failures as context-limit errors.
 - UI-only records are durable but must be filtered from provider projection.
 - Do not restore the removed built-in webpage search or fetching tools, their
   provider configuration, or their base and delegated-role registrations.

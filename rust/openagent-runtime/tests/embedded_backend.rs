@@ -171,6 +171,61 @@ impl ModelBackend for PerRequestRetryModel {
     }
 }
 
+#[derive(Clone, Default)]
+struct ContextRecoveryModel {
+    stream_requests: Arc<AtomicUsize>,
+    compaction_requests: Arc<AtomicUsize>,
+}
+
+#[model_backend]
+impl ModelBackend for ContextRecoveryModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        self.compaction_requests.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "submit_compaction_summary");
+        Ok(ModelCompletionResponse {
+            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+                "context-recovery-summary".to_string(),
+                ToolFunction::new(
+                    "submit_compaction_summary".to_string(),
+                    serde_json::json!({
+                        "summary": "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish."
+                    }),
+                ),
+            ))),
+            usage: openagent_runtime::model::ModelUsage::new(),
+            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            message_id: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
+        if request_number == 0 {
+            return Err(ModelError::ProviderError(
+                "Context size has been exceeded.".to_string(),
+            ));
+        }
+        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(vec![
+                Ok(ModelStreamChoice::Message(
+                    "completed after context recovery".to_string(),
+                )),
+                Ok(ModelStreamChoice::FinalResponse(response)),
+            ]),
+        )))
+    }
+}
+
 fn embedded_config() -> Config {
     let mut config = Config::default();
     config.providers = vec![ProviderConfig {
@@ -466,6 +521,76 @@ async fn retry_budget_resets_for_each_provider_request() {
         }
     }
     assert_eq!(retry_attempts, vec![Some(2), Some(2)]);
+}
+
+#[tokio::test]
+async fn context_limit_failure_compacts_and_replays_without_delayed_retry() {
+    let backend = ContextRecoveryModel::default();
+    let stream_requests = backend.stream_requests.clone();
+    let compaction_requests = backend.compaction_requests.clone();
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let mut config = embedded_config();
+    config.context_compaction_enabled = true;
+    config.context_compaction_threshold = 100_000;
+    config.model_retry.retry_count = 0;
+    config.model_retry.retry_delay_ms = 60_000;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(
+            RuntimeToolRegistry::new().run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let facade = runtime.facade();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "context-limit-recovery".to_string(),
+            title: "Context limit recovery".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+
+    let outcome = facade
+        .submit_agent_input(AgentInputRequest {
+            conv_id: "context-limit-recovery".to_string(),
+            text: "finish after compacting".to_string(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: Some("context-user-message".to_string()),
+            assistant_message_id: Some("context-assistant-message".to_string()),
+        })
+        .await
+        .expect("model turn");
+
+    assert_eq!(outcome, SubmissionOutcome::RunCompleted);
+    assert_eq!(stream_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(compaction_requests.load(Ordering::SeqCst), 1);
+
+    let conversation = facade
+        .renderable_checkpoints("context-limit-recovery".to_string())
+        .await
+        .expect("checkpoints");
+    assert!(conversation.iter().any(|checkpoint| {
+        checkpoint.data.messages.iter().any(|message| {
+            message
+                .tags
+                .contains(&openagent_runtime::checkpoint::AgentMessageTag::ContextCompaction)
+        })
+    }));
 }
 
 #[derive(Clone, Default)]

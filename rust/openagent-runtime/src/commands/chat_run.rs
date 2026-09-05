@@ -13,6 +13,27 @@ fn tool_available_for_run(run_kind: &str, tool_name: &str) -> bool {
     run_kind != "goal" || tool_name != "create_goal"
 }
 
+fn is_context_window_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("context_length_exceeded")
+        || error.contains("context size has been exceeded")
+        || error.contains("maximum context length")
+        || error.contains("context window exceeded")
+        || error.contains("context window is too large")
+        || error.contains("prompt is too long")
+        || error.contains("input is too long")
+        || error.contains("too many tokens")
+}
+
+fn should_attempt_context_recovery(
+    error: &str,
+    request_sequence: i64,
+    last_compaction_sequence: Option<i64>,
+) -> bool {
+    is_context_window_error(error)
+        && last_compaction_sequence.is_none_or(|last| request_sequence > last + 1)
+}
+
 fn terminal_failure_reason(failures: &[ChatAttemptFailure]) -> Option<String> {
     match failures {
         [] => None,
@@ -757,6 +778,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let mut model_index = 0;
     let mut retry_index = 0;
     let mut failed_request_sequence = None;
+    let mut last_context_compaction_sequence = None;
 
     // Make conv_id available to tools (e.g. `ask_user`) that need to scope events
     // to a specific conversation without taking conv_id as an explicit argument.
@@ -1003,6 +1025,79 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 model: attempt_agent.model.clone(),
                 error: error.clone(),
             });
+
+            if config.context_compaction_enabled
+                && should_attempt_context_recovery(
+                    error,
+                    request_sequence,
+                    last_context_compaction_sequence,
+                )
+            {
+                last_context_compaction_sequence = Some(request_sequence);
+                let Some((mut history_to_compact, boundary_prompt)) =
+                    prompt_checkpoint_writer.latest_request().await?
+                else {
+                    return Err(
+                        "Context-limit recovery checkpoint did not produce a provider request"
+                            .to_string(),
+                    );
+                };
+                if !history_to_compact
+                    .last()
+                    .is_some_and(|message| messages_match(message, &boundary_prompt))
+                {
+                    history_to_compact.push(boundary_prompt);
+                }
+                let durable_uncompacted = history_to_compact.clone();
+                let (compacted, did_compact, compaction_was_cancelled, compaction_error) =
+                    compact_history_middleware(
+                        Some(&state.events),
+                        Some(&conv_id),
+                        &config,
+                        attempt_agent,
+                        history_to_compact,
+                        &system_prompt,
+                        "",
+                        true,
+                        attempt.context_compaction_threshold,
+                        Some(cancel_flag.clone()),
+                    )
+                    .await;
+                if compaction_was_cancelled {
+                    was_cancelled = true;
+                    break 'attempts;
+                }
+                if let Some(compaction_error) = compaction_error {
+                    tracing::warn!(
+                        conv_id,
+                        error = compaction_error,
+                        "context-limit recovery compaction failed"
+                    );
+                } else if did_compact {
+                    let replayed_prompt = prompt_checkpoint_writer
+                        .latest_text_user_prompt()
+                        .await
+                        .ok_or_else(|| {
+                            "Context-limit recovery lost the turn's user prompt".to_string()
+                        })?;
+                    let summary = compacted.first().cloned().ok_or_else(|| {
+                        "Context-limit recovery returned an empty summary history".to_string()
+                    })?;
+                    let mut durable_history = durable_uncompacted;
+                    durable_history.push(summary);
+                    prompt_checkpoint_writer
+                        .persist_compacted(&replayed_prompt, &durable_history)
+                        .await
+                        .map_err(|error| {
+                            format!("Failed to persist context-limit recovery: {error}")
+                        })?;
+                    retry_request = prompt_checkpoint_writer.latest_request().await?;
+                    if retry_request.is_some() {
+                        emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
+                        continue 'attempts;
+                    }
+                }
+            }
         }
         let should_retry = stream_error.is_some()
             && !was_cancelled
@@ -1491,7 +1586,8 @@ pub async fn run_background_chat_hook(
 #[cfg(test)]
 mod retry_delay_tests {
     use super::{
-        terminal_failure_reason, tool_available_for_run, wait_for_chat_retry, ChatAttemptFailure,
+        is_context_window_error, should_attempt_context_recovery, terminal_failure_reason,
+        tool_available_for_run, wait_for_chat_retry, ChatAttemptFailure,
     };
     use crate::state::ChatCancellation;
     use std::{sync::Arc, time::Duration};
@@ -1515,6 +1611,35 @@ mod retry_delay_tests {
         let cancellation = Arc::new(ChatCancellation::new());
 
         assert!(!wait_for_chat_retry(Duration::from_millis(1), &cancellation).await);
+    }
+
+    #[test]
+    fn context_window_errors_trigger_recovery_compaction() {
+        for error in [
+            "ProviderResponseError: Context size has been exceeded.",
+            "context_length_exceeded",
+            "This model's maximum context length is 32768 tokens",
+            "Prompt is too long for this model",
+            "Too many tokens in the input",
+        ] {
+            assert!(
+                is_context_window_error(error),
+                "unrecognized error: {error}"
+            );
+        }
+
+        assert!(!is_context_window_error("request timed out"));
+        assert!(!is_context_window_error(
+            "provider is temporarily unavailable"
+        ));
+    }
+
+    #[test]
+    fn context_recovery_does_not_recompact_its_immediate_replay() {
+        let error = "Context size has been exceeded.";
+        assert!(should_attempt_context_recovery(error, 7, None));
+        assert!(!should_attempt_context_recovery(error, 8, Some(7)));
+        assert!(should_attempt_context_recovery(error, 9, Some(7)));
     }
 
     #[test]
