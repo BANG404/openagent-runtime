@@ -81,7 +81,8 @@ struct PromptCheckpointState {
     /// this turn must reapply this metadata before it is persisted.
     initial_display_messages: Vec<CheckpointMessage>,
     last_fingerprint: Option<String>,
-    request_sequence: i64,
+    retry_request_fingerprint: Option<String>,
+    retry_request_sequence: i64,
     /// The first provider request for this writer has been seeded into the
     /// application-owned snapshot. Later tool rounds must extend that same
     /// snapshot rather than reconstructing a second copy of the prompt.
@@ -151,6 +152,13 @@ impl PromptCheckpointWriter {
 
     pub(crate) async fn latest_checkpoint_id(&self) -> Option<String> {
         self.state.lock().await.parent_checkpoint_id.clone()
+    }
+
+    /// Identify the distinct provider request most recently persisted by the
+    /// completion hook. Automatic retries reuse the same sequence, while a
+    /// completed tool round advances it before the next provider request.
+    pub(crate) async fn retry_request_sequence(&self) -> i64 {
+        self.state.lock().await.retry_request_sequence
     }
 
     /// Resume from a snapshot that the command boundary has already
@@ -455,14 +463,21 @@ impl PromptCheckpointWriter {
         ))
         .map_err(|error| error.to_string())?;
 
-        let (checkpoint_id, parent_checkpoint_id) = {
+        {
             let mut state = self.state.lock().await;
+            if state.retry_request_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+                state.retry_request_sequence += 1;
+                state.retry_request_fingerprint = Some(fingerprint.clone());
+            }
+        }
+
+        let (checkpoint_id, parent_checkpoint_id) = {
+            let state = self.state.lock().await;
             // Retries can re-enter with the same request state. It is already
             // durable, so do not add duplicate internal checkpoints.
             if state.last_fingerprint.as_deref() == Some(fingerprint.as_str()) {
                 return Ok(());
             }
-            state.request_sequence += 1;
             (
                 uuid::Uuid::new_v4().to_string(),
                 state.parent_checkpoint_id.clone(),
@@ -1386,6 +1401,48 @@ mod tests {
         .await;
 
         assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn retry_request_sequence_tracks_requests_without_persistence() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots,
+            "conversation".into(),
+            None,
+            Vec::new(),
+        );
+        writer
+            .begin_request(&[], &rig::completion::Message::user("hello"))
+            .await;
+
+        writer
+            .persist_current_snapshot()
+            .await
+            .expect("first request");
+        assert_eq!(writer.retry_request_sequence().await, 1);
+        writer
+            .persist_current_snapshot()
+            .await
+            .expect("same request retry");
+        assert_eq!(writer.retry_request_sequence().await, 1);
+
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "next request".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .persist_current_snapshot()
+            .await
+            .expect("next request");
+        assert_eq!(writer.retry_request_sequence().await, 2);
     }
 
     #[tokio::test]

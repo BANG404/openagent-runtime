@@ -116,6 +116,61 @@ impl ModelBackend for HostModel {
     }
 }
 
+#[derive(Clone, Default)]
+struct PerRequestRetryModel {
+    requests: Arc<AtomicUsize>,
+}
+
+#[model_backend]
+impl ModelBackend for PerRequestRetryModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        unreachable!("chat uses the streaming model path")
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
+        if matches!(request_number, 0 | 2) {
+            return Err(ModelError::ProviderError(format!(
+                "synthetic failure for request {request_number}"
+            )));
+        }
+
+        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let choices = if request_number == 1 {
+            vec![
+                Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                    id: "provider-retry-call".to_string(),
+                    internal_call_id: "runtime-retry-call".to_string(),
+                    call_id: None,
+                    name: "host_echo".to_string(),
+                    arguments: serde_json::json!({"value": "retry"}),
+                    signature: None,
+                    additional_params: None,
+                })),
+                Ok(ModelStreamChoice::FinalResponse(response)),
+            ]
+        } else {
+            vec![
+                Ok(ModelStreamChoice::Message(
+                    "completed after per-request retries".to_string(),
+                )),
+                Ok(ModelStreamChoice::FinalResponse(response)),
+            ]
+        };
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(choices),
+        )))
+    }
+}
+
 fn embedded_config() -> Config {
     let mut config = Config::default();
     config.providers = vec![ProviderConfig {
@@ -337,6 +392,80 @@ async fn host_backend_runs_through_the_canonical_agent_loop() {
             && trace.task_kind == "chat_request"
             && trace.status == "completed"
     }));
+}
+
+#[tokio::test]
+async fn retry_budget_resets_for_each_provider_request() {
+    let backend = PerRequestRetryModel::default();
+    let requests = backend.requests.clone();
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let primary_tools = RuntimeToolRegistry::new()
+        .tool(HostEchoTool {
+            calls: tool_calls.clone(),
+        })
+        .run();
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let mut config = embedded_config();
+    config.model_retry.retry_count = 1;
+    config.model_retry.retry_delay_ms = 0;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(primary_tools, RuntimeToolRegistry::new().run())
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let mut events = runtime.subscribe();
+    let facade = runtime.facade();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "per-request-retry".to_string(),
+            title: "Per-request retry".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+
+    let outcome = facade
+        .submit_agent_input(AgentInputRequest {
+            conv_id: "per-request-retry".to_string(),
+            text: "use the tool and finish".to_string(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: Some("retry-user-message".to_string()),
+            assistant_message_id: Some("retry-assistant-message".to_string()),
+        })
+        .await
+        .expect("model turn");
+
+    assert_eq!(outcome, SubmissionOutcome::RunCompleted);
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+
+    let mut retry_attempts = Vec::new();
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("runtime event timeout")
+            .expect("runtime event");
+        if event.name == "chat-retry" {
+            retry_attempts.push(event.payload["attempt"].as_u64());
+        }
+        if event.name == "chat-done" {
+            break;
+        }
+    }
+    assert_eq!(retry_attempts, vec![Some(2), Some(2)]);
 }
 
 #[derive(Clone, Default)]

@@ -754,290 +754,308 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let mut retry_request: Option<(Vec<Message>, Message)> = None;
     let mut final_attempt_history = history.clone();
     let mut attempt_failures = Vec::new();
+    let mut model_index = 0;
+    let mut retry_index = 0;
+    let mut failed_request_sequence = None;
 
     // Make conv_id available to tools (e.g. `ask_user`) that need to scope events
     // to a specific conversation without taking conv_id as an explicit argument.
-    'attempts: for (model_index, attempt) in attempt_agents.iter().enumerate() {
+    'attempts: while let Some(attempt) = attempt_agents.get(model_index) {
         if was_cancelled {
             break;
         }
         let attempt_agent = &attempt.agent;
         chat_lifecycle_hook.set_context_compaction_threshold(attempt.context_compaction_threshold);
-        for retry_index in 0..attempts_per_model {
-            let restoring_checkpoint = retry_request.is_some();
-            let request_restored_from_compaction =
-                !restoring_checkpoint && initial_compacted_prompt.is_some();
-            snapshot_q.clear();
-            if !restoring_checkpoint {
-                pending_fc.clear();
-                tools_used.clear();
-            }
-            let attempt_number = model_index * attempts_per_model + retry_index + 1;
-            let (attempt_history, prompt_message) = if let Some(request) = retry_request.take() {
-                request
-            } else {
-                let prompt = if let Some(prompt) = initial_compacted_prompt.take() {
-                    prompt
-                } else {
-                    match build_user_prompt(
-                        runtime.as_ref(),
-                        &text,
-                        &memory_entries,
-                        &contexts,
-                        &attachment_paths,
-                        &attempt_agent.provider,
-                        workspace.as_deref(),
-                        attachment_store.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(message) => {
-                            prompt_checkpoint_writer
-                                .seed_initial_prompt(message.durable_message)
-                                .await;
-                            message.provider_message
-                        }
-                        Err(error) if attempt_number < total_attempts => {
-                            stream_error = Some(error.clone());
-                            attempt_failures.push(ChatAttemptFailure {
-                                attempt: attempt_number,
-                                max_attempts: total_attempts,
-                                model: attempt_agent.model.clone(),
-                                error: error.clone(),
-                            });
-                            state
-                                .events
-                                .emit(
-                                    "chat-retry",
-                                    serde_json::json!({
-                                        "conv_id": conv_id,
-                                        "attempt": attempt_number + 1,
-                                        "max_attempts": total_attempts,
-                                        "model": &attempt_agent.model,
-                                        "error": error,
-                                        "restored_checkpoint": false,
-                                    }),
-                                )
-                                .ok();
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                (history.clone(), prompt)
-            };
-            // Every outer agent request uses the same checkpoint projection as
-            // interruption recovery and automatic retry. This is idempotent
-            // for ordinary textual prompts and aggregates a trailing batch of
-            // durable ToolResult messages when present.
-            let request_messages = attempt_history
-                .iter()
-                .chain(std::iter::once(&prompt_message))
-                .map(to_serializable)
-                .collect::<Vec<_>>();
-            if !restoring_checkpoint && !request_restored_from_compaction {
-                if let Some(prompt) = request_messages.last().cloned() {
-                    prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
-                    let flow_tag = match (run_kind, backend_persistence.user_msg.is_some()) {
-                        ("goal", true) => Some(AgentMessageTag::GoalBootstrap),
-                        ("goal", false) => Some(AgentMessageTag::GoalContinuation),
-                        ("graph", true) => Some(AgentMessageTag::GraphBootstrap),
-                        ("graph", false) => Some(AgentMessageTag::GraphContinuation),
-                        ("graph-node", true) => Some(AgentMessageTag::GraphNodeBootstrap),
-                        ("graph-node", false) => Some(AgentMessageTag::GraphNodeContinuation),
-                        _ => None,
-                    };
-                    if let Some(tag) = flow_tag {
-                        prompt_checkpoint_writer.tag_latest_text_user(tag).await;
-                    }
-                }
-            }
-            // Re-project from the canonical checkpoint snapshot after applying
-            // flow tags. Goal/Graph bootstrap tags expand the durable slash
-            // command into the host instruction without mutating the stored
-            // user-authored message.
-            let checkpoint_request_messages = state
-                .conversation_snapshots
-                .lock()
-                .await
-                .get(&conv_id)
-                .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
-                .unwrap_or_default();
-            let request_messages = if checkpoint_request_messages.is_empty() {
-                request_messages
-            } else {
-                checkpoint_request_messages
-            };
-            let (trace_history, trace_prompt) =
-                serializable_request_for_provider_with_roles(&request_messages, &provider_roles)
-                    .ok_or_else(|| "Checkpoint did not produce a provider request".to_string())?;
-            let mut attempt_history = messages_from_serializable(&trace_history);
-            let prompt_message = messages_from_serializable(std::slice::from_ref(&trace_prompt))
-                .pop()
-                .ok_or_else(|| "Checkpoint provider prompt was empty".to_string())?;
-            normalize_message_metadata_for_provider(
-                attempt_agent.provider.as_str(),
-                &mut attempt_history,
-            );
-            final_attempt_history = attempt_history.clone();
-
-            // Capture this before streaming: it is the request context for this
-            // provider attempt, rather than a checkpoint built after the turn.
-            let request_trace = serde_json::to_string_pretty(&serde_json::json!({
-                "run_kind": run_kind,
-                "messages": attempt_history.iter()
-                    .map(to_serializable)
-                    .chain(std::iter::once(to_serializable(&prompt_message)))
-                    .collect::<Vec<_>>(),
-            }))
-            .unwrap_or_else(|_| text.clone());
-            let request_started_at = now_secs();
-
-            // Persist before the provider call so Inspector shows the exact
-            // live request even while the agent is still streaming.
-            let request_trace_id = persist_chat_request_trace(
-                state,
-                &conv_id,
-                &sid,
-                &checkpoint_id,
-                &attempt_agent.model,
-                &system_prompt,
-                &available_tools,
-                request_trace,
-                request_started_at,
-            )
-            .await;
-
-            let attempt_result = crate::tools::ACTIVE_CONV_ID
-                .scope(
-                    conv_id.clone(),
-                    crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
-                        prompt_checkpoint_writer.clone(),
-                        async {
-                            with_runtime_completion_model!(
-                                state,
-                                attempt_agent,
-                                Some(runtime.state().events.clone()),
-                                |model| {
-                                    let agent_builder = rig::agent::AgentBuilder::new(model)
-                                        .preamble(system_prompt.as_str())
-                                        .add_hook(chat_lifecycle_hook.clone())
-                                        .tool_server_handle(tool_server_handle.clone());
-                                    let agent_builder = if let Some(params) =
-                                        attempt_agent.reasoning_additional_params()
-                                    {
-                                        agent_builder.additional_params(params)
-                                    } else {
-                                        agent_builder
-                                    };
-                                    let agent_builder =
-                                        if let Some(tool_choice) = tool_choice.clone() {
-                                            agent_builder.tool_choice(tool_choice)
-                                        } else {
-                                            agent_builder
-                                        };
-                                    let agent = agent_builder.build();
-                                    stream_chat_agent_tracked!(
-                                        runtime.as_ref(),
-                                        &conv_id,
-                                        agent,
-                                        prompt_message.clone(),
-                                        text.as_str(),
-                                        attempt_history.iter().cloned(),
-                                        cancel_flag.clone(),
-                                        snapshot_q,
-                                        pending_fc,
-                                        tools_used,
-                                        &checkpoint_id,
-                                        max_turns,
-                                        &config,
-                                        attempt_agent,
-                                        &system_prompt,
-                                        attempt.context_compaction_threshold,
-                                        prompt_checkpoint_writer,
-                                        chat_lifecycle_hook
-                                    )
-                                }
-                            )
-                        },
-                    ),
-                )
-                .await?;
-
-            full_response = attempt_result.0;
-            was_cancelled = attempt_result.1;
-            let _runtime_was_compacted = attempt_result.2;
-            runtime_compacted_history = attempt_result.3;
-            stream_error = attempt_result.4;
-            interrupt = attempt_result.5;
-            _stream_items = attempt_result.6;
-            persist_chat_request_result(
-                state,
-                request_trace_id,
-                &full_response,
-                was_cancelled,
-                &interrupt,
-                &stream_error,
-                attempt_result.7,
-            )
-            .await;
-            final_prompt_message = Some(prompt_message);
-
-            if let Some(error) = stream_error.as_ref() {
-                attempt_failures.push(ChatAttemptFailure {
-                    attempt: attempt_number,
-                    max_attempts: total_attempts,
-                    model: attempt_agent.model.clone(),
-                    error: error.clone(),
-                });
-            }
-            let should_retry = stream_error.is_some()
-                && !was_cancelled
-                && interrupt.is_none()
-                && attempt_number < total_attempts;
-            if should_retry {
-                retry_request = match prompt_checkpoint_writer.latest_request().await {
-                    Ok(request) => request,
-                    Err(error) => {
-                        tracing::warn!(
-                            conv_id,
-                            error,
-                            "failed to restore prompt checkpoint for automatic retry"
-                        );
-                        None
-                    }
-                };
-                if retry_request.is_some() {
-                    prompt_checkpoint_writer
-                        .restore_latest_checkpoint_snapshot()
-                        .await?;
-                }
-                if retry_request.is_none() {
-                    revert_uncommitted_file_changes(&pending_fc).await;
-                }
-                state
-                    .events
-                    .emit(
-                        "chat-retry",
-                        serde_json::json!({
-                            "conv_id": conv_id,
-                            "attempt": attempt_number + 1,
-                            "max_attempts": total_attempts,
-                            "model": &attempt_agent.model,
-                            "error": stream_error.as_deref(),
-                            "restored_checkpoint": retry_request.is_some(),
-                        }),
-                    )
-                    .ok();
-                if wait_for_chat_retry(retry_delay, &cancel_flag).await {
-                    was_cancelled = true;
-                    break 'attempts;
-                }
-                continue;
-            }
-
-            break 'attempts;
+        let restoring_checkpoint = retry_request.is_some();
+        let request_restored_from_compaction =
+            !restoring_checkpoint && initial_compacted_prompt.is_some();
+        snapshot_q.clear();
+        if !restoring_checkpoint {
+            pending_fc.clear();
+            tools_used.clear();
         }
+        let mut attempt_number = model_index * attempts_per_model + retry_index + 1;
+        let (attempt_history, prompt_message) = if let Some(request) = retry_request.take() {
+            request
+        } else {
+            let prompt = if let Some(prompt) = initial_compacted_prompt.take() {
+                prompt
+            } else {
+                match build_user_prompt(
+                    runtime.as_ref(),
+                    &text,
+                    &memory_entries,
+                    &contexts,
+                    &attachment_paths,
+                    &attempt_agent.provider,
+                    workspace.as_deref(),
+                    attachment_store.as_ref(),
+                )
+                .await
+                {
+                    Ok(message) => {
+                        prompt_checkpoint_writer
+                            .seed_initial_prompt(message.durable_message)
+                            .await;
+                        message.provider_message
+                    }
+                    Err(error) if attempt_number < total_attempts => {
+                        stream_error = Some(error.clone());
+                        attempt_failures.push(ChatAttemptFailure {
+                            attempt: attempt_number,
+                            max_attempts: total_attempts,
+                            model: attempt_agent.model.clone(),
+                            error: error.clone(),
+                        });
+                        state
+                            .events
+                            .emit(
+                                "chat-retry",
+                                serde_json::json!({
+                                    "conv_id": conv_id,
+                                    "attempt": attempt_number + 1,
+                                    "max_attempts": total_attempts,
+                                    "model": &attempt_agent.model,
+                                    "error": error,
+                                    "restored_checkpoint": false,
+                                }),
+                            )
+                            .ok();
+                        if retry_index + 1 < attempts_per_model {
+                            retry_index += 1;
+                        } else {
+                            model_index += 1;
+                            retry_index = 0;
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            (history.clone(), prompt)
+        };
+        // Every outer agent request uses the same checkpoint projection as
+        // interruption recovery and automatic retry. This is idempotent
+        // for ordinary textual prompts and aggregates a trailing batch of
+        // durable ToolResult messages when present.
+        let request_messages = attempt_history
+            .iter()
+            .chain(std::iter::once(&prompt_message))
+            .map(to_serializable)
+            .collect::<Vec<_>>();
+        if !restoring_checkpoint && !request_restored_from_compaction {
+            if let Some(prompt) = request_messages.last().cloned() {
+                prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
+                let flow_tag = match (run_kind, backend_persistence.user_msg.is_some()) {
+                    ("goal", true) => Some(AgentMessageTag::GoalBootstrap),
+                    ("goal", false) => Some(AgentMessageTag::GoalContinuation),
+                    ("graph", true) => Some(AgentMessageTag::GraphBootstrap),
+                    ("graph", false) => Some(AgentMessageTag::GraphContinuation),
+                    ("graph-node", true) => Some(AgentMessageTag::GraphNodeBootstrap),
+                    ("graph-node", false) => Some(AgentMessageTag::GraphNodeContinuation),
+                    _ => None,
+                };
+                if let Some(tag) = flow_tag {
+                    prompt_checkpoint_writer.tag_latest_text_user(tag).await;
+                }
+            }
+        }
+        // Re-project from the canonical checkpoint snapshot after applying
+        // flow tags. Goal/Graph bootstrap tags expand the durable slash
+        // command into the host instruction without mutating the stored
+        // user-authored message.
+        let checkpoint_request_messages = state
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&conv_id)
+            .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
+            .unwrap_or_default();
+        let request_messages = if checkpoint_request_messages.is_empty() {
+            request_messages
+        } else {
+            checkpoint_request_messages
+        };
+        let (trace_history, trace_prompt) =
+            serializable_request_for_provider_with_roles(&request_messages, &provider_roles)
+                .ok_or_else(|| "Checkpoint did not produce a provider request".to_string())?;
+        let mut attempt_history = messages_from_serializable(&trace_history);
+        let prompt_message = messages_from_serializable(std::slice::from_ref(&trace_prompt))
+            .pop()
+            .ok_or_else(|| "Checkpoint provider prompt was empty".to_string())?;
+        normalize_message_metadata_for_provider(
+            attempt_agent.provider.as_str(),
+            &mut attempt_history,
+        );
+        final_attempt_history = attempt_history.clone();
+
+        // Capture this before streaming: it is the request context for this
+        // provider attempt, rather than a checkpoint built after the turn.
+        let request_trace = serde_json::to_string_pretty(&serde_json::json!({
+            "run_kind": run_kind,
+            "messages": attempt_history.iter()
+                .map(to_serializable)
+                .chain(std::iter::once(to_serializable(&prompt_message)))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap_or_else(|_| text.clone());
+        let request_started_at = now_secs();
+
+        // Persist before the provider call so Inspector shows the exact
+        // live request even while the agent is still streaming.
+        let request_trace_id = persist_chat_request_trace(
+            state,
+            &conv_id,
+            &sid,
+            &checkpoint_id,
+            &attempt_agent.model,
+            &system_prompt,
+            &available_tools,
+            request_trace,
+            request_started_at,
+        )
+        .await;
+
+        let attempt_result = crate::tools::ACTIVE_CONV_ID
+            .scope(
+                conv_id.clone(),
+                crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
+                    prompt_checkpoint_writer.clone(),
+                    async {
+                        with_runtime_completion_model!(
+                            state,
+                            attempt_agent,
+                            Some(runtime.state().events.clone()),
+                            |model| {
+                                let agent_builder = rig::agent::AgentBuilder::new(model)
+                                    .preamble(system_prompt.as_str())
+                                    .add_hook(chat_lifecycle_hook.clone())
+                                    .tool_server_handle(tool_server_handle.clone());
+                                let agent_builder = if let Some(params) =
+                                    attempt_agent.reasoning_additional_params()
+                                {
+                                    agent_builder.additional_params(params)
+                                } else {
+                                    agent_builder
+                                };
+                                let agent_builder = if let Some(tool_choice) = tool_choice.clone() {
+                                    agent_builder.tool_choice(tool_choice)
+                                } else {
+                                    agent_builder
+                                };
+                                let agent = agent_builder.build();
+                                stream_chat_agent_tracked!(
+                                    runtime.as_ref(),
+                                    &conv_id,
+                                    agent,
+                                    prompt_message.clone(),
+                                    text.as_str(),
+                                    attempt_history.iter().cloned(),
+                                    cancel_flag.clone(),
+                                    snapshot_q,
+                                    pending_fc,
+                                    tools_used,
+                                    &checkpoint_id,
+                                    max_turns,
+                                    &config,
+                                    attempt_agent,
+                                    &system_prompt,
+                                    attempt.context_compaction_threshold,
+                                    prompt_checkpoint_writer,
+                                    chat_lifecycle_hook
+                                )
+                            }
+                        )
+                    },
+                ),
+            )
+            .await?;
+
+        full_response = attempt_result.0;
+        was_cancelled = attempt_result.1;
+        let _runtime_was_compacted = attempt_result.2;
+        runtime_compacted_history = attempt_result.3;
+        stream_error = attempt_result.4;
+        interrupt = attempt_result.5;
+        _stream_items = attempt_result.6;
+        persist_chat_request_result(
+            state,
+            request_trace_id,
+            &full_response,
+            was_cancelled,
+            &interrupt,
+            &stream_error,
+            attempt_result.7,
+        )
+        .await;
+        final_prompt_message = Some(prompt_message);
+
+        if let Some(error) = stream_error.as_ref() {
+            let request_sequence = prompt_checkpoint_writer.retry_request_sequence().await;
+            if failed_request_sequence != Some(request_sequence) {
+                failed_request_sequence = Some(request_sequence);
+                retry_index = 0;
+                attempt_number = model_index * attempts_per_model + 1;
+            }
+            attempt_failures.push(ChatAttemptFailure {
+                attempt: attempt_number,
+                max_attempts: total_attempts,
+                model: attempt_agent.model.clone(),
+                error: error.clone(),
+            });
+        }
+        let should_retry = stream_error.is_some()
+            && !was_cancelled
+            && interrupt.is_none()
+            && attempt_number < total_attempts;
+        if should_retry {
+            retry_request = match prompt_checkpoint_writer.latest_request().await {
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(
+                        conv_id,
+                        error,
+                        "failed to restore prompt checkpoint for automatic retry"
+                    );
+                    None
+                }
+            };
+            if retry_request.is_some() {
+                prompt_checkpoint_writer
+                    .restore_latest_checkpoint_snapshot()
+                    .await?;
+            }
+            if retry_request.is_none() {
+                revert_uncommitted_file_changes(&pending_fc).await;
+            }
+            state
+                .events
+                .emit(
+                    "chat-retry",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "attempt": attempt_number + 1,
+                        "max_attempts": total_attempts,
+                        "model": &attempt_agent.model,
+                        "error": stream_error.as_deref(),
+                        "restored_checkpoint": retry_request.is_some(),
+                    }),
+                )
+                .ok();
+            if wait_for_chat_retry(retry_delay, &cancel_flag).await {
+                was_cancelled = true;
+                break 'attempts;
+            }
+            if retry_index + 1 < attempts_per_model {
+                retry_index += 1;
+            } else {
+                model_index += 1;
+                retry_index = 0;
+            }
+            continue;
+        }
+
+        break 'attempts;
     }
 
     let prompt_message = final_prompt_message

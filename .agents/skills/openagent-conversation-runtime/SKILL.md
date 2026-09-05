@@ -118,10 +118,13 @@ state transition over reconciliation or reconstruction heuristics.
   starting the child, so a child created concurrently with Stop cannot escape
   the cascade. Detached child tasks must retain ownership long enough to persist
   their normal cancelled terminal checkpoint and emit `chat-cancelled`.
-- Automatic model recovery retries each configured model three times by default
-  and waits the configured delay between failed attempts; the default delay is
-  30 seconds. Keep that wait cancellation-aware, retain explicit user settings,
-  and emit each failed attempt in order within the same logical assistant turn.
+- Automatic model recovery retries each distinct provider request against each
+  configured model three times by default and waits the configured delay between
+  failed attempts; the default delay is 30 seconds. Reset the retry budget after
+  a request succeeds and the agent advances to its next provider request instead
+  of accumulating attempts across the whole logical turn. Keep the wait
+  cancellation-aware, retain explicit user settings, and emit each failed
+  attempt in order within the same logical assistant turn.
 - UI-only records are durable but must be filtered from provider projection.
 - Do not restore the removed built-in webpage search or fetching tools, their
   provider configuration, or their base and delegated-role registrations.
