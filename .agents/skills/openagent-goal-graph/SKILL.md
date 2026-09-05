@@ -66,7 +66,10 @@ service or event-derived state machine.
   cannot mutate a newer run in the same conversation. `cancel_goal_graph`
   cancels descendant node conversations and atomically marks the Graph plus
   every unfinished node `cancelled`; late node reductions must not overwrite
-  that terminal state. Parent-conversation Stop uses the same transition.
+  that terminal state. Parent-conversation Stop uses the same transition. Drain
+  every already-started node task after signalling cancellation so each child
+  can persist its cancelled terminal checkpoint and emit `chat-cancelled`; do
+  not abort or drop the Graph node task set during that cleanup.
 - `delete_goal_graph` accepts only a terminal active run. It removes the Graph
   from the new active checkpoint and releases the ephemeral session without
   deleting earlier checkpoints. Retain terminal sessions for a short final-read

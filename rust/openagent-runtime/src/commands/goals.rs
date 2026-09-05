@@ -424,6 +424,14 @@ async fn graph_run_should_stop(
     !remains_active
 }
 
+async fn drain_cancelled_graph_node_tasks<T: 'static>(handles: &mut tokio::task::JoinSet<T>) {
+    while let Some(result) = handles.join_next().await {
+        if let Err(error) = result {
+            tracing::warn!(%error, "cancelled Graph node task failed while finishing");
+        }
+    }
+}
+
 pub(crate) async fn execute_goal_graph_from_tool(
     app: Arc<OpenAgentRuntime>,
     conv_id: String,
@@ -534,7 +542,10 @@ pub(crate) async fn execute_goal_graph_from_tool(
         let mut level_stops_graph = false;
         while let Some(result) = handles.join_next().await {
             if graph_run_should_stop(&state, &conv_id, graph_run.as_deref()).await {
-                handles.abort_all();
+                // Each child owns its cancelled checkpoint and terminal event.
+                // Dropping or aborting the JoinSet would leave durable child
+                // conversations stuck in their running state.
+                drain_cancelled_graph_node_tasks(&mut handles).await;
                 break;
             }
             let result = result.map_err(|error| error.to_string())??;
@@ -911,6 +922,10 @@ pub(super) async fn latest_checkpoint_id(state: &AppState, conv_id: &str) -> Opt
 mod tests {
     use super::*;
     use crate::goal::{GoalTodo, GraphConfig, TodoStatus};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     #[test]
     fn goal_run_update_serializes_the_complete_live_flow() {
@@ -976,5 +991,30 @@ mod tests {
             flow_iteration_assistant_message_id(false, Some(preallocated)),
             preallocated
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_graph_drains_started_node_tasks() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut handles = tokio::task::JoinSet::new();
+        let task_finished = finished.clone();
+        handles.spawn(async move {
+            release_rx.await.expect("release node cleanup");
+            task_finished.store(true, Ordering::SeqCst);
+        });
+
+        let release_finished = finished.clone();
+        let release = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            assert!(!release_finished.load(Ordering::SeqCst));
+            release_tx.send(()).expect("node cleanup receiver");
+        });
+
+        drain_cancelled_graph_node_tasks(&mut handles).await;
+        release.await.expect("release task");
+
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(handles.is_empty());
     }
 }
