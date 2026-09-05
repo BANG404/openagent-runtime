@@ -188,7 +188,10 @@ state transition over reconciliation or reconstruction heuristics.
   that request, retain the current matching pair without its display-only Agent
   text/reasoning, and skip compaction. Do not trim mixed tool-call batches. A
   terminal-status observation or `terminal_kill` result restores the complete
-  persisted chain to subsequent provider requests.
+  persisted chain to subsequent provider requests. Keep `tool_choice` automatic
+  on temporary terminal-poll continuations because thinking-capable providers
+  may reject required or named choices; enforce the continuation through the
+  narrowed terminal-tool set and model instruction instead.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
 - Keep recalled memory in a typed `memory` item on the triggering user message.
