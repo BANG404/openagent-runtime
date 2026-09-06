@@ -72,6 +72,11 @@ must continue through a read, write, or kill. Older polling rounds and
 display-only Agent content are omitted only from active provider requests to
 preserve their stable cache prefix. Terminal completion or an explicit kill
 restores the complete durable chain to the provider projection.
+Interactive product hosts may use the typed desktop operation boundary to list
+the Runtime's in-memory background terminal sessions, read buffered output
+without waiting, write to stdin, and terminate a selected session. This
+boundary never discovers unrelated operating-system processes and does not
+persist terminal output beyond the owning Runtime process.
 
 Graph execution uses the same background polling shape: `create_goal_graph`
 returns a runtime-local run id immediately, and `graph_read` waits for a

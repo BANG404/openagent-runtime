@@ -179,6 +179,41 @@ describe("OpenAgentClient", () => {
     });
   });
 
+  test("routes manual background terminal management through the desktop Runtime", async () => {
+    const transport = new MockTransport();
+    const client = new OpenAgentClient(transport);
+
+    await client.listBackgroundTerminals();
+    await client.readBackgroundTerminal("terminal-1", 42);
+    await client.writeBackgroundTerminal("terminal-1", "continue");
+    await client.killBackgroundTerminal("terminal-1");
+
+    expect(transport.requests.slice(-4)).toEqual([
+      {
+        operation: "product.invoke_desktop",
+        request: { operation: "list_background_terminals", args: {} },
+      },
+      {
+        operation: "product.invoke_desktop",
+        request: {
+          operation: "read_background_terminal",
+          args: { sessionId: "terminal-1", fromByte: 42 },
+        },
+      },
+      {
+        operation: "product.invoke_desktop",
+        request: {
+          operation: "write_background_terminal",
+          args: { sessionId: "terminal-1", data: "continue", appendNewline: true },
+        },
+      },
+      {
+        operation: "product.invoke_desktop",
+        request: { operation: "kill_background_terminal", args: { sessionId: "terminal-1" } },
+      },
+    ]);
+  });
+
   test("projects transport event payloads into stable chat handlers", async () => {
     const transport = new MockTransport();
     const client = new OpenAgentClient(transport);
