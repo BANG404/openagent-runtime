@@ -211,8 +211,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   immutable commit SHA and `full=true`, then dispatch SDK release staging with
   the immutable `sdk-v*` tag as explicit input. Staging builds and validates the
   release metadata and Harness package but publishes neither npm nor a GitHub
-  Release; it exposes only the machine-readable manifest as a short-lived
-  private workflow artifact. After every desktop candidate is attached to its
+  Release; it exposes the release-qualified Runtime binaries, checksums, and
+  machine-readable manifest together as one short-lived private workflow
+  artifact. Desktop packaging must reuse those exact bytes rather than compile
+  the pinned Runtime again. After every desktop candidate is attached to its
   draft and the remaining desktop publication gates pass, the host explicitly
   dispatches SDK publication for the same tag. Independent SDK tag and manual
   releases continue to publish directly. CI validates

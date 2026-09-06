@@ -63,6 +63,9 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.match(workflow, /repository: BANG404\/openagent/);
   assert.match(workflow, /pattern: sdk-development-runtime-\*/);
   assert.match(workflow, /run-id: \$\{\{ needs\.qualify\.outputs\.public_run_id \}\}/);
+  assert.match(workflow, /name: sdk-release-candidate-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
+  assert.match(workflow, /path: release-artifacts\/\*/);
+  assert.doesNotMatch(workflow, /name: sdk-release-manifest-/);
   assert.doesNotMatch(workflow, /build-server:/);
   assert.doesNotMatch(workflow, /cargo clippy --workspace/);
   assert.doesNotMatch(workflow, /cargo test --workspace/);
@@ -74,8 +77,8 @@ test("host-driven staging validates release artifacts without publishing them", 
   assert.match(workflow, /SDK_RELEASE_OPERATION:/);
   assert.match(workflow, /verify-harness:/);
   assert.match(workflow, /npm pack --dry-run --json/);
-  assert.match(workflow, /name: Upload staged SDK manifest/);
-  assert.match(workflow, /name: sdk-release-manifest-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
+  assert.match(workflow, /name: Upload staged SDK Runtime candidate/);
+  assert.match(workflow, /name: sdk-release-candidate-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(
     workflow,
     /publish-harness:[\s\S]*?if: github\.event_name != 'workflow_dispatch' \|\| inputs\.operation == 'publish'/,
