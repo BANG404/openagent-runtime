@@ -3219,7 +3219,7 @@ pub struct RenderMermaidArgs {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct MermaidRenderRequestPayload {
     pub request_id: String,
-    pub conv_id: Option<String>,
+    pub conv_id: String,
     pub title: Option<String>,
     pub source: String,
 }
@@ -3305,6 +3305,15 @@ impl Tool for RenderMermaidTool {
             }
         };
 
+        let conv_id = match ACTIVE_CONV_ID.try_with(|conv_id| conv_id.clone()) {
+            Ok(conv_id) => conv_id,
+            Err(_) => {
+                return Ok(Self::failure(
+                    "renderer_unavailable",
+                    "The Mermaid renderer has no owning conversation",
+                ))
+            }
+        };
         let request_id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.interrupt_channels
@@ -3314,7 +3323,7 @@ impl Tool for RenderMermaidTool {
 
         let payload = MermaidRenderRequestPayload {
             request_id: request_id.clone(),
-            conv_id: ACTIVE_CONV_ID.try_with(|conv_id| conv_id.clone()).ok(),
+            conv_id,
             title: args.title,
             source: args.source,
         };
