@@ -4931,6 +4931,29 @@ mod tests {
     }
 
     #[test]
+    fn render_web_is_not_exposed_as_a_frontend_interrupt() {
+        let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
+            "messages": [{
+                "id": "assistant-1",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "render-web-1",
+                    "name": "render_web",
+                    "input": {"url": "https://example.com"}
+                }],
+                "status": "completed",
+                "timestamp": 1
+            }],
+            "file_change_ids": [],
+            "phase": "before_completion"
+        }))
+        .unwrap();
+
+        assert!(remote_interrupts(&snapshot).is_empty());
+    }
+
+    #[test]
     fn stale_mermaid_tools_are_not_exposed_after_a_terminal_checkpoint() {
         let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
             "messages": [{
