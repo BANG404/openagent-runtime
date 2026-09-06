@@ -135,15 +135,24 @@ pub(super) async fn resume_interrupted_chat_impl(
     // actual output (or denial), never the raw form response, and does not need
     // to repeat the call.
     let mut resolved_tool_output = response.clone();
-    if matches!(tool_call.name.as_str(), "terminal_exec" | "terminal_start") {
+    if matches!(
+        tool_call.name.as_str(),
+        "exec_command" | "terminal_exec" | "terminal_start"
+    ) {
         let approved = serde_json::from_str::<serde_json::Value>(&response)
             .ok()
             .and_then(|v| v.get("values")?.get("approved")?.as_bool())
             .unwrap_or(false);
         resolved_tool_output = if approved {
             let args = &tool_call.arguments;
-            let command = args.get("command").and_then(|v| v.as_str());
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let command = args
+                .get("cmd")
+                .or_else(|| args.get("command"))
+                .and_then(|v| v.as_str());
+            let cwd = args
+                .get("workdir")
+                .or_else(|| args.get("cwd"))
+                .and_then(|v| v.as_str());
             let shell = args.get("shell").and_then(|v| v.as_str());
             if let Some(command) = command {
                 let key = crate::terminal::approval_key_for_conversation(

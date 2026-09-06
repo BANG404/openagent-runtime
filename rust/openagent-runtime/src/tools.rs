@@ -12,8 +12,10 @@ use crate::state::{
     InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
     ScheduledChatHookState, SharedRuntimeHandle, TriggeredChatConversation,
 };
+use base64::Engine;
 use glob::Pattern;
-use rig::tool::{Tool, ToolExecutionError};
+use rig::message::{ImageMediaType, ToolResultContent};
+use rig::tool::{Tool, ToolExecutionError, ToolOutput};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2116,6 +2118,358 @@ async fn grep_with_rg(
     Ok(results)
 }
 
+// ─── apply_patch ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ApplyPatchArgs {
+    pub patch: String,
+}
+
+#[derive(Debug)]
+enum PatchOperation {
+    Add {
+        path: String,
+        lines: Vec<String>,
+    },
+    Update {
+        path: String,
+        hunks: Vec<Vec<String>>,
+    },
+    Delete {
+        path: String,
+    },
+}
+
+/// Apply exact-context edits through one compact, workspace-authorized tool.
+pub struct ApplyPatchTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for ApplyPatchTool {
+    const NAME: &'static str = "apply_patch";
+    type Error = ToolCallError;
+    type Args = ApplyPatchArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Apply an exact-context patch. Use *** Begin Patch/End Patch with Add File, Update File, or Delete File operations. Paths are relative to the workspace.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "patch": { "type": "string", "description": "Patch text in the OpenAgent apply_patch format." }
+            },
+            "required": ["patch"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ApplyPatchArgs,
+    ) -> Result<String, ToolCallError> {
+        let operations = parse_apply_patch(&args.patch)?;
+        if operations.is_empty() {
+            return Err(ToolCallError("Patch contains no file operations".into()));
+        }
+
+        let mut changes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            match operation {
+                PatchOperation::Add { path, lines } => {
+                    let resolved = crate::workspace_fs::authorize_workspace_path(
+                        &path,
+                        FileSystemAccess::Write,
+                        &self.workspace,
+                        &self.config,
+                    )
+                    .await?;
+                    if fs::try_exists(&resolved).await.unwrap_or(false) {
+                        return Err(ToolCallError(format!(
+                            "Cannot add {path}: file already exists"
+                        )));
+                    }
+                    changes.push((resolved, lines.join("\n"), false, path));
+                }
+                PatchOperation::Update { path, hunks } => {
+                    let resolved = crate::workspace_fs::authorize_workspace_path(
+                        &path,
+                        FileSystemAccess::Write,
+                        &self.workspace,
+                        &self.config,
+                    )
+                    .await?;
+                    let original = fs::read_to_string(&resolved)
+                        .await
+                        .map_err(|e| ToolCallError(format!("Cannot read {path} for patch: {e}")))?;
+                    let had_newline = original.ends_with('\n');
+                    let mut lines = original.lines().map(str::to_string).collect::<Vec<_>>();
+                    for hunk in hunks {
+                        apply_patch_hunk(&mut lines, &hunk, &path)?;
+                    }
+                    let mut content = lines.join("\n");
+                    if had_newline {
+                        content.push('\n');
+                    }
+                    changes.push((resolved, content, false, path));
+                }
+                PatchOperation::Delete { path } => {
+                    let resolved = crate::workspace_fs::authorize_workspace_path(
+                        &path,
+                        FileSystemAccess::Write,
+                        &self.workspace,
+                        &self.config,
+                    )
+                    .await?;
+                    if !fs::try_exists(&resolved).await.unwrap_or(false) {
+                        return Err(ToolCallError(format!(
+                            "Cannot delete {path}: file does not exist"
+                        )));
+                    }
+                    changes.push((resolved, String::new(), true, path));
+                }
+            }
+        }
+
+        let mut changed_paths = Vec::new();
+        for (path, content, delete, display_path) in changes {
+            if delete {
+                fs::remove_file(&path)
+                    .await
+                    .map_err(|e| ToolCallError(format!("Cannot delete {display_path}: {e}")))?;
+            } else {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).await.map_err(|e| {
+                        ToolCallError(format!("Cannot create parent directory: {e}"))
+                    })?;
+                }
+                atomic_write(&path, content.as_bytes()).await?;
+            }
+            changed_paths.push(display_path);
+        }
+        Ok(format!(
+            "Applied patch to {} file{}: {}",
+            changed_paths.len(),
+            if changed_paths.len() == 1 { "" } else { "s" },
+            changed_paths.join(", ")
+        ))
+    }
+}
+
+fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> {
+    let lines = input.lines().collect::<Vec<_>>();
+    if lines.first().copied() != Some("*** Begin Patch")
+        || lines.last().copied() != Some("*** End Patch")
+    {
+        return Err(ToolCallError(
+            "Patch must start with *** Begin Patch and end with *** End Patch".into(),
+        ));
+    }
+    let mut operations = Vec::new();
+    let mut index = 1;
+    while index + 1 < lines.len() {
+        let header = lines[index];
+        let (kind, path) = if let Some(path) = header.strip_prefix("*** Add File: ") {
+            ("add", path.trim())
+        } else if let Some(path) = header.strip_prefix("*** Update File: ") {
+            ("update", path.trim())
+        } else if let Some(path) = header.strip_prefix("*** Delete File: ") {
+            ("delete", path.trim())
+        } else {
+            return Err(ToolCallError(format!("Unknown patch header: {header}")));
+        };
+        if path.is_empty() {
+            return Err(ToolCallError("Patch file path must not be empty".into()));
+        }
+        index += 1;
+        let start = index;
+        while index < lines.len() - 1 && !lines[index].starts_with("*** ") {
+            index += 1;
+        }
+        let body = &lines[start..index];
+        match kind {
+            "add" => {
+                let mut added = Vec::with_capacity(body.len());
+                for line in body {
+                    let Some(line) = line.strip_prefix('+') else {
+                        return Err(ToolCallError(format!(
+                            "Add File {path} contains a non-addition line"
+                        )));
+                    };
+                    added.push(line.to_string());
+                }
+                operations.push(PatchOperation::Add {
+                    path: path.to_string(),
+                    lines: added,
+                });
+            }
+            "update" => {
+                let mut hunks = Vec::new();
+                let mut current = Vec::new();
+                for line in body {
+                    if line.starts_with("@@") {
+                        if !current.is_empty() {
+                            hunks.push(std::mem::take(&mut current));
+                        }
+                    } else if line.starts_with([' ', '+', '-']) {
+                        current.push(line.to_string());
+                    } else if !line.starts_with("\\ No newline") {
+                        return Err(ToolCallError(format!(
+                            "Update File {path} contains malformed hunk line"
+                        )));
+                    }
+                }
+                if !current.is_empty() {
+                    hunks.push(current);
+                }
+                if hunks.is_empty() {
+                    return Err(ToolCallError(format!("Update File {path} has no hunks")));
+                }
+                operations.push(PatchOperation::Update {
+                    path: path.to_string(),
+                    hunks,
+                });
+            }
+            _ => {
+                if !body.is_empty() {
+                    return Err(ToolCallError(format!(
+                        "Delete File {path} must not contain patch content"
+                    )));
+                }
+                operations.push(PatchOperation::Delete {
+                    path: path.to_string(),
+                });
+            }
+        }
+    }
+    Ok(operations)
+}
+
+fn apply_patch_hunk(
+    lines: &mut Vec<String>,
+    hunk: &[String],
+    path: &str,
+) -> Result<(), ToolCallError> {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for line in hunk {
+        let (prefix, text) = line.split_at(1);
+        match prefix {
+            " " => {
+                old.push(text.to_string());
+                new.push(text.to_string());
+            }
+            "-" => old.push(text.to_string()),
+            "+" => new.push(text.to_string()),
+            _ => unreachable!(),
+        }
+    }
+    let position = if old.is_empty() {
+        lines.len()
+    } else if let Some(position) = lines
+        .windows(old.len())
+        .position(|window| window == old.as_slice())
+    {
+        position
+    } else {
+        return Err(ToolCallError(format!("Patch context did not match {path}")));
+    };
+    lines.splice(position..position + old.len(), new);
+    Ok(())
+}
+
+// ─── view_image ──────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ViewImageArgs {
+    pub path: String,
+}
+
+pub struct ViewImageTool {
+    pub workspace: WorkspaceArc,
+    pub config: Arc<Mutex<Config>>,
+}
+
+impl Tool for ViewImageTool {
+    const NAME: &'static str = "view_image";
+    type Error = ToolCallError;
+    type Args = ViewImageArgs;
+    type Output = ToolOutput;
+
+    fn description(&self) -> String {
+        "Load an image from a workspace path and return it as multimodal tool output. Supported formats are PNG, JPEG, GIF, and WebP.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "description": "Image path, relative to the current workspace." }
+            },
+            "required": ["path"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ViewImageArgs,
+    ) -> Result<ToolOutput, ToolCallError> {
+        const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+        let path = crate::workspace_fs::authorize_workspace_path(
+            &args.path,
+            FileSystemAccess::Read,
+            &self.workspace,
+            &self.config,
+        )
+        .await?;
+        let metadata = fs::metadata(&path)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot inspect {}: {e}", path.display())))?;
+        if !metadata.is_file() {
+            return Err(ToolCallError(format!("{} is not a file", path.display())));
+        }
+        if metadata.len() > MAX_IMAGE_BYTES {
+            return Err(ToolCallError(format!(
+                "Image is too large ({} bytes; maximum is {MAX_IMAGE_BYTES})",
+                metadata.len()
+            )));
+        }
+        let media_type = image_media_type(&path)?;
+        let bytes = fs::read(&path)
+            .await
+            .map_err(|e| ToolCallError(format!("Cannot read {}: {e}", path.display())))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(ToolOutput::one(ToolResultContent::image_base64(
+            encoded,
+            Some(media_type),
+            None,
+        )))
+    }
+}
+
+fn image_media_type(path: &Path) -> Result<ImageMediaType, ToolCallError> {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Ok(ImageMediaType::PNG),
+        Some("jpg") | Some("jpeg") => Ok(ImageMediaType::JPEG),
+        Some("gif") => Ok(ImageMediaType::GIF),
+        Some("webp") => Ok(ImageMediaType::WEBP),
+        _ => Err(ToolCallError(
+            "Unsupported image format; use PNG, JPEG, GIF, or WebP".into(),
+        )),
+    }
+}
+
 // ─── save_agent_memory ────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -3726,4 +4080,49 @@ async fn grep_native(args: &GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod agent_tool_surface_tests {
+    use super::{apply_patch_hunk, image_media_type, parse_apply_patch, PatchOperation};
+    use rig::message::ImageMediaType;
+
+    #[test]
+    fn parses_multi_file_apply_patch() {
+        let operations = parse_apply_patch(
+            "*** Begin Patch\n*** Add File: notes.txt\n+hello\n*** Update File: src/main.rs\n@@\n-old\n+new\n*** End Patch",
+        )
+        .expect("patch parses");
+        assert!(matches!(operations[0], PatchOperation::Add { .. }));
+        assert!(matches!(operations[1], PatchOperation::Update { .. }));
+    }
+
+    #[test]
+    fn applies_exact_context_and_rejects_stale_context() {
+        let mut lines = vec!["before".to_string(), "old".to_string(), "after".to_string()];
+        apply_patch_hunk(
+            &mut lines,
+            &[
+                " before".into(),
+                "-old".into(),
+                "+new".into(),
+                " after".into(),
+            ],
+            "file.txt",
+        )
+        .expect("context applies");
+        assert_eq!(lines, vec!["before", "new", "after"]);
+        assert!(
+            apply_patch_hunk(&mut lines, &["-missing".into(), "+x".into()], "file.txt").is_err()
+        );
+    }
+
+    #[test]
+    fn image_format_is_explicit() {
+        assert!(matches!(
+            image_media_type(std::path::Path::new("x.PNG")),
+            Ok(ImageMediaType::PNG)
+        ));
+        assert!(image_media_type(std::path::Path::new("x.bmp")).is_err());
+    }
 }

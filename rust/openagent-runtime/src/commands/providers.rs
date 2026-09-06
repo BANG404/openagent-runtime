@@ -532,6 +532,17 @@ pub(super) fn resolve_tracked_file_path(raw: &str, workspace: Option<&str>) -> P
     }
 }
 
+pub(super) fn first_apply_patch_path(patch: &str) -> Option<String> {
+    patch.lines().find_map(|line| {
+        line.strip_prefix("*** Update File: ")
+            .or_else(|| line.strip_prefix("*** Add File: "))
+            .or_else(|| line.strip_prefix("*** Delete File: "))
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
 // ─── Streaming macro with file-change tracking ────────────────────────────────
 //
 // $snapshot_q : &mut VecDeque<Option<(String, Option<String>, String)>>
@@ -985,11 +996,18 @@ macro_rules! stream_chat_agent_tracked {
                         .ok();
 
                         // Capture pre-write file state before the tool runs
-                        if tc_name == "write_file" || tc_name == "edit_file" {
+                        if tc_name == "write_file" || tc_name == "edit_file" || tc_name == "apply_patch" {
                             let file_path = tc_args
                                 .get("file_path")
                                 .and_then(|v| v.as_str())
-                                .map(|raw| async {
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    tc_args
+                                        .get("patch")
+                                        .and_then(|v| v.as_str())
+                                        .and_then(first_apply_patch_path)
+                                });
+                            let file_path = file_path.as_deref().map(|raw| async {
                                     let state = $runtime.state();
                                     let workspace = state.current_workspace.lock().await.clone();
                                     resolve_tracked_file_path(raw, workspace.as_deref())

@@ -7,14 +7,11 @@ use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
 use crate::mcp::compose_tool_server;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
-use crate::terminal::{
-    TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
-    TerminalSessions, TerminalStartTool, TerminalWriteTool,
-};
+use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    AskUserTool, EditFileTool, GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool, ReadFileTool,
-    RenderMermaidTool, RenderWebTool, ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError,
-    UpdateAgentMemoryTool, WorkspaceArc, WriteFileTool, ACTIVE_CONV_ID,
+    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, RenderMermaidTool, RenderWebTool,
+    ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError, UpdateAgentMemoryTool,
+    ViewImageTool, WorkspaceArc, ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
 use rig::tool::Tool;
@@ -446,27 +443,11 @@ impl Tool for DispatchRoleTool {
         let run_app = app.clone();
         let run = async move {
             let sub_tools = ToolServer::new()
-                .tool(ReadFileTool {
+                .tool(ApplyPatchTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),
                 })
-                .tool(WriteFileTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
-                .tool(EditFileTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
-                .tool(LsTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
-                .tool(GlobTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
-                .tool(GrepTool {
+                .tool(ViewImageTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),
                 })
@@ -500,7 +481,7 @@ impl Tool for DispatchRoleTool {
                     runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),
                 })
-                .tool(TerminalExecTool {
+                .tool(ExecCommandTool {
                     config: tool.config.clone(),
                     workspace: tool.workspace.clone(),
                     sessions: tool.terminal_sessions.clone(),
@@ -508,24 +489,7 @@ impl Tool for DispatchRoleTool {
                     approval_grants: tool.terminal_approval_grants.clone(),
                     process_sandbox: tool.process_sandbox.clone(),
                 })
-                .tool(TerminalStartTool {
-                    config: tool.config.clone(),
-                    workspace: tool.workspace.clone(),
-                    sessions: tool.terminal_sessions.clone(),
-                    runtime_handle: tool.runtime_handle.clone(),
-                    approval_grants: tool.terminal_approval_grants.clone(),
-                    process_sandbox: tool.process_sandbox.clone(),
-                })
-                .tool(TerminalReadTool {
-                    sessions: tool.terminal_sessions.clone(),
-                })
-                .tool(TerminalWriteTool {
-                    sessions: tool.terminal_sessions.clone(),
-                })
-                .tool(TerminalKillTool {
-                    sessions: tool.terminal_sessions.clone(),
-                })
-                .tool(TerminalListTool {
+                .tool(WriteStdinTool {
                     sessions: tool.terminal_sessions.clone(),
                 })
                 .run();

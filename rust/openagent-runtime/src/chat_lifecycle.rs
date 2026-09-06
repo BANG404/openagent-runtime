@@ -1231,12 +1231,7 @@ impl AgentHook for ChatLifecycleHook {
         }
         let active_tools = self.active_tools.as_deref().map(Vec::as_slice);
         if is_terminal_poll {
-            let terminal_tools = [
-                "terminal_read",
-                "terminal_write",
-                "terminal_kill",
-                "graph_read",
-            ];
+            let terminal_tools = ["write_stdin", "graph_read"];
             let active_terminal_tools = terminal_tools.into_iter().filter(|tool| {
                 active_tools.is_none_or(|active_tools| active_tools.iter().any(|name| name == tool))
             });

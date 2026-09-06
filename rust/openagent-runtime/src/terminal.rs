@@ -149,6 +149,9 @@ pub struct TerminalSession {
     pub started_at: i64,
     pub status: Mutex<TerminalStatus>,
     pub output: Mutex<TerminalBuffer>,
+    /// Cursor used by the compact exec_command/write_stdin surface. The
+    /// legacy terminal_read tool remains explicitly cursor-addressed.
+    pub read_cursor: Mutex<usize>,
     pub stdin: Mutex<Option<ChildStdin>>,
     pub child: Mutex<Option<Child>>,
 }
@@ -486,8 +489,12 @@ async fn require_terminal_approval(
     match approval_mode {
         ApprovalMode::Off => return Ok(None),
         ApprovalMode::Auto => {
-            let args =
-                serde_json::json!({ "command": command, "cwd": cwd, "shell": shell }).to_string();
+            let args = if tool == "exec_command" {
+                serde_json::json!({ "cmd": command, "workdir": cwd, "shell": shell })
+            } else {
+                serde_json::json!({ "command": command, "cwd": cwd, "shell": shell })
+            }
+            .to_string();
             match crate::tool_approval::classify_with_flash(&classifier_config, tool, &args).await {
                 crate::tool_approval::ApprovalDecision::Allow => return Ok(None),
                 crate::tool_approval::ApprovalDecision::Deny(reason) => {
@@ -792,7 +799,7 @@ pub struct TerminalStartArgs {
     pub env: Option<HashMap<String, String>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct TerminalStartOutput {
     pub session_id: String,
     pub status: String,
@@ -928,6 +935,7 @@ async fn start_background_session(
         started_at: now_secs(),
         status: Mutex::new(TerminalStatus::Running),
         output: Mutex::new(TerminalBuffer::new()),
+        read_cursor: Mutex::new(0),
         stdin: Mutex::new(stdin),
         child: Mutex::new(Some(child)),
     });
@@ -1008,6 +1016,20 @@ pub(crate) async fn execute_approved_terminal_call(
     process_sandbox: Option<SharedProcessSandbox>,
 ) -> Result<String, ToolCallError> {
     match tool {
+        "exec_command" => {
+            let args: ExecCommandArgs = serde_json::from_value(arguments)
+                .map_err(|e| ToolCallError(format!("Invalid exec_command arguments: {e}")))?;
+            ExecCommandTool {
+                config,
+                workspace,
+                sessions,
+                runtime_handle,
+                approval_grants,
+                process_sandbox,
+            }
+            .call(&mut rig::tool::ToolContext::new(), args)
+            .await
+        }
         "terminal_exec" => {
             let args: TerminalExecArgs = serde_json::from_value(arguments)
                 .map_err(|e| ToolCallError(format!("Invalid terminal_exec arguments: {e}")))?;
@@ -1221,7 +1243,7 @@ fn projected_terminal_poll_call(
         || calls.iter().any(|call| {
             !matches!(
                 call.function.name.as_str(),
-                "terminal_read" | "terminal_write" | "graph_read"
+                "exec_command" | "write_stdin" | "terminal_read" | "terminal_write" | "graph_read"
             ) || !result_ids.contains(call.id.as_str())
         })
     {
@@ -1487,6 +1509,291 @@ impl Tool for TerminalListTool {
     }
 }
 
+// ─── exec_command / write_stdin ──────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ExecCommandArgs {
+    pub cmd: String,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub yield_time_ms: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub env: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecCommandOutput {
+    pub output: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+    pub temporary: bool,
+    pub metadata: TerminalPollMetadata,
+}
+
+pub struct ExecCommandTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub sessions: TerminalSessions,
+    pub runtime_handle: SharedRuntimeHandle,
+    pub approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<SharedProcessSandbox>,
+}
+
+impl Tool for ExecCommandTool {
+    const NAME: &'static str = "exec_command";
+    type Error = ToolCallError;
+    type Args = ExecCommandArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Run a shell command in the workspace. Wait up to yield_time_ms (default 10000) and return output; a still-running command returns a session_id that can be polled with write_stdin. Output is capped by max_output_tokens.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "cmd": { "type": "string", "description": "Command line to execute." },
+                "workdir": { "type": "string", "description": "Working directory relative to the workspace." },
+                "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "How long to wait before returning a running session (default 10000ms)." },
+                "max_output_tokens": { "type": "integer", "minimum": 1, "description": "Approximate output token limit (four bytes per token)." },
+                "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"] },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } }
+            },
+            "required": ["cmd"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ExecCommandArgs,
+    ) -> Result<String, ToolCallError> {
+        let reason = command_requires_approval(&args.cmd).or_else(|| {
+            args.env
+                .as_ref()
+                .filter(|env| !env.is_empty())
+                .map(|_| "Custom environment variables are not auto-approved")
+        });
+        if let Some(reason) = reason {
+            if let Some(interrupt) = require_terminal_approval(
+                &self.config,
+                &self.runtime_handle,
+                &self.approval_grants,
+                Self::NAME,
+                &args.cmd,
+                args.workdir.as_deref(),
+                args.shell.as_deref(),
+                reason,
+            )
+            .await?
+            {
+                return Ok(interrupt);
+            }
+        }
+
+        let cwd = resolve_cwd(args.workdir.as_deref(), &self.workspace).await?;
+        let shell = match args.shell.as_deref() {
+            Some(value) => ShellKind::parse(value)?,
+            None => ShellKind::default_for_cwd(&cwd),
+        };
+        let start = start_background_session(
+            args.cmd,
+            cwd,
+            shell,
+            args.env,
+            &self.sessions,
+            &self.config,
+            &self.workspace,
+            self.process_sandbox.as_ref(),
+        )
+        .await?;
+        let start: TerminalStartOutput = serde_json::from_str(&start)
+            .map_err(|e| ToolCallError(format!("invalid terminal session response: {e}")))?;
+        let wait_secs = args
+            .yield_time_ms
+            .unwrap_or(10_000)
+            .min(30_000)
+            .saturating_add(999)
+            / 1_000;
+        let mut read = TerminalReadTool {
+            sessions: self.sessions.clone(),
+        }
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            TerminalReadArgs {
+                session_id: start.session_id.clone(),
+                from_byte: Some(0),
+                wait_secs: Some(wait_secs),
+            },
+        )
+        .await?;
+        advance_compact_cursor(&self.sessions, &start.session_id, read.next_cursor).await?;
+        let max_bytes = args.max_output_tokens.unwrap_or(20_000).saturating_mul(4);
+        let truncated = truncate_output(&mut read.output, max_bytes);
+        let exit_code = read
+            .status
+            .strip_prefix("exited:")
+            .and_then(|code| code.parse().ok());
+        serde_json::to_string(&ExecCommandOutput {
+            output: read.output,
+            status: read.status,
+            session_id: (read.temporary).then_some(start.session_id),
+            exit_code,
+            truncated: truncated || read.truncated,
+            temporary: read.temporary,
+            metadata: read.metadata,
+        })
+        .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WriteStdinArgs {
+    pub session_id: String,
+    #[serde(default)]
+    pub chars: String,
+    #[serde(default)]
+    pub yield_time_ms: Option<u64>,
+    #[serde(default)]
+    pub max_output_tokens: Option<usize>,
+}
+
+pub struct WriteStdinTool {
+    pub sessions: TerminalSessions,
+}
+
+impl Tool for WriteStdinTool {
+    const NAME: &'static str = "write_stdin";
+    type Error = ToolCallError;
+    type Args = WriteStdinArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Write exact characters to a running command and return incremental output. Pass an empty chars string to poll without writing. A running result is temporary; call write_stdin again with the returned session_id.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "session_id": { "type": "string" },
+                "chars": { "type": "string", "description": "Characters to write; an empty string only polls." },
+                "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "How long to wait for output (default 10000ms)." },
+                "max_output_tokens": { "type": "integer", "minimum": 1, "description": "Approximate output token limit." }
+            },
+            "required": ["session_id"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: WriteStdinArgs,
+    ) -> Result<String, ToolCallError> {
+        if !args.chars.is_empty() {
+            TerminalWriteTool {
+                sessions: self.sessions.clone(),
+            }
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                TerminalWriteArgs {
+                    session_id: args.session_id.clone(),
+                    data: args.chars,
+                    append_newline: Some(false),
+                },
+            )
+            .await?;
+        }
+        let wait_secs = args
+            .yield_time_ms
+            .unwrap_or(10_000)
+            .min(30_000)
+            .saturating_add(999)
+            / 1_000;
+        let from_byte = compact_cursor(&self.sessions, &args.session_id).await?;
+        let session_id = args.session_id.clone();
+        let mut read = TerminalReadTool {
+            sessions: self.sessions.clone(),
+        }
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            TerminalReadArgs {
+                session_id,
+                from_byte: Some(from_byte),
+                wait_secs: Some(wait_secs),
+            },
+        )
+        .await?;
+        advance_compact_cursor(&self.sessions, &read.metadata.session_id, read.next_cursor).await?;
+        let max_bytes = args.max_output_tokens.unwrap_or(20_000).saturating_mul(4);
+        let truncated = truncate_output(&mut read.output, max_bytes);
+        serde_json::to_string(&ExecCommandOutput {
+            output: read.output,
+            status: read.status,
+            session_id: None,
+            exit_code: None,
+            truncated: truncated || read.truncated,
+            temporary: read.temporary,
+            metadata: read.metadata,
+        })
+        .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+fn truncate_output(output: &mut String, max_bytes: usize) -> bool {
+    if output.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes.min(output.len());
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str("\n[...output truncated]");
+    true
+}
+
+async fn compact_cursor(
+    sessions: &TerminalSessions,
+    session_id: &str,
+) -> Result<usize, ToolCallError> {
+    let session = sessions
+        .lock()
+        .await
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| ToolCallError(format!("Unknown session_id: {session_id}")))?;
+    let cursor = *session.read_cursor.lock().await;
+    Ok(cursor)
+}
+
+async fn advance_compact_cursor(
+    sessions: &TerminalSessions,
+    session_id: &str,
+    cursor: usize,
+) -> Result<(), ToolCallError> {
+    let session = sessions
+        .lock()
+        .await
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| ToolCallError(format!("Unknown session_id: {session_id}")))?;
+    *session.read_cursor.lock().await = cursor;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1613,6 +1920,7 @@ mod tests {
             started_at: now_secs().saturating_sub(2),
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(output),
+            read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
         });
@@ -1648,6 +1956,7 @@ mod tests {
             started_at: now_secs(),
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(output),
+            read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
         });
@@ -1688,6 +1997,7 @@ mod tests {
             started_at: now_secs(),
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(TerminalBuffer::new()),
+            read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
         });

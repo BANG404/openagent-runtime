@@ -159,6 +159,16 @@ state transition over reconciliation or reconstruction heuristics.
   underlying tool future. `ask_user` and `render_mermaid` are interrupt tools;
   every `terminal_*` tool keeps its own execution and waiting contract. Apply
   the same composition to primary, resumed, MCP, and delegated-role registries.
+- Keep the built-in coding surface compact and consistent with the host agent:
+  expose `exec_command` plus `write_stdin` for foreground/background terminal
+  work, `apply_patch` for exact-context file mutation, and `view_image` for
+  workspace-authorized PNG/JPEG/GIF/WebP tool-result images. Do not register
+  the legacy `read_file`, `write_file`, `edit_file`, `ls`, `glob`, or `grep`
+  helpers in primary, resumed, or delegated-role registries; agents inspect
+  files through the terminal and mutate them through `apply_patch`. A running
+  `exec_command` returns a session id and a temporary observation; subsequent
+  polling or stdin writes use `write_stdin` and preserve the existing
+  terminal-poll projection contract.
 - Keep `render_web` source selection explicit: accept exactly one local
   `.html`/`.htm` workspace path or HTTP(S) URL. The runtime validates the
   source but does not fetch remote pages; iframe policy and interaction remain
@@ -183,8 +193,9 @@ state transition over reconciliation or reconstruction heuristics.
   keep each durable source message unchanged.
 - Never send an orphaned `ToolCall` or `ToolResult`. A compacted request may
   contain a ToolResult only when its matching ToolCall remains in that request.
-- `terminal_read` is the background-terminal timed incremental read. While its
-  process is running, wait the full `wait_secs` (default 10, maximum 60) even
+- `write_stdin` is the background-terminal timed incremental read and stdin
+  write operation. While its process is running, wait the full
+  `yield_time_ms` (default 10000ms, maximum 30000ms) even
   when output arrives, accumulating bytes from the requested cursor; return
   early only on process completion. Every observation includes command/session
   metadata and elapsed execution time; a running observation has `temporary: true` and the
@@ -192,11 +203,11 @@ state transition over reconciliation or reconstruction heuristics.
   message with the durable `terminal_poll` tag so frontends can project the
   complete activity. A write to a running session continues the same temporary
   contract. While the newest prompt is temporary, require another
-  `terminal_read`, `terminal_write`, or `terminal_kill`, keep the provider prefix
+  `write_stdin`, keep the provider prefix
   cache-stable by omitting older completed polling call/result rounds only from
   that request, retain the current matching pair without its display-only Agent
   text/reasoning, and skip compaction. Do not trim mixed tool-call batches. A
-  terminal-status observation or `terminal_kill` result restores the complete
+  terminal-status observation restores the complete
   persisted chain to subsequent provider requests. Keep `tool_choice` automatic
   on temporary terminal-poll continuations because thinking-capable providers
   may reject required or named choices; enforce the continuation through the

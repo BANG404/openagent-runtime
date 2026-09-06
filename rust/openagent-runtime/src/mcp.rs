@@ -4,16 +4,12 @@ use crate::conversation_memory::ConversationMemory;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::sub_agent::{DispatchRoleTool, SearchRolesTool};
-use crate::terminal::{
-    TerminalApprovalGrants, TerminalExecTool, TerminalKillTool, TerminalListTool, TerminalReadTool,
-    TerminalSessions, TerminalStartTool, TerminalWriteTool,
-};
+use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool, DeleteGoalGraphTool,
-    EditFileTool, GetSkillDescriptionsTool, GlobTool, GraphReadTool, GrepTool, LsTool,
-    ReadFileTool, RenderMermaidTool, RenderWebTool, ScheduleChatHookTool, SearchAgentMemoryTool,
-    SearchConversationMessagesTool, UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool,
-    WorkspaceArc, WriteFileTool,
+    ApplyPatchTool, AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool,
+    DeleteGoalGraphTool, GetSkillDescriptionsTool, GraphReadTool, RenderMermaidTool, RenderWebTool,
+    ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
+    UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, ViewImageTool, WorkspaceArc,
 };
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
@@ -54,27 +50,11 @@ pub fn build_base_tool_server(
     agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
     let server = ToolServer::new()
-        .tool(ReadFileTool {
+        .tool(ApplyPatchTool {
             workspace: workspace.clone(),
             config: config.clone(),
         })
-        .tool(WriteFileTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
-        .tool(EditFileTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
-        .tool(LsTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
-        .tool(GlobTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
-        .tool(GrepTool {
+        .tool(ViewImageTool {
             workspace: workspace.clone(),
             config: config.clone(),
         })
@@ -134,7 +114,7 @@ pub fn build_base_tool_server(
             runtime_handle: runtime_handle.clone(),
             interrupt_channels: interrupt_channels.clone(),
         })
-        .tool(TerminalExecTool {
+        .tool(ExecCommandTool {
             config: config.clone(),
             workspace: workspace.clone(),
             sessions: terminal_sessions.clone(),
@@ -142,24 +122,7 @@ pub fn build_base_tool_server(
             approval_grants: terminal_approval_grants.clone(),
             process_sandbox: process_sandbox.clone(),
         })
-        .tool(TerminalStartTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            sessions: terminal_sessions.clone(),
-            runtime_handle: runtime_handle.clone(),
-            approval_grants: terminal_approval_grants.clone(),
-            process_sandbox: process_sandbox.clone(),
-        })
-        .tool(TerminalReadTool {
-            sessions: terminal_sessions.clone(),
-        })
-        .tool(TerminalWriteTool {
-            sessions: terminal_sessions.clone(),
-        })
-        .tool(TerminalKillTool {
-            sessions: terminal_sessions.clone(),
-        })
-        .tool(TerminalListTool {
+        .tool(WriteStdinTool {
             sessions: terminal_sessions.clone(),
         })
         .tool(DispatchRoleTool {
@@ -358,7 +321,12 @@ fn tool_uses_runtime_execution_timeout(name: &str) -> bool {
     !name.starts_with("terminal_")
         && !matches!(
             name,
-            "ask_user" | "render_mermaid" | "create_goal_graph" | "graph_read"
+            "ask_user"
+                | "render_mermaid"
+                | "create_goal_graph"
+                | "graph_read"
+                | "exec_command"
+                | "write_stdin"
         )
 }
 
@@ -834,6 +802,8 @@ mod tests {
         for name in [
             "ask_user",
             "render_mermaid",
+            "exec_command",
+            "write_stdin",
             "terminal_read",
             "create_goal_graph",
             "graph_read",
@@ -886,6 +856,25 @@ mod tests {
             assert_portable_schema(&definition.parameters, &definition.name);
         }
         assert!(names.contains("search_conversation_messages"));
+        for name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "ls",
+            "glob",
+            "grep",
+            "terminal_exec",
+            "terminal_start",
+            "terminal_read",
+            "terminal_write",
+            "terminal_kill",
+            "terminal_list",
+        ] {
+            assert!(!names.contains(name), "legacy tool remains exposed: {name}");
+        }
+        for name in ["exec_command", "write_stdin", "apply_patch", "view_image"] {
+            assert!(names.contains(name), "new tool is not exposed: {name}");
+        }
 
         let gemini = rig::providers::gemini::completion::gemini_api_types::Tool::try_from(
             definitions.clone(),
