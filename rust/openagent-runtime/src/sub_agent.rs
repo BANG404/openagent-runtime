@@ -13,7 +13,7 @@ use crate::terminal::{
 };
 use crate::tools::{
     AskUserTool, EditFileTool, GetSkillDescriptionsTool, GlobTool, GrepTool, LsTool, ReadFileTool,
-    RenderHtmlTool, RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError,
+    RenderMermaidTool, RenderWebTool, ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError,
     UpdateAgentMemoryTool, WorkspaceArc, WriteFileTool, ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
@@ -475,7 +475,7 @@ impl Tool for DispatchRoleTool {
                     plugin_roots: tool.agent_plugin_roots.clone(),
                 });
             let tool_server = sub_tools
-                .tool(RenderHtmlTool {
+                .tool(RenderWebTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),
                 })

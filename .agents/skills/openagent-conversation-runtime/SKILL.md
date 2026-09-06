@@ -155,6 +155,11 @@ state transition over reconciliation or reconstruction heuristics.
   underlying tool future. `ask_user` and `render_mermaid` are interrupt tools;
   every `terminal_*` tool keeps its own execution and waiting contract. Apply
   the same composition to primary, resumed, MCP, and delegated-role registries.
+- Keep `render_web` source selection explicit: accept exactly one local
+  `.html`/`.htm` workspace path or HTTP(S) URL. The runtime validates the
+  source but does not fetch remote pages; iframe policy and interaction remain
+  frontend-owned, and a remote site's CSP or X-Frame-Options may reject the
+  embed.
 - Keep `ask_user` option schemas as portable string arrays while normalizing the
   common provider-emitted `{ value }`, `{ label }`, and `{ text }` option-object
   shapes into that same string representation before execution. Provider

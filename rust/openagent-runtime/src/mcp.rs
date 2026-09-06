@@ -11,7 +11,7 @@ use crate::terminal::{
 use crate::tools::{
     AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool, DeleteGoalGraphTool,
     EditFileTool, GetSkillDescriptionsTool, GlobTool, GraphReadTool, GrepTool, LsTool,
-    ReadFileTool, RenderHtmlTool, RenderMermaidTool, ScheduleChatHookTool, SearchAgentMemoryTool,
+    ReadFileTool, RenderMermaidTool, RenderWebTool, ScheduleChatHookTool, SearchAgentMemoryTool,
     SearchConversationMessagesTool, UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool,
     WorkspaceArc, WriteFileTool,
 };
@@ -83,7 +83,7 @@ pub fn build_base_tool_server(
             plugin_roots: agent_plugin_roots.clone(),
         });
     let server = server
-        .tool(RenderHtmlTool {
+        .tool(RenderWebTool {
             workspace: workspace.clone(),
             config: config.clone(),
         })

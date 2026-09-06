@@ -539,7 +539,7 @@ impl RuntimeTool for AskUserTool {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct RenderHtmlArgs {
+struct RenderWebArgs {
     #[serde(default)]
     title: Option<String>,
     path: String,
@@ -547,19 +547,19 @@ struct RenderHtmlArgs {
     height: Option<u16>,
 }
 
-struct RenderHtmlTool {
+struct RenderWebTool {
     workspace: PathBuf,
     state: Arc<BenchmarkState>,
 }
 
-impl RuntimeTool for RenderHtmlTool {
-    const NAME: &'static str = "render_html";
-    type Args = RenderHtmlArgs;
+impl RuntimeTool for RenderWebTool {
+    const NAME: &'static str = "render_web";
+    type Args = RenderWebArgs;
     type Output = String;
     type Error = BenchmarkToolError;
 
     fn description(&self) -> String {
-        "Render an existing HTML file in the chat UI. Use this for reusable visual detail content after creating the .html or .htm file.".into()
+        "Render a local HTML file or HTTP(S) website in the chat UI. This benchmark exercises the reusable local-file path.".into()
     }
 
     fn parameters(&self) -> Value {
@@ -578,7 +578,7 @@ impl RuntimeTool for RenderHtmlTool {
     async fn call(
         &self,
         _context: &mut RuntimeToolContext,
-        args: RenderHtmlArgs,
+        args: RenderWebArgs,
     ) -> std::result::Result<String, BenchmarkToolError> {
         self.state
             .record_call(Self::NAME, serde_json::to_value(&args).unwrap_or_default())
@@ -591,7 +591,7 @@ impl RuntimeTool for RenderHtmlTool {
             .to_ascii_lowercase();
         if !matches!(extension.as_str(), "html" | "htm") {
             return Err(BenchmarkToolError(
-                "render_html requires an HTML file".into(),
+                "render_web requires an HTML file".into(),
             ));
         }
         if !tokio::fs::metadata(&resolved)
@@ -600,7 +600,7 @@ impl RuntimeTool for RenderHtmlTool {
             .unwrap_or(false)
         {
             return Err(BenchmarkToolError(format!(
-                "render_html file does not exist: {}",
+                "render_web file does not exist: {}",
                 args.path
             )));
         }
@@ -739,7 +739,7 @@ pub(crate) async fn run_chat_case(
             .tool(AskUserTool {
                 state: state.clone(),
             })
-            .tool(RenderHtmlTool {
+            .tool(RenderWebTool {
                 workspace: workspace.path().to_path_buf(),
                 state: state.clone(),
             })
@@ -1016,7 +1016,7 @@ pub(crate) async fn run_chat_case(
         "benchmark_write_file",
         "benchmark_unstable",
         "ask_user",
-        "render_html",
+        "render_web",
         "render_mermaid",
     ] {
         benchmark_calls.entry(name.to_string()).or_default();

@@ -3039,31 +3039,46 @@ impl Tool for ScheduleChatHookTool {
     }
 }
 
-// ─── render_html ──────────────────────────────────────────────────────────────
+// ─── render_web ───────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
-pub struct RenderHtmlArgs {
+#[serde(deny_unknown_fields)]
+pub struct RenderWebArgs {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
     pub height: Option<u16>,
 }
 
-pub struct RenderHtmlTool {
+pub struct RenderWebTool {
     pub workspace: WorkspaceArc,
     pub config: Arc<Mutex<Config>>,
 }
 
-impl Tool for RenderHtmlTool {
-    const NAME: &'static str = "render_html";
+fn normalize_render_web_url(value: &str) -> Result<String, ToolCallError> {
+    let value = value.trim();
+    let parsed = reqwest::Url::parse(value)
+        .map_err(|error| ToolCallError(format!("render_web url is invalid: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ToolCallError(
+            "render_web url must use http or https".into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+impl Tool for RenderWebTool {
+    const NAME: &'static str = "render_web";
     type Error = ToolCallError;
-    type Args = RenderHtmlArgs;
+    type Args = RenderWebArgs;
     type Output = String;
 
     fn description(&self) -> String {
-        "Render custom detail content inside the chat UI for display only. This is not a webpage/app generation tool; use file-editing tools when the user asks you to build a real webpage program. The frontend renders the tool call as a sandboxed iframe and injects a workspace-scoped custom-protocol base so relative local resources resolve beside the HTML file, including for WSL workspaces. The protocol rejects traversal outside that directory. The preview otherwise leaves the document unchanged without injecting theme styles or rewriting links or forms, expands to content height by default, can be collapsed to the configured fixed-height window, and includes an image download action. Do not rely on top-level navigation, popups, or destructive browser actions."
+        "Render a local HTML document or an HTTP(S) website inside the chat UI. Pass exactly one of `path` or `url`. Local files use a sandboxed iframe and a workspace-scoped resource base; remote websites retain in-frame scripts and form interaction but may refuse embedding through their own CSP or X-Frame-Options. The preview supports fullscreen display and opening remote URLs in the system browser. Local previews also support text copy and best-effort PNG export. This is not a webpage/app generation tool; use file-editing tools when the user asks you to build a real webpage program. Do not rely on top-level navigation, popups, or destructive browser actions."
                 .to_string()
     }
 
@@ -3078,7 +3093,11 @@ impl Tool for RenderHtmlTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "Path to an existing .html or .htm file to render in the chat UI. Create or update this file first so the display can be reused and revised later. Relative paths are resolved from the current workspace."
+                    "description": "Path to an existing .html or .htm file to render. Relative paths are resolved from the current workspace. Mutually exclusive with url."
+                },
+                "url": {
+                    "type": "string",
+                    "description": "HTTP(S) website address to render interactively inside the chat UI. The website may reject iframe embedding. Mutually exclusive with path."
                 },
                 "height": {
                     "type": "integer",
@@ -3086,21 +3105,37 @@ impl Tool for RenderHtmlTool {
                     "minimum": 160,
                     "maximum": 1200
                 }
-            },
-            "required": ["path"]
+            }
         })
     }
     async fn call(
         &self,
         _context: &mut rig::tool::ToolContext,
-        args: RenderHtmlArgs,
+        args: RenderWebArgs,
     ) -> Result<String, ToolCallError> {
-        if let Some(path) = args
+        let path = args
             .path
             .as_deref()
             .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
+            .filter(|value| !value.is_empty());
+        let url = args
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        if path.is_some() == url.is_some() {
+            return Err(ToolCallError(
+                "render_web requires exactly one of path or url".into(),
+            ));
+        }
+
+        if let Some(url) = url {
+            let url = normalize_render_web_url(url)?;
+            return Ok(format!("Rendered website in the chat UI: {url}"));
+        }
+
+        if let Some(path) = path {
             let resolved = crate::workspace_fs::authorize_workspace_path(
                 path,
                 FileSystemAccess::Read,
@@ -3115,19 +3150,19 @@ impl Tool for RenderHtmlTool {
                 .to_ascii_lowercase();
             if !matches!(ext.as_str(), "html" | "htm") {
                 return Err(ToolCallError(format!(
-                    "render_html path must point to an .html or .htm file: {}",
+                    "render_web path must point to an .html or .htm file: {}",
                     resolved.display()
                 )));
             }
             let metadata = fs::metadata(&resolved).await.map_err(|e| {
                 ToolCallError(format!(
-                    "render_html could not read '{}': {e}",
+                    "render_web could not read '{}': {e}",
                     resolved.display()
                 ))
             })?;
             if !metadata.is_file() {
                 return Err(ToolCallError(format!(
-                    "render_html path must point to a file: {}",
+                    "render_web path must point to a file: {}",
                     resolved.display()
                 )));
             }
@@ -3138,9 +3173,30 @@ impl Tool for RenderHtmlTool {
             ));
         }
 
-        Err(ToolCallError(
-            "render_html requires a path to an existing .html/.htm file".into(),
-        ))
+        unreachable!("render_web source validation guarantees a path or URL")
+    }
+}
+
+#[cfg(test)]
+mod render_web_tests {
+    use super::normalize_render_web_url;
+
+    #[test]
+    fn accepts_http_and_https_urls() {
+        assert_eq!(
+            normalize_render_web_url(" https://example.com/demo?q=1 ").unwrap(),
+            "https://example.com/demo?q=1"
+        );
+        assert_eq!(
+            normalize_render_web_url("http://localhost:4173").unwrap(),
+            "http://localhost:4173/"
+        );
+    }
+
+    #[test]
+    fn rejects_non_web_urls() {
+        let error = normalize_render_web_url("file:///tmp/demo.html").unwrap_err();
+        assert!(error.to_string().contains("must use http or https"));
     }
 }
 
