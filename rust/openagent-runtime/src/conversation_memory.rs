@@ -541,12 +541,20 @@ fn renderable_checkpoints_from_rows(
         })
         .collect::<Vec<_>>();
     for checkpoint in &mut out {
+        // Guard against corrupt internal ancestry. A parent cycle would keep
+        // checkpoint projection running forever and surface as a render timeout.
+        let mut visited = HashSet::new();
         while checkpoint
             .meta
             .parent_checkpoint_id
             .as_ref()
             .is_some_and(|parent| internal_ids.contains(parent))
         {
+            let parent = checkpoint.meta.parent_checkpoint_id.clone().unwrap();
+            if !visited.insert(parent.clone()) {
+                checkpoint.meta.parent_checkpoint_id = None;
+                break;
+            }
             checkpoint.meta.parent_checkpoint_id = checkpoint
                 .meta
                 .parent_checkpoint_id
