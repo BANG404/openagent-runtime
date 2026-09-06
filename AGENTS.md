@@ -54,7 +54,11 @@ touches the host application's transcript UI, read the host repository's
   application root rather than in host- or WebView-local storage.
 - `rust/openagent-server/` owns the standalone authenticated HTTP process for
   non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
-  and runtime.
+  and runtime. Its versioned `--desktop-bootstrap inspect|apply-transition`
+  JSON command is the desktop's startup boundary: the server inspects private
+  configuration and database compatibility, applies only a user-confirmed
+  persistence transition, and returns behavior-free launch inputs before the
+  supervised Runtime starts.
 - `rust/openagent-benchmark/` owns the private, offline-first model benchmark
   CLI, JSONL fixture contract, deterministic graders, and aggregate reports. It
   must exercise Flash tasks through the runtime benchmark facade and Chat
@@ -86,10 +90,14 @@ touches the host application's transcript UI, read the host repository's
 - `harness-typescript/` owns the publishable, Tauri-free third-party client and
   the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
   prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
-- The public host depends on `openagent-app` only for product bootstrap and on
-  `openagent-runtime` for execution types and methods. It owns only the Tauri
-  Builder, command/event adapters, desktop capabilities, and process lifecycle.
-  Do not copy runtime implementation into the host repository.
+- Ordinary public-host builds do not link private SDK Rust crates. They compile
+  the server first, package it as a sidecar, and obtain product bootstrap inputs
+  through the server command boundary. `openagent-app`, `openagent-runtime`, and
+  `openagent-protocol` remain optional host dependencies used only by the
+  explicit `embedded-runtime` diagnostic. The public host owns the Tauri
+  Builder, command/event adapters, signed Runtime-resource installation,
+  desktop-local capabilities, and process lifecycle; do not copy agent runtime
+  implementation into it.
 
 ## Runtime and transport rules
 

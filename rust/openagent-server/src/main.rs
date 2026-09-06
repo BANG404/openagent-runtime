@@ -1,6 +1,17 @@
 use openagent_app::{
-    bootstrap_runtime, load_embedding_model, load_installed_embedding_model,
-    run_native_process_sandbox_helper_if_requested, EmbeddingResourceManager,
+    apply_persistence_transition, bootstrap_runtime, load_embedding_model,
+    load_installed_embedding_model, run_native_process_sandbox_helper_if_requested,
+    EmbeddingResourceManager,
+};
+#[cfg(debug_assertions)]
+use openagent_app::{
+    pending_development_persistence_transition as pending_desktop_persistence_transition,
+    prepare_development_external_runtime_launch as prepare_desktop_external_runtime_launch,
+};
+#[cfg(not(debug_assertions))]
+use openagent_app::{
+    pending_persistence_transition as pending_desktop_persistence_transition,
+    prepare_external_runtime_launch as prepare_desktop_external_runtime_launch,
 };
 #[cfg(debug_assertions)]
 use openagent_runtime::commands::start_dev_api;
@@ -105,11 +116,76 @@ async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::O
 
 fn main() -> Result<(), String> {
     run_native_process_sandbox_helper_if_requested();
+    if let Some(command) = argument_value("--desktop-bootstrap") {
+        return run_desktop_bootstrap_command(&command);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("Failed to create server runtime: {error}"))?
         .block_on(run())
+}
+
+fn write_json_line(value: serde_json::Value) -> Result<(), String> {
+    println!("{value}");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| format!("Failed to flush desktop bootstrap response: {error}"))
+}
+
+fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
+    match command {
+        "inspect" => {
+            if let Some(plan) = pending_desktop_persistence_transition()
+                .map_err(|error| format!("{error:#}"))?
+            {
+                return write_json_line(json!({
+                    "schema_version": 1,
+                    "status": "transition_required",
+                    "transition": {
+                        "data_dir": plan.data_dir,
+                        "backup_dir": plan.backup_dir,
+                        "reset_config": plan.reset_config,
+                        "reset_conversations": plan.reset_conversations,
+                    }
+                }));
+            }
+            let launch = prepare_desktop_external_runtime_launch()
+                .map_err(|error| format!("{error:#}"))?;
+            write_json_line(json!({
+                "schema_version": 1,
+                "status": "ready",
+                "launch": {
+                    "openagent_home": launch.openagent_home,
+                    "workspace": launch.workspace,
+                    "conversation_id": launch.conversation_id,
+                    "message_id": launch.message_id,
+                    "new_conversation": launch.new_conversation,
+                    "initial_locale": launch.initial_locale,
+                }
+            }))
+        }
+        "apply-transition" => {
+            let Some(plan) = pending_desktop_persistence_transition()
+                .map_err(|error| format!("{error:#}"))?
+            else {
+                return write_json_line(json!({
+                    "schema_version": 1,
+                    "status": "no_transition",
+                }));
+            };
+            let backup_dir =
+                apply_persistence_transition(&plan).map_err(|error| format!("{error:#}"))?;
+            write_json_line(json!({
+                "schema_version": 1,
+                "status": "transition_applied",
+                "backup_dir": backup_dir,
+            }))
+        }
+        _ => Err(format!(
+            "Unsupported --desktop-bootstrap command {command}; expected inspect or apply-transition"
+        )),
+    }
 }
 
 async fn run() -> Result<(), String> {
@@ -218,12 +294,18 @@ fn is_shutdown_command(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_shutdown_command;
+    use super::{is_shutdown_command, run_desktop_bootstrap_command};
 
     #[test]
     fn accepts_only_the_explicit_runtime_shutdown_command() {
         assert!(is_shutdown_command("shutdown\n"));
         assert!(!is_shutdown_command("stop"));
         assert!(!is_shutdown_command("shutdown now"));
+    }
+
+    #[test]
+    fn rejects_unknown_desktop_bootstrap_commands() {
+        let error = run_desktop_bootstrap_command("reset-everything").unwrap_err();
+        assert!(error.contains("expected inspect or apply-transition"));
     }
 }
