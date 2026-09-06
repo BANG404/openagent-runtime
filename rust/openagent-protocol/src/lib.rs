@@ -146,6 +146,7 @@ pub struct ResumeInterruptRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitInterruptResponseRequest {
+    pub conv_id: String,
     pub interrupt_id: String,
     pub response: String,
 }

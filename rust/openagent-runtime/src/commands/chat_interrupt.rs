@@ -2,6 +2,30 @@ use super::*;
 use crate::checkpoint::normalize_message_metadata_for_provider;
 use openagent_protocol::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
+fn resolve_frontend_interrupt_channel(
+    channels: &std::collections::HashMap<String, crate::state::PendingInterrupt>,
+    conv_id: &str,
+    interrupt_id: &str,
+) -> Result<String, String> {
+    if let Some(channel) = channels.get(interrupt_id) {
+        if channel.conv_id != conv_id {
+            return Err("Interrupt belongs to a different conversation".to_string());
+        }
+        return Ok(interrupt_id.to_string());
+    }
+
+    let matches = channels
+        .iter()
+        .filter(|(_, channel)| channel.conv_id == conv_id)
+        .map(|(request_id, _)| request_id.as_str())
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [request_id] => Ok((*request_id).to_string()),
+        [] => Err(format!("Unknown interrupt_id: {interrupt_id}")),
+        _ => Err("Multiple frontend render requests are pending for this conversation".to_string()),
+    }
+}
+
 fn resumed_turn_response_message_id(metadata: &str, fallback: &str) -> String {
     serde_json::from_str::<CheckpointMetadataFields>(metadata)
         .ok()
@@ -16,17 +40,19 @@ pub(super) async fn submit_interrupt_response_impl(
     request: SubmitInterruptResponseRequest,
 ) -> Result<(), String> {
     let SubmitInterruptResponseRequest {
+        conv_id,
         interrupt_id,
         response,
     } = request;
     let mut channels = state.interrupt_channels.lock().await;
-    if let Some(tx) = channels.remove(&interrupt_id) {
-        tx.send(response)
-            .map_err(|_| "Interrupt channel closed".to_string())?;
-        Ok(())
-    } else {
-        Err(format!("Unknown interrupt_id: {}", interrupt_id))
-    }
+    let channel_id = resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id)?;
+    let channel = channels
+        .remove(&channel_id)
+        .ok_or_else(|| format!("Unknown interrupt_id: {interrupt_id}"))?;
+    channel
+        .sender
+        .send(response)
+        .map_err(|_| "Interrupt channel closed".to_string())
 }
 
 #[tracing::instrument(name = "chat_run", skip_all, fields(
@@ -796,6 +822,45 @@ pub(super) async fn resume_interrupted_chat_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_channel_resolution_accepts_durable_remote_id_for_one_live_render() {
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        let mut channels = std::collections::HashMap::new();
+        channels.insert(
+            "ephemeral-request".to_string(),
+            crate::state::PendingInterrupt {
+                conv_id: "conversation".to_string(),
+                sender,
+            },
+        );
+
+        assert_eq!(
+            resolve_frontend_interrupt_channel(&channels, "conversation", "durable-tool-id")
+                .unwrap(),
+            "ephemeral-request"
+        );
+    }
+
+    #[test]
+    fn frontend_channel_resolution_rejects_cross_conversation_requests() {
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        let mut channels = std::collections::HashMap::new();
+        channels.insert(
+            "ephemeral-request".to_string(),
+            crate::state::PendingInterrupt {
+                conv_id: "conversation".to_string(),
+                sender,
+            },
+        );
+
+        assert!(resolve_frontend_interrupt_channel(
+            &channels,
+            "other-conversation",
+            "ephemeral-request"
+        )
+        .is_err());
+    }
 
     #[test]
     fn interrupt_resume_keeps_the_persisted_logical_turn_response_id() {

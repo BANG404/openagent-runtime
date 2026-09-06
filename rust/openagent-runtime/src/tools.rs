@@ -9,7 +9,7 @@ use crate::goal::{
 };
 use crate::permissions::FileSystemAccess;
 use crate::state::{
-    InterruptChannels, ScheduledChatHookDefinition, ScheduledChatHookRecord,
+    InterruptChannels, PendingInterrupt, ScheduledChatHookDefinition, ScheduledChatHookRecord,
     ScheduledChatHookState, SharedRuntimeHandle, TriggeredChatConversation,
 };
 use base64::Engine;
@@ -3670,10 +3670,13 @@ impl Tool for RenderMermaidTool {
         };
         let request_id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.interrupt_channels
-            .lock()
-            .await
-            .insert(request_id.clone(), sender);
+        self.interrupt_channels.lock().await.insert(
+            request_id.clone(),
+            PendingInterrupt {
+                conv_id: conv_id.clone(),
+                sender,
+            },
+        );
 
         let payload = MermaidRenderRequestPayload {
             request_id: request_id.clone(),

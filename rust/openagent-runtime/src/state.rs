@@ -18,7 +18,16 @@ use std::sync::{atomic::AtomicBool, Arc, RwLock as StdRwLock, Weak};
 use tokio::sync::{oneshot, Mutex, OnceCell, OwnedMutexGuard, RwLock};
 
 pub type EmbeddingModel = Arc<Mutex<Option<Arc<fastembed::TextEmbedding>>>>;
-pub type InterruptChannels = Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>;
+
+/// A frontend-assisted tool waits on an in-memory response channel. The
+/// request ID is ephemeral, so keep the owning conversation alongside the
+/// sender for transports that only have the durable tool-call ID.
+pub struct PendingInterrupt {
+    pub conv_id: String,
+    pub sender: oneshot::Sender<String>,
+}
+
+pub type InterruptChannels = Arc<Mutex<HashMap<String, PendingInterrupt>>>;
 pub type HtmlPreviewRoots = Arc<StdRwLock<HashMap<String, PathBuf>>>;
 
 pub struct RuntimeAsset {
@@ -353,7 +362,7 @@ pub struct AppState {
     /// Product-selected roots for installed portable Agent Plugins and their
     /// persistent writable data. Embedders opt in explicitly through the builder.
     pub agent_plugin_roots: Option<AgentPluginRoots>,
-    /// Per-interrupt oneshot channels for `ask_user` tool support.
+    /// Per-request oneshot channels for frontend-assisted tools.
     pub interrupt_channels: InterruptChannels,
     /// Weak runtime handle made available to tools after construction.
     pub runtime_handle: SharedRuntimeHandle,

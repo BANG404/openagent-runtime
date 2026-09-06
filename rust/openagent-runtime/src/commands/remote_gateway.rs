@@ -3172,14 +3172,28 @@ async fn submit_remote_interrupt_response(
     authorize_write(&state, &headers).await?;
     let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
     let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
-    let interrupt = snapshot
+    let durable_interrupt_kind = snapshot
         .interrupts
         .iter()
         .find(|interrupt| interrupt.id == interrupt_id)
-        .ok_or_else(|| GatewayError::bad_request("Interrupt is stale or already resolved"))?;
-    if interrupt.kind != "render_mermaid" {
+        .map(|interrupt| interrupt.kind.as_str());
+    if durable_interrupt_kind.is_some_and(|kind| kind != "render_mermaid") {
         return Err(GatewayError::bad_request(
             "Direct interrupt responses are limited to frontend-assisted tools",
+        ));
+    }
+    let durable_interrupt = durable_interrupt_kind == Some("render_mermaid");
+    let live_interrupt = state
+        .runtime
+        .state()
+        .interrupt_channels
+        .lock()
+        .await
+        .get(&interrupt_id)
+        .is_some_and(|pending| pending.conv_id == conv_id);
+    if !durable_interrupt && !live_interrupt {
+        return Err(GatewayError::bad_request(
+            "Interrupt is stale or already resolved",
         ));
     }
     let response = serde_json::to_string(&request.response)
@@ -3466,6 +3480,7 @@ pub(crate) async fn handle_workspace_action(
             validate_local_conversation_workspace(&state, &conv_id).await?;
             OpenAgentFacade::new(runtime.clone())
                 .submit_interrupt_response(openagent_protocol::SubmitInterruptResponseRequest {
+                    conv_id,
                     interrupt_id,
                     response,
                 })
