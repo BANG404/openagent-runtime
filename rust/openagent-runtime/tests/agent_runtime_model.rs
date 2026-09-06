@@ -49,6 +49,7 @@ fn local_test_model_config() -> Config {
         model_context_compaction_thresholds: Default::default(),
         model_reasoning_efforts: Default::default(),
         model_reasoning_effort_enabled: Default::default(),
+        model_vision_enabled: Default::default(),
     }];
     config.defaults.chat_model = binding.clone();
     config.defaults.flash_model = binding;

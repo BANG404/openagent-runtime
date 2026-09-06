@@ -723,6 +723,7 @@ pub(super) async fn build_user_prompt(
     contexts: &[UserMessageContext],
     attachment_paths: &[String],
     provider: &str,
+    supports_vision: bool,
     workspace: Option<&str>,
     attachment_store: Option<&ConversationMemory>,
 ) -> Result<BuiltUserPrompt, String> {
@@ -827,6 +828,11 @@ pub(super) async fn build_user_prompt(
             _ => None,
         };
         if let Some(media_type) = image_type {
+            if !supports_vision {
+                return Err(format!(
+                    "Image attachments are not enabled for model {provider}"
+                ));
+            }
             let bytes = tokio::fs::read(&path)
                 .await
                 .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
@@ -1121,6 +1127,7 @@ mod draft_mention_tests {
             base_url: String::new(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
+            supports_vision: false,
         };
 
         let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
@@ -1141,6 +1148,7 @@ mod draft_mention_tests {
             base_url: String::new(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
+            supports_vision: false,
         };
 
         let (agents, attempts_per_model) = chat_model_attempt_plan(&config, selected, None);
@@ -1164,6 +1172,7 @@ mod draft_mention_tests {
             model_context_compaction_thresholds: HashMap::from([("fallback".into(), 48_000)]),
             model_reasoning_efforts: HashMap::new(),
             model_reasoning_effort_enabled: HashMap::new(),
+            model_vision_enabled: HashMap::new(),
         }];
         config.defaults.chat_model = crate::config::DefaultModelBinding {
             provider_id: "provider".into(),

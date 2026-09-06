@@ -30,6 +30,8 @@ pub struct AgentConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub supports_reasoning_effort: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +100,9 @@ pub struct ProviderConfig {
     /// Responses API form and do not need an entry here.
     #[serde(default)]
     pub model_reasoning_effort_enabled: std::collections::HashMap<String, bool>,
+    /// Models explicitly enabled for image input and the `view_image` tool.
+    #[serde(default)]
+    pub model_vision_enabled: std::collections::HashMap<String, bool>,
 }
 
 pub const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
@@ -815,6 +820,9 @@ pub fn normalize_config(config: &mut Config) {
             .retain(|model, enabled| {
                 *enabled && provider.models.iter().any(|configured| configured == model)
             });
+        provider.model_vision_enabled.retain(|model, enabled| {
+            *enabled && provider.models.iter().any(|configured| configured == model)
+        });
         if provider.models.is_empty() {
             provider.enabled = false;
         }
@@ -898,6 +906,11 @@ pub fn agent_for_binding(
                 .get(&binding.model)
                 .copied()
                 .unwrap_or(false),
+        supports_vision: provider
+            .model_vision_enabled
+            .get(&binding.model)
+            .copied()
+            .unwrap_or(false),
     })
 }
 
@@ -1324,6 +1337,7 @@ prompt = "legacy"
                 base_url: String::new(),
                 reasoning_effort: None,
                 supports_reasoning_effort: false,
+                supports_vision: false,
             }));
         }
         assert!(!agent_credentials_configured(&AgentConfig {
@@ -1334,6 +1348,7 @@ prompt = "legacy"
             base_url: String::new(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
+            supports_vision: false,
         }));
     }
 
@@ -1347,6 +1362,7 @@ prompt = "legacy"
             base_url: String::new(),
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             supports_reasoning_effort: true,
+            supports_vision: false,
         };
 
         assert_eq!(
@@ -1541,6 +1557,7 @@ network = "restricted"
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
+                model_vision_enabled: HashMap::new(),
             },
             ProviderConfig {
                 id: "ready".into(),
@@ -1553,6 +1570,7 @@ network = "restricted"
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
+                model_vision_enabled: HashMap::new(),
             },
         ];
         config.defaults.chat_model = DefaultModelBinding {
@@ -1604,6 +1622,7 @@ network = "restricted"
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
+                model_vision_enabled: HashMap::new(),
             },
             ProviderConfig {
                 id: "default".into(),
@@ -1616,6 +1635,7 @@ network = "restricted"
                 model_context_compaction_thresholds: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
+                model_vision_enabled: HashMap::new(),
             },
         ];
 
@@ -1660,6 +1680,7 @@ network = "restricted"
             ]),
             model_reasoning_efforts: HashMap::new(),
             model_reasoning_effort_enabled: HashMap::new(),
+            model_vision_enabled: HashMap::new(),
         }];
 
         normalize_config(&mut config);

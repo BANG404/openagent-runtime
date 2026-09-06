@@ -428,6 +428,7 @@ mod tests {
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
             model_reasoning_effort_enabled: Default::default(),
+            model_vision_enabled: Default::default(),
         }];
         config.defaults.chat_model = DefaultModelBinding {
             provider_id: "provider-a".into(),
@@ -473,6 +474,7 @@ mod tests {
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
             model_reasoning_effort_enabled: Default::default(),
+            model_vision_enabled: Default::default(),
         }];
 
         let updated =
@@ -497,6 +499,7 @@ mod tests {
             model_context_compaction_thresholds: Default::default(),
             model_reasoning_efforts: Default::default(),
             model_reasoning_effort_enabled: Default::default(),
+            model_vision_enabled: Default::default(),
         }
     }
 

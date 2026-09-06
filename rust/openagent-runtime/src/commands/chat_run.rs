@@ -9,8 +9,9 @@ struct ChatAttemptFailure {
     error: String,
 }
 
-fn tool_available_for_run(run_kind: &str, tool_name: &str) -> bool {
-    run_kind != "goal" || tool_name != "create_goal"
+fn tool_available_for_run(run_kind: &str, tool_name: &str, supports_vision: bool) -> bool {
+    (run_kind != "goal" || tool_name != "create_goal")
+        && (supports_vision || tool_name != "view_image")
 }
 
 fn is_context_window_error(error: &str) -> bool {
@@ -631,6 +632,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             &contexts,
             &attachment_paths,
             &chat_agent.provider,
+            chat_agent.supports_vision,
             workspace.as_deref(),
             attachment_store.as_ref(),
         )
@@ -728,7 +730,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .get_tool_defs(None)
             .await
             .unwrap_or_default();
-        tool_defs.retain(|tool| tool_available_for_run(run_kind, &tool.name));
+        tool_defs.retain(|tool| {
+            tool_available_for_run(run_kind, &tool.name, chat_agent.supports_vision)
+        });
         let names = tool_defs
             .iter()
             .map(|tool| tool.name.clone())
@@ -810,6 +814,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     &contexts,
                     &attachment_paths,
                     &attempt_agent.provider,
+                    attempt_agent.supports_vision,
                     workspace.as_deref(),
                     attachment_store.as_ref(),
                 )
@@ -1685,9 +1690,11 @@ mod retry_delay_tests {
 
     #[test]
     fn goal_runs_hide_the_redundant_goal_creation_tool() {
-        assert!(!tool_available_for_run("goal", "create_goal"));
-        assert!(tool_available_for_run("goal", "update_goal"));
-        assert!(tool_available_for_run("graph", "create_goal"));
-        assert!(tool_available_for_run("chat", "create_goal"));
+        assert!(!tool_available_for_run("goal", "create_goal", false));
+        assert!(tool_available_for_run("goal", "update_goal", false));
+        assert!(tool_available_for_run("graph", "create_goal", false));
+        assert!(tool_available_for_run("chat", "create_goal", false));
+        assert!(!tool_available_for_run("chat", "view_image", false));
+        assert!(tool_available_for_run("chat", "view_image", true));
     }
 }
