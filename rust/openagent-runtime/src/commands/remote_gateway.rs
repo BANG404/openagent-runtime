@@ -1189,6 +1189,31 @@ async fn desktop_product_operation(
                     super::list_agent_roles_for_workspace(runtime_state, workspace).await?,
                 )
             }
+            "list_skills" => desktop_operation_value(super::list_skills(runtime_state).await?),
+            "save_agent_role" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                let name = desktop_operation_arg(&request.args, "name")?;
+                let description = desktop_operation_arg(&request.args, "description")?;
+                let skill_ids = desktop_operation_arg(&request.args, "skillIds")?;
+                let mcp_server_ids = desktop_operation_arg(&request.args, "mcpServerIds")?;
+                desktop_operation_value(
+                    super::save_agent_role(
+                        runtime_state,
+                        id,
+                        scope,
+                        name,
+                        description,
+                        skill_ids,
+                        mcp_server_ids,
+                    )
+                    .await?,
+                )
+            }
+            "delete_agent_role" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::delete_agent_role(runtime_state, id).await?)
+            }
             "get_memory_status" => {
                 desktop_operation_value(super::get_memory_status(runtime_state).await?)
             }
