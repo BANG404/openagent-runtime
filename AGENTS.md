@@ -130,6 +130,10 @@ touches the host application's transcript UI, read the host repository's
   context. Preserve an explicit user opt-in.
 - Update Rust commands, command registration, TypeScript contracts/adapters,
   and host frontend call sites together when an IPC contract changes.
+- Keep conversation routing identifiers required in shared typed requests even
+  when an embedded adapter can resolve the owning run from in-process state.
+  The supervised HTTP transport must receive the same request without adding
+  hidden context.
 - Keep desktop-only operations behind the explicit local-capability bridge.
   Promote cross-frontend product operations to the typed operation map.
 - Keep the remote preference response and TypeScript contract aligned with the

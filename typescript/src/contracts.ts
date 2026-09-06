@@ -63,10 +63,9 @@ export interface ResumeInterruptedChatRequest {
 }
 
 export interface SubmitInterruptResponseRequest {
+  convId: string;
   interruptId: string;
   response: string;
-  /** Required by routed transports; Tauri resolves the owning run in-process. */
-  convId?: string;
 }
 
 export type ChatMemoryRetrievalStage =
