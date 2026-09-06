@@ -2,6 +2,10 @@ export { OpenAgentClient } from "./client";
 export type {
   AgentCommandSpec,
   AttachmentPreviewPayload,
+  BackgroundTerminalKillResult,
+  BackgroundTerminalReadResult,
+  BackgroundTerminalSession,
+  BackgroundTerminalWriteResult,
   ChatEventHandlers,
   ChatMemoryRetrievalStage,
   ChatRunStartedEvent,
@@ -50,4 +54,3 @@ export type {
   TaskTokenUsage,
   UserInputRequest,
 } from "./types";
-

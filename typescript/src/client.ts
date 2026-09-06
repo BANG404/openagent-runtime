@@ -1,5 +1,9 @@
 import type {
   AgentCommandSpec,
+  BackgroundTerminalKillResult,
+  BackgroundTerminalReadResult,
+  BackgroundTerminalSession,
+  BackgroundTerminalWriteResult,
   ChatEventHandlers,
   DesktopProductCommand,
   DesktopProductCommandMap,
@@ -38,6 +42,33 @@ export class OpenAgentClient {
       operation,
       args: args as Record<string, unknown>,
     }) as Promise<DesktopProductCommandMap[Command]["response"]>;
+  }
+
+  listBackgroundTerminals(): Promise<BackgroundTerminalSession[]> {
+    return this.invokeProduct("list_background_terminals", {});
+  }
+
+  readBackgroundTerminal(
+    sessionId: string,
+    fromByte?: number,
+  ): Promise<BackgroundTerminalReadResult> {
+    return this.invokeProduct("read_background_terminal", { sessionId, fromByte });
+  }
+
+  writeBackgroundTerminal(
+    sessionId: string,
+    data: string,
+    appendNewline = true,
+  ): Promise<BackgroundTerminalWriteResult> {
+    return this.invokeProduct("write_background_terminal", {
+      sessionId,
+      data,
+      appendNewline,
+    });
+  }
+
+  killBackgroundTerminal(sessionId: string): Promise<BackgroundTerminalKillResult> {
+    return this.invokeProduct("kill_background_terminal", { sessionId });
   }
 
   submitInput(request: SubmitAgentInputRequest): Promise<SubmitAgentInputOutcome> {

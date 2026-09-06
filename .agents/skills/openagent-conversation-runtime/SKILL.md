@@ -18,6 +18,10 @@ state transition over reconciliation or reconstruction heuristics.
   null body even when the native proxy represents the empty payload as a
   string; otherwise successful branch and conversation mutations throw before
   the typed HTTP transport can reconcile durable state.
+- Keep conversation routing identifiers required in shared typed requests even
+  when an embedded adapter can resolve the owning run from in-process state.
+  The supervised HTTP transport must receive the same request without adding
+  hidden context.
 - Serializable request and command-routing types belong in
   `rust/openagent-protocol`. Keep cancellation state, event buses, storage,
   providers, tools, and workspace behavior out of the protocol crate.

@@ -1064,6 +1064,36 @@ async fn desktop_product_operation(
             "get_workspace_context" => {
                 desktop_operation_value(super::get_workspace_context(runtime_state).await?)
             }
+            "list_background_terminals" => {
+                desktop_operation_value(super::list_background_terminals(runtime_state).await?)
+            }
+            "read_background_terminal" => {
+                let session_id = desktop_operation_arg(&request.args, "sessionId")?;
+                let from_byte = desktop_operation_arg(&request.args, "fromByte")?;
+                desktop_operation_value(
+                    super::read_background_terminal(runtime_state, session_id, from_byte).await?,
+                )
+            }
+            "write_background_terminal" => {
+                let session_id = desktop_operation_arg(&request.args, "sessionId")?;
+                let data = desktop_operation_arg(&request.args, "data")?;
+                let append_newline = desktop_operation_arg(&request.args, "appendNewline")?;
+                desktop_operation_value(
+                    super::write_background_terminal(
+                        runtime_state,
+                        session_id,
+                        data,
+                        append_newline,
+                    )
+                    .await?,
+                )
+            }
+            "kill_background_terminal" => {
+                let session_id = desktop_operation_arg(&request.args, "sessionId")?;
+                desktop_operation_value(
+                    super::kill_background_terminal(runtime_state, session_id).await?,
+                )
+            }
             "get_workspace_launch_context" => {
                 desktop_operation_value(super::get_workspace_launch_context())
             }

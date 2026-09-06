@@ -139,6 +139,30 @@ export interface RemoteModel {
   is_default: boolean;
 }
 
+export interface BackgroundTerminalSession {
+  session_id: string;
+  command: string;
+  cwd: string;
+  started_at: number;
+  status: string;
+}
+
+export interface BackgroundTerminalReadResult {
+  output: string;
+  next_cursor: number;
+  truncated: boolean;
+  status: string;
+}
+
+export interface BackgroundTerminalWriteResult {
+  bytes_written: number;
+  status: string;
+}
+
+export interface BackgroundTerminalKillResult {
+  status: string;
+}
+
 export interface UploadRemoteAttachmentRequest {
   name: string;
   contentBase64: string;
@@ -339,6 +363,22 @@ export interface DesktopProductCommandMap {
   };
   set_workspace: { request: { path?: string | null }; response: void };
   get_workspace_context: { request: Record<string, never>; response: unknown };
+  list_background_terminals: {
+    request: Record<string, never>;
+    response: BackgroundTerminalSession[];
+  };
+  read_background_terminal: {
+    request: { sessionId: string; fromByte?: number | null };
+    response: BackgroundTerminalReadResult;
+  };
+  write_background_terminal: {
+    request: { sessionId: string; data: string; appendNewline?: boolean | null };
+    response: BackgroundTerminalWriteResult;
+  };
+  kill_background_terminal: {
+    request: { sessionId: string };
+    response: BackgroundTerminalKillResult;
+  };
   get_workspace_launch_context: { request: Record<string, never>; response: unknown };
   get_settings: { request: Record<string, never>; response: unknown };
   save_settings: {
@@ -457,6 +497,10 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_new_conversation_suggestions",
   "set_workspace",
   "get_workspace_context",
+  "list_background_terminals",
+  "read_background_terminal",
+  "write_background_terminal",
+  "kill_background_terminal",
   "get_workspace_launch_context",
   "get_settings",
   "save_settings",
