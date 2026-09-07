@@ -234,6 +234,11 @@ state transition over reconciliation or reconstruction heuristics.
   runtime-only terminal records are not model responses.
 - Omit OpenAI image `detail` during provider projection for compatible
   multimodal routing.
+- Treat each provider's normalized `model_vision_enabled` map as the authority
+  for visual input. Missing, false, and removed-model entries disable visual
+  input; reject image attachments before projection and omit `view_image` from
+  every primary, retry, resumed, and delegated tool registry unless the exact
+  selected model is enabled.
 - Keep ChatGPT OAuth reasoning effort in the provider/model configuration, not
   in `openagent-protocol` run inputs. Apply the resulting
   `reasoning.effort` additional parameters to every Rig agent construction

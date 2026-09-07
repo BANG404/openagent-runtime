@@ -723,6 +723,7 @@ pub(super) async fn build_user_prompt(
     contexts: &[UserMessageContext],
     attachment_paths: &[String],
     provider: &str,
+    model: &str,
     supports_vision: bool,
     workspace: Option<&str>,
     attachment_store: Option<&ConversationMemory>,
@@ -830,7 +831,7 @@ pub(super) async fn build_user_prompt(
         if let Some(media_type) = image_type {
             if !supports_vision {
                 return Err(format!(
-                    "Image attachments are not enabled for model {provider}"
+                    "Image attachments are not enabled for model {model}"
                 ));
             }
             let bytes = tokio::fs::read(&path)

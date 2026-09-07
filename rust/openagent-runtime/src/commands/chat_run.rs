@@ -632,6 +632,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             &contexts,
             &attachment_paths,
             &chat_agent.provider,
+            &chat_agent.model,
             chat_agent.supports_vision,
             workspace.as_deref(),
             attachment_store.as_ref(),
@@ -724,25 +725,10 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         initial_compacted_prompt = Some(projected_prompt);
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
-    let (available_tools, active_tool_names) = {
-        let span = tracing::Span::current();
-        let mut tool_defs = tool_server_handle
-            .get_tool_defs(None)
-            .await
-            .unwrap_or_default();
-        tool_defs.retain(|tool| {
-            tool_available_for_run(run_kind, &tool.name, chat_agent.supports_vision)
-        });
-        let names = tool_defs
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>();
-        span.record("gen_ai.tools", names.join(",").as_str());
-        (
-            serde_json::to_string_pretty(&tool_defs).unwrap_or_else(|_| "[]".to_string()),
-            (run_kind == "goal").then_some(names),
-        )
-    };
+    let tool_defs = tool_server_handle
+        .get_tool_defs(None)
+        .await
+        .unwrap_or_default();
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
@@ -753,9 +739,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         context_compaction_threshold,
         cancel_flag.clone(),
     );
-    if let Some(active_tool_names) = active_tool_names {
-        chat_lifecycle_hook = chat_lifecycle_hook.with_active_tools(active_tool_names);
-    }
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
     // Queue: positional match between tool-call and tool-result events.
@@ -792,6 +775,20 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         }
         let attempt_agent = &attempt.agent;
         chat_lifecycle_hook.set_context_compaction_threshold(attempt.context_compaction_threshold);
+        let active_tool_defs = tool_defs
+            .iter()
+            .filter(|tool| {
+                tool_available_for_run(run_kind, &tool.name, attempt_agent.supports_vision)
+            })
+            .collect::<Vec<_>>();
+        let active_tool_names = active_tool_defs
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        tracing::Span::current().record("gen_ai.tools", active_tool_names.join(",").as_str());
+        let available_tools =
+            serde_json::to_string_pretty(&active_tool_defs).unwrap_or_else(|_| "[]".to_string());
+        chat_lifecycle_hook = chat_lifecycle_hook.with_active_tools(active_tool_names);
         let restoring_checkpoint = retry_request.is_some();
         let request_restored_from_compaction =
             !restoring_checkpoint && initial_compacted_prompt.is_some();
@@ -814,6 +811,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     &contexts,
                     &attachment_paths,
                     &attempt_agent.provider,
+                    &attempt_agent.model,
                     attempt_agent.supports_vision,
                     workspace.as_deref(),
                     attachment_store.as_ref(),

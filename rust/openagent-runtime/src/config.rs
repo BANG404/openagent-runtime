@@ -1181,7 +1181,7 @@ pub fn ensure_global_memory() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_credentials_configured, atomic_write, configured_agent_max_turns,
+        agent_credentials_configured, agent_for_binding, atomic_write, configured_agent_max_turns,
         context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
         normalize_config, normalize_openai_base_url, provider_default_base_url,
         provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode, Config,
@@ -1378,6 +1378,55 @@ prompt = "legacy"
             agent.reasoning_additional_params(),
             Some(serde_json::json!({ "reasoning_effort": "xhigh" }))
         );
+    }
+
+    #[test]
+    fn visual_multimodality_round_trips_and_projects_per_model() {
+        let mut config: Config = toml::from_str(
+            r#"
+[[providers]]
+id = "provider"
+name = "Provider"
+provider = "openai"
+api_key = "key"
+enabled = true
+models = ["text", "vision"]
+
+[providers.model_vision_enabled]
+text = false
+vision = true
+removed = true
+"#,
+        )
+        .expect("vision settings should deserialize");
+
+        normalize_config(&mut config);
+        assert_eq!(
+            config.providers[0].model_vision_enabled,
+            HashMap::from([("vision".to_string(), true)])
+        );
+
+        let serialized = toml::to_string_pretty(&config).expect("vision settings should serialize");
+        let restored: Config = toml::from_str(&serialized).expect("vision settings should restore");
+        let vision = agent_for_binding(
+            &restored,
+            &DefaultModelBinding {
+                provider_id: "provider".into(),
+                model: "vision".into(),
+            },
+        )
+        .expect("vision model should resolve");
+        let text = agent_for_binding(
+            &restored,
+            &DefaultModelBinding {
+                provider_id: "provider".into(),
+                model: "text".into(),
+            },
+        )
+        .expect("text model should resolve");
+
+        assert!(vision.supports_vision);
+        assert!(!text.supports_vision);
     }
 
     #[test]
