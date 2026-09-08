@@ -2153,7 +2153,7 @@ impl Tool for ApplyPatchTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Apply an exact-context patch. Use *** Begin Patch/End Patch with Add File, Update File, or Delete File operations. Paths are relative to the workspace.".to_string()
+        "Apply an exact-context patch. Use this exact format: *** Begin Patch, then *** Add File: path, *** Update File: path, or *** Delete File: path, then *** End Patch. Added and replacement lines start with +, removed lines with -, and context lines with a space. Paths are relative to the workspace.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -2161,7 +2161,7 @@ impl Tool for ApplyPatchTool {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "patch": { "type": "string", "description": "Patch text in the OpenAgent apply_patch format." }
+                "patch": { "type": "string", "description": "Exact OpenAgent patch text. Example: *** Begin Patch\n*** Add File: notes.txt\n+hello\n*** End Patch" }
             },
             "required": ["patch"]
         })

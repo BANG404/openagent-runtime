@@ -112,6 +112,11 @@ touches the host application's transcript UI, read the host repository's
   through the product quit path signals every descendant window to run its own
   bounded Runtime cleanup, then reaps any child that does not exit in time. EOF on
   the same pipe also closes descendants after an abnormal parent exit.
+- A supervised server treats control-stdin EOF as loss of its desktop owner and
+  shuts down. The primary server acquires `desktop-primary.lock` under the
+  selected application-data root before runtime bootstrap; a second primary
+  must fail before opening durable state. Non-primary workspace servers retain
+  their separate, database-compatible lifecycle.
 - Treat a workspace as actionable only while its path is an existing directory.
   Startup falls back from a removed or renamed configured path, omits unavailable
   recent entries, and still recovers every existing workspace represented by

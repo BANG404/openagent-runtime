@@ -169,6 +169,10 @@ state transition over reconciliation or reconstruction heuristics.
   `exec_command` returns a session id and a temporary observation; subsequent
   polling or stdin writes use `write_stdin` and preserve the existing
   terminal-poll projection contract.
+- Keep `apply_patch` provider guidance syntactically exact. Its description and
+  parameter schema must show the literal `*** Add File:`, `*** Update File:`,
+  and `*** Delete File:` headers so models do not spend recovery turns guessing
+  the mutation grammar.
 - Keep `render_web` source selection explicit: accept exactly one local
   `.html`/`.htm` workspace path or HTTP(S) URL. The runtime validates the
   source but does not fetch remote pages; iframe policy and interaction remain

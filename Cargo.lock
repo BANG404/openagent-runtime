@@ -6498,6 +6498,7 @@ name = "openagent-server"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "fs2",
  "openagent-app",
  "openagent-protocol",
  "openagent-runtime",

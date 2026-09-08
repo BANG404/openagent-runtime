@@ -1,3 +1,4 @@
+use fs2::FileExt;
 use openagent_app::{
     apply_persistence_transition, bootstrap_runtime, load_embedding_model,
     load_installed_embedding_model, run_native_process_sandbox_helper_if_requested,
@@ -22,11 +23,15 @@ use openagent_runtime::commands::{
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
 use serde_json::json;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::future::Future;
+use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+const DESKTOP_PRIMARY_LOCK_FILE: &str = "desktop-primary.lock";
 
 struct StandaloneHost {
     embedding_resource: EmbeddingResourceManager,
@@ -91,6 +96,46 @@ fn argument_value(name: &str) -> Option<String> {
 
 fn has_argument(name: &str) -> bool {
     std::env::args_os().any(|argument| argument == name)
+}
+
+fn acquire_desktop_primary_lock() -> Result<File, String> {
+    let path = openagent_runtime::config::config_dir().join(DESKTOP_PRIMARY_LOCK_FILE);
+    acquire_desktop_primary_lock_at(&path)
+}
+
+fn acquire_desktop_primary_lock_at(path: &Path) -> Result<File, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!("Failed to prepare the desktop primary lock directory: {error}")
+        })?;
+    }
+    let mut lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| format!("Failed to open the desktop primary lock: {error}"))?;
+    lock.try_lock_exclusive().map_err(|error| {
+        let owner = std::fs::read_to_string(path)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|pid| format!(" (owner PID {pid})"))
+            .unwrap_or_default();
+        format!(
+            "Another primary desktop Runtime already owns this OpenAgent data directory{owner}: {error}"
+        )
+    })?;
+    lock.set_len(0)
+        .map_err(|error| format!("Failed to reset the desktop primary lock: {error}"))?;
+    lock.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("Failed to seek the desktop primary lock: {error}"))?;
+    write!(lock, "{}", std::process::id())
+        .map_err(|error| format!("Failed to record the desktop primary owner: {error}"))?;
+    lock.sync_data()
+        .map_err(|error| format!("Failed to persist the desktop primary owner: {error}"))?;
+    Ok(lock)
 }
 
 async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::OpenAgentRuntime>) {
@@ -189,6 +234,16 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
 }
 
 async fn run() -> Result<(), String> {
+    let expose_product_api = has_argument("--desktop-api");
+    let primary_desktop_services = has_argument("--desktop-primary");
+    if primary_desktop_services && !expose_product_api {
+        return Err("--desktop-primary requires --desktop-api".to_string());
+    }
+    // Acquire this before runtime bootstrap opens any durable state. The file
+    // handle remains locked until the process exits, including graceful drain.
+    let _desktop_primary_lock = primary_desktop_services
+        .then(acquire_desktop_primary_lock)
+        .transpose()?;
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);
@@ -211,8 +266,7 @@ async fn run() -> Result<(), String> {
     let workspace = argument_value("--workspace")
         .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
     set_workspace(runtime.clone(), Some(workspace.clone())).await?;
-    let expose_product_api = has_argument("--desktop-api");
-    if has_argument("--desktop-primary") {
+    if primary_desktop_services {
         start_primary_desktop_services(runtime.clone()).await;
         #[cfg(debug_assertions)]
         if let Err(error) = start_dev_api(runtime.clone()) {
@@ -270,20 +324,35 @@ async fn run() -> Result<(), String> {
     tracing_setup::set_diagnostic_log_collection_enabled(diagnostic_logs_enabled);
     tracing_setup::init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
 
-    wait_for_shutdown().await?;
+    wait_for_shutdown(expose_product_api).await?;
     gateway.shutdown().await;
     tracing_setup::shutdown_tracing();
     Ok(())
 }
 
-async fn wait_for_shutdown() -> Result<(), String> {
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
+async fn wait_for_shutdown(supervised: bool) -> Result<(), String> {
+    wait_for_shutdown_from(BufReader::new(tokio::io::stdin()), supervised, async {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+async fn wait_for_shutdown_from<R, F>(input: R, supervised: bool, signal: F) -> Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    F: Future<Output = Result<(), String>>,
+{
+    let mut input = input.lines();
+    tokio::pin!(signal);
     tokio::select! {
-        signal = tokio::signal::ctrl_c() => signal.map_err(|error| error.to_string()),
+        signal = &mut signal => signal,
         command = input.next_line() => match command.map_err(|error| error.to_string())? {
             Some(command) if is_shutdown_command(&command) => Ok(()),
             Some(_) => Err("Unsupported Runtime control command".to_string()),
-            None => tokio::signal::ctrl_c().await.map_err(|error| error.to_string()),
+            None if supervised => Ok(()),
+            None => signal.await,
         },
     }
 }
@@ -294,13 +363,42 @@ fn is_shutdown_command(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_shutdown_command, run_desktop_bootstrap_command};
+    use super::{
+        acquire_desktop_primary_lock_at, is_shutdown_command, run_desktop_bootstrap_command,
+        wait_for_shutdown_from,
+    };
 
     #[test]
     fn accepts_only_the_explicit_runtime_shutdown_command() {
         assert!(is_shutdown_command("shutdown\n"));
         assert!(!is_shutdown_command("stop"));
         assert!(!is_shutdown_command("shutdown now"));
+    }
+
+    #[test]
+    fn desktop_primary_lock_rejects_a_concurrent_owner_and_releases_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("desktop-primary.lock");
+        let first = acquire_desktop_primary_lock_at(&path).unwrap();
+
+        let error = acquire_desktop_primary_lock_at(&path).unwrap_err();
+        assert!(error.contains("Another primary desktop Runtime"));
+        assert!(error.contains("owner PID"));
+
+        drop(first);
+        acquire_desktop_primary_lock_at(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervised_runtime_treats_control_pipe_eof_as_shutdown() {
+        let signal = std::future::pending::<Result<(), String>>();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            wait_for_shutdown_from(tokio::io::BufReader::new(tokio::io::empty()), true, signal),
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), Ok(()));
     }
 
     #[test]

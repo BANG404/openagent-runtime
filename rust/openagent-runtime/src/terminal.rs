@@ -133,13 +133,44 @@ impl TerminalBuffer {
         let read_start = (self.start + rel) % MAX_OUTPUT_BYTES;
         let read_len = self.len - rel;
         let first = read_len.min(MAX_OUTPUT_BYTES - read_start);
-        let mut output =
-            String::from_utf8_lossy(&self.data[read_start..read_start + first]).into_owned();
+        let mut bytes = Vec::with_capacity(read_len);
+        bytes.extend_from_slice(&self.data[read_start..read_start + first]);
         if first < read_len {
-            output.push_str(&String::from_utf8_lossy(&self.data[..read_len - first]));
+            bytes.extend_from_slice(&self.data[..read_len - first]);
         }
+        let output = decode_terminal_bytes(&bytes);
         (output, total, truncated)
     }
+}
+
+fn decode_terminal_bytes(bytes: &[u8]) -> String {
+    let has_little_endian_bom = bytes.starts_with(&[0xff, 0xfe]);
+    let units = bytes.len() / 2;
+    let zero_high_bytes = bytes.chunks_exact(2).filter(|pair| pair[1] == 0).count();
+    let looks_like_little_endian_utf16 =
+        bytes.len() >= 4 && bytes.len().is_multiple_of(2) && zero_high_bytes * 4 >= units * 3;
+    if has_little_endian_bom || looks_like_little_endian_utf16 {
+        let mut decoded = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        if decoded.first() == Some(&0xfeff) {
+            decoded.remove(0);
+        }
+        return String::from_utf16_lossy(&decoded);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn annotate_wsl_access_failure(output: &mut String) {
+    if !output.contains("Wsl/Service/E_ACCESSDENIED")
+        && !output.contains("Wsl/EnumerateDistros/Service/E_ACCESSDENIED")
+    {
+        return;
+    }
+    output.push_str(
+        "\nOpenAgent could not access WSL from the desktop Runtime. Restart WSL and OpenAgent, or reopen a Windows workspace; changing the inner shell will not bypass this failure.",
+    );
 }
 
 pub struct TerminalSession {
@@ -1639,6 +1670,7 @@ impl Tool for ExecCommandTool {
         )
         .await?;
         advance_compact_cursor(&self.sessions, &start.session_id, read.next_cursor).await?;
+        annotate_wsl_access_failure(&mut read.output);
         let max_bytes = args.max_output_tokens.unwrap_or(20_000).saturating_mul(4);
         let truncated = truncate_output(&mut read.output, max_bytes);
         let exit_code = read
@@ -1737,6 +1769,7 @@ impl Tool for WriteStdinTool {
         )
         .await?;
         advance_compact_cursor(&self.sessions, &read.metadata.session_id, read.next_cursor).await?;
+        annotate_wsl_access_failure(&mut read.output);
         let max_bytes = args.max_output_tokens.unwrap_or(20_000).saturating_mul(4);
         let truncated = truncate_output(&mut read.output, max_bytes);
         serde_json::to_string(&ExecCommandOutput {
@@ -1797,10 +1830,10 @@ async fn advance_compact_cursor(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_shell_command, cache_stable_terminal_poll_history, command_requires_approval,
-        now_secs, start_background_session, ShellKind, TerminalBuffer, TerminalExecArgs,
-        TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool, TerminalSession,
-        TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
+        annotate_wsl_access_failure, build_shell_command, cache_stable_terminal_poll_history,
+        command_requires_approval, now_secs, start_background_session, ShellKind, TerminalBuffer,
+        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool,
+        TerminalSession, TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]
@@ -1894,6 +1927,24 @@ mod tests {
         let (output, next_cursor, truncated) = buffer.read_from(0);
         assert_eq!(output, "cargo");
         assert_eq!(next_cursor, 5);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn terminal_buffer_decodes_windows_utf16_output() {
+        let mut buffer = TerminalBuffer::new();
+        let bytes = "Access is denied.\r\nError code: Wsl/Service/E_ACCESSDENIED\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        buffer.append(&bytes);
+
+        let (mut output, next_cursor, truncated) = buffer.read_from(0);
+        annotate_wsl_access_failure(&mut output);
+
+        assert!(output.starts_with("Access is denied."));
+        assert!(output.contains("changing the inner shell will not bypass"));
+        assert_eq!(next_cursor, bytes.len());
         assert!(!truncated);
     }
 
