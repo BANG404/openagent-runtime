@@ -539,76 +539,6 @@ impl RuntimeTool for AskUserTool {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct RenderWebArgs {
-    #[serde(default)]
-    title: Option<String>,
-    path: String,
-    #[serde(default)]
-    height: Option<u16>,
-}
-
-struct RenderWebTool {
-    workspace: PathBuf,
-    state: Arc<BenchmarkState>,
-}
-
-impl RuntimeTool for RenderWebTool {
-    const NAME: &'static str = "render_web";
-    type Args = RenderWebArgs;
-    type Output = String;
-    type Error = BenchmarkToolError;
-
-    fn description(&self) -> String {
-        "Render a local HTML file or HTTP(S) website in the chat UI. This benchmark exercises the reusable local-file path.".into()
-    }
-
-    fn parameters(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["path"],
-            "properties": {
-                "title": { "type": "string" },
-                "path": { "type": "string", "description": "Relative path to an existing .html or .htm file" },
-                "height": { "type": "integer", "minimum": 160, "maximum": 1200 }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut RuntimeToolContext,
-        args: RenderWebArgs,
-    ) -> std::result::Result<String, BenchmarkToolError> {
-        self.state
-            .record_call(Self::NAME, serde_json::to_value(&args).unwrap_or_default())
-            .await;
-        let resolved = fixture_path(&self.workspace, &args.path)?;
-        let extension = resolved
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !matches!(extension.as_str(), "html" | "htm") {
-            return Err(BenchmarkToolError(
-                "render_web requires an HTML file".into(),
-            ));
-        }
-        if !tokio::fs::metadata(&resolved)
-            .await
-            .map(|metadata| metadata.is_file())
-            .unwrap_or(false)
-        {
-            return Err(BenchmarkToolError(format!(
-                "render_web file does not exist: {}",
-                args.path
-            )));
-        }
-        Ok(format!("Rendered HTML file in the chat UI: {}", args.path))
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RenderMermaidArgs {
     #[serde(default)]
@@ -737,10 +667,6 @@ pub(crate) async fn run_chat_case(
                 state: state.clone(),
             })
             .tool(AskUserTool {
-                state: state.clone(),
-            })
-            .tool(RenderWebTool {
-                workspace: workspace.path().to_path_buf(),
                 state: state.clone(),
             })
             .tool(RenderMermaidTool {
@@ -1016,7 +942,6 @@ pub(crate) async fn run_chat_case(
         "benchmark_write_file",
         "benchmark_unstable",
         "ask_user",
-        "render_web",
         "render_mermaid",
     ] {
         benchmark_calls.entry(name.to_string()).or_default();

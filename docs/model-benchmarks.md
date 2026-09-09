@@ -86,7 +86,6 @@ The default `benchmark` profile registers only deterministic tools:
 | `benchmark_read_file` / `benchmark_write_file` | Whole-file rewrite stress track for isolated workspace files; this is intentionally harder than the production edit representation |
 | `benchmark_unstable` | Exercise failure diagnosis and retry behavior |
 | `ask_user` | Measure whether the model requests missing user input |
-| `render_web` | Select a local HTML artifact or website for inline rendering |
 | `render_mermaid` | Construct valid Mermaid source for inline rendering |
 
 `tool_profile: "production"` keeps OpenAgent's real base registry. Use it for

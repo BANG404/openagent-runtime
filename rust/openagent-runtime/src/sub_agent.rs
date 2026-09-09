@@ -9,9 +9,9 @@ use crate::mcp::compose_tool_server;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, RenderMermaidTool, RenderWebTool,
-    ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError, UpdateAgentMemoryTool,
-    ViewImageTool, WorkspaceArc, ACTIVE_CONV_ID,
+    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, RenderMermaidTool, ScheduleChatHookTool,
+    SearchAgentMemoryTool, ToolCallError, UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc,
+    ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
 use rig::tool::Tool;
@@ -456,10 +456,6 @@ impl Tool for DispatchRoleTool {
                     plugin_roots: tool.agent_plugin_roots.clone(),
                 });
             let tool_server = sub_tools
-                .tool(RenderWebTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
                 .tool(RenderMermaidTool {
                     runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),

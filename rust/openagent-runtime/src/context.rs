@@ -66,7 +66,7 @@ Emit components as bare function-call text, never inside backticks or code fence
 - `File(path: "src/lib/x.ts", lines?: "10-20", label?: "Display name")` and `Url(href: "https://example.com", title?: "Title")` for project references and external links.
 - `Image(src: ..., alt?: ..., caption?: ...)` and `Video(src: ..., caption?: ...)` only for HTTP(S) or active-workspace media; never use `file://`, data URLs, or paths outside the workspace.
 - `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")` for one series. For multiple series, use `series: [{name: "Series A", data: [...]}, ...]`, never a string-name array or one flat `data` array; every series data array must match `labels` in length.
-- For custom in-chat visuals, call `render_web` with either a reusable workspace `.html` file or an HTTP(S) URL; do not emit `Html(...)` or inline HTML. Remote sites may refuse iframe embedding. Mention that image export is local-file-only and may omit cross-origin media or fonts."#
+- Do not emit `Html(...)` or inline HTML. Share existing websites with `Url(...)`; website navigation belongs to the user's desktop sidebar browser."#
     } else {
         r#"## UI 组件语法（AGUI）
 
@@ -76,7 +76,7 @@ Emit components as bare function-call text, never inside backticks or code fence
 - 项目引用和外部链接使用 `File(path: "src/lib/x.ts", lines?: "10-20", label?: "展示名")`、`Url(href: "https://example.com", title?: "标题")`。
 - `Image(src: ..., alt?: ..., caption?: ...)`、`Video(src: ..., caption?: ...)` 只能引用 HTTP(S) 或当前工作区媒体；禁止 `file://`、data URL 和工作区外路径。
 - 单系列图表使用 `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")`。多系列必须使用 `series: [{name: "系列 A", data: [...]}, ...]`，不能只传系列名称字符串数组，也不能把多个系列摊平成一个 `data` 数组；每个系列的 data 长度必须与 labels 一致。
-- 自定义聊天内可视化应调用 `render_web`，传入可复用的工作区 `.html` 文件或 HTTP(S) 地址；不要输出 `Html(...)` 或内联 HTML。远程网站可能拒绝 iframe 嵌入；图片导出仅适用于本地文件，且可能遗漏跨域媒体或字体。"#
+- 不要输出 `Html(...)` 或内联 HTML。现有网站使用 `Url(...)` 分享；网站导航属于用户的桌面端右侧栏浏览器。"#
     };
     format!("{}\n\n{contract}", prefix.trim_end())
 }
@@ -173,7 +173,7 @@ Usage rules:\n\
 2. Prefer capsules over raw paths and URLs. Mention project files with `File(path: ...)` and external links with `Url(href: ...)`.\n\
 3. Use `Chart` for comparisons, distributions, trends, ratios, and Top N data.\n\
 4. Use `Image` or `Video` only for direct HTTP(S) media URLs or media files inside the active workspace. Do not use `file://`, data URLs, or paths outside the workspace.\n\
-5. For custom visual details that are useful to display in-chat, call `render_web` with exactly one source: either an HTTP(S) URL for an existing website or a reusable `.html` file in the workspace. Create or update the local file first when generating custom content. Do not output AGUI `Html(...)` or pass inline HTML. Treat local content as display-only, not webpage/app generation. Local previews inject a workspace-scoped custom-protocol base so relative resources resolve beside the HTML file (including in WSL workspaces) and reject traversal outside that directory. Remote previews retain in-frame interaction but may be blocked by the website's CSP or X-Frame-Options. Mention that image export is local-file-only and may miss cross-origin images or fonts."
+5. Do not output AGUI `Html(...)` or inline HTML. Share an existing website with `Url(...)`; website navigation belongs to the user's desktop sidebar browser."
         )
     } else {
         format!(
@@ -204,9 +204,8 @@ print('hello')\n\
    - 用户应该几乎看不到裸 `src/foo.ts` 或 `https://...` 出现在你的散文里。\n\
 3. **数据/对比 → 主动出 Chart**：只要在解释中出现\"前后对比/分布/趋势/占比/Top N\"，就直接画图，不要只列数字。例如展示文件大小变化、各文件代码行数、依赖体积、基准测试结果。labels/data 长度必须匹配；多系列用 `series`。\n\
 4. **图片/视频 → Image/Video**：仅使用直接的 HTTP(S) 媒体 URL 或当前工作区内的媒体文件路径；不要使用 `file://`、data URL 或工作区外路径。\n\
-5. **自定义细节展示 → 调用 `render_web` 工具**：传入现有网站的 HTTP(S) 地址，或工作区内可复用的 `.html` 文件路径，两者只能选一个。生成自定义内容时先创建或更新本地文件；它不是网页/应用生成工具。远程预览保留局内交互，但网站自身的 CSP 或 X-Frame-Options 可能拒绝嵌入；本地预览会注入受 workspace 约束的资源基址并拒绝目录穿越。不要输出 AGUI `Html(...)`，不要使用 `{{@html code}}`。\n\
-6. **图片导出限制需说明**：图片导出仅适用于本地文件；跨域图片、字体、视频等远程资源可能无法被捕获。\n\
-7. **示例**（注意没有反引号包裹）：\n\
+5. **不要输出 HTML**：不要输出 AGUI `Html(...)` 或 `{{@html code}}`。现有网站使用 `Url(...)` 分享；网站导航属于用户的桌面端右侧栏浏览器。\n\
+6. **示例**（注意没有反引号包裹）：\n\
    - 行内嵌入：我修改了 File(path: \"src-tauri/src/tools.rs\", lines: \"120-140\") 中的 ask_user 描述\n\
    - 链接引用：详见 Url(href: \"https://docs.rs/rig\", title: \"rig 文档\") 的说明\n\
    - 数据可视化：\n\
@@ -217,7 +216,7 @@ print('hello')\n\
 - ❌ \"请查看 src-tauri/src/tools.rs 第 120 行\" → ✅ \"请查看 File(path: \\\"src-tauri/src/tools.rs\\\", lines: \\\"120\\\")\"\n\
 - ❌ \"参考 https://tokio.rs/\" → ✅ \"参考 Url(href: \\\"https://tokio.rs/\\\", title: \\\"Tokio\\\")\"\n\
 - ❌ 用纯文本列\"一月 120，二月 150，三月 180\" → ✅ 出一个 Chart\n\
-- ❌ 直接输出 AGUI `Html(...)`、`{{@html code}}`、传 inline HTML → ✅ 调用 `render_web` 渲染 HTTP(S) 地址或先创建 `.html` 文件再渲染",
+- ❌ 直接输出 AGUI `Html(...)`、`{{@html code}}`、传 inline HTML → ✅ 现有网站使用 `Url(...)` 分享",
         )
     };
     let base_prompt = compact_ui_contract(&base_prompt, is_en);

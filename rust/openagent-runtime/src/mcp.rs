@@ -7,7 +7,7 @@ use crate::sub_agent::{DispatchRoleTool, SearchRolesTool};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
     ApplyPatchTool, AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool,
-    DeleteGoalGraphTool, GetSkillDescriptionsTool, GraphReadTool, RenderMermaidTool, RenderWebTool,
+    DeleteGoalGraphTool, GetSkillDescriptionsTool, GraphReadTool, RenderMermaidTool,
     ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
     UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, ViewImageTool, WorkspaceArc,
 };
@@ -63,10 +63,6 @@ pub fn build_base_tool_server(
             plugin_roots: agent_plugin_roots.clone(),
         });
     let server = server
-        .tool(RenderWebTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
         .tool(RenderMermaidTool {
             runtime_handle: runtime_handle.clone(),
             interrupt_channels: interrupt_channels.clone(),

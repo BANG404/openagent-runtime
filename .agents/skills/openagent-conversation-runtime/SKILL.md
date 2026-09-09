@@ -173,11 +173,10 @@ state transition over reconciliation or reconstruction heuristics.
   parameter schema must show the literal `*** Add File:`, `*** Update File:`,
   and `*** Delete File:` headers so models do not spend recovery turns guessing
   the mutation grammar.
-- Keep `render_web` source selection explicit: accept exactly one local
-  `.html`/`.htm` workspace path or HTTP(S) URL. The runtime validates the
-  source but does not fetch remote pages; iframe policy and interaction remain
-  frontend-owned, and a remote site's CSP or X-Frame-Options may reject the
-  embed.
+- Keep website navigation out of the model-facing tool registry. The desktop
+  right sidebar owns its browser address and navigation state; agents expose
+  websites as ordinary `Url` references rather than mounting remote content in
+  the transcript.
 - Keep `ask_user` option schemas as portable string arrays while normalizing the
   common provider-emitted `{ value }`, `{ label }`, and `{ text }` option-object
   shapes into that same string representation before execution. Provider
