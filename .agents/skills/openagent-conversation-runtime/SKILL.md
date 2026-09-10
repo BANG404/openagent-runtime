@@ -258,6 +258,10 @@ state transition over reconciliation or reconstruction heuristics.
 - The global context-compaction trigger defaults to 200,000 approximate tokens.
   Preserve an explicit user-configured global threshold, and let a per-model
   threshold override it for that model.
+- Estimate inline images with one bounded per-image token allowance. Exclude
+  Base64 payload characters from the text heuristic so image encoding size
+  cannot trigger compaction by itself; continue counting the surrounding
+  message structure and all textual content normally.
 - Compaction summaries are concise continuation briefs with four ordered
   sections: current progress, key decisions, constraints and user preferences,
   and next steps. Preserve operationally relevant exact details, connect active

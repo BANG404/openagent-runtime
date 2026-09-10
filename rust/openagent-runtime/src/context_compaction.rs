@@ -2,11 +2,14 @@ use crate::checkpoint::{
     is_context_compaction_system_message, AgentMessageTag, SerializableContent,
     SerializableMessage, RECENT_CHECKPOINT_TIMELINE_MARKER,
 };
+use rig::message::{DocumentSourceKind, Image, ToolResultContent, UserContent};
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT_TIMELINE_ENTRY_CHARS: usize = 2_000;
 const RECENT_TIMELINE_TRUNCATION_MARKER: &str = "\n[truncated]";
+// Reserve image context without coupling the estimate to transport encoding size.
+const APPROXIMATE_IMAGE_TOKENS: usize = 4_096;
 
 pub struct CompactionPlan {
     pub transcript: String,
@@ -97,15 +100,68 @@ pub fn build_summary_preamble(language: &str) -> &'static str {
 }
 
 pub fn estimate_tokens(messages: &[SerializableMessage], pending_text: &str) -> usize {
-    let message_chars = messages
-        .iter()
-        .map(|message| {
-            serde_json::to_string(message)
-                .map(|s| s.chars().count())
-                .unwrap_or(0)
-        })
-        .sum::<usize>();
-    (message_chars + pending_text.chars().count()).div_ceil(4)
+    let (message_chars, image_count) =
+        messages
+            .iter()
+            .fold((0usize, 0usize), |(total_chars, total_images), message| {
+                let serialized_chars = serde_json::to_string(message)
+                    .map(|serialized| serialized.chars().count())
+                    .unwrap_or(0);
+                let (base64_chars, images) = message_image_payload(message);
+                (
+                    total_chars.saturating_add(serialized_chars.saturating_sub(base64_chars)),
+                    total_images.saturating_add(images),
+                )
+            });
+    (message_chars.saturating_add(pending_text.chars().count()))
+        .div_ceil(4)
+        .saturating_add(image_count.saturating_mul(APPROXIMATE_IMAGE_TOKENS))
+}
+
+fn message_image_payload(message: &SerializableMessage) -> (usize, usize) {
+    let content = match message {
+        SerializableMessage::User { content, .. }
+        | SerializableMessage::Assistant { content, .. } => content,
+        SerializableMessage::System { .. } => return (0, 0),
+    };
+    content.iter().fold((0, 0), |totals, item| {
+        let item_totals = match item {
+            SerializableContent::ToolResult { content, .. } => tool_result_image_payload(content),
+            SerializableContent::Multimodal { content } => match content {
+                UserContent::Image(image) => image_payload(image),
+                UserContent::ToolResult(result) => tool_result_image_payload(result.content.iter()),
+                _ => (0, 0),
+            },
+            _ => (0, 0),
+        };
+        (
+            totals.0.saturating_add(item_totals.0),
+            totals.1.saturating_add(item_totals.1),
+        )
+    })
+}
+
+fn tool_result_image_payload<'a>(
+    content: impl IntoIterator<Item = &'a ToolResultContent>,
+) -> (usize, usize) {
+    content.into_iter().fold((0, 0), |totals, item| {
+        let item_totals = match item {
+            ToolResultContent::Image(image) => image_payload(image),
+            _ => (0, 0),
+        };
+        (
+            totals.0.saturating_add(item_totals.0),
+            totals.1.saturating_add(item_totals.1),
+        )
+    })
+}
+
+fn image_payload(image: &Image) -> (usize, usize) {
+    let base64_chars = match &image.data {
+        DocumentSourceKind::Base64(data) => data.chars().count(),
+        _ => 0,
+    };
+    (base64_chars, 1)
 }
 
 pub fn estimate_text_tokens(text: &str) -> usize {
@@ -433,6 +489,70 @@ mod tests {
             }],
             tag: None,
         }
+    }
+
+    fn image_tool_result(base64_chars: usize) -> SerializableMessage {
+        SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: "view-image-id".into(),
+                call_id: None,
+                content: vec![ToolResultContent::image_base64(
+                    "x".repeat(base64_chars),
+                    Some(rig::message::ImageMediaType::PNG),
+                    None,
+                )],
+            }],
+            tag: None,
+        }
+    }
+
+    fn multimodal_image(base64_chars: usize) -> SerializableMessage {
+        SerializableMessage::User {
+            content: vec![SerializableContent::Multimodal {
+                content: UserContent::Image(Image {
+                    data: DocumentSourceKind::Base64("x".repeat(base64_chars)),
+                    media_type: Some(rig::message::ImageMediaType::PNG),
+                    detail: None,
+                    additional_params: None,
+                }),
+            }],
+            tag: None,
+        }
+    }
+
+    #[test]
+    fn image_base64_size_does_not_inflate_context_estimate() {
+        let small = vec![
+            user("inspect"),
+            tool_call("view_image", "image.png"),
+            image_tool_result(4),
+        ];
+        let large = vec![
+            user("inspect"),
+            tool_call("view_image", "image.png"),
+            image_tool_result(1_200_000),
+        ];
+
+        assert_eq!(estimate_tokens(&small, ""), estimate_tokens(&large, ""));
+        assert!(estimate_tokens(&large, "") < 10_000);
+        assert!(plan_compaction(&large, "", 200_000).is_none());
+
+        assert_eq!(
+            estimate_tokens(&[multimodal_image(4)], ""),
+            estimate_tokens(&[multimodal_image(1_200_000)], "")
+        );
+    }
+
+    #[test]
+    fn text_payload_size_still_drives_context_estimate() {
+        let messages = vec![
+            user(&"x".repeat(800_000)),
+            assistant("answer"),
+            user("next"),
+        ];
+
+        assert!(estimate_tokens(&messages, "") >= 200_000);
+        assert!(plan_compaction(&messages, "", 200_000).is_some());
     }
 
     #[test]
