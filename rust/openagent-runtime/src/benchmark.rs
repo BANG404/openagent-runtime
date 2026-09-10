@@ -177,6 +177,7 @@ mod tests {
             provider: "host".to_string(),
             api_key: String::new(),
             base_url: String::new(),
+            openai_api_mode: crate::config::OpenAiApiMode::default(),
             enabled: true,
             models: vec!["benchmark-model".to_string()],
             model_context_compaction_thresholds: Default::default(),

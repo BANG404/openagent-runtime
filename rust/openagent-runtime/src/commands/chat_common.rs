@@ -549,6 +549,7 @@ pub(super) fn chat_model_attempt_queue(
                 attempt.agent.model.clone(),
                 attempt.agent.api_key.clone(),
                 attempt.agent.base_url.clone(),
+                attempt.agent.openai_api_mode,
             )
         })
         .collect::<Vec<_>>();
@@ -573,6 +574,7 @@ pub(super) fn chat_model_attempt_queue(
             agent.model.clone(),
             agent.api_key.clone(),
             agent.base_url.clone(),
+            agent.openai_api_mode,
         );
         if seen.iter().any(|existing| existing == &key) {
             continue;
@@ -626,6 +628,7 @@ pub(super) fn flash_model_attempt_queue(
                 agent.model.clone(),
                 agent.api_key.clone(),
                 agent.base_url.clone(),
+                agent.openai_api_mode,
             )
         })
         .collect::<Vec<_>>();
@@ -639,6 +642,7 @@ pub(super) fn flash_model_attempt_queue(
             agent.model.clone(),
             agent.api_key.clone(),
             agent.base_url.clone(),
+            agent.openai_api_mode,
         );
         if seen.iter().any(|existing| existing == &key) {
             continue;
@@ -723,6 +727,7 @@ pub(super) async fn build_user_prompt(
     contexts: &[UserMessageContext],
     attachment_paths: &[String],
     provider: &str,
+    openai_api_mode: crate::config::OpenAiApiMode,
     model: &str,
     supports_vision: bool,
     workspace: Option<&str>,
@@ -871,7 +876,9 @@ pub(super) async fn build_user_prompt(
         }
 
         if ext == "pdf" {
-            if provider == "openai" {
+            if provider == "openai"
+                && openai_api_mode == crate::config::OpenAiApiMode::ChatCompletions
+            {
                 return Err("PDF input is not supported by the configured OpenAI-compatible chat endpoint; use an image or text file".to_string());
             }
             let bytes = tokio::fs::read(&path)
@@ -1126,6 +1133,7 @@ mod draft_mention_tests {
             model: "selected".into(),
             api_key: "test".into(),
             base_url: String::new(),
+            openai_api_mode: crate::config::OpenAiApiMode::default(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
             supports_vision: false,
@@ -1147,6 +1155,7 @@ mod draft_mention_tests {
             model: "selected".into(),
             api_key: "test".into(),
             base_url: String::new(),
+            openai_api_mode: crate::config::OpenAiApiMode::default(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
             supports_vision: false,
@@ -1168,6 +1177,7 @@ mod draft_mention_tests {
             provider: "openai".into(),
             api_key: "test".into(),
             base_url: String::new(),
+            openai_api_mode: crate::config::OpenAiApiMode::default(),
             enabled: true,
             models: vec!["primary".into(), "fallback".into()],
             model_context_compaction_thresholds: HashMap::from([("fallback".into(), 48_000)]),

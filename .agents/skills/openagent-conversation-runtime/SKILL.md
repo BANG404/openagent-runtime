@@ -148,6 +148,12 @@ state transition over reconciliation or reconstruction heuristics.
 
 - Convert `SerializableMessage` / `SerializableContent` to Rig messages only at
   the request boundary.
+- Route the built-in OpenAI provider through Rig's Responses API by default.
+  Retain Chat Completions only as an explicit per-provider fallback for
+  compatible services that do not implement Responses. Normalize a configured
+  host, API root, or complete endpoint back to one API root before Rig appends
+  `/responses` or `/chat/completions`; keep reasoning parameters and supported
+  document inputs aligned with the selected dialect.
 - Construct Anthropic models through Rig's fallback-bearing model entry point
   so Anthropic-compatible model names outside Rig's Claude catalog still carry
   the required conservative `max_tokens` value.

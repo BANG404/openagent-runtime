@@ -3517,6 +3517,7 @@ mod local_test_model_tests {
             model: config.model.clone(),
             api_key: config.api_key.clone(),
             base_url: config.base_url.clone(),
+            openai_api_mode: crate::config::OpenAiApiMode::default(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
             supports_vision: false,

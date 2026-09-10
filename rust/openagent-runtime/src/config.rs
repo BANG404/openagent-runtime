@@ -27,6 +27,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
+    pub openai_api_mode: OpenAiApiMode,
+    #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub supports_reasoning_effort: bool,
@@ -42,6 +44,23 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApiMode {
+    #[default]
+    Responses,
+    ChatCompletions,
+}
+
+impl OpenAiApiMode {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Responses => "/responses",
+            Self::ChatCompletions => "/chat/completions",
+        }
+    }
 }
 
 impl ReasoningEffort {
@@ -66,7 +85,10 @@ impl AgentConfig {
             .then_some(self.reasoning_effort)
             .flatten()
             .map(|effort| {
-                if self.provider == "chatgpt" {
+                if self.provider == "chatgpt"
+                    || (self.provider == "openai"
+                        && self.openai_api_mode == OpenAiApiMode::Responses)
+                {
                     serde_json::json!({ "reasoning": { "effort": effort.as_str() } })
                 } else {
                     serde_json::json!({ "reasoning_effort": effort.as_str() })
@@ -83,6 +105,10 @@ pub struct ProviderConfig {
     pub api_key: String,
     #[serde(default)]
     pub base_url: String,
+    /// OpenAI request dialect. Responses is the default; Chat Completions is
+    /// retained for compatible services that have not implemented Responses.
+    #[serde(default)]
+    pub openai_api_mode: OpenAiApiMode,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -212,14 +238,17 @@ pub fn agent_credentials_configured(agent: &AgentConfig) -> bool {
 }
 
 /// Normalizes an OpenAI-compatible API base to the versioned API root expected
-/// by the chat-completions client. The settings UI accepts a host, an API root,
-/// or a full chat-completions URL, but Rig always appends `/chat/completions`.
+/// by Rig. Settings accepts a host, an API root, or either full request URL;
+/// the selected Rig client appends its own endpoint path.
 pub(crate) fn normalize_openai_base_url(base_url: &str) -> String {
     let mut base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return "https://api.openai.com/v1".to_string();
     }
     if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        base = prefix;
+    }
+    if let Some(prefix) = base.strip_suffix("/responses") {
         base = prefix;
     }
     if let Some(prefix) = base.strip_suffix("/models") {
@@ -231,6 +260,14 @@ pub(crate) fn normalize_openai_base_url(base_url: &str) -> String {
     } else {
         format!("{base}/v1")
     }
+}
+
+pub fn openai_request_url(base_url: &str, mode: OpenAiApiMode) -> String {
+    format!(
+        "{}{path}",
+        normalize_openai_base_url(base_url),
+        path = mode.path()
+    )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -896,6 +933,7 @@ pub fn agent_for_binding(
         model: binding.model.clone(),
         api_key: provider.api_key.clone(),
         base_url: provider.base_url.clone(),
+        openai_api_mode: provider.openai_api_mode,
         reasoning_effort: provider
             .model_reasoning_efforts
             .get(&binding.model)
@@ -1183,10 +1221,10 @@ mod tests {
     use super::{
         agent_credentials_configured, agent_for_binding, atomic_write, configured_agent_max_turns,
         context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
-        normalize_config, normalize_openai_base_url, provider_default_base_url,
+        normalize_config, normalize_openai_base_url, openai_request_url, provider_default_base_url,
         provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode, Config,
-        DefaultModelBinding, McpServerConfig, McpTransport, ProviderConfig, ReasoningEffort,
-        CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
+        DefaultModelBinding, McpServerConfig, McpTransport, OpenAiApiMode, ProviderConfig,
+        ReasoningEffort, CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
@@ -1335,6 +1373,7 @@ prompt = "legacy"
                 model: "test-model".into(),
                 api_key: String::new(),
                 base_url: String::new(),
+                openai_api_mode: OpenAiApiMode::default(),
                 reasoning_effort: None,
                 supports_reasoning_effort: false,
                 supports_vision: false,
@@ -1346,6 +1385,7 @@ prompt = "legacy"
             model: "test-model".into(),
             api_key: "  ".into(),
             base_url: String::new(),
+            openai_api_mode: OpenAiApiMode::default(),
             reasoning_effort: None,
             supports_reasoning_effort: false,
             supports_vision: false,
@@ -1360,6 +1400,7 @@ prompt = "legacy"
             model: "gpt-5.6".into(),
             api_key: String::new(),
             base_url: String::new(),
+            openai_api_mode: OpenAiApiMode::default(),
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             supports_reasoning_effort: true,
             supports_vision: false,
@@ -1374,6 +1415,12 @@ prompt = "legacy"
         assert_eq!(agent.reasoning_additional_params(), None);
 
         agent.supports_reasoning_effort = true;
+        assert_eq!(
+            agent.reasoning_additional_params(),
+            Some(serde_json::json!({ "reasoning": { "effort": "xhigh" } }))
+        );
+
+        agent.openai_api_mode = OpenAiApiMode::ChatCompletions;
         assert_eq!(
             agent.reasoning_additional_params(),
             Some(serde_json::json!({ "reasoning_effort": "xhigh" }))
@@ -1601,6 +1648,7 @@ network = "restricted"
                 provider: "openai".into(),
                 api_key: "key".into(),
                 base_url: String::new(),
+                openai_api_mode: OpenAiApiMode::default(),
                 enabled: true,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
@@ -1614,6 +1662,7 @@ network = "restricted"
                 provider: "openai".into(),
                 api_key: "key".into(),
                 base_url: String::new(),
+                openai_api_mode: OpenAiApiMode::default(),
                 enabled: true,
                 models: vec!["model-b".into(), "model-a".into(), "model-a".into()],
                 model_context_compaction_thresholds: HashMap::new(),
@@ -1666,6 +1715,7 @@ network = "restricted"
                 provider: "openai".into(),
                 api_key: "key".into(),
                 base_url: "https://gateway.example.com/v1".into(),
+                openai_api_mode: OpenAiApiMode::default(),
                 enabled: false,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
@@ -1679,6 +1729,7 @@ network = "restricted"
                 provider: "anthropic".into(),
                 api_key: "key".into(),
                 base_url: String::new(),
+                openai_api_mode: OpenAiApiMode::default(),
                 enabled: false,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
@@ -1708,7 +1759,40 @@ network = "restricted"
             normalize_openai_base_url("https://api.example.com/v1/chat/completions"),
             "https://api.example.com/v1"
         );
+        assert_eq!(
+            normalize_openai_base_url("https://api.example.com/v1/responses"),
+            "https://api.example.com/v1"
+        );
         assert_eq!(normalize_openai_base_url(""), "https://api.openai.com/v1");
+        assert_eq!(
+            openai_request_url("https://api.minimax.cn/v1", OpenAiApiMode::Responses),
+            "https://api.minimax.cn/v1/responses"
+        );
+        assert_eq!(
+            openai_request_url(
+                "https://api.minimax.cn/v1/responses",
+                OpenAiApiMode::ChatCompletions
+            ),
+            "https://api.minimax.cn/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn missing_openai_api_mode_defaults_to_responses() {
+        let config: ProviderConfig = toml::from_str(
+            r#"
+id = "provider"
+name = "Provider"
+provider = "openai"
+api_key = "key"
+base_url = "https://api.minimax.cn/v1"
+enabled = false
+models = []
+"#,
+        )
+        .expect("provider config should deserialize");
+
+        assert_eq!(config.openai_api_mode, OpenAiApiMode::Responses);
     }
 
     #[test]
@@ -1721,6 +1805,7 @@ network = "restricted"
             provider: "openai".into(),
             api_key: "key".into(),
             base_url: String::new(),
+            openai_api_mode: OpenAiApiMode::default(),
             enabled: true,
             models: vec!["custom".into(), "fallback".into()],
             model_context_compaction_thresholds: HashMap::from([

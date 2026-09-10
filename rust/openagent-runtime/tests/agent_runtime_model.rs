@@ -44,6 +44,7 @@ fn local_test_model_config() -> Config {
         provider,
         api_key,
         base_url,
+        openai_api_mode: openagent_runtime::config::OpenAiApiMode::default(),
         enabled: true,
         models: vec![model],
         model_context_compaction_thresholds: Default::default(),

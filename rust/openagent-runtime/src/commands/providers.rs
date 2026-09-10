@@ -129,7 +129,19 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
     }
 }
 
-pub(super) fn make_openai_client(
+pub(super) fn make_openai_responses_client(
+    api_key: &str,
+    base_url: &str,
+) -> Result<openai::Client<OpenAiCompatibilityHttpClient>, String> {
+    let builder = openai::Client::builder()
+        .api_key(api_key)
+        .http_client(OpenAiCompatibilityHttpClient::default());
+    let normalized_base_url = crate::config::normalize_openai_base_url(base_url);
+    let builder = builder.base_url(normalized_base_url);
+    builder.build().map_err(|e| e.to_string())
+}
+
+pub(super) fn make_openai_completions_client(
     api_key: &str,
     base_url: &str,
 ) -> Result<openai::CompletionsClient<OpenAiCompatibilityHttpClient>, String> {
@@ -173,16 +185,25 @@ pub(crate) fn emit_provider_auth_device_code(
 /// behavior stays in Rig's built-in client and `OpenAICompatibleProvider`
 /// hooks instead of being flattened into OpenAgent's generic OpenAI client.
 macro_rules! with_provider_completion_model {
-    ($provider:expr, $api_key:expr, $base_url:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
+    ($provider:expr, $api_key:expr, $base_url:expr, $openai_api_mode:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
         match $provider {
             "anthropic" => {
                 let $model = make_anthropic_completion_model($api_key, $base_url, $model_name)?;
                 $body
             }
             "openai" => {
-                let client = make_openai_client($api_key, $base_url)?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
+                match $openai_api_mode {
+                    $crate::config::OpenAiApiMode::Responses => {
+                        let client = make_openai_responses_client($api_key, $base_url)?;
+                        let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                        $body
+                    }
+                    $crate::config::OpenAiApiMode::ChatCompletions => {
+                        let client = make_openai_completions_client($api_key, $base_url)?;
+                        let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                        $body
+                    }
+                }
             }
             "azure" => {
                 if $base_url.trim().is_empty() {
@@ -360,6 +381,7 @@ macro_rules! with_runtime_completion_model {
                 $agent.provider.as_str(),
                 &$agent.api_key,
                 &$agent.base_url,
+                $agent.openai_api_mode,
                 $agent.model.as_str(),
                 $auth_events,
                 |$model| { Box::pin(async { $body }).await }
@@ -382,6 +404,7 @@ macro_rules! with_active_completion_model {
                 $agent.provider.as_str(),
                 &$agent.api_key,
                 &$agent.base_url,
+                $agent.openai_api_mode,
                 $agent.model.as_str(),
                 $auth_events,
                 |$model| { Box::pin(async { $body }).await }
