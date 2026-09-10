@@ -24,7 +24,7 @@ use tracing_subscriber::{
     Layer,
 };
 
-const DEFAULT_LOGS_ENDPOINT: &str = "https://openagentlogs.odn.cc/v1/logs";
+const DEFAULT_LOGS_ENDPOINT: &str = "https://openagentlogs.ibat.ac.cn/v1/logs";
 const DIAGNOSTIC_TARGET: &str = "openagent::diagnostics";
 const RETAINED_LOCAL_LOG_FILES: usize = 15;
 

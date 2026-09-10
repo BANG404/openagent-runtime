@@ -91,7 +91,7 @@ Remote export uses OTLP/HTTP protobuf. Product hosts set the persisted
 `set_diagnostic_log_collection_enabled` after configuration changes. The
 exporter requires `OPENAGENT_LOGS_INGEST_TOKEN`; release hosts may inject it at
 compile time, while development hosts may provide it at runtime. The endpoint
-defaults to `https://openagentlogs.odn.cc/v1/logs` and can be overridden with
+defaults to `https://openagentlogs.ibat.ac.cn/v1/logs` and can be overridden with
 `OPENAGENT_LOGS_ENDPOINT` for controlled deployments. The diagnostics exporter
 must receive an explicit asynchronous HTTP client: Langfuse and diagnostics can
 activate async and blocking reqwest features in the same Cargo graph, in which
