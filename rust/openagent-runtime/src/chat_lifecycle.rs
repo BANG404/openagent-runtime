@@ -425,6 +425,47 @@ impl PromptCheckpointWriter {
         Ok(())
     }
 
+    /// Retain one failed provider attempt as durable, UI-only transcript data.
+    /// Call this after restoring the request checkpoint so the failed attempt's
+    /// provider-facing messages do not leak into the next request.
+    pub(crate) async fn append_retry_attempt(
+        &self,
+        items: Vec<serde_json::Value>,
+        attempt: usize,
+        max_attempts: usize,
+        model: &str,
+        error: &str,
+    ) -> Result<(), String> {
+        let persisted_items = serde_json::to_string(&vec![serde_json::json!({
+            "type": "retry",
+            "items": items,
+            "attempt": attempt,
+            "maxAttempts": max_attempts,
+            "model": model,
+            "error": error,
+        })])
+        .map_err(|error| error.to_string())?;
+        let timestamp = Self::now_ms();
+        {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots.get_mut(&self.conv_id).ok_or_else(|| {
+                "Cannot append a retry to an empty conversation snapshot".to_string()
+            })?;
+            snapshot.messages.push(CheckpointMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: Vec::new(),
+                items: Some(persisted_items),
+                status: CheckpointMessageStatus::Completed,
+                timestamp,
+                first_token_at: None,
+                completed_at: Some(timestamp),
+                tags: Vec::new(),
+            });
+        }
+        self.persist_current_snapshot().await
+    }
+
     pub(crate) async fn stage_compaction(
         &self,
         prompt: &rig::completion::Message,
@@ -458,7 +499,13 @@ impl PromptCheckpointWriter {
             .get(&self.conv_id)
             .cloned()
             .ok_or_else(|| "Cannot persist an empty conversation snapshot".to_string())?;
-        let fingerprint = serde_json::to_string(&(
+        let request_fingerprint = serde_json::to_string(&(
+            checkpoint_agent_messages(&snapshot.messages),
+            &snapshot.file_change_ids,
+            &snapshot.flow,
+        ))
+        .map_err(|error| error.to_string())?;
+        let checkpoint_fingerprint = serde_json::to_string(&(
             &snapshot.messages,
             &snapshot.file_change_ids,
             &snapshot.flow,
@@ -467,9 +514,9 @@ impl PromptCheckpointWriter {
 
         {
             let mut state = self.state.lock().await;
-            if state.retry_request_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+            if state.retry_request_fingerprint.as_deref() != Some(request_fingerprint.as_str()) {
                 state.retry_request_sequence += 1;
-                state.retry_request_fingerprint = Some(fingerprint.clone());
+                state.retry_request_fingerprint = Some(request_fingerprint);
             }
         }
 
@@ -477,7 +524,7 @@ impl PromptCheckpointWriter {
             let state = self.state.lock().await;
             // Retries can re-enter with the same request state. It is already
             // durable, so do not add duplicate internal checkpoints.
-            if state.last_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            if state.last_fingerprint.as_deref() == Some(checkpoint_fingerprint.as_str()) {
                 return Ok(());
             }
             (
@@ -531,7 +578,7 @@ impl PromptCheckpointWriter {
         .map_err(|e| e.to_string())?;
         let mut state = self.state.lock().await;
         state.parent_checkpoint_id = Some(checkpoint_id);
-        state.last_fingerprint = Some(fingerprint);
+        state.last_fingerprint = Some(checkpoint_fingerprint);
         Ok(())
     }
 

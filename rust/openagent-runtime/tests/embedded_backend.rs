@@ -1,4 +1,4 @@
-use openagent_runtime::checkpoint::CheckpointPhase;
+use openagent_runtime::checkpoint::{checkpoint_agent_messages, CheckpointPhase};
 use openagent_runtime::config::{ApprovalMode, Config, DefaultModelBinding, ProviderConfig};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::model::{
@@ -523,6 +523,106 @@ async fn retry_budget_resets_for_each_provider_request() {
         }
     }
     assert_eq!(retry_attempts, vec![Some(2), Some(2)]);
+}
+
+#[tokio::test]
+async fn cancellation_during_retry_delay_preserves_the_failed_attempt() {
+    let backend = PerRequestRetryModel::default();
+    let storage_root = tempfile::tempdir().expect("storage root");
+    let mut config = embedded_config();
+    config.model_retry.retry_count = 1;
+    config.model_retry.retry_delay_ms = 60_000;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(
+            RuntimeToolRegistry::new().run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(std::env::current_dir().expect("cwd").to_string_lossy())
+        .sqlite_store(storage_root.path())
+        .expect("SQLite store")
+        .build()
+        .expect("runtime")
+        .runtime;
+    let facade = runtime.facade();
+    let mut events = runtime.subscribe();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "cancel-retry-delay".to_string(),
+            title: "Cancel retry delay".to_string(),
+            workspace: std::env::current_dir()
+                .expect("cwd")
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .expect("conversation");
+
+    let run = tokio::spawn({
+        let facade = runtime.facade();
+        async move {
+            facade
+                .submit_agent_input(AgentInputRequest {
+                    conv_id: "cancel-retry-delay".to_string(),
+                    text: "retry this request".to_string(),
+                    parent_checkpoint_id: None,
+                    branch_id: None,
+                    attachments: Vec::new(),
+                    contexts: Vec::new(),
+                    model_binding: None,
+                    user_message_id: Some("cancel-retry-user".to_string()),
+                    assistant_message_id: Some("cancel-retry-assistant".to_string()),
+                })
+                .await
+        }
+    });
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("runtime event timeout")
+            .expect("runtime event");
+        if event.name == "chat-retry" {
+            break;
+        }
+    }
+    facade
+        .cancel_conversation("cancel-retry-delay".to_string())
+        .await
+        .expect("cancel request");
+    tokio::time::timeout(std::time::Duration::from_secs(1), run)
+        .await
+        .expect("cancelled retry timeout")
+        .expect("cancelled retry join")
+        .expect("cancelled retry result");
+
+    let checkpoints = facade
+        .renderable_checkpoints("cancel-retry-delay".to_string())
+        .await
+        .expect("cancelled retry checkpoints");
+    let checkpoint = checkpoints.last().expect("terminal checkpoint");
+    assert_eq!(checkpoint.data.phase, Some(CheckpointPhase::FinalCancelled));
+    let retry_items = checkpoint
+        .data
+        .messages
+        .iter()
+        .filter_map(|message| message.items.as_deref())
+        .map(|items| serde_json::from_str::<serde_json::Value>(items).expect("retry items"))
+        .collect::<Vec<_>>();
+    assert_eq!(retry_items.len(), 1);
+    assert_eq!(retry_items[0][0]["type"], "retry");
+    assert_eq!(retry_items[0][0]["attempt"], 1);
+    assert_eq!(retry_items[0][0]["maxAttempts"], 2);
+    assert_eq!(retry_items[0][0]["model"], "host-model");
+    assert!(retry_items[0][0]["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("synthetic failure for request 0")));
+    assert_eq!(
+        checkpoint_agent_messages(&checkpoint.data.messages).len(),
+        1,
+        "retry and cancellation notices must remain UI-only"
+    );
 }
 
 #[tokio::test]

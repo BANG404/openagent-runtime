@@ -1224,13 +1224,14 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
     messages
         .iter()
         .filter(|message| {
-            !message.content.iter().any(|content| {
-                matches!(
-                    content,
-                    SerializableContent::RuntimeError { .. }
-                        | SerializableContent::RuntimeInterrupted { .. }
-                )
-            })
+            !(message.content.is_empty() && message.items.is_some())
+                && !message.content.iter().any(|content| {
+                    matches!(
+                        content,
+                        SerializableContent::RuntimeError { .. }
+                            | SerializableContent::RuntimeInterrupted { .. }
+                    )
+                })
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();

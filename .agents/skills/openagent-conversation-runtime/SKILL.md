@@ -128,7 +128,11 @@ state transition over reconciliation or reconstruction heuristics.
   a request succeeds and the agent advances to its next provider request instead
   of accumulating attempts across the whole logical turn. Keep the wait
   cancellation-aware, retain explicit user settings, and emit each failed
-  attempt in order within the same logical assistant turn.
+  attempt in order within the same logical assistant turn. After restoring the
+  request checkpoint, append that failed attempt as a durable UI-only checkpoint
+  message before entering the retry delay. Provider projection must omit the
+  display record, while terminal success, failure, or cancellation retains its
+  streamed items, model, attempt ordinal, and error for transcript restoration.
 - When a provider explicitly rejects a request for exceeding its context window,
   force one checkpoint-backed compaction for that oversized projection and
   replay it immediately. Do not compact its immediate replay again when the

@@ -756,7 +756,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     } else {
         None
     };
-    let mut _stream_items: Vec<serde_json::Value> = Vec::new();
     let max_turns = config::configured_agent_max_turns(&config);
     let total_attempts = attempt_agents.len().saturating_mul(attempts_per_model);
     let mut retry_request: Option<(Vec<Message>, Message)> = None;
@@ -1002,7 +1001,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         runtime_compacted_history = attempt_result.3;
         stream_error = attempt_result.4;
         interrupt = attempt_result.5;
-        _stream_items = attempt_result.6;
+        let attempt_stream_items = attempt_result.6;
         persist_chat_request_result(
             state,
             request_trace_id,
@@ -1121,6 +1120,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             if retry_request.is_some() {
                 prompt_checkpoint_writer
                     .restore_latest_checkpoint_snapshot()
+                    .await?;
+                prompt_checkpoint_writer
+                    .append_retry_attempt(
+                        attempt_stream_items,
+                        attempt_number,
+                        total_attempts,
+                        &attempt_agent.model,
+                        stream_error.as_deref().unwrap_or_default(),
+                    )
                     .await?;
             }
             if retry_request.is_none() {
