@@ -4130,14 +4130,25 @@ async fn desktop_drain(
 ) -> Result<Json<DesktopDrainResponse>, GatewayError> {
     authorize_harness(&state, &headers)?;
     if state.draining.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            target: "openagent_runtime::component_update",
+            "Runtime component-update drain was rejected because a drain is already active"
+        );
         return Err(GatewayError::unavailable("Runtime is already draining"));
     }
 
+    let started_at = Instant::now();
     let app_state = state.runtime.state();
     let active = app_state
         .conversation_run_locks
         .active_conversations()
         .await;
+    tracing::info!(
+        target: "openagent_runtime::component_update",
+        cancel_requested = request.cancel,
+        active_count = active.len(),
+        "Runtime component-update drain started"
+    );
     if request.cancel {
         for conv_id in active {
             if let Err(error) = cancel_chat_message(app_state, conv_id).await {
@@ -4163,6 +4174,13 @@ async fn desktop_drain(
     if !drained {
         state.draining.store(false, Ordering::Release);
     }
+    tracing::info!(
+        target: "openagent_runtime::component_update",
+        drained,
+        active_count = active_conversations.len(),
+        elapsed_ms = started_at.elapsed().as_millis() as u64,
+        "Runtime component-update drain finished"
+    );
     Ok(Json(DesktopDrainResponse {
         drained,
         active_conversations,
@@ -4174,7 +4192,12 @@ async fn desktop_resume(
     headers: HeaderMap,
 ) -> Result<StatusCode, GatewayError> {
     authorize_harness(&state, &headers)?;
-    state.draining.store(false, Ordering::Release);
+    let was_draining = state.draining.swap(false, Ordering::AcqRel);
+    tracing::info!(
+        target: "openagent_runtime::component_update",
+        was_draining,
+        "Runtime resumed after component update"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

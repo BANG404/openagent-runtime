@@ -143,6 +143,8 @@ gateway rejects new HTTP writes but keeps reads available for final durable
 observation. A timed-out drain reopens writes; a successful drain stays frozen
 until the supervisor stops the process or the host releases an aborted or
 frontend-only update through the Bearer-only `POST /api/desktop/resume` route.
+Runtime diagnostics record the request, active-run count, bounded wait outcome,
+and resume transition without recording conversation identifiers or content.
 Browser Cookie/CSRF sessions cannot invoke either process-lifecycle operation.
 
 Released server binaries are immutable process resources rather than dynamic
