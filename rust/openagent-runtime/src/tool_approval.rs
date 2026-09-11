@@ -14,7 +14,11 @@ pub(crate) enum ApprovalDecision {
 /// Apply the configured approval policy to a single tool call. Lifecycle code
 /// owns pausing and resuming Rig; this module only classifies the operation.
 pub(crate) async fn classify(config: &Config, tool_name: &str, args: &str) -> ApprovalDecision {
-    if bypasses_approval(tool_name) {
+    // Let malformed model calls reach the tool dispatcher.  Tools with required
+    // arguments must be allowed to return their normal validation error so the
+    // model can repair the call.  Interrupting first would persist the empty
+    // argument object in the approval checkpoint and make resume impossible.
+    if bypasses_approval(tool_name) || has_missing_required_arguments(tool_name, args) {
         return ApprovalDecision::Allow;
     }
 
@@ -178,7 +182,9 @@ pub(crate) async fn classify_batch_with_flash(
     let mut decisions = HashMap::with_capacity(calls.len());
     let mut classified_calls = Vec::new();
     for call in calls {
-        if bypasses_approval(&call.tool_name) {
+        if bypasses_approval(&call.tool_name)
+            || has_missing_required_arguments(&call.tool_name, &call.args)
+        {
             decisions.insert(call.id.clone(), ApprovalDecision::Allow);
         } else {
             classified_calls.push(call);
@@ -298,6 +304,25 @@ fn bypasses_approval(tool_name: &str) -> bool {
     )
 }
 
+fn has_missing_required_arguments(tool_name: &str, args: &str) -> bool {
+    let required = match tool_name {
+        "exec_command" => &["cmd"][..],
+        "apply_patch" => &["patch"][..],
+        "view_image" => &["path"][..],
+        "terminal_exec" | "terminal_start" => &["command"][..],
+        "terminal_read" | "terminal_kill" | "write_stdin" => &["session_id"][..],
+        "terminal_write" => &["session_id", "data"][..],
+        _ => return false,
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(args) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    required.iter().any(|key| !object.contains_key(*key))
+}
+
 pub(crate) async fn classify_with_flash_benchmark(
     config: &Config,
     tool_name: &str,
@@ -341,6 +366,63 @@ mod tests {
             decision: ApprovalResponseDecision::Allow,
             reason: "routine workspace operation".to_string(),
         }
+    }
+
+    #[test]
+    fn malformed_required_tool_calls_bypass_approval_for_model_recovery() {
+        assert!(has_missing_required_arguments("exec_command", "{}"));
+        assert!(has_missing_required_arguments("apply_patch", "{}"));
+        assert!(has_missing_required_arguments(
+            "terminal_write",
+            r#"{"session_id":"s"}"#
+        ));
+        assert!(!has_missing_required_arguments(
+            "exec_command",
+            r#"{"cmd":"pwd"}"#
+        ));
+        assert!(!has_missing_required_arguments("read_file", "{}"));
+    }
+
+    #[tokio::test]
+    async fn manual_approval_only_interrupts_executable_tool_calls() {
+        let mut config = Config::default();
+        config.approval_mode = ApprovalMode::Manual;
+
+        assert!(matches!(
+            classify(&config, "exec_command", "{}").await,
+            ApprovalDecision::Allow
+        ));
+        assert!(matches!(
+            classify(&config, "exec_command", r#"{"cmd":"pwd"}"#).await,
+            ApprovalDecision::Require(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_required_calls_bypass_batch_approval() {
+        let calls = vec![
+            ApprovalCall {
+                id: "exec".into(),
+                tool_name: "exec_command".into(),
+                args: "{}".into(),
+            },
+            ApprovalCall {
+                id: "patch".into(),
+                tool_name: "apply_patch".into(),
+                args: "{}".into(),
+            },
+        ];
+
+        let decisions = classify_batch_with_flash(&Config::default(), &calls).await;
+
+        assert!(matches!(
+            decisions.get("exec"),
+            Some(ApprovalDecision::Allow)
+        ));
+        assert!(matches!(
+            decisions.get("patch"),
+            Some(ApprovalDecision::Allow)
+        ));
     }
 
     fn call(id: &str) -> ApprovalCall {

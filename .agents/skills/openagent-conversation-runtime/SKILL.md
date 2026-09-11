@@ -112,6 +112,10 @@ state transition over reconciliation or reconstruction heuristics.
   and in checkpoint snapshots. Do not replace it with kind-level feedback;
   callers rely on the original diagnostic to understand and recover from the
   failure.
+- Do not interrupt a built-in tool call for approval when its required
+  arguments are missing. Let the tool dispatcher return its ordinary schema
+  error so the model can repair the call; only executable calls belong in the
+  approval and interrupt-resume path.
 - Cancellation must add cancellation results for unmatched tool calls, mark
   trailing assistant records aborted, and append the durable UI-only
   `runtime_interrupted` record. Failure appends `runtime_error`, retaining all
