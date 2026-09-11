@@ -4019,6 +4019,10 @@ fn validate_interrupt_value(
                 "Approval requires values.approved boolean",
             ));
         }
+    } else if interrupt.kind == "render_mermaid" {
+        // Frontend-rendered Mermaid returns the renderer's structured payload,
+        // not an ask_user answer envelope.
+        return Ok(());
     } else if !value
         .get("cancelled")
         .and_then(serde_json::Value::as_bool)
