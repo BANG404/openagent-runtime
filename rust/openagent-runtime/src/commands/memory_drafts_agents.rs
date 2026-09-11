@@ -1371,7 +1371,12 @@ where
                         // A capture hook intentionally terminates the stream after
                         // validating the target tool result. The captured slot below
                         // is the authoritative success signal in that case.
-                        if captured.lock().ok().and_then(|value| value.clone()).is_none() {
+                        if captured
+                            .lock()
+                            .ok()
+                            .and_then(|value| value.clone())
+                            .is_none()
+                        {
                             return Err(error.to_string());
                         }
                         break;
