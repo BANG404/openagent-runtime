@@ -44,28 +44,8 @@ async fn embed_text(embedding_model: &EmbeddingModel, text: String) -> Option<Ve
 
 const GLOBAL_ROLE_SCOPE: &str = "global";
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RoleScopeArg {
-    Global,
-    Project,
-}
-
-fn role_scope_value(scope: RoleScopeArg, workspace: Option<&str>) -> Result<String, ToolCallError> {
-    match scope {
-        RoleScopeArg::Global => Ok(GLOBAL_ROLE_SCOPE.to_string()),
-        RoleScopeArg::Project => workspace
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| ToolCallError("Project role scope requires an active workspace".into())),
-    }
-}
-
-fn visible_role_scopes(workspace: Option<&str>) -> Vec<String> {
-    workspace
-        .filter(|value| !value.is_empty())
-        .map(|value| vec![value.to_string(), GLOBAL_ROLE_SCOPE.to_string()])
-        .unwrap_or_else(|| vec![GLOBAL_ROLE_SCOPE.to_string()])
+fn visible_role_scopes() -> Vec<String> {
+    vec![GLOBAL_ROLE_SCOPE.to_string()]
 }
 
 #[derive(Deserialize)]
@@ -88,7 +68,7 @@ impl Tool for SearchRolesTool {
     type Output = Vec<AgentRole>;
 
     fn description(&self) -> String {
-        "Hybrid-search reusable global roles and roles from the active project by name and workflow description. The current conversation's active role is excluded because a role cannot reuse itself. Project roles are available only inside their project. Search before dispatching when you need to discover a different reusable role or are unsure of its exact name.".to_string()
+        "Hybrid-search reusable global roles by name and workflow description. The current conversation's active role is excluded because a role cannot reuse itself. Search before dispatching when you need to discover a different reusable role or are unsure of its exact name.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -126,8 +106,7 @@ impl Tool for SearchRolesTool {
             return Ok(Vec::new());
         };
         let query_embedding = embed_text(&self.embedding_model, query.clone()).await;
-        let workspace = self.workspace.lock().await.clone();
-        let scopes = visible_role_scopes(workspace.as_deref());
+        let scopes = visible_role_scopes();
         let role_memory = ConversationMemory::from_path(db_path);
         let active_role_id = match ACTIVE_CONV_ID.try_with(|conv_id| conv_id.clone()).ok() {
             Some(conv_id) => role_memory
@@ -156,13 +135,12 @@ impl Tool for SearchRolesTool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchRoleArgs {
     pub role_name: String,
     pub instruction: String,
     #[serde(default)]
     pub role_description: Option<String>,
-    #[serde(default)]
-    pub scope: Option<RoleScopeArg>,
     #[serde(default = "default_return_role_output")]
     pub return_output: bool,
 }
@@ -209,7 +187,7 @@ impl Tool for DispatchRoleTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Dispatch a reusable global or project role other than the current conversation's active role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, scope, and instruction; the role is saved automatically. For an existing role, provide role_name and instruction, with an optional scope to disambiguate. Without a scope, the active project's role is preferred over a global role with the same name. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover a different saved role.".to_string()
+        "Dispatch a reusable global role other than the current conversation's active role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, and instruction; the role is saved globally automatically. For an existing role, provide role_name and instruction. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover a different saved role.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -228,11 +206,6 @@ impl Tool for DispatchRoleTool {
                 "role_description": {
                     "type": "string",
                     "description": "Reusable role workflow appended to the delegated agent's system prompt. Required only when creating a role; omit it when reusing a saved role."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": ["global", "project"],
-                    "description": "Storage scope. Required when role_description creates a role. Project roles are available only in the active workspace."
                 },
                 "return_output": {
                     "type": "boolean",
@@ -270,20 +243,11 @@ impl Tool for DispatchRoleTool {
             .role_description
             .map(|description| description.trim().to_string())
             .filter(|description| !description.is_empty());
-        let create_scope = match (role_description.is_some(), args.scope) {
-            (true, Some(scope)) => Some(role_scope_value(scope, workspace.as_deref())?),
-            (true, None) => {
-                return Err(ToolCallError(
-                    "scope is required when role_description creates a role".into(),
-                ));
-            }
-            (false, _) => None,
-        };
+        let create_scope = role_description
+            .as_ref()
+            .map(|_| GLOBAL_ROLE_SCOPE.to_string());
         let visible_scopes = if role_description.is_none() {
-            match args.scope {
-                Some(scope) => vec![role_scope_value(scope, workspace.as_deref())?],
-                None => visible_role_scopes(workspace.as_deref()),
-            }
+            visible_role_scopes()
         } else {
             Vec::new()
         };
@@ -598,6 +562,17 @@ mod tests {
         }))
         .expect("dispatch args should deserialize");
         assert!(args.return_output);
+    }
+
+    #[test]
+    fn dispatch_role_rejects_removed_scope_argument() {
+        let result = serde_json::from_value::<DispatchRoleArgs>(serde_json::json!({
+            "role_name": "Reviewer",
+            "instruction": "Review the change",
+            "scope": "project"
+        }));
+
+        assert!(result.is_err());
     }
 
     #[test]

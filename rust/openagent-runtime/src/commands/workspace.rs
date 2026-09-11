@@ -764,7 +764,7 @@ pub async fn submit_quick_chat(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| "The selected role no longer exists".to_string())?;
-            if role.scope != "global" && role.scope != workspace {
+            if role.scope != "global" {
                 return Err("The selected role is not available in this workspace".to_string());
             }
         }

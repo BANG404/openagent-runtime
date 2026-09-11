@@ -1180,8 +1180,7 @@ async fn desktop_product_operation(
                 )
             }
             "list_agent_roles" => {
-                let scope = desktop_operation_arg(&request.args, "scope")?;
-                desktop_operation_value(super::list_agent_roles(runtime_state, scope).await?)
+                desktop_operation_value(super::list_agent_roles(runtime_state).await?)
             }
             "list_agent_roles_for_workspace" => {
                 let workspace = desktop_operation_arg(&request.args, "workspace")?;
@@ -1192,7 +1191,6 @@ async fn desktop_product_operation(
             "list_skills" => desktop_operation_value(super::list_skills(runtime_state).await?),
             "save_agent_role" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
-                let scope = desktop_operation_arg(&request.args, "scope")?;
                 let name = desktop_operation_arg(&request.args, "name")?;
                 let description = desktop_operation_arg(&request.args, "description")?;
                 let skill_ids = desktop_operation_arg(&request.args, "skillIds")?;
@@ -1201,7 +1199,6 @@ async fn desktop_product_operation(
                     super::save_agent_role(
                         runtime_state,
                         id,
-                        scope,
                         name,
                         description,
                         skill_ids,
@@ -2189,7 +2186,7 @@ async fn roles(
     AxumPath(workspace_id_value): AxumPath<String>,
 ) -> Result<Json<Vec<AgentRole>>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    let workspace = resolve_allowed_workspace(&state, &workspace_id_value).await?;
+    resolve_allowed_workspace(&state, &workspace_id_value).await?;
     let app_state = state.runtime.state();
     let db_path = app_state
         .conversation_memory
@@ -2199,7 +2196,7 @@ async fn roles(
         .map(|memory| memory.db_path.clone())
         .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
     let roles = ConversationMemory::from_path(db_path)
-        .list_agent_roles(&["global".to_string(), workspace])
+        .list_agent_roles(&["global".to_string()])
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     Ok(Json(roles))
@@ -4039,7 +4036,7 @@ fn validate_interrupt_value(
 
 async fn validate_role(
     state: &GatewayState,
-    workspace: &str,
+    _workspace: &str,
     role_id: Option<&str>,
 ) -> Result<(), GatewayError> {
     let Some(role_id) = role_id else {
@@ -4054,7 +4051,7 @@ async fn validate_role(
         .map(|memory| memory.db_path.clone())
         .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
     let roles = ConversationMemory::from_path(db_path)
-        .list_agent_roles(&["global".to_string(), workspace.to_string()])
+        .list_agent_roles(&["global".to_string()])
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     if roles.iter().any(|role| role.id == role_id) {

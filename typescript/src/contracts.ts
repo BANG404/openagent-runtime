@@ -409,7 +409,7 @@ export interface DesktopProductCommandMap {
     request: { id: string; args: unknown };
     response: string;
   };
-  list_agent_roles: { request: { scope: string }; response: AgentRole[] };
+  list_agent_roles: { request: Record<string, never>; response: AgentRole[] };
   list_agent_roles_for_workspace: {
     request: { workspace: string };
     response: AgentRole[];
@@ -418,7 +418,6 @@ export interface DesktopProductCommandMap {
   save_agent_role: {
     request: {
       id: string | null;
-      scope: "global" | "local";
       name: string;
       description: string;
       skillIds: string[];

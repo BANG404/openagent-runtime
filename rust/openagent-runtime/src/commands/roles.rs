@@ -1,18 +1,19 @@
 use crate::conversation_memory::AgentRole;
 use crate::state::AppState;
 
-async fn resolve_role_scope(state: &AppState, scope: &str) -> Result<String, String> {
-    match scope {
-        "global" => Ok("global".to_string()),
-        "local" | "project" => state
-            .current_workspace
-            .lock()
-            .await
-            .clone()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| "Project role scope requires an active workspace".to_string()),
-        _ => Err(format!("Unknown role scope '{scope}'")),
+const GLOBAL_ROLE_SCOPE: &str = "global";
+
+fn validate_global_skill_ids(skill_ids: &[String]) -> Result<(), String> {
+    if let Some(skill_id) = skill_ids.iter().find(|skill_id| {
+        !skill_id
+            .strip_prefix("global:")
+            .is_some_and(|name| !name.is_empty())
+    }) {
+        return Err(format!(
+            "Role skill association '{skill_id}' is not a global skill"
+        ));
     }
+    Ok(())
 }
 
 async fn role_vector(state: &AppState, name: &str, description: &str) -> Option<Vec<u8>> {
@@ -35,8 +36,7 @@ async fn role_vector(state: &AppState, name: &str, description: &str) -> Option<
     .flatten()
 }
 
-pub async fn list_agent_roles(state: &AppState, scope: String) -> Result<Vec<AgentRole>, String> {
-    let scope = resolve_role_scope(&state, &scope).await?;
+pub async fn list_agent_roles(state: &AppState) -> Result<Vec<AgentRole>, String> {
     let db_path = {
         let memory = state.conversation_memory.lock().await;
         memory.as_ref().map(|value| value.db_path.clone())
@@ -45,14 +45,14 @@ pub async fn list_agent_roles(state: &AppState, scope: String) -> Result<Vec<Age
         return Ok(Vec::new());
     };
     crate::conversation_memory::ConversationMemory::from_path(db_path)
-        .list_agent_roles(&[scope])
+        .list_agent_roles(&[GLOBAL_ROLE_SCOPE.to_string()])
         .await
         .map_err(|error| error.to_string())
 }
 
 pub async fn list_agent_roles_for_workspace(
     state: &AppState,
-    workspace: String,
+    _workspace: String,
 ) -> Result<Vec<AgentRole>, String> {
     let db_path = {
         let memory = state.conversation_memory.lock().await;
@@ -62,7 +62,7 @@ pub async fn list_agent_roles_for_workspace(
         return Ok(Vec::new());
     };
     crate::conversation_memory::ConversationMemory::from_path(db_path)
-        .list_agent_roles(&["global".to_string(), workspace])
+        .list_agent_roles(&[GLOBAL_ROLE_SCOPE.to_string()])
         .await
         .map_err(|error| error.to_string())
 }
@@ -70,13 +70,12 @@ pub async fn list_agent_roles_for_workspace(
 pub async fn save_agent_role(
     state: &AppState,
     id: Option<String>,
-    scope: String,
     name: String,
     description: String,
     skill_ids: Vec<String>,
     mcp_server_ids: Vec<String>,
 ) -> Result<AgentRole, String> {
-    let scope = resolve_role_scope(&state, &scope).await?;
+    validate_global_skill_ids(&skill_ids)?;
     let vector = role_vector(&state, name.trim(), description.trim()).await;
     let db_path = {
         let memory = state.conversation_memory.lock().await;
@@ -86,7 +85,7 @@ pub async fn save_agent_role(
     crate::conversation_memory::ConversationMemory::from_path(db_path)
         .save_agent_role(
             id,
-            scope,
+            GLOBAL_ROLE_SCOPE.to_string(),
             name,
             description,
             skill_ids,
@@ -95,6 +94,20 @@ pub async fn save_agent_role(
         )
         .await
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_global_skill_ids;
+
+    #[test]
+    fn role_skill_associations_accept_only_global_skills() {
+        assert!(validate_global_skill_ids(&[]).is_ok());
+        assert!(validate_global_skill_ids(&["global:playwright".to_string()]).is_ok());
+        assert!(validate_global_skill_ids(&["local:playwright".to_string()]).is_err());
+        assert!(validate_global_skill_ids(&["plugin:example:skill".to_string()]).is_err());
+        assert!(validate_global_skill_ids(&["global:".to_string()]).is_err());
+    }
 }
 
 pub async fn delete_agent_role(state: &AppState, id: String) -> Result<(), String> {

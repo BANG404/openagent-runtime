@@ -1000,7 +1000,7 @@ pub(super) async fn load_conversation_role(state: &AppState, conv_id: &str) -> O
 
 pub(super) async fn load_provider_role_references(
     state: &AppState,
-    workspace: Option<&str>,
+    _workspace: Option<&str>,
     excluded_role_id: Option<&str>,
 ) -> Vec<ProviderRoleReference> {
     let db_path = {
@@ -1010,18 +1010,10 @@ pub(super) async fn load_provider_role_references(
     let Some(db_path) = db_path else {
         return Vec::new();
     };
-    let mut scopes = workspace
-        .filter(|value| !value.is_empty() && *value != "global")
-        .map(|value| vec![value.to_string()])
-        .unwrap_or_default();
-    scopes.push("global".to_string());
-    let mut roles = crate::conversation_memory::ConversationMemory::from_path(db_path)
-        .list_agent_roles(&scopes)
+    let roles = crate::conversation_memory::ConversationMemory::from_path(db_path)
+        .list_agent_roles(&["global".to_string()])
         .await
         .unwrap_or_default();
-    if let Some(workspace) = workspace {
-        roles.sort_by_key(|role| usize::from(role.scope != workspace));
-    }
     let mut seen = std::collections::HashSet::new();
     roles
         .into_iter()
