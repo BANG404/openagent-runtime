@@ -161,7 +161,12 @@ pub(super) async fn resume_interrupted_chat_impl(
     // actual output (or denial), never the raw form response, and does not need
     // to repeat the call.
     let mut resolved_tool_output = response.clone();
-    if matches!(
+    if tool_call.name == "render_mermaid" {
+        // Mermaid is frontend-assisted, not an approval request. The frontend
+        // returns the renderer's structured result directly, including when a
+        // durable interrupted checkpoint is being restored.
+        resolved_tool_output = response.clone();
+    } else if matches!(
         tool_call.name.as_str(),
         "exec_command" | "terminal_exec" | "terminal_start"
     ) {
@@ -350,6 +355,8 @@ pub(super) async fn resume_interrupted_chat_impl(
                     submit_label: args.submit_label,
                     cancel_label: args.cancel_label,
                 })
+        } else if next.name == "render_mermaid" {
+            None
         } else {
             Some(AskUserRequestPayload {
                 request_id: next.id.clone(),
