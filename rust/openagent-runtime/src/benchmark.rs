@@ -129,8 +129,9 @@ mod tests {
     use crate::config::{Config, DefaultModelBinding, ProviderConfig};
     use crate::model::{
         model_backend, ModelAssistantContent, ModelBackend, ModelCompletionResponse, ModelContent,
-        ModelError, ModelRequest, ModelResponse, ModelStreamResponse,
+        ModelError, ModelRequest, ModelResponse, ModelStreamChoice, ModelStreamResponse,
     };
+    use futures::stream;
     use rig::message::{ToolCall, ToolFunction};
 
     struct StructuredBackend;
@@ -163,9 +164,24 @@ mod tests {
         async fn stream(
             &self,
             _model: &str,
-            _request: ModelRequest,
+            request: ModelRequest,
         ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
-            unreachable!("Flash structured requests use non-streaming completion")
+            assert!(request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "submit_title_response"));
+            Ok(ModelStreamResponse::stream(Box::pin(stream::iter([
+                Ok(ModelStreamChoice::ToolCall(
+                    crate::model::ModelToolCall::new(
+                        "benchmark-call".to_string(),
+                        "submit_title_response".to_string(),
+                        serde_json::json!({ "title": "Benchmark runtime path" }),
+                    ),
+                )),
+                Ok(ModelStreamChoice::FinalResponse(ModelResponse::without_usage(
+                    serde_json::json!({ "mock": true }),
+                ))),
+            ]))))
         }
     }
 
