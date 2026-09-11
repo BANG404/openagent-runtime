@@ -44,6 +44,35 @@ pub(super) async fn submit_interrupt_response_impl(
         interrupt_id,
         response,
     } = request;
+    // Mermaid responses are frontend-produced tool results, never approval
+    // decisions. Queue them even when a transient channel exists so restore
+    // and live event paths share the same deterministic handoff.
+    let is_pending_mermaid = {
+        let snapshots = state.conversation_snapshots.lock().await;
+        snapshots.get(&conv_id).is_some_and(|snapshot| {
+            snapshot.messages.iter().any(|message| {
+                message.role == "assistant"
+                    && message.content.iter().any(|content| {
+                        matches!(content, crate::checkpoint::SerializableContent::ToolUse { id, name, .. } if id == &interrupt_id && name == "render_mermaid")
+                    })
+            }) && !snapshot.messages.iter().any(|message| {
+                message.role == "user"
+                    && message.content.iter().any(|content| {
+                        matches!(content, crate::checkpoint::SerializableContent::ToolResult { tool_use_id, .. } if tool_use_id == &interrupt_id)
+                    })
+            })
+        })
+    };
+    if is_pending_mermaid {
+        state
+            .frontend_tool_results
+            .lock()
+            .await
+            .entry(conv_id)
+            .or_default()
+            .push_back(response);
+        return Ok(());
+    }
     let mut channels = state.interrupt_channels.lock().await;
     let channel_id = match resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id) {
         Ok(channel_id) => channel_id,

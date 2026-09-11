@@ -1387,7 +1387,9 @@ mod tests {
             phase: Some(CheckpointPhase::Interrupted),
             flow: None,
         };
-        let interrupt = interrupts_from(&snapshot).pop().expect("pending Mermaid call");
+        let interrupt = interrupts_from(&snapshot)
+            .pop()
+            .expect("pending Mermaid call");
         assert_eq!(interrupt.kind, "render_mermaid");
         assert!(interrupt.fields.is_empty());
         assert!(interrupt.suggested_response.is_none());
