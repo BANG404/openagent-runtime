@@ -182,32 +182,37 @@ impl ModelBackend for ContextRecoveryModel {
     async fn completion(
         &self,
         _model: &str,
-        request: ModelRequest,
+        _request: ModelRequest,
     ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        self.compaction_requests.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(request.tools.len(), 1);
-        assert_eq!(request.tools[0].name, "submit_compaction_summary");
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
-                "context-recovery-summary".to_string(),
-                ToolFunction::new(
-                    "submit_compaction_summary".to_string(),
-                    serde_json::json!({
-                        "summary": "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish."
-                    }),
-                ),
-            ))),
-            usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
-            message_id: None,
-        })
+        unreachable!("chat and structured Flash requests use streaming")
     }
 
     async fn stream(
         &self,
         _model: &str,
-        _request: ModelRequest,
+        request: ModelRequest,
     ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        if request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "submit_compaction_summary")
+        {
+            self.compaction_requests.fetch_add(1, Ordering::SeqCst);
+            return Ok(ModelStreamResponse::stream(Box::pin(
+                futures::stream::iter(vec![
+                    Ok(ModelStreamChoice::ToolCall(ModelToolCall::new(
+                        "context-recovery-summary".to_string(),
+                        "submit_compaction_summary".to_string(),
+                        serde_json::json!({
+                            "summary": "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish."
+                        }),
+                    ))),
+                    Ok(ModelStreamChoice::FinalResponse(
+                        ModelResponse::without_usage(serde_json::json!({"host": true})),
+                    )),
+                ]),
+            )));
+        }
         let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
         if request_number == 0 {
             return Err(ModelError::ProviderError(
@@ -708,36 +713,41 @@ impl ModelBackend for BatchApprovalModel {
     async fn completion(
         &self,
         _model: &str,
-        request: ModelRequest,
+        _request: ModelRequest,
     ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        self.approval_requests.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(request.tools.len(), 1);
-        assert_eq!(request.tools[0].name, "submit_batch_approval_response");
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
-                "batch-approval-response".to_string(),
-                ToolFunction::new(
-                    "submit_batch_approval_response".to_string(),
-                    serde_json::json!({
-                        "decisions": [
-                            {"tool_call_id": "provider-call-1", "decision": "allow", "reason": "routine host operation"},
-                            {"tool_call_id": "provider-call-2", "decision": "allow", "reason": "routine host operation"},
-                            {"tool_call_id": "provider-call-3", "decision": "allow", "reason": "routine host operation"}
-                        ]
-                    }),
-                ),
-            ))),
-            usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
-            message_id: None,
-        })
+        unreachable!("chat and structured Flash requests use streaming")
     }
 
     async fn stream(
         &self,
         _model: &str,
-        _request: ModelRequest,
+        request: ModelRequest,
     ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        if request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "submit_batch_approval_response")
+        {
+            self.approval_requests.fetch_add(1, Ordering::SeqCst);
+            return Ok(ModelStreamResponse::stream(Box::pin(
+                futures::stream::iter(vec![
+                    Ok(ModelStreamChoice::ToolCall(ModelToolCall::new(
+                        "batch-approval-response".to_string(),
+                        "submit_batch_approval_response".to_string(),
+                        serde_json::json!({
+                            "decisions": [
+                                {"tool_call_id": "provider-call-1", "decision": "allow", "reason": "routine host operation"},
+                                {"tool_call_id": "provider-call-2", "decision": "allow", "reason": "routine host operation"},
+                                {"tool_call_id": "provider-call-3", "decision": "allow", "reason": "routine host operation"}
+                            ]
+                        }),
+                    ))),
+                    Ok(ModelStreamChoice::FinalResponse(
+                        ModelResponse::without_usage(serde_json::json!({"host": true})),
+                    )),
+                ]),
+            )));
+        }
         let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
         let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
         let choices = if request_number == 0 {

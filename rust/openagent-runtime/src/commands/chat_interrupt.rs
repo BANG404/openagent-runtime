@@ -626,7 +626,6 @@ pub(super) async fn resume_interrupted_chat_impl(
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
-        state.model_backends.clone(),
         state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),

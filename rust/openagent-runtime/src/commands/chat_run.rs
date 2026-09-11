@@ -733,7 +733,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
-        state.model_backends.clone(),
         state.events.clone(),
         conv_id.clone(),
         Some(prompt_checkpoint_writer.clone()),
