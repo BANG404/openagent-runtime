@@ -1355,12 +1355,30 @@ where
             } else {
                 agent_builder
             };
-            agent_builder
-                .build()
-                .prompt(prompt)
+            let agent = agent_builder.build();
+            let mut stream = rig::streaming::StreamingPrompt::stream_prompt(&agent, prompt)
                 .max_turns(STRUCTURED_TOOL_MAX_TURNS)
                 .add_hook(hook)
-                .await
+                .await;
+            let mut final_output = None;
+            while let Some(item) = futures::StreamExt::next(&mut stream).await {
+                match item {
+                    Ok(rig::agent::MultiTurnStreamItem::FinalResponse(response)) => {
+                        final_output = Some(response.output);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        // A capture hook intentionally terminates the stream after
+                        // validating the target tool result. The captured slot below
+                        // is the authoritative success signal in that case.
+                        if captured.lock().ok().and_then(|value| value.clone()).is_none() {
+                            return Err(error.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(final_output.unwrap_or_default())
         });
 
     let captured = captured.lock().ok().and_then(|captured| captured.clone());
