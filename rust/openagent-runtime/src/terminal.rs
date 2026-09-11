@@ -159,6 +159,24 @@ fn decode_terminal_bytes(bytes: &[u8]) -> String {
         }
         return String::from_utf16_lossy(&decoded);
     }
+    decode_windows_text(bytes)
+}
+
+/// Windows console programs commonly emit the active system code page (CP936
+/// on Chinese installations) when their output is redirected to a pipe.
+/// Prefer UTF-8 so explicitly UTF-8 commands remain unchanged, then fall back
+/// to GBK for the legacy code page used by the Windows locale.
+#[cfg(any(windows, test))]
+fn decode_windows_text(bytes: &[u8]) -> String {
+    if std::str::from_utf8(bytes).is_ok() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
+    decoded.into_owned()
+}
+
+#[cfg(not(any(windows, test)))]
+fn decode_windows_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -892,10 +910,10 @@ async fn read_limited_output<R: AsyncRead + Unpin>(
     let output = if discarded {
         format!(
             "{}\n[...output truncated at {max} bytes]",
-            String::from_utf8_lossy(&retained)
+            decode_terminal_bytes(&retained)
         )
     } else {
-        String::from_utf8_lossy(&retained).into_owned()
+        decode_terminal_bytes(&retained)
     };
     Ok((output, discarded))
 }
@@ -2029,6 +2047,19 @@ mod tests {
 
         assert!(output.starts_with("Access is denied."));
         assert!(output.contains("changing the inner shell will not bypass"));
+        assert_eq!(next_cursor, bytes.len());
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn terminal_buffer_decodes_windows_cp936_output() {
+        let (bytes, _, _) = encoding_rs::GBK.encode("当前工作区路径");
+        let mut buffer = TerminalBuffer::new();
+        buffer.append(&bytes);
+
+        let (output, next_cursor, truncated) = buffer.read_from(0);
+
+        assert_eq!(output, "当前工作区路径");
         assert_eq!(next_cursor, bytes.len());
         assert!(!truncated);
     }
