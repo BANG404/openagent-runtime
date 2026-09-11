@@ -1150,6 +1150,12 @@ fn interrupts_from(snapshot: &CheckpointData) -> Vec<DevInterrupt> {
                         .and_then(|value| value.as_array().cloned())
                         .unwrap_or_default();
                     ("ask_user", fields, None)
+                } else if name == "render_mermaid" {
+                    // Mermaid is rendered by the frontend and must never be
+                    // surfaced as a tool-approval interrupt.  The frontend
+                    // submits the rendered result directly, after which the
+                    // runtime resumes the interrupted turn.
+                    ("render_mermaid", Vec::new(), None)
                 } else {
                     (
                         "tool_approval",
@@ -1354,5 +1360,36 @@ mod tests {
             Some(serde_json::json!({"values":{"approved":true}}))
         );
         assert_eq!(tool_states(&snapshot)[0].status, "pending");
+    }
+
+    #[test]
+    fn pending_mermaid_call_is_frontend_interrupt_not_approval() {
+        let snapshot = CheckpointData {
+            messages: vec![CheckpointMessage {
+                id: "assistant".to_string(),
+                role: "assistant".to_string(),
+                content: vec![SerializableContent::ToolUse {
+                    id: "mermaid_1".to_string(),
+                    call_id: None,
+                    name: "render_mermaid".to_string(),
+                    input: serde_json::json!({"source":"flowchart LR\nA-->B"}),
+                    signature: None,
+                    additional_params: None,
+                }],
+                items: None,
+                status: CheckpointMessageStatus::default(),
+                timestamp: 1,
+                first_token_at: None,
+                completed_at: None,
+                tags: Vec::new(),
+            }],
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::Interrupted),
+            flow: None,
+        };
+        let interrupt = interrupts_from(&snapshot).pop().expect("pending Mermaid call");
+        assert_eq!(interrupt.kind, "render_mermaid");
+        assert!(interrupt.fields.is_empty());
+        assert!(interrupt.suggested_response.is_none());
     }
 }
