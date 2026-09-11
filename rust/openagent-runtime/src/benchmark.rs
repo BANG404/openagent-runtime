@@ -178,9 +178,9 @@ mod tests {
                         serde_json::json!({ "title": "Benchmark runtime path" }),
                     ),
                 )),
-                Ok(ModelStreamChoice::FinalResponse(ModelResponse::without_usage(
-                    serde_json::json!({ "mock": true }),
-                ))),
+                Ok(ModelStreamChoice::FinalResponse(
+                    ModelResponse::without_usage(serde_json::json!({ "mock": true })),
+                )),
             ]))))
         }
     }

@@ -44,6 +44,7 @@ pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message
 pub(crate) struct ChatLifecycleHook {
     config: Arc<Mutex<Config>>,
     runtime_handle: SharedRuntimeHandle,
+    model_backends: crate::model::ModelBackendRegistry,
     events: RuntimeEventEmitter,
     conv_id: String,
     checkpoint_writer: Option<PromptCheckpointWriter>,
@@ -951,6 +952,7 @@ impl ChatLifecycleHook {
     pub(crate) fn new(
         config: Arc<Mutex<Config>>,
         runtime_handle: SharedRuntimeHandle,
+        model_backends: crate::model::ModelBackendRegistry,
         events: RuntimeEventEmitter,
         conv_id: String,
         checkpoint_writer: Option<PromptCheckpointWriter>,
@@ -963,6 +965,7 @@ impl ChatLifecycleHook {
         Self {
             config,
             runtime_handle,
+            model_backends,
             events,
             conv_id,
             checkpoint_writer,
@@ -1098,12 +1101,10 @@ impl AgentHook for ChatLifecycleHook {
             })
             .collect::<Vec<_>>();
         if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
-            let Some(decisions) = self
-                .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
-                    &config, &calls,
-                ))
-                .await
-            else {
+            let approval = crate::tool_approval::classify_batch_with_flash(&config, &calls);
+            let approval =
+                crate::model::scope_model_backends(self.model_backends.clone(), approval).await;
+            let Some(decisions) = self.wait_for_tool_approval(async { approval }).await else {
                 return ModelTurnAction::stop(
                     "Tool calls did not run because the chat was cancelled during approval",
                 );
@@ -1209,12 +1210,10 @@ impl AgentHook for ChatLifecycleHook {
             Some(decision)
         } else {
             let config = self.config.lock().await.clone();
-            self.wait_for_tool_approval(crate::tool_approval::classify(
-                &config,
-                event.tool_name,
-                event.args,
-            ))
-            .await
+            let approval = crate::tool_approval::classify(&config, event.tool_name, event.args);
+            let approval =
+                crate::model::scope_model_backends(self.model_backends.clone(), approval).await;
+            self.wait_for_tool_approval(async { approval }).await
         };
         match decision {
             None => ToolCallAction::skip(
