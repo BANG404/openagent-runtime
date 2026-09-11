@@ -563,6 +563,8 @@ pub(super) async fn resume_interrupted_chat_impl(
         false,
         context_compaction_threshold,
         cancel_flag.clone(),
+        state.current_workspace.clone(),
+        state.process_sandbox.clone(),
     );
     let tool_defs = tool_server_handle
         .get_tool_defs(None)

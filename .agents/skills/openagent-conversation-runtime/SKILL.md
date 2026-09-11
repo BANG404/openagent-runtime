@@ -554,6 +554,20 @@ state transition over reconciliation or reconstruction heuristics.
   Continue reading the known unversioned payload, and reject a future payload
   version instead of guessing how to restore it.
 
+## Lifecycle automation
+
+- Persist user-authored lifecycle rules in `Config.automation_hooks`. Runtime
+  commands execute in the active workspace and inherit the managed process
+  sandbox, but do not request tool approval again because saving the rule is
+  the explicit trust boundary.
+- Map model and tool events through Rig's `AgentHook`. Command hooks receive a
+  structured JSON event on stdin; successful stdout and direct message actions
+  become bounded Agent context. Hook failures are advisory diagnostics and must
+  not fail or cancel the chat turn.
+- Keep pre-tool context correlated by Rig's internal call id so parallel calls
+  cannot exchange messages. An after-model message may continue a tool-free
+  run only once; lifecycle automation must never create an unbounded model loop.
+
 ## Verification
 
 Run the smallest relevant Rust/tests first. Then use the

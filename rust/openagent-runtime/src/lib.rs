@@ -1,4 +1,5 @@
 pub mod agent_plugins;
+pub mod automation_hooks;
 pub mod benchmark;
 pub mod channels;
 pub mod chat_lifecycle;

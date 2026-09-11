@@ -614,6 +614,89 @@ async fn resolve_cwd(
     })
 }
 
+pub(crate) struct AutomationCommandOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+}
+
+/// Execute a user-configured lifecycle command in the active workspace.
+/// Hook commands are already explicitly trusted configuration, so approval is
+/// not requested again; managed filesystem and network policy still applies.
+pub(crate) async fn run_automation_command(
+    config: &Arc<Mutex<Config>>,
+    workspace: &WorkspaceArc,
+    process_sandbox: Option<&SharedProcessSandbox>,
+    command: &str,
+    input: &[u8],
+    timeout_secs: u64,
+) -> Result<AutomationCommandOutput, ToolCallError> {
+    let cwd = resolve_cwd(Some("."), workspace).await?;
+    let shell = ShellKind::default_for_cwd(&cwd);
+    let mut cmd = build_shell_command(shell, command, &cwd, None)?;
+    cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox).await?;
+    configure_terminal_child_for_spawn(&mut cmd, Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| ToolCallError(format!("spawn failed: {error}")))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ToolCallError("Failed to open hook command stdin".into()))?;
+    stdin
+        .write_all(input)
+        .await
+        .map_err(|error| ToolCallError(format!("hook stdin failed: {error}")))?;
+    stdin
+        .shutdown()
+        .await
+        .map_err(|error| ToolCallError(format!("hook stdin close failed: {error}")))?;
+    drop(stdin);
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ToolCallError("Failed to capture hook stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ToolCallError("Failed to capture hook stderr".into()))?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs.clamp(1, MAX_FG_TIMEOUT_SECS)),
+        async {
+            let (status, stdout, stderr) = tokio::join!(
+                child.wait(),
+                read_limited_output(stdout, MAX_FG_OUTPUT_BYTES),
+                read_limited_output(stderr, MAX_FG_OUTPUT_BYTES),
+            );
+            Ok::<_, std::io::Error>((status?, stdout?, stderr?))
+        },
+    )
+    .await;
+
+    match result {
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(AutomationCommandOutput {
+                stdout: String::new(),
+                stderr: format!("timed out after {timeout_secs}s"),
+                exit_code: None,
+                timed_out: true,
+            })
+        }
+        Ok(Err(error)) => Err(ToolCallError(format!("command failed: {error}"))),
+        Ok(Ok((status, (stdout, _), (stderr, _)))) => Ok(AutomationCommandOutput {
+            stdout,
+            stderr,
+            exit_code: status.code(),
+            timed_out: false,
+        }),
+    }
+}
+
 // ─── terminal_exec (foreground) ──────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -1829,11 +1912,13 @@ async fn advance_compact_cursor(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::build_shell_command;
     use super::{
-        annotate_wsl_access_failure, build_shell_command, cache_stable_terminal_poll_history,
-        command_requires_approval, now_secs, start_background_session, ShellKind, TerminalBuffer,
-        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool,
-        TerminalSession, TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
+        annotate_wsl_access_failure, cache_stable_terminal_poll_history, command_requires_approval,
+        now_secs, start_background_session, ShellKind, TerminalBuffer, TerminalExecArgs,
+        TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool, TerminalSession,
+        TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]

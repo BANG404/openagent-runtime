@@ -5,17 +5,19 @@ use crate::checkpoint::{
     CheckpointMetadataFields, CheckpointPhase, ProviderRoleReference, SerializableContent,
     SerializableMessage,
 };
-use crate::config::{ApprovalMode, Config};
+use crate::config::{ApprovalMode, AutomationHookEvent, Config};
 use crate::conversation_memory::ConversationMemory;
+use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, SharedRuntimeHandle};
-use crate::tools::AskUserInterruptEnvelope;
+use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
 use crate::RuntimeEventEmitter;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, ModelTurnAction, ModelTurnFinished,
     ObservationAction, RequestPatch, StepEventKind, TextDelta, ToolCall, ToolCallAction,
-    ToolCallDelta,
+    ToolCallDelta, ToolResultAction, ToolResultEvent,
 };
 use rig::message::ToolChoice;
+use rig::tool::ToolOutput;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -46,6 +48,8 @@ pub(crate) struct ChatLifecycleHook {
     conv_id: String,
     checkpoint_writer: Option<PromptCheckpointWriter>,
     turn_control: Arc<ChatCancellation>,
+    workspace: WorkspaceArc,
+    process_sandbox: Option<SharedProcessSandbox>,
     context_compaction_threshold: Arc<AtomicUsize>,
     active_tools: Option<Arc<Vec<String>>>,
     /// Development-only diagnostic: compact exactly once when the agent is
@@ -54,6 +58,9 @@ pub(crate) struct ChatLifecycleHook {
     streamed_tool_call_ids: Arc<Mutex<HashMap<String, String>>>,
     approval_tool_call_ids_claimed: Arc<Mutex<HashSet<String>>>,
     batch_approval_decisions: Arc<Mutex<HashMap<String, crate::tool_approval::ApprovalDecision>>>,
+    pending_pre_tool_context: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pending_model_context: Arc<Mutex<Vec<String>>>,
+    after_model_hook_continued: Arc<AtomicBool>,
 }
 
 /// Persists an application-owned recovery snapshot before every distinct Rig
@@ -948,6 +955,8 @@ impl ChatLifecycleHook {
         force_compaction_after_tool_result: bool,
         context_compaction_threshold: usize,
         turn_control: Arc<ChatCancellation>,
+        workspace: WorkspaceArc,
+        process_sandbox: Option<SharedProcessSandbox>,
     ) -> Self {
         Self {
             config,
@@ -956,6 +965,8 @@ impl ChatLifecycleHook {
             conv_id,
             checkpoint_writer,
             turn_control,
+            workspace,
+            process_sandbox,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
             active_tools: None,
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
@@ -964,6 +975,9 @@ impl ChatLifecycleHook {
             streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
             approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
             batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
+            pending_pre_tool_context: Arc::new(Mutex::new(HashMap::new())),
+            pending_model_context: Arc::new(Mutex::new(Vec::new())),
+            after_model_hook_continued: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1036,13 +1050,10 @@ impl AgentHook for ChatLifecycleHook {
 
     async fn on_model_turn_finished(
         &self,
-        _ctx: &rig::agent::HookContext,
+        ctx: &rig::agent::HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
         let config = self.config.lock().await.clone();
-        if config.approval_mode != ApprovalMode::Auto {
-            return ModelTurnAction::continue_run();
-        }
         let calls = event
             .content
             .iter()
@@ -1058,29 +1069,78 @@ impl AgentHook for ChatLifecycleHook {
                 })
             })
             .collect::<Vec<_>>();
-        if calls.len() < 2 {
-            return ModelTurnAction::continue_run();
+        if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
+            let Some(decisions) = self
+                .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
+                    &config, &calls,
+                ))
+                .await
+            else {
+                return ModelTurnAction::stop(
+                    "Tool calls did not run because the chat was cancelled during approval",
+                );
+            };
+            self.batch_approval_decisions.lock().await.extend(decisions);
         }
 
-        let Some(decisions) = self
-            .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
-                &config, &calls,
-            ))
-            .await
-        else {
-            return ModelTurnAction::stop(
-                "Tool calls did not run because the chat was cancelled during approval",
-            );
-        };
-        self.batch_approval_decisions.lock().await.extend(decisions);
+        let run_id = ctx.run_id().to_string();
+        let messages = crate::automation_hooks::run_automation_hooks(
+            self.config.clone(),
+            self.workspace.clone(),
+            self.process_sandbox.clone(),
+            AutomationHookEvent::AfterModel,
+            crate::automation_hooks::AutomationHookInvocation {
+                conversation_id: &self.conv_id,
+                run_id: &run_id,
+                turn: event.turn,
+                tool_name: None,
+                tool_use_id: None,
+                tool_input: None,
+                tool_response: None,
+            },
+        )
+        .await;
+        if messages.is_empty() {
+            return ModelTurnAction::continue_run();
+        }
+        if calls.is_empty() {
+            if !self.after_model_hook_continued.swap(true, Ordering::SeqCst) {
+                return ModelTurnAction::retry_with_feedback(messages.join("\n\n"));
+            }
+        } else {
+            self.pending_model_context.lock().await.extend(messages);
+        }
         ModelTurnAction::continue_run()
     }
 
     async fn on_tool_call(
         &self,
-        _ctx: &rig::agent::HookContext,
+        ctx: &rig::agent::HookContext,
         event: ToolCall<'_>,
     ) -> ToolCallAction {
+        let run_id = ctx.run_id().to_string();
+        let messages = crate::automation_hooks::run_automation_hooks(
+            self.config.clone(),
+            self.workspace.clone(),
+            self.process_sandbox.clone(),
+            AutomationHookEvent::BeforeTool,
+            crate::automation_hooks::AutomationHookInvocation {
+                conversation_id: &self.conv_id,
+                run_id: &run_id,
+                turn: ctx.turn(),
+                tool_name: Some(event.tool_name),
+                tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
+                tool_input: serde_json::from_str(event.args).ok(),
+                tool_response: None,
+            },
+        )
+        .await;
+        if !messages.is_empty() {
+            self.pending_pre_tool_context
+                .lock()
+                .await
+                .insert(event.internal_call_id.to_string(), messages);
+        }
         let streamed_tool_call_id = self
             .streamed_tool_call_ids
             .lock()
@@ -1172,9 +1232,47 @@ impl AgentHook for ChatLifecycleHook {
         }
     }
 
+    async fn on_tool_result(
+        &self,
+        ctx: &rig::agent::HookContext,
+        event: ToolResultEvent<'_>,
+    ) -> ToolResultAction {
+        let mut messages = self
+            .pending_pre_tool_context
+            .lock()
+            .await
+            .remove(event.internal_call_id)
+            .unwrap_or_default();
+        let run_id = ctx.run_id().to_string();
+        messages.extend(
+            crate::automation_hooks::run_automation_hooks(
+                self.config.clone(),
+                self.workspace.clone(),
+                self.process_sandbox.clone(),
+                AutomationHookEvent::AfterTool,
+                crate::automation_hooks::AutomationHookInvocation {
+                    conversation_id: &self.conv_id,
+                    run_id: &run_id,
+                    turn: ctx.turn(),
+                    tool_name: Some(event.tool_name),
+                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
+                    tool_input: serde_json::from_str(event.args).ok(),
+                    tool_response: Some(event.presentation.render()),
+                },
+            )
+            .await,
+        );
+        if messages.is_empty() {
+            return ToolResultAction::keep();
+        }
+        let mut content = event.presentation.as_content().clone();
+        content.push(rig::message::ToolResultContent::text(messages.join("\n\n")));
+        ToolResultAction::rewrite_output(ToolOutput::content(content))
+    }
+
     async fn on_completion_call(
         &self,
-        _ctx: &rig::agent::HookContext,
+        ctx: &rig::agent::HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
         // Rig emits this event for every model request, including the
@@ -1270,6 +1368,34 @@ impl AgentHook for ChatLifecycleHook {
         }
         let mut request_patch = RequestPatch::new();
         let mut has_request_patch = false;
+        let run_id = ctx.run_id().to_string();
+        let mut automation_context = std::mem::take(&mut *self.pending_model_context.lock().await);
+        automation_context.extend(
+            crate::automation_hooks::run_automation_hooks(
+                self.config.clone(),
+                self.workspace.clone(),
+                self.process_sandbox.clone(),
+                AutomationHookEvent::BeforeModel,
+                crate::automation_hooks::AutomationHookInvocation {
+                    conversation_id: &self.conv_id,
+                    run_id: &run_id,
+                    turn: event.turn,
+                    tool_name: None,
+                    tool_use_id: None,
+                    tool_input: None,
+                    tool_response: None,
+                },
+            )
+            .await,
+        );
+        for (index, text) in automation_context.into_iter().enumerate() {
+            request_patch = request_patch.context(rig::completion::Document {
+                id: format!("automation-hook-{}-{index}", event.turn),
+                text,
+                additional_props: HashMap::new(),
+            });
+            has_request_patch = true;
+        }
         let is_terminal_poll = terminal_poll_history.is_some();
         if let Some(history) = terminal_poll_history {
             request_patch = request_patch.history(history);
@@ -1300,6 +1426,7 @@ impl AgentHook for ChatLifecycleHook {
             StepEventKind::CompletionCall
                 | StepEventKind::ModelTurnFinished
                 | StepEventKind::ToolCall
+                | StepEventKind::ToolResult
                 | StepEventKind::ToolCallDelta
                 | StepEventKind::TextDelta
         )
@@ -1388,6 +1515,8 @@ mod tests {
             false,
             24_000,
             turn_control.clone(),
+            Arc::new(Mutex::new(None)),
+            None,
         );
 
         assert!(!hook.should_handoff_text_delta());
@@ -1408,6 +1537,8 @@ mod tests {
             false,
             24_000,
             Arc::new(ChatCancellation::new()),
+            Arc::new(Mutex::new(None)),
+            None,
         );
 
         assert!(rig::agent::AgentHook::observes(
@@ -1432,6 +1563,8 @@ mod tests {
             false,
             24_000,
             turn_control.clone(),
+            Arc::new(Mutex::new(None)),
+            None,
         );
 
         let (approval_started_tx, approval_started_rx) = tokio::sync::oneshot::channel();

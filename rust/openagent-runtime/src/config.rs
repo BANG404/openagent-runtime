@@ -539,6 +539,39 @@ pub struct ChannelConfig {
     pub slack: SlackChannelConfig,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationHookEvent {
+    BeforeModel,
+    AfterModel,
+    BeforeTool,
+    AfterTool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AutomationHookAction {
+    Command { command: String },
+    AgentMessage { message: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutomationHookConfig {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    pub event: AutomationHookEvent,
+    /// Regex matched against the canonical tool name for tool events.
+    #[serde(default)]
+    pub matcher: String,
+    #[serde(default = "default_automation_hook_timeout_secs")]
+    pub timeout_secs: u64,
+    pub action: AutomationHookAction,
+}
+
 fn default_feishu_domain() -> String {
     "feishu".to_string()
 }
@@ -576,6 +609,9 @@ pub struct Config {
     pub model_retry: ModelRetryConfig,
     #[serde(default)]
     pub flash_agents: FlashAgentsConfig,
+    /// User-authored commands and messages attached to Rig lifecycle events.
+    #[serde(default)]
+    pub automation_hooks: Vec<AutomationHookConfig>,
     /// How tool calls are approved: manually, by the flash model, or never gated.
     #[serde(default)]
     pub approval_mode: ApprovalMode,
@@ -744,6 +780,10 @@ fn default_enabled() -> bool {
     true
 }
 
+fn default_automation_hook_timeout_secs() -> u64 {
+    30
+}
+
 fn default_agent_turn_limit_enabled() -> bool {
     false
 }
@@ -801,6 +841,27 @@ pub fn normalize_config(config: &mut Config) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
+    for hook in &mut config.automation_hooks {
+        hook.id = hook.id.trim().to_string();
+        hook.name = hook.name.trim().to_string();
+        hook.matcher = hook.matcher.trim().to_string();
+        hook.timeout_secs = hook.timeout_secs.clamp(1, 300);
+        match &mut hook.action {
+            AutomationHookAction::Command { command } => {
+                *command = command.trim().to_string();
+            }
+            AutomationHookAction::AgentMessage { message } => {
+                *message = message.trim().to_string();
+            }
+        }
+    }
+    config.automation_hooks.retain(|hook| {
+        !hook.id.is_empty()
+            && match &hook.action {
+                AutomationHookAction::Command { command } => !command.is_empty(),
+                AutomationHookAction::AgentMessage { message } => !message.is_empty(),
+            }
+    });
     if config.agent_max_turns == 0 {
         config.agent_max_turns = default_agent_max_turns();
     }
@@ -990,6 +1051,7 @@ impl Default for Config {
             defaults: DefaultModelsConfig::default(),
             model_retry: ModelRetryConfig::default(),
             flash_agents: FlashAgentsConfig::default(),
+            automation_hooks: Vec::new(),
             approval_mode: ApprovalMode::Off,
             permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
@@ -1222,9 +1284,10 @@ mod tests {
         agent_credentials_configured, agent_for_binding, atomic_write, configured_agent_max_turns,
         context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
         normalize_config, normalize_openai_base_url, openai_request_url, provider_default_base_url,
-        provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode, Config,
-        DefaultModelBinding, McpServerConfig, McpTransport, OpenAiApiMode, ProviderConfig,
-        ReasoningEffort, CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
+        provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode,
+        AutomationHookAction, AutomationHookEvent, Config, DefaultModelBinding, McpServerConfig,
+        McpTransport, OpenAiApiMode, ProviderConfig, ReasoningEffort, CURRENT_CONFIG_VERSION,
+        SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
@@ -1481,6 +1544,43 @@ removed = true
         let config: Config = toml::from_str("").expect("empty config should use field defaults");
 
         assert!(!config.agent_turn_limit_enabled);
+    }
+
+    #[test]
+    fn automation_hooks_round_trip_and_normalize() {
+        let mut config: Config = toml::from_str(
+            r#"
+[[automation_hooks]]
+id = " preflight "
+name = " Review command "
+event = "before_tool"
+matcher = " ^exec_command$ "
+timeout_secs = 900
+
+[automation_hooks.action]
+type = "command"
+command = " printf ready "
+"#,
+        )
+        .expect("automation hook should deserialize");
+
+        normalize_config(&mut config);
+        let hook = &config.automation_hooks[0];
+        assert_eq!(hook.id, "preflight");
+        assert_eq!(hook.name, "Review command");
+        assert_eq!(hook.event, AutomationHookEvent::BeforeTool);
+        assert_eq!(hook.matcher, "^exec_command$");
+        assert_eq!(hook.timeout_secs, 300);
+        assert_eq!(
+            hook.action,
+            AutomationHookAction::Command {
+                command: "printf ready".into()
+            }
+        );
+
+        let serialized = toml::to_string_pretty(&config).expect("automation hook should serialize");
+        let restored: Config = toml::from_str(&serialized).expect("automation hook should restore");
+        assert_eq!(restored.automation_hooks, config.automation_hooks);
     }
 
     #[test]

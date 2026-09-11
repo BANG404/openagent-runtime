@@ -739,6 +739,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         run_kind == "debug_context_compaction",
         context_compaction_threshold,
         cancel_flag.clone(),
+        state.current_workspace.clone(),
+        state.process_sandbox.clone(),
     );
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
