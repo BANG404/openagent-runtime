@@ -1224,6 +1224,30 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 .await;
         }
     }
+    let lifecycle_run_id = conv_id.clone();
+    if interrupt.is_some() {
+        let _ = chat_lifecycle_hook
+            .run_automation_event(
+                crate::config::AutomationHookEvent::Interrupt,
+                &lifecycle_run_id,
+                final_attempt_history.len(),
+            )
+            .await;
+    }
+    let _ = chat_lifecycle_hook
+        .run_automation_event(
+            crate::config::AutomationHookEvent::Stop,
+            &lifecycle_run_id,
+            final_attempt_history.len(),
+        )
+        .await;
+    let _ = chat_lifecycle_hook
+        .run_automation_event(
+            crate::config::AutomationHookEvent::SessionEnd,
+            &lifecycle_run_id,
+            final_attempt_history.len(),
+        )
+        .await;
     let (emitted_checkpoint_id, checkpoint_data, step) = prompt_checkpoint_writer
         .persist_terminal_snapshot(
             phase,

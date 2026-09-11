@@ -542,6 +542,16 @@ pub struct ChannelConfig {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomationHookEvent {
+    SessionStart,
+    SessionEnd,
+    UserPromptSubmit,
+    SubagentStart,
+    SubagentStop,
+    PermissionRequest,
+    PreCompact,
+    PostCompact,
+    Stop,
+    Interrupt,
     BeforeModel,
     AfterModel,
     BeforeTool,

@@ -61,6 +61,8 @@ pub(crate) struct ChatLifecycleHook {
     pending_pre_tool_context: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pending_model_context: Arc<Mutex<Vec<String>>>,
     after_model_hook_continued: Arc<AtomicBool>,
+    session_started_hook_fired: Arc<AtomicBool>,
+    prompt_submit_hook_fired: Arc<AtomicBool>,
 }
 
 /// Persists an application-owned recovery snapshot before every distinct Rig
@@ -978,6 +980,8 @@ impl ChatLifecycleHook {
             pending_pre_tool_context: Arc::new(Mutex::new(HashMap::new())),
             pending_model_context: Arc::new(Mutex::new(Vec::new())),
             after_model_hook_continued: Arc::new(AtomicBool::new(false)),
+            session_started_hook_fired: Arc::new(AtomicBool::new(false)),
+            prompt_submit_hook_fired: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1020,6 +1024,30 @@ impl ChatLifecycleHook {
             internal_call_id.to_string(),
             provider_tool_call_id.to_string(),
         );
+    }
+
+    pub(crate) async fn run_automation_event(
+        &self,
+        event: AutomationHookEvent,
+        run_id: &str,
+        turn: usize,
+    ) -> Vec<String> {
+        crate::automation_hooks::run_automation_hooks(
+            self.config.clone(),
+            self.workspace.clone(),
+            self.process_sandbox.clone(),
+            event,
+            crate::automation_hooks::AutomationHookInvocation {
+                conversation_id: &self.conv_id,
+                run_id,
+                turn,
+                tool_name: None,
+                tool_use_id: None,
+                tool_input: None,
+                tool_response: None,
+            },
+        )
+        .await
     }
 }
 
@@ -1140,6 +1168,30 @@ impl AgentHook for ChatLifecycleHook {
                 .lock()
                 .await
                 .insert(event.internal_call_id.to_string(), messages);
+        }
+        let permission_context = crate::automation_hooks::run_automation_hooks(
+            self.config.clone(),
+            self.workspace.clone(),
+            self.process_sandbox.clone(),
+            AutomationHookEvent::PermissionRequest,
+            crate::automation_hooks::AutomationHookInvocation {
+                conversation_id: &self.conv_id,
+                run_id: &run_id,
+                turn: ctx.turn(),
+                tool_name: Some(event.tool_name),
+                tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
+                tool_input: serde_json::from_str(event.args).ok(),
+                tool_response: None,
+            },
+        )
+        .await;
+        if !permission_context.is_empty() {
+            self.pending_pre_tool_context
+                .lock()
+                .await
+                .entry(event.internal_call_id.to_string())
+                .or_default()
+                .extend(permission_context);
         }
         let streamed_tool_call_id = self
             .streamed_tool_call_ids
@@ -1286,6 +1338,24 @@ impl AgentHook for ChatLifecycleHook {
             .ok();
         let prompt = event.prompt;
         let history = event.history;
+        let run_id = ctx.run_id().to_string();
+        let mut lifecycle_context = Vec::new();
+        if !self.session_started_hook_fired.swap(true, Ordering::SeqCst) {
+            lifecycle_context.extend(
+                self.run_automation_event(AutomationHookEvent::SessionStart, &run_id, event.turn)
+                    .await,
+            );
+        }
+        if !self.prompt_submit_hook_fired.swap(true, Ordering::SeqCst) {
+            lifecycle_context.extend(
+                self.run_automation_event(
+                    AutomationHookEvent::UserPromptSubmit,
+                    &run_id,
+                    event.turn,
+                )
+                .await,
+            );
+        }
         let terminal_poll_history =
             crate::terminal::cache_stable_terminal_poll_history(history, prompt);
         let provider_history = terminal_poll_history.as_deref().unwrap_or(history);
@@ -1349,6 +1419,9 @@ impl AgentHook for ChatLifecycleHook {
         // completion. Persist the canonical snapshot as-is; `prompt` is only
         // a provider projection and must not be materialized a second time.
         if should_compact {
+            let _ = self
+                .run_automation_event(AutomationHookEvent::PreCompact, &run_id, event.turn)
+                .await;
             if let Some(writer) = &self.checkpoint_writer {
                 if let Err(error) = writer.persist(prompt, history).await {
                     return CompletionCallAction::stop(format!(
@@ -1357,6 +1430,9 @@ impl AgentHook for ChatLifecycleHook {
                 }
                 writer.stage_compaction(prompt, history).await;
             }
+            let _ = self
+                .run_automation_event(AutomationHookEvent::PostCompact, &run_id, event.turn)
+                .await;
             return CompletionCallAction::stop(CONTEXT_COMPACTION_INTERRUPT_REASON);
         }
         if let Some(writer) = &self.checkpoint_writer {
@@ -1368,8 +1444,8 @@ impl AgentHook for ChatLifecycleHook {
         }
         let mut request_patch = RequestPatch::new();
         let mut has_request_patch = false;
-        let run_id = ctx.run_id().to_string();
         let mut automation_context = std::mem::take(&mut *self.pending_model_context.lock().await);
+        automation_context.extend(lifecycle_context);
         automation_context.extend(
             crate::automation_hooks::run_automation_hooks(
                 self.config.clone(),

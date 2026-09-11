@@ -26,6 +26,16 @@ pub(crate) struct AutomationHookInvocation<'a> {
 
 fn event_name(event: AutomationHookEvent) -> &'static str {
     match event {
+        AutomationHookEvent::SessionStart => "SessionStart",
+        AutomationHookEvent::SessionEnd => "SessionEnd",
+        AutomationHookEvent::UserPromptSubmit => "UserPromptSubmit",
+        AutomationHookEvent::SubagentStart => "SubagentStart",
+        AutomationHookEvent::SubagentStop => "SubagentStop",
+        AutomationHookEvent::PermissionRequest => "PermissionRequest",
+        AutomationHookEvent::PreCompact => "PreCompact",
+        AutomationHookEvent::PostCompact => "PostCompact",
+        AutomationHookEvent::Stop => "Stop",
+        AutomationHookEvent::Interrupt => "Interrupt",
         AutomationHookEvent::BeforeModel => "BeforeModel",
         AutomationHookEvent::AfterModel => "AfterModel",
         AutomationHookEvent::BeforeTool => "PreToolUse",

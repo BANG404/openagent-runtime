@@ -560,7 +560,11 @@ state transition over reconciliation or reconstruction heuristics.
   commands execute in the active workspace and inherit the managed process
   sandbox, but do not request tool approval again because saving the rule is
   the explicit trust boundary.
-- Map model and tool events through Rig's `AgentHook`. Command hooks receive a
+- Map `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PermissionRequest`,
+  `PreCompact`, `PostCompact`, `Stop`, and `Interrupt` at the chat command
+  boundary, and model/tool events through Rig's `AgentHook`. `SubagentStart`
+  and `SubagentStop` remain reserved for the graph/subagent execution boundary.
+  Command hooks receive a
   structured JSON event on stdin; successful stdout and direct message actions
   become bounded Agent context. Hook failures are advisory diagnostics and must
   not fail or cancel the chat turn.
