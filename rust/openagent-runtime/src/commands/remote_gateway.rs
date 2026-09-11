@@ -1242,19 +1242,6 @@ async fn desktop_product_operation(
                     super::clear_memory(state.runtime.as_ref(), runtime_state, scope).await?,
                 )
             }
-            "list_agent_plugins" => {
-                desktop_operation_value(super::list_agent_plugins(runtime_state).await?)
-            }
-            "install_agent_plugin" => {
-                let source_path = desktop_operation_arg(&request.args, "sourcePath")?;
-                desktop_operation_value(
-                    super::install_agent_plugin(runtime_state, source_path).await?,
-                )
-            }
-            "uninstall_agent_plugin" => {
-                let id = desktop_operation_arg(&request.args, "id")?;
-                desktop_operation_value(super::uninstall_agent_plugin(runtime_state, id).await?)
-            }
             "list_project_drafts" => {
                 let scope = desktop_operation_arg(&request.args, "scope")?;
                 desktop_operation_value(

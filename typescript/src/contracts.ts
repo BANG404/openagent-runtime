@@ -433,9 +433,6 @@ export interface DesktopProductCommandMap {
     response: { user_memory_imported: boolean; agent_memories_imported: number };
   };
   clear_memory: { request: { scope: string }; response: void };
-  list_agent_plugins: { request: Record<string, never>; response: unknown };
-  install_agent_plugin: { request: { sourcePath: string }; response: unknown };
-  uninstall_agent_plugin: { request: { id: string }; response: void };
   list_project_drafts: { request: { scope: string }; response: unknown };
   list_workspace_files: { request: { query?: string | null }; response: string[] };
   test_mcp_server: { request: { server: unknown }; response: unknown };
@@ -527,9 +524,6 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "export_memory_backup",
   "import_memory_backup",
   "clear_memory",
-  "list_agent_plugins",
-  "install_agent_plugin",
-  "uninstall_agent_plugin",
   "list_project_drafts",
   "list_workspace_files",
   "test_mcp_server",

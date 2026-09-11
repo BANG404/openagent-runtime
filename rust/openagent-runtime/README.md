@@ -19,7 +19,7 @@ inputs; a runtime without conversation storage is valid for focused embedded
 and test scenarios.
 
 Portable Agent Plugins are opt-in through
-`RuntimeBuilder::agent_plugins(application_data_root)`. The runtime keeps
+Agent Plugin packages are no longer loaded by the runtime. The runtime keeps
 installed packages under `plugins/` and persistent per-plugin writable state
 under `plugin-data/` beneath that explicit root. It validates the locally
 supported Agent Plugins 1.0.0 contract without fetching schemas at load time,

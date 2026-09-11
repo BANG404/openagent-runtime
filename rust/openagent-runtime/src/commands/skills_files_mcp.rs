@@ -2,55 +2,7 @@ use super::*;
 
 pub async fn list_skills(state: &AppState) -> Result<Vec<SkillMetadata>, String> {
     let workspace = state.current_workspace.lock().await.clone();
-    Ok(skills::load_all_skills_with_plugins(
-        workspace.as_deref(),
-        state.agent_plugin_roots.as_ref(),
-    )
-    .await)
-}
-
-fn agent_plugin_roots(state: &AppState) -> Result<&crate::agent_plugins::AgentPluginRoots, String> {
-    state
-        .agent_plugin_roots
-        .as_ref()
-        .ok_or_else(|| "Agent Plugins are not configured for this runtime".to_string())
-}
-
-pub async fn list_agent_plugins(
-    state: &AppState,
-) -> Result<Vec<crate::agent_plugins::AgentPluginSummary>, String> {
-    let roots = agent_plugin_roots(state)?;
-    Ok(
-        crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
-            .await
-            .into_iter()
-            .map(|plugin| plugin.summary)
-            .collect(),
-    )
-}
-
-pub async fn install_agent_plugin(
-    state: &AppState,
-    source_path: String,
-) -> Result<crate::agent_plugins::AgentPluginSummary, String> {
-    let roots = agent_plugin_roots(state)?.clone();
-    let summary = crate::agent_plugins::install_plugin(
-        PathBuf::from(source_path),
-        roots.packages,
-        roots.data,
-    )
-    .await?;
-    refresh_mcp_servers(state).await?;
-    let _ = state.events.emit("skills-updated", ());
-    Ok(summary)
-}
-
-pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), String> {
-    let roots = agent_plugin_roots(state)?.clone();
-    crate::agent_plugins::uninstall_plugin(id, roots.packages).await?;
-    refresh_mcp_servers(state).await?;
-    let _ = state.events.emit("skills-updated", ());
-    Ok(())
+    Ok(skills::load_all_skills(workspace.as_deref()).await)
 }
 
 pub async fn get_skill_content(path: String) -> Result<String, String> {
@@ -462,13 +414,8 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
 }
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
-    let mut servers = config.mcp.servers.clone();
-    if let Some(roots) = state.agent_plugin_roots.as_ref() {
-        let plugins =
-            crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
-        servers.extend(plugins.into_iter().flat_map(|plugin| plugin.mcp_servers));
-    }
-    servers
+    let _ = state;
+    config.mcp.servers.clone()
 }
 
 pub async fn save_mcp_servers(

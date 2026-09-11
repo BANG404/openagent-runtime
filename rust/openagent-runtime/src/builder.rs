@@ -29,6 +29,8 @@ pub struct RuntimeBuilder {
     model_backends: HashMap<String, SharedModelBackend>,
     process_sandbox: Option<SharedProcessSandbox>,
     tool_servers: Option<(ToolServerHandle, ToolServerHandle)>,
+    // Agent Plugin support was removed; this field remains private only to
+    // preserve the state layout until the next SDK ABI revision.
     agent_plugin_roots: Option<AgentPluginRoots>,
 }
 
@@ -128,13 +130,6 @@ impl RuntimeBuilder {
     /// handles participate in the same canonical Agent loop.
     pub fn tool_servers(mut self, primary: ToolServerHandle, recall: ToolServerHandle) -> Self {
         self.tool_servers = Some((primary, recall));
-        self
-    }
-
-    /// Enable portable Agent Plugins beneath an explicit application-data root.
-    /// The runtime never discovers this location from process environment.
-    pub fn agent_plugins(mut self, application_data_root: impl Into<PathBuf>) -> Self {
-        self.agent_plugin_roots = Some(AgentPluginRoots::under(application_data_root.into()));
         self
     }
 
