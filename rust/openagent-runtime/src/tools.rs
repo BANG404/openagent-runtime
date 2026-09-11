@@ -3507,6 +3507,16 @@ impl Tool for RenderMermaidTool {
                 ))
             }
         };
+        if let Some(result) = runtime
+            .state()
+            .frontend_tool_results
+            .lock()
+            .await
+            .get_mut(&conv_id)
+            .and_then(|results| results.pop_front())
+        {
+            return Ok(result);
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.interrupt_channels.lock().await.insert(

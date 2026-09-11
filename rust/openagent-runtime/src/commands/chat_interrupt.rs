@@ -45,7 +45,40 @@ pub(super) async fn submit_interrupt_response_impl(
         response,
     } = request;
     let mut channels = state.interrupt_channels.lock().await;
-    let channel_id = resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id)?;
+    let channel_id = match resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id) {
+        Ok(channel_id) => channel_id,
+        Err(error) => {
+            drop(channels);
+            let snapshots = state.conversation_snapshots.lock().await;
+            let pending_mermaid = snapshots.get(&conv_id).is_some_and(|snapshot| {
+                let has_call = snapshot.messages.iter().any(|message| {
+                    message.role == "assistant"
+                        && message.content.iter().any(|content| {
+                            matches!(content, crate::checkpoint::SerializableContent::ToolUse { id, name, .. } if id == &interrupt_id && name == "render_mermaid")
+                        })
+                });
+                let resolved = snapshot.messages.iter().any(|message| {
+                    message.role == "user"
+                        && message.content.iter().any(|content| {
+                            matches!(content, crate::checkpoint::SerializableContent::ToolResult { tool_use_id, .. } if tool_use_id == &interrupt_id)
+                        })
+                });
+                has_call && !resolved
+            });
+            drop(snapshots);
+            if pending_mermaid {
+                state
+                    .frontend_tool_results
+                    .lock()
+                    .await
+                    .entry(conv_id)
+                    .or_default()
+                    .push_back(response);
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
     let channel = channels
         .remove(&channel_id)
         .ok_or_else(|| format!("Unknown interrupt_id: {interrupt_id}"))?;
