@@ -180,6 +180,27 @@ macro_rules! configured_api_key_client {
     }};
 }
 
+/// Build a Rig provider client whose completion model speaks the OpenAI
+/// Responses dialect.
+///
+/// Rig's client for these providers is generic over its HTTP client, so a
+/// built-in Responses provider shares [`OpenAiCompatibilityHttpClient`] with the
+/// configurable OpenAI provider instead of waiting for a provider-specific
+/// workaround for the same wire shapes.
+macro_rules! configured_responses_client {
+    ($module:ident, $api_key:expr, $base_url:expr) => {{
+        let builder = rig::providers::$module::Client::builder()
+            .api_key($api_key)
+            .http_client(crate::commands::providers::OpenAiCompatibilityHttpClient::default());
+        let builder = if $base_url.trim().is_empty() {
+            builder
+        } else {
+            builder.base_url($base_url.trim())
+        };
+        builder.build().map_err(|error| error.to_string())?
+    }};
+}
+
 pub(crate) fn emit_provider_auth_device_code(
     events: &crate::RuntimeEventEmitter,
     verification_uri: &str,
@@ -235,7 +256,10 @@ macro_rules! with_provider_completion_model {
                 $body
             }
             "chatgpt" => {
-                let builder = rig::providers::chatgpt::Client::builder();
+                let builder = rig::providers::chatgpt::Client::builder()
+                    .http_client(
+                        crate::commands::providers::OpenAiCompatibilityHttpClient::default(),
+                    );
                 let builder = if $base_url.trim().is_empty() {
                     builder
                 } else {
@@ -304,7 +328,7 @@ macro_rules! with_provider_completion_model {
                 $body
             }
             "xai" => {
-                let client = configured_api_key_client!(xai, $api_key, $base_url);
+                let client = configured_responses_client!(xai, $api_key, $base_url);
                 let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
                 $body
             }
@@ -1222,10 +1246,9 @@ mod tests {
     use rig::message::{AssistantContent, Reasoning, ReasoningContent};
     use std::path::PathBuf;
 
-    /// A provider that completes a `function_call` item before streaming its
-    /// arguments must still reach the tool layer with those arguments.
-    #[tokio::test]
-    async fn responses_stream_restores_arguments_completed_before_the_delta() {
+    /// Serve the captured MiniMax Responses frame order over loopback and return
+    /// the provider base URL.
+    async fn serve_minimax_function_call_stream() -> String {
         use axum::http::header::CONTENT_TYPE;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1239,9 +1262,15 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
+        base_url
+    }
 
-        let client = make_openai_responses_client("test-key", &base_url).unwrap();
-        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
+    /// Drive one completion through `model` and return the arguments rig
+    /// assembled for the provider's function call.
+    async fn captured_tool_arguments<M>(model: M) -> serde_json::Value
+    where
+        M: CompletionModel,
+    {
         let request = model
             .completion_request(rig::completion::Message::user("weather in Paris?"))
             .tool(ToolDefinition {
@@ -1259,19 +1288,44 @@ mod tests {
         while let Some(item) = stream.next().await {
             item.unwrap();
         }
-        let tool_call = stream
+        stream
             .choice
             .iter()
             .find_map(|content| match content {
-                AssistantContent::ToolCall(call) => Some(call.clone()),
+                AssistantContent::ToolCall(call) => Some(call.function.arguments.clone()),
                 _ => None,
             })
-            .expect("the assistant turn should carry the tool call");
+            .expect("the assistant turn should carry the tool call")
+    }
+
+    /// A provider that completes a `function_call` item before streaming its
+    /// arguments must still reach the tool layer with those arguments.
+    #[tokio::test]
+    async fn responses_stream_restores_arguments_completed_before_the_delta() {
+        let base_url = serve_minimax_function_call_stream().await;
+        let client = make_openai_responses_client("test-key", &base_url).unwrap();
+        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
         assert_eq!(
-            tool_call.function.arguments,
+            captured_tool_arguments(model).await,
             serde_json::json!({"city": "Paris"}),
             "arguments streamed after the completed function call must reach the tool layer"
         );
+    }
+
+    /// A built-in provider whose completion model is rig's Responses
+    /// implementation shares the compatibility layer with the configurable
+    /// OpenAI provider, so the same provider quirks cannot reappear per provider.
+    #[tokio::test]
+    async fn built_in_responses_provider_shares_the_compatibility_layer() -> Result<(), String> {
+        let base_url = serve_minimax_function_call_stream().await;
+        let client = configured_responses_client!(xai, "test-key", &base_url);
+        let model = rig::client::CompletionClient::completion_model(&client, "grok-code-fast-1");
+        assert_eq!(
+            captured_tool_arguments(model).await,
+            serde_json::json!({"city": "Paris"}),
+            "a built-in Responses provider must normalize through the shared client"
+        );
+        Ok(())
     }
 
     #[test]
