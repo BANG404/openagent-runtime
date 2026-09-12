@@ -1295,7 +1295,7 @@ pub struct FileChange {
     pub conv_id: String,
     pub checkpoint_id: String,
     pub path: String,
-    /// "write" | "edit"
+    /// "write" | "edit" | "apply_patch" | "delete"
     pub operation: String,
     /// Reverse unified diff (new → old). None = new file (rollback = delete)
     pub old_patch: Option<String>,

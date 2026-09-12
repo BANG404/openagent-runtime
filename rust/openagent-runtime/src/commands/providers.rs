@@ -555,21 +555,51 @@ pub(super) fn resolve_tracked_file_path(raw: &str, workspace: Option<&str>) -> P
     }
 }
 
-pub(super) fn first_apply_patch_path(patch: &str) -> Option<String> {
-    patch.lines().find_map(|line| {
-        line.strip_prefix("*** Update File: ")
-            .or_else(|| line.strip_prefix("*** Add File: "))
-            .or_else(|| line.strip_prefix("*** Delete File: "))
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(ToString::to_string)
-    })
+pub(super) fn apply_patch_paths(patch: &str) -> Vec<(String, String)> {
+    let mut paths = Vec::new();
+    let mut update_source = None;
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        if let Some(path) = trimmed.strip_prefix("*** Update File: ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                update_source = Some(path.to_string());
+                paths.push((path.to_string(), "apply_patch".to_string()));
+            }
+        } else if let Some(path) = trimmed.strip_prefix("*** Add File: ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                paths.push((path.to_string(), "apply_patch".to_string()));
+            }
+        } else if let Some(path) = trimmed.strip_prefix("*** Delete File: ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                paths.push((path.to_string(), "delete".to_string()));
+            }
+        } else if let Some(path) = trimmed.strip_prefix("*** Move to: ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                if let Some(source) = update_source.take() {
+                    if let Some(index) = paths.iter().rposition(|(existing, operation)| {
+                        existing == &source && operation == "apply_patch"
+                    }) {
+                        paths.remove(index);
+                    }
+                    paths.push((path.to_string(), "apply_patch".to_string()));
+                    paths.push((source, "delete".to_string()));
+                } else {
+                    paths.push((path.to_string(), "apply_patch".to_string()));
+                }
+            }
+        }
+    }
+    paths
 }
 
 // ─── Streaming macro with file-change tracking ────────────────────────────────
 //
-// $snapshot_q : &mut VecDeque<Option<(String, Option<String>, String)>>
-//               Each element = Option<(file_path, old_content, operation)>
+// $snapshot_q : &mut VecDeque<Option<Vec<(String, Option<String>, String)>>>
+//               Each element = all paths touched by one file-changing tool call
 // $pending_fc : &mut Vec<FileChange>
 // $tools_used : &mut Vec<String>
 // $ck_id      : &str  (checkpoint_id for new FileChange records)
@@ -1020,30 +1050,30 @@ macro_rules! stream_chat_agent_tracked {
 
                         // Capture pre-write file state before the tool runs
                         if tc_name == "write_file" || tc_name == "edit_file" || tc_name == "apply_patch" {
-                            let file_path = tc_args
-                                .get("file_path")
-                                .and_then(|v| v.as_str())
-                                .map(ToString::to_string)
-                                .or_else(|| {
-                                    tc_args
-                                        .get("patch")
-                                        .and_then(|v| v.as_str())
-                                        .and_then(first_apply_patch_path)
-                                });
-                            let file_path = file_path.as_deref().map(|raw| async {
-                                    let state = $runtime.state();
-                                    let workspace = state.current_workspace.lock().await.clone();
-                                    resolve_tracked_file_path(raw, workspace.as_deref())
-                                        .to_string_lossy()
-                                        .to_string()
-                                });
-                            if let Some(fp) = file_path {
-                                let fp = fp.await;
-                                let old = tokio::fs::read_to_string(&fp).await.ok();
-                                $snapshot_q.push_back(Some((fp, old, tc_name)));
+                            let paths = if tc_name == "apply_patch" {
+                                tc_args
+                                    .get("patch")
+                                    .and_then(|value| value.as_str())
+                                    .map(apply_patch_paths)
+                                    .unwrap_or_default()
                             } else {
-                                $snapshot_q.push_back(None);
+                                tc_args
+                                    .get("file_path")
+                                    .and_then(|value| value.as_str())
+                                    .map(|path| vec![(path.to_string(), tc_name.clone())])
+                                    .unwrap_or_default()
+                            };
+                            let mut snapshots = Vec::new();
+                            for (raw, operation) in paths {
+                                let state = $runtime.state();
+                                let workspace = state.current_workspace.lock().await.clone();
+                                let fp = resolve_tracked_file_path(&raw, workspace.as_deref())
+                                    .to_string_lossy()
+                                    .to_string();
+                                let old = tokio::fs::read_to_string(&fp).await.ok();
+                                snapshots.push((fp, old, operation));
                             }
+                            $snapshot_q.push_back((!snapshots.is_empty()).then_some(snapshots));
                         } else {
                             $snapshot_q.push_back(None);
                         }
@@ -1108,32 +1138,25 @@ macro_rules! stream_chat_agent_tracked {
                         }
 
                         // Match with corresponding pre-write snapshot
-                        if let Some(Some((fp, old_content, op))) = $snapshot_q.pop_front() {
-                            let seq = $pending_fc.len() as i64;
-                            if let Ok(new_content) = tokio::fs::read_to_string(&fp).await {
-                                // Only record if the file actually changed; a failed tool call
-                                // (e.g. write_file on existing file, edit_file with missing
-                                // old_string) leaves the file untouched — skip those.
-                                let changed = old_content
-                                    .as_deref()
-                                    .map(|o| o != new_content.as_str())
-                                    .unwrap_or(true);
+                        if let Some(Some(snapshots)) = $snapshot_q.pop_front() {
+                            for (fp, old_content, op) in snapshots {
+                                let new_content = tokio::fs::read_to_string(&fp).await.ok();
+                                let new_text = new_content.clone().unwrap_or_default();
+                                let changed = old_content.as_deref() != new_content.as_deref();
                                 if changed {
                                     let new_hash = format!(
                                         "{:x}",
-                                        sha2::Sha256::digest(new_content.as_bytes())
+                                        sha2::Sha256::digest(new_text.as_bytes())
                                     );
                                     let (old_patch, old_content_z) =
                                         if let Some(ref old) = old_content {
-                                            let patch =
-                                                diffy::create_patch(&new_content, old).to_string();
+                                            let patch = diffy::create_patch(&new_text, old).to_string();
                                             let z = zstd::encode_all(old.as_bytes(), 3).ok();
                                             (Some(patch), z)
                                         } else {
                                             (None, None)
                                         };
-                                    let new_content_z =
-                                        zstd::encode_all(new_content.as_bytes(), 3).ok();
+                                    let new_content_z = zstd::encode_all(new_text.as_bytes(), 3).ok();
                                     let file_change = FileChange {
                                         id: uuid::Uuid::new_v4().to_string(),
                                         conv_id: $cid.to_string(),
@@ -1144,18 +1167,14 @@ macro_rules! stream_chat_agent_tracked {
                                         old_content_z,
                                         new_content_z,
                                         new_hash: Some(new_hash),
-                                        seq,
+                                        seq: $pending_fc.len() as i64,
                                         created_at: now_secs(),
                                     };
                                     $pending_fc.push(file_change.clone());
-                                    // File changes are persisted when the turn reaches a terminal
-                                    // checkpoint, but the composer banner should reflect a successful
-                                    // write as soon as its tool result arrives.
                                     runtime_events.emit("chat-file-change", serde_json::json!({
                                         "conv_id": $cid,
                                         "change": file_change,
-                                    }))
-                                    .ok();
+                                    })).ok();
                                 }
                             }
                         }
@@ -1188,7 +1207,7 @@ macro_rules! stream_chat_agent_tracked {
 
 #[cfg(test)]
 mod tests {
-    use super::{reasoning_to_stream_text, resolve_tracked_file_path};
+    use super::{apply_patch_paths, reasoning_to_stream_text, resolve_tracked_file_path};
     use rig::message::{Reasoning, ReasoningContent};
     use std::path::PathBuf;
 
@@ -1198,6 +1217,21 @@ mod tests {
         assert_eq!(
             resolve_tracked_file_path("nested/file.txt", workspace.to_str()),
             workspace.join("nested/file.txt")
+        );
+    }
+
+    #[test]
+    fn apply_patch_tracking_covers_every_file_and_move_endpoint() {
+        assert_eq!(
+            apply_patch_paths(
+                "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n@@\n-old\n+new\n*** Add File: added.txt\n+added\n*** Delete File: removed.txt\n*** End Patch"
+            ),
+            vec![
+                ("new.txt".into(), "apply_patch".into()),
+                ("old.txt".into(), "delete".into()),
+                ("added.txt".into(), "apply_patch".into()),
+                ("removed.txt".into(), "delete".into()),
+            ]
         );
     }
 

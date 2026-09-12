@@ -487,6 +487,12 @@ pub(super) async fn load_file_change(
 }
 
 pub(super) async fn apply_forward(change: &FileChange) -> Result<String, String> {
+    if change.operation == "delete" {
+        tokio::fs::remove_file(&change.path)
+            .await
+            .map_err(|e| format!("Failed to delete {}: {}", change.path, e))?;
+        return Ok(format!("Deleted {}", change.path));
+    }
     let z = change.new_content_z.as_ref().ok_or_else(|| {
         format!(
             "Cannot forward-replay {}: no new content stored",
@@ -515,9 +521,19 @@ pub(super) async fn apply_revert(change: &FileChange) -> Result<String, String> 
         return Ok(format!("Deleted {}", change.path));
     }
 
-    let current = tokio::fs::read_to_string(&change.path)
-        .await
-        .map_err(|e| format!("Cannot read {}: {}", change.path, e))?;
+    let current = match tokio::fs::read_to_string(&change.path).await {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(z) = &change.old_content_z {
+                let old_bytes = zstd::decode_all(z.as_slice())
+                    .map_err(|e| format!("Decompression failed: {e}"))?;
+                atomic_write_bytes(&change.path, &old_bytes).await?;
+                return Ok(format!("Restored {}", change.path));
+            }
+            return Err(format!("Cannot read {}: {}", change.path, error));
+        }
+        Err(error) => return Err(format!("Cannot read {}: {}", change.path, error)),
+    };
 
     let current_hash = format!("{:x}", sha2::Sha256::digest(current.as_bytes()));
     let file_unchanged = change.new_hash.as_deref() == Some(current_hash.as_str());

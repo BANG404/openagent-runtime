@@ -183,15 +183,16 @@ state transition over reconciliation or reconstruction heuristics.
   `exec_command` returns a session id and a temporary observation; subsequent
   polling or stdin writes use `write_stdin` and preserve the existing
   terminal-poll projection contract.
-- Keep `apply_patch` provider guidance syntactically exact. Its description and
+- Keep `apply_patch` provider guidance Codex-compatible. Its description and
   parameter schema must show the literal `*** Add File:`, `*** Update File:`,
-  and `*** Delete File:` headers so models do not spend recovery turns guessing
-  the mutation grammar. Every added line, including an empty line, must carry
-  its `+` marker; update context lines must carry their leading space. Use one
-  operation per path, combine multiple edits into one update hunk set, and
-  prefer standard `@@ -old_start,old_count +new_start,new_count @@` ranges when
-  repeated context could be ambiguous. The runtime rejects stale or
-  incorrectly counted context instead of applying a fuzzy first match.
+  and `*** Delete File:` headers, plus `*** Move to:` and `*** End of File`
+  when those forms are supported. Use one operation per path, combine multiple
+  edits into one update hunk set, and prefer standard
+  `@@ -old_start,old_count +new_start,new_count @@` ranges when repeated context
+  could be ambiguous. Matching tries exact lines first and then Codex's bounded
+  whitespace-tolerant context search; a stale patch still fails when no bounded
+  match exists. Every added line normally carries `+`; the parser also accepts
+  Codex's bare blank update-context line.
 - Keep website navigation out of the model-facing tool registry. The desktop
   right sidebar owns its browser address and navigation state; agents expose
   websites as ordinary `Url` references rather than mounting remote content in

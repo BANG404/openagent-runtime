@@ -650,7 +650,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         span.record("gen_ai.tools", names.as_str());
     }
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
-    let mut snapshot_q: VecDeque<Option<(String, Option<String>, String)>> = VecDeque::new();
+    let mut snapshot_q: VecDeque<Option<Vec<(String, Option<String>, String)>>> = VecDeque::new();
     let mut pending_fc: Vec<FileChange> = Vec::new();
     let mut tools_used: Vec<String> = Vec::new();
     let request_trace = serde_json::to_string_pretty(&serde_json::json!({

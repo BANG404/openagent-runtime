@@ -745,8 +745,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
     // Queue: positional match between tool-call and tool-result events.
-    // Element = None (non-file tool) | Some((file_path, old_content, operation))
-    let mut snapshot_q: VecDeque<Option<(String, Option<String>, String)>> = VecDeque::new();
+    // Element = None (non-file tool) | all path snapshots for one file-changing tool call.
+    let mut snapshot_q: VecDeque<Option<Vec<(String, Option<String>, String)>>> = VecDeque::new();
     let mut pending_fc: Vec<FileChange> = Vec::new();
     let mut tools_used: Vec<String> = Vec::new();
     let mut full_response = String::new();
