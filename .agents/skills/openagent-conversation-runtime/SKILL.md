@@ -163,14 +163,22 @@ state transition over reconciliation or reconstruction heuristics.
   stream untouched. Rig silently skips a frame it cannot decode, and the
   terminal `response.completed` frame carries provider usage, so one undecodable
   frame becomes "the provider reported no usage" and removes the transcript's
-  cache-utilization footer. Two shapes require it: an echoed `top_p` number,
+  cache-utilization footer. Three shapes require it: an echoed `top_p` number,
   which cannot decode through Rig's flattened `additional_parameters` while this
   build enables `serde_json/arbitrary_precision` (through `starlark`, via the
-  pinned Codex helpers), and a provider's explicit `null` for array-valued
-  fields such as `tools` and `output`. Keep the normalization in that
-  compatibility client rather than per provider config, and cover it with a
-  test that decodes a captured provider frame through Rig's own Responses
-  decoder.
+  pinned Codex helpers); a provider's explicit `null` for array-valued fields
+  such as `tools` and `output`; and a completed `function_call` item that
+  arrives with empty arguments on `response.output_item.done` before the
+  provider streams them, which leaves Rig holding a tool call that would run
+  with no arguments. Restore that call from the terminal frame's
+  `response.output` item, keyed by item id and then output index. Defer whole
+  SSE events rather than individual lines: an SSE parser joins the `data:`
+  fields of one event, so a replayed line would corrupt the frame it lands
+  beside. Keep the normalization in that compatibility client rather than per
+  provider config; cover each shape with a test that decodes a captured provider
+  frame through Rig's own Responses decoder, and cover the completed function
+  call through the compatibility client so the assembled tool call's arguments
+  are asserted.
 - Construct Anthropic models through Rig's fallback-bearing model entry point
   so Anthropic-compatible model names outside Rig's Claude catalog still carry
   the required conservative `max_tokens` value.

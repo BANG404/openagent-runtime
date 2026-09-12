@@ -1213,9 +1213,66 @@ macro_rules! stream_chat_agent_tracked {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_patch_paths, reasoning_to_stream_text, resolve_tracked_file_path};
-    use rig::message::{Reasoning, ReasoningContent};
+    use super::{
+        apply_patch_paths, make_openai_responses_client, reasoning_to_stream_text,
+        resolve_tracked_file_path,
+    };
+    use futures::StreamExt;
+    use rig::completion::{CompletionModel, ToolDefinition};
+    use rig::message::{AssistantContent, Reasoning, ReasoningContent};
     use std::path::PathBuf;
+
+    /// A provider that completes a `function_call` item before streaming its
+    /// arguments must still reach the tool layer with those arguments.
+    #[tokio::test]
+    async fn responses_stream_restores_arguments_completed_before_the_delta() {
+        use axum::http::header::CONTENT_TYPE;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(|| async {
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                crate::openai_compat::minimax_function_call_stream(),
+            )
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = make_openai_responses_client("test-key", &base_url).unwrap();
+        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
+        let request = model
+            .completion_request(rig::completion::Message::user("weather in Paris?"))
+            .tool(ToolDefinition {
+                name: "get_weather".to_string(),
+                description: "Get the weather for a city".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                }),
+            })
+            .build();
+
+        let mut stream = model.stream(request).await.unwrap();
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+        let tool_call = stream
+            .choice
+            .iter()
+            .find_map(|content| match content {
+                AssistantContent::ToolCall(call) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("the assistant turn should carry the tool call");
+        assert_eq!(
+            tool_call.function.arguments,
+            serde_json::json!({"city": "Paris"}),
+            "arguments streamed after the completed function call must reach the tool layer"
+        );
+    }
 
     #[test]
     fn tracked_relative_file_paths_resolve_from_workspace() {
