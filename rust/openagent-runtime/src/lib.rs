@@ -29,6 +29,7 @@ pub mod wsl;
 mod builder;
 mod cancellation;
 mod events;
+mod openai_compat;
 mod workspace_fs;
 
 pub use builder::{RuntimeBootstrap, RuntimeBuilder, RuntimeBuilderError};

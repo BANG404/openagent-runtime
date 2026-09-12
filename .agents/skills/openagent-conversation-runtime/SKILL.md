@@ -158,6 +158,19 @@ state transition over reconciliation or reconstruction heuristics.
   host, API root, or complete endpoint back to one API root before Rig appends
   `/responses` or `/chat/completions`; keep reasoning parameters and supported
   document inputs aligned with the selected dialect.
+- Normalize OpenAI-compatible Responses *frames* in the runtime's compatibility
+  HTTP client before Rig decodes them, leaving every other byte of the event
+  stream untouched. Rig silently skips a frame it cannot decode, and the
+  terminal `response.completed` frame carries provider usage, so one undecodable
+  frame becomes "the provider reported no usage" and removes the transcript's
+  cache-utilization footer. Two shapes require it: an echoed `top_p` number,
+  which cannot decode through Rig's flattened `additional_parameters` while this
+  build enables `serde_json/arbitrary_precision` (through `starlark`, via the
+  pinned Codex helpers), and a provider's explicit `null` for array-valued
+  fields such as `tools` and `output`. Keep the normalization in that
+  compatibility client rather than per provider config, and cover it with a
+  test that decodes a captured provider frame through Rig's own Responses
+  decoder.
 - Construct Anthropic models through Rig's fallback-bearing model entry point
   so Anthropic-compatible model names outside Rig's Claude catalog still carry
   the required conservative `max_tokens` value.

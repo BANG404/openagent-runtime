@@ -125,7 +125,22 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
     where
         T: Into<Bytes> + WasmCompatSend,
     {
-        self.inner.send_streaming(omit_openai_image_detail(request))
+        let request = omit_openai_image_detail(request);
+        // Compatible services answer the Responses API with wire shapes rig
+        // cannot always decode; a dropped terminal frame silently loses the
+        // provider's token usage, which the transcript's cache footer needs.
+        let is_responses = request.uri().path().ends_with("/responses");
+        let inner = self.inner.clone();
+        async move {
+            let response = inner.send_streaming(request).await?;
+            if is_responses {
+                let (parts, body) = response.into_parts();
+                let body: rig::http_client::sse::BoxedStream =
+                    Box::pin(crate::openai_compat::ResponsesSseStream::new(body));
+                return Ok(Response::from_parts(parts, body));
+            }
+            Ok(response)
+        }
     }
 }
 
