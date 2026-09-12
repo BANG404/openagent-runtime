@@ -666,6 +666,52 @@ pub(super) async fn revert_uncommitted_file_changes(changes: &[FileChange]) {
     }
 }
 
+/// Materialize file changes after a tool has already run.
+///
+/// Normal streamed tool calls capture their pre-write snapshots in
+/// `providers.rs` and consume them when the matching result arrives. An
+/// approval resume executes the approved call before starting that stream, so
+/// it must use the same post-write materialization path explicitly.
+pub(super) async fn file_changes_from_snapshots(
+    snapshots: Vec<(String, Option<String>, String)>,
+    conv_id: &str,
+    checkpoint_id: &str,
+    seq_start: usize,
+) -> Vec<FileChange> {
+    let mut changes = Vec::new();
+    for (path, old_content, operation) in snapshots {
+        let new_content = tokio::fs::read_to_string(&path).await.ok();
+        let new_text = new_content.clone().unwrap_or_default();
+        if old_content.as_deref() == new_content.as_deref() {
+            continue;
+        }
+
+        let new_hash = format!("{:x}", sha2::Sha256::digest(new_text.as_bytes()));
+        let (old_patch, old_content_z) = if let Some(ref old) = old_content {
+            let patch = diffy::create_patch(&new_text, old).to_string();
+            let compressed = zstd::encode_all(old.as_bytes(), 3).ok();
+            (Some(patch), compressed)
+        } else {
+            (None, None)
+        };
+        let new_content_z = zstd::encode_all(new_text.as_bytes(), 3).ok();
+        changes.push(FileChange {
+            id: uuid::Uuid::new_v4().to_string(),
+            conv_id: conv_id.to_string(),
+            checkpoint_id: checkpoint_id.to_string(),
+            path,
+            operation,
+            old_patch,
+            old_content_z,
+            new_content_z,
+            new_hash: Some(new_hash),
+            seq: (seq_start + changes.len()) as i64,
+            created_at: now_secs(),
+        });
+    }
+    changes
+}
+
 fn bind_file_changes_to_checkpoint(changes: &mut [FileChange], checkpoint_id: &str) {
     // Tool execution starts before the terminal checkpoint exists, so its
     // tracking ID must be replaced before branch-scoped records become durable.
@@ -1105,8 +1151,8 @@ pub(super) async fn load_mentioned_drafts_context(
 mod draft_mention_tests {
     use super::{
         await_compaction_request, bind_file_changes_to_checkpoint, chat_model_attempt_plan,
-        chat_model_attempt_queue, pending_interrupt_call, unresolved_tool_calls,
-        CompactionRequestOutcome, PendingToolCall,
+        chat_model_attempt_queue, file_changes_from_snapshots, pending_interrupt_call,
+        unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
     };
     use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable, FileChange};
     use rig::completion::Message;
@@ -1214,6 +1260,48 @@ mod draft_mention_tests {
 
         assert!(matches!(result, CompactionRequestOutcome::Cancelled));
         assert!(!cancellation.is_model_request_active());
+    }
+
+    #[tokio::test]
+    async fn file_changes_from_approval_snapshots_records_updates_and_deletes() {
+        let root = tempfile::tempdir().expect("temporary workspace");
+        let updated = root.path().join("updated.txt");
+        let deleted = root.path().join("deleted.txt");
+        tokio::fs::write(&updated, "before\n")
+            .await
+            .expect("write updated fixture");
+        tokio::fs::write(&deleted, "gone\n")
+            .await
+            .expect("write deleted fixture");
+
+        let snapshots = vec![
+            (
+                updated.to_string_lossy().to_string(),
+                Some("before\n".to_string()),
+                "apply_patch".to_string(),
+            ),
+            (
+                deleted.to_string_lossy().to_string(),
+                Some("gone\n".to_string()),
+                "delete".to_string(),
+            ),
+        ];
+        tokio::fs::write(&updated, "after\n")
+            .await
+            .expect("apply updated fixture");
+        tokio::fs::remove_file(&deleted)
+            .await
+            .expect("apply deleted fixture");
+
+        let changes = file_changes_from_snapshots(snapshots, "conv", "checkpoint", 4).await;
+
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].operation, "apply_patch");
+        assert_eq!(changes[0].seq, 4);
+        assert_eq!(changes[1].operation, "delete");
+        assert_eq!(changes[1].seq, 5);
+        assert!(changes.iter().all(|change| change.old_content_z.is_some()));
+        assert!(changes.iter().all(|change| change.new_content_z.is_some()));
     }
 
     #[test]

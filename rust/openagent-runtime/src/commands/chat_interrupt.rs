@@ -222,6 +222,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     // An approval resolves the pending tool call itself. The model sees the
     // actual output (or denial), never the raw form response, and does not need
     // to repeat the call.
+    let mut approved_file_snapshots = Vec::new();
     let mut resolved_tool_output = response.clone();
     if tool_call.name == "render_mermaid" {
         // Mermaid is frontend-assisted, not an approval request. The frontend
@@ -285,6 +286,12 @@ pub(super) async fn resume_interrupted_chat_impl(
             .and_then(|v| v.get("values")?.get("approved")?.as_bool())
             .unwrap_or(false);
         resolved_tool_output = if approved {
+            approved_file_snapshots = super::providers::snapshot_tool_file_state(
+                state,
+                &tool_call.name,
+                &tool_call.arguments,
+            )
+            .await;
             let args = serde_json::to_string(&tool_call.arguments)
                 .map_err(|error| format!("Failed to serialize approved tool arguments: {error}"))?;
             let base = state.tool_server.lock().await.clone();
@@ -501,6 +508,13 @@ pub(super) async fn resume_interrupted_chat_impl(
     // resumed or the frontend is told that the tool completed. This recovery
     // node also becomes the immutable parent for cancellation/failure paths.
     let approval_checkpoint_id = uuid::Uuid::new_v4().to_string();
+    let mut pending_fc = super::chat_common::file_changes_from_snapshots(
+        approved_file_snapshots,
+        &conv_id,
+        &approval_checkpoint_id,
+        0,
+    )
+    .await;
     let approval_step = approval_checkpoint_payload
         .messages
         .iter()
@@ -549,6 +563,18 @@ pub(super) async fn resume_interrupted_chat_impl(
         .lock()
         .await
         .insert(conv_id.clone(), approval_checkpoint_payload.clone());
+    for change in &pending_fc {
+        state
+            .events
+            .emit(
+                "chat-file-change",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "change": change,
+                }),
+            )
+            .ok();
+    }
     state
         .events
         .emit(
@@ -651,7 +677,6 @@ pub(super) async fn resume_interrupted_chat_impl(
     }
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
     let mut snapshot_q: VecDeque<Option<Vec<(String, Option<String>, String)>>> = VecDeque::new();
-    let mut pending_fc: Vec<FileChange> = Vec::new();
     let mut tools_used: Vec<String> = Vec::new();
     let request_trace = serde_json::to_string_pretty(&serde_json::json!({
         "run_kind": "interrupt",

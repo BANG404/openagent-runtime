@@ -596,6 +596,38 @@ pub(super) fn apply_patch_paths(patch: &str) -> Vec<(String, String)> {
     paths
 }
 
+pub(super) async fn snapshot_tool_file_state(
+    state: &AppState,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Vec<(String, Option<String>, String)> {
+    if !matches!(tool_name, "write_file" | "edit_file" | "apply_patch") {
+        return Vec::new();
+    }
+    let paths = if tool_name == "apply_patch" {
+        args.get("patch")
+            .and_then(|value| value.as_str())
+            .map(apply_patch_paths)
+            .unwrap_or_default()
+    } else {
+        args.get("file_path")
+            .and_then(|value| value.as_str())
+            .map(|path| vec![(path.to_string(), tool_name.to_string())])
+            .unwrap_or_default()
+    };
+
+    let mut snapshots = Vec::new();
+    for (raw, operation) in paths {
+        let workspace = state.current_workspace.lock().await.clone();
+        let path = resolve_tracked_file_path(&raw, workspace.as_deref())
+            .to_string_lossy()
+            .to_string();
+        let old_content = tokio::fs::read_to_string(&path).await.ok();
+        snapshots.push((path, old_content, operation));
+    }
+    snapshots
+}
+
 // ─── Streaming macro with file-change tracking ────────────────────────────────
 //
 // $snapshot_q : &mut VecDeque<Option<Vec<(String, Option<String>, String)>>>
@@ -1050,29 +1082,12 @@ macro_rules! stream_chat_agent_tracked {
 
                         // Capture pre-write file state before the tool runs
                         if tc_name == "write_file" || tc_name == "edit_file" || tc_name == "apply_patch" {
-                            let paths = if tc_name == "apply_patch" {
-                                tc_args
-                                    .get("patch")
-                                    .and_then(|value| value.as_str())
-                                    .map(apply_patch_paths)
-                                    .unwrap_or_default()
-                            } else {
-                                tc_args
-                                    .get("file_path")
-                                    .and_then(|value| value.as_str())
-                                    .map(|path| vec![(path.to_string(), tc_name.clone())])
-                                    .unwrap_or_default()
-                            };
-                            let mut snapshots = Vec::new();
-                            for (raw, operation) in paths {
-                                let state = $runtime.state();
-                                let workspace = state.current_workspace.lock().await.clone();
-                                let fp = resolve_tracked_file_path(&raw, workspace.as_deref())
-                                    .to_string_lossy()
-                                    .to_string();
-                                let old = tokio::fs::read_to_string(&fp).await.ok();
-                                snapshots.push((fp, old, operation));
-                            }
+                            let snapshots = snapshot_tool_file_state(
+                                $runtime.state(),
+                                &tc_name,
+                                &tc_args,
+                            )
+                            .await;
                             $snapshot_q.push_back((!snapshots.is_empty()).then_some(snapshots));
                         } else {
                             $snapshot_q.push_back(None);
@@ -1139,43 +1154,19 @@ macro_rules! stream_chat_agent_tracked {
 
                         // Match with corresponding pre-write snapshot
                         if let Some(Some(snapshots)) = $snapshot_q.pop_front() {
-                            for (fp, old_content, op) in snapshots {
-                                let new_content = tokio::fs::read_to_string(&fp).await.ok();
-                                let new_text = new_content.clone().unwrap_or_default();
-                                let changed = old_content.as_deref() != new_content.as_deref();
-                                if changed {
-                                    let new_hash = format!(
-                                        "{:x}",
-                                        sha2::Sha256::digest(new_text.as_bytes())
-                                    );
-                                    let (old_patch, old_content_z) =
-                                        if let Some(ref old) = old_content {
-                                            let patch = diffy::create_patch(&new_text, old).to_string();
-                                            let z = zstd::encode_all(old.as_bytes(), 3).ok();
-                                            (Some(patch), z)
-                                        } else {
-                                            (None, None)
-                                        };
-                                    let new_content_z = zstd::encode_all(new_text.as_bytes(), 3).ok();
-                                    let file_change = FileChange {
-                                        id: uuid::Uuid::new_v4().to_string(),
-                                        conv_id: $cid.to_string(),
-                                        checkpoint_id: $ck_id.to_string(),
-                                        path: fp,
-                                        operation: op,
-                                        old_patch,
-                                        old_content_z,
-                                        new_content_z,
-                                        new_hash: Some(new_hash),
-                                        seq: $pending_fc.len() as i64,
-                                        created_at: now_secs(),
-                                    };
-                                    $pending_fc.push(file_change.clone());
-                                    runtime_events.emit("chat-file-change", serde_json::json!({
-                                        "conv_id": $cid,
-                                        "change": file_change,
-                                    })).ok();
-                                }
+                            for file_change in crate::commands::chat_common::file_changes_from_snapshots(
+                                snapshots,
+                                $cid,
+                                $ck_id,
+                                $pending_fc.len(),
+                            )
+                            .await
+                            {
+                                $pending_fc.push(file_change.clone());
+                                runtime_events.emit("chat-file-change", serde_json::json!({
+                                    "conv_id": $cid,
+                                    "change": file_change,
+                                })).ok();
                             }
                         }
                     }
