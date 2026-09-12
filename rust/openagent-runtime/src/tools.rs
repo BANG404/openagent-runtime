@@ -2125,17 +2125,17 @@ pub struct ApplyPatchArgs {
 
 #[derive(Debug)]
 enum PatchOperation {
-    Add {
-        path: String,
-        lines: Vec<String>,
-    },
-    Update {
-        path: String,
-        hunks: Vec<Vec<String>>,
-    },
-    Delete {
-        path: String,
-    },
+    Add { path: String, lines: Vec<String> },
+    Update { path: String, hunks: Vec<PatchHunk> },
+    Delete { path: String },
+}
+
+#[derive(Debug)]
+struct PatchHunk {
+    lines: Vec<String>,
+    old_start: Option<usize>,
+    old_count: Option<usize>,
+    new_count: Option<usize>,
 }
 
 /// Apply exact-context edits through one compact, workspace-authorized tool.
@@ -2151,7 +2151,7 @@ impl Tool for ApplyPatchTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Apply an exact-context patch. Use this exact format: *** Begin Patch, then *** Add File: path, *** Update File: path, or *** Delete File: path, then *** End Patch. Added and replacement lines start with +, removed lines with -, and context lines with a space. Paths are relative to the workspace.".to_string()
+        "Apply an exact-context patch. Use this exact format: *** Begin Patch, then one *** Add File: path, *** Update File: path, or *** Delete File: path operation per path, then *** End Patch. Add File lines start with + (including blank lines); update additions start with +, removals with -, and context lines with one leading space (including blank context lines). Update hunks may use @@ or standard @@ -old_start,old_count +new_start,new_count @@ headers. Paths are relative to the workspace.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -2159,7 +2159,7 @@ impl Tool for ApplyPatchTool {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "patch": { "type": "string", "description": "Exact OpenAgent patch text. Example: *** Begin Patch\n*** Add File: notes.txt\n+hello\n*** End Patch" }
+                "patch": { "type": "string", "description": "Exact OpenAgent patch text. Every content line must have a marker, including blank lines. Example: *** Begin Patch\n*** Add File: notes.txt\n+hello\n+\n+world\n*** End Patch" }
             },
             "required": ["patch"]
         })
@@ -2206,8 +2206,16 @@ impl Tool for ApplyPatchTool {
                         .map_err(|e| ToolCallError(format!("Cannot read {path} for patch: {e}")))?;
                     let had_newline = original.ends_with('\n');
                     let mut lines = original.lines().map(str::to_string).collect::<Vec<_>>();
+                    let mut line_offset = 0isize;
                     for hunk in hunks {
-                        apply_patch_hunk(&mut lines, &hunk, &path)?;
+                        let expected_position = hunk.old_start.map(|start| {
+                            (start.saturating_sub(1) as isize + line_offset).max(0) as usize
+                        });
+                        apply_patch_hunk_at(&mut lines, &hunk.lines, &path, expected_position)?;
+                        if let (Some(old_count), Some(new_count)) = (hunk.old_count, hunk.new_count)
+                        {
+                            line_offset += new_count as isize - old_count as isize;
+                        }
                     }
                     let mut content = lines.join("\n");
                     if had_newline {
@@ -2289,13 +2297,23 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
             index += 1;
         }
         let body = &lines[start..index];
+        if operations.iter().any(|operation| match operation {
+            PatchOperation::Add { path: existing, .. }
+            | PatchOperation::Update { path: existing, .. }
+            | PatchOperation::Delete { path: existing } => existing == path,
+        }) {
+            return Err(ToolCallError(format!(
+                "Patch contains more than one operation for {path}; combine updates into one operation"
+            )));
+        }
         match kind {
             "add" => {
                 let mut added = Vec::with_capacity(body.len());
-                for line in body {
+                for (body_line, line) in body.iter().enumerate() {
                     let Some(line) = line.strip_prefix('+') else {
                         return Err(ToolCallError(format!(
-                            "Add File {path} contains a non-addition line"
+                            "Add File {path} line {} is not prefixed with +; blank lines must be written as +"
+                            , body_line + 1
                         )));
                     };
                     added.push(line.to_string());
@@ -2307,22 +2325,45 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
             }
             "update" => {
                 let mut hunks = Vec::new();
-                let mut current = Vec::new();
-                for line in body {
+                let mut current: Option<PatchHunk> = None;
+                for (body_line, line) in body.iter().enumerate() {
                     if line.starts_with("@@") {
-                        if !current.is_empty() {
-                            hunks.push(std::mem::take(&mut current));
+                        if let Some(hunk) = current.take() {
+                            validate_patch_hunk(&hunk, path)?;
+                            hunks.push(hunk);
                         }
+                        let (old_start, old_count, new_count) = parse_hunk_header(line, path)?;
+                        current = Some(PatchHunk {
+                            lines: Vec::new(),
+                            old_start,
+                            old_count,
+                            new_count,
+                        });
                     } else if line.starts_with([' ', '+', '-']) {
-                        current.push(line.to_string());
+                        current
+                            .get_or_insert_with(|| PatchHunk {
+                                lines: Vec::new(),
+                                old_start: None,
+                                old_count: None,
+                                new_count: None,
+                            })
+                            .lines
+                            .push(line.to_string());
+                    } else if line.is_empty() {
+                        return Err(ToolCallError(format!(
+                            "Update File {path} line {} is a blank line without a marker; use + for an added blank line, - for a removed blank line, or a leading space for context",
+                            body_line + 1
+                        )));
                     } else if !line.starts_with("\\ No newline") {
                         return Err(ToolCallError(format!(
-                            "Update File {path} contains malformed hunk line"
+                            "Update File {path} line {} is malformed; every hunk line must start with a space, +, or -",
+                            body_line + 1
                         )));
                     }
                 }
-                if !current.is_empty() {
-                    hunks.push(current);
+                if let Some(hunk) = current {
+                    validate_patch_hunk(&hunk, path)?;
+                    hunks.push(hunk);
                 }
                 if hunks.is_empty() {
                     return Err(ToolCallError(format!("Update File {path} has no hunks")));
@@ -2347,10 +2388,111 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
     Ok(operations)
 }
 
+fn parse_hunk_header(
+    header: &str,
+    path: &str,
+) -> Result<(Option<usize>, Option<usize>, Option<usize>), ToolCallError> {
+    if header == "@@" || header == "@@ @@" {
+        return Ok((None, None, None));
+    }
+    let Some(body) = header.strip_prefix("@@ ") else {
+        return Err(ToolCallError(format!(
+            "Update File {path} has malformed hunk header {header}"
+        )));
+    };
+    let Some((ranges, _)) = body.split_once(" @@") else {
+        return Err(ToolCallError(format!(
+            "Update File {path} has malformed hunk header {header}"
+        )));
+    };
+    let mut ranges = ranges.split_whitespace();
+    let old = ranges.next();
+    let new = ranges.next();
+    if ranges.next().is_some() || old.is_none() || new.is_none() {
+        return Err(ToolCallError(format!(
+            "Update File {path} has malformed hunk header {header}"
+        )));
+    }
+    let (old_start, old_count) = parse_hunk_range(old.unwrap(), '-')?;
+    let (_, new_count) = parse_hunk_range(new.unwrap(), '+')?;
+    Ok((Some(old_start), Some(old_count), Some(new_count)))
+}
+
+fn parse_hunk_range(value: &str, prefix: char) -> Result<(usize, usize), ToolCallError> {
+    let Some(value) = value.strip_prefix(prefix) else {
+        return Err(ToolCallError(format!("Malformed hunk range {value}")));
+    };
+    let mut parts = value.split(',');
+    let start = parts
+        .next()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| ToolCallError(format!("Malformed hunk range {prefix}{value}")))?;
+    let count = match parts.next() {
+        Some(value) if !value.is_empty() => value
+            .parse::<usize>()
+            .map_err(|_| ToolCallError(format!("Malformed hunk range {prefix}{value}")))?,
+        Some(_) => {
+            return Err(ToolCallError(format!(
+                "Malformed hunk range {prefix}{value}"
+            )));
+        }
+        None => 1,
+    };
+    if parts.next().is_some() {
+        return Err(ToolCallError(format!(
+            "Malformed hunk range {prefix}{value}"
+        )));
+    }
+    Ok((start, count))
+}
+
+fn validate_patch_hunk(hunk: &PatchHunk, path: &str) -> Result<(), ToolCallError> {
+    let old_count = hunk
+        .lines
+        .iter()
+        .filter(|line| line.starts_with([' ', '-']))
+        .count();
+    let new_count = hunk
+        .lines
+        .iter()
+        .filter(|line| line.starts_with([' ', '+']))
+        .count();
+    if hunk.old_count != Some(old_count) && hunk.old_count.is_some() {
+        return Err(ToolCallError(format!(
+            "Update File {path} hunk removes {} lines but its header declares {}",
+            old_count,
+            hunk.old_count.unwrap()
+        )));
+    }
+    if hunk.new_count != Some(new_count) && hunk.new_count.is_some() {
+        return Err(ToolCallError(format!(
+            "Update File {path} hunk adds {} lines but its header declares {}",
+            new_count,
+            hunk.new_count.unwrap()
+        )));
+    }
+    if hunk.lines.is_empty() {
+        return Err(ToolCallError(format!(
+            "Update File {path} contains an empty hunk"
+        )));
+    }
+    Ok(())
+}
+
 fn apply_patch_hunk(
     lines: &mut Vec<String>,
     hunk: &[String],
     path: &str,
+) -> Result<(), ToolCallError> {
+    apply_patch_hunk_at(lines, hunk, path, None)
+}
+
+fn apply_patch_hunk_at(
+    lines: &mut Vec<String>,
+    hunk: &[String],
+    path: &str,
+    expected_position: Option<usize>,
 ) -> Result<(), ToolCallError> {
     let mut old = Vec::new();
     let mut new = Vec::new();
@@ -2367,7 +2509,19 @@ fn apply_patch_hunk(
         }
     }
     let position = if old.is_empty() {
-        lines.len()
+        expected_position.unwrap_or(lines.len())
+    } else if let Some(expected) = expected_position {
+        if lines
+            .get(expected..expected.saturating_add(old.len()))
+            .is_some_and(|window| window == old.as_slice())
+        {
+            expected
+        } else {
+            return Err(ToolCallError(format!(
+                "Patch context did not match {path} at expected line {}",
+                expected + 1
+            )));
+        }
     } else if let Some(position) = lines
         .windows(old.len())
         .position(|window| window == old.as_slice())
@@ -3965,6 +4119,56 @@ mod agent_tool_surface_tests {
         assert!(
             apply_patch_hunk(&mut lines, &["-missing".into(), "+x".into()], "file.txt").is_err()
         );
+    }
+
+    #[test]
+    fn preserves_marked_blank_lines_in_added_files() {
+        let operations = parse_apply_patch(
+            "*** Begin Patch\n*** Add File: notes.txt\n+first\n+\n+last\n*** End Patch",
+        )
+        .expect("patch parses");
+        let PatchOperation::Add { lines, .. } = &operations[0] else {
+            panic!("expected add operation");
+        };
+        assert_eq!(lines, &["first", "", "last"]);
+    }
+
+    #[test]
+    fn reports_unmarked_blank_lines_instead_of_a_generic_parse_error() {
+        let error = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: notes.txt\n # title\n\n+body\n*** End Patch",
+        )
+        .expect_err("unmarked blank line must be rejected");
+        assert!(error.to_string().contains("blank line without a marker"));
+    }
+
+    #[test]
+    fn uses_standard_hunk_ranges_to_disambiguate_repeated_context() {
+        let operations = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: notes.txt\n@@ -3,2 +3,2 @@\n same\n-old\n+new\n*** End Patch",
+        )
+        .expect("patch parses");
+        let PatchOperation::Update { hunks, .. } = &operations[0] else {
+            panic!("expected update operation");
+        };
+        let mut lines = vec![
+            "same".to_string(),
+            "old".to_string(),
+            "same".to_string(),
+            "old".to_string(),
+        ];
+        super::apply_patch_hunk_at(&mut lines, &hunks[0].lines, "notes.txt", Some(2))
+            .expect("hunk applies at its declared line");
+        assert_eq!(lines, ["same", "old", "same", "new"]);
+    }
+
+    #[test]
+    fn rejects_duplicate_file_operations() {
+        let error = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: notes.txt\n-old\n+new\n*** Update File: notes.txt\n-new\n+newer\n*** End Patch",
+        )
+        .expect_err("duplicate file operations must be rejected");
+        assert!(error.to_string().contains("more than one operation"));
     }
 
     #[test]

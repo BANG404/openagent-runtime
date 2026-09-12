@@ -186,7 +186,12 @@ state transition over reconciliation or reconstruction heuristics.
 - Keep `apply_patch` provider guidance syntactically exact. Its description and
   parameter schema must show the literal `*** Add File:`, `*** Update File:`,
   and `*** Delete File:` headers so models do not spend recovery turns guessing
-  the mutation grammar.
+  the mutation grammar. Every added line, including an empty line, must carry
+  its `+` marker; update context lines must carry their leading space. Use one
+  operation per path, combine multiple edits into one update hunk set, and
+  prefer standard `@@ -old_start,old_count +new_start,new_count @@` ranges when
+  repeated context could be ambiguous. The runtime rejects stale or
+  incorrectly counted context instead of applying a fuzzy first match.
 - Keep website navigation out of the model-facing tool registry. The desktop
   right sidebar owns its browser address and navigation state; agents expose
   websites as ordinary `Url` references rather than mounting remote content in
