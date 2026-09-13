@@ -947,54 +947,58 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let attempt_result = crate::tools::ACTIVE_CONV_ID
             .scope(
                 conv_id.clone(),
-                crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
-                    prompt_checkpoint_writer.clone(),
-                    async {
-                        with_runtime_completion_model!(
-                            state,
-                            attempt_agent,
-                            Some(runtime.state().events.clone()),
-                            |model| {
-                                let agent_builder = rig::agent::AgentBuilder::new(model)
-                                    .preamble(system_prompt.as_str())
-                                    .add_hook(chat_lifecycle_hook.clone())
-                                    .tool_server_handle(tool_server_handle.clone());
-                                let agent_builder = if let Some(params) =
-                                    attempt_agent.reasoning_additional_params()
-                                {
-                                    agent_builder.additional_params(params)
-                                } else {
-                                    agent_builder
-                                };
-                                let agent_builder = if let Some(tool_choice) = tool_choice.clone() {
-                                    agent_builder.tool_choice(tool_choice)
-                                } else {
-                                    agent_builder
-                                };
-                                let agent = agent_builder.build();
-                                stream_chat_agent_tracked!(
-                                    runtime.as_ref(),
-                                    &conv_id,
-                                    agent,
-                                    prompt_message.clone(),
-                                    text.as_str(),
-                                    attempt_history.iter().cloned(),
-                                    cancel_flag.clone(),
-                                    snapshot_q,
-                                    pending_fc,
-                                    tools_used,
-                                    &checkpoint_id,
-                                    max_turns,
-                                    &config,
-                                    attempt_agent,
-                                    &system_prompt,
-                                    attempt.context_compaction_threshold,
-                                    prompt_checkpoint_writer,
-                                    chat_lifecycle_hook
-                                )
-                            }
-                        )
-                    },
+                crate::tools::ACTIVE_BRANCH_ID.scope(
+                    branch_id.clone(),
+                    crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
+                        prompt_checkpoint_writer.clone(),
+                        async {
+                            with_runtime_completion_model!(
+                                state,
+                                attempt_agent,
+                                Some(runtime.state().events.clone()),
+                                |model| {
+                                    let agent_builder = rig::agent::AgentBuilder::new(model)
+                                        .preamble(system_prompt.as_str())
+                                        .add_hook(chat_lifecycle_hook.clone())
+                                        .tool_server_handle(tool_server_handle.clone());
+                                    let agent_builder = if let Some(params) =
+                                        attempt_agent.reasoning_additional_params()
+                                    {
+                                        agent_builder.additional_params(params)
+                                    } else {
+                                        agent_builder
+                                    };
+                                    let agent_builder =
+                                        if let Some(tool_choice) = tool_choice.clone() {
+                                            agent_builder.tool_choice(tool_choice)
+                                        } else {
+                                            agent_builder
+                                        };
+                                    let agent = agent_builder.build();
+                                    stream_chat_agent_tracked!(
+                                        runtime.as_ref(),
+                                        &conv_id,
+                                        agent,
+                                        prompt_message.clone(),
+                                        text.as_str(),
+                                        attempt_history.iter().cloned(),
+                                        cancel_flag.clone(),
+                                        snapshot_q,
+                                        pending_fc,
+                                        tools_used,
+                                        &checkpoint_id,
+                                        max_turns,
+                                        &config,
+                                        attempt_agent,
+                                        &system_prompt,
+                                        attempt.context_compaction_threshold,
+                                        prompt_checkpoint_writer,
+                                        chat_lifecycle_hook
+                                    )
+                                }
+                            )
+                        },
+                    ),
                 ),
             )
             .await?;

@@ -145,6 +145,17 @@ export interface BackgroundTerminalSession {
   cwd: string;
   started_at: number;
   status: string;
+  /**
+   * Conversation that spawned the session, or `null` when it was started
+   * outside a scoped turn.
+   */
+  conv_id: string | null;
+  /**
+   * Branch that spawned the session, or `null` when the owner is unknown.
+   * Callers must treat `null` as unattributed and keep the session visible
+   * rather than assigning it to a branch.
+   */
+  branch_id: string | null;
 }
 
 export interface BackgroundTerminalReadResult {

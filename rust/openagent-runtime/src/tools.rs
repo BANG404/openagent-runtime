@@ -68,6 +68,12 @@ tokio::task_local! {
     /// the agent invocation with this so per-conv tools (currently `ask_user`)
     /// can include it in events without threading the id through tool args.
     pub static ACTIVE_CONV_ID: String;
+    /// Branch id for the in-flight chat turn, when the caller selected one.
+    /// Background terminal sessions record it so a product host can show each
+    /// branch only its own sessions. Absent means "unknown owner", never "root
+    /// branch": callers that cannot supply a branch leave the session
+    /// unattributed rather than mislabelling it.
+    pub static ACTIVE_BRANCH_ID: Option<String>;
     /// Checkpoint writer for the in-flight outer run. Long-running tools can
     /// durably advance checkpoint-owned state before performing nested work.
     pub static ACTIVE_CHECKPOINT_WRITER: crate::chat_lifecycle::PromptCheckpointWriter;

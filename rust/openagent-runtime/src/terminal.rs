@@ -16,7 +16,7 @@ use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::SharedRuntimeHandle;
 use crate::tools::{
     AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload, ToolCallError, WorkspaceArc,
-    ACTIVE_CONV_ID,
+    ACTIVE_BRANCH_ID, ACTIVE_CONV_ID,
 };
 use rig::completion::Message;
 use rig::message::{AssistantContent, ToolResultContent, UserContent};
@@ -196,6 +196,14 @@ pub struct TerminalSession {
     pub command: String,
     pub cwd: String,
     pub started_at: i64,
+    /// Owning conversation at spawn time, or `None` when the session was
+    /// started outside a scoped turn. Product hosts use this to show each
+    /// conversation only the sessions it owns.
+    pub conv_id: Option<String>,
+    /// Owning branch at spawn time. `None` means the owner is unknown (an
+    /// unattributed ancestor, or a caller that has no branch context), so a
+    /// host must not hide the session from an arbitrary branch.
+    pub branch_id: Option<String>,
     pub status: Mutex<TerminalStatus>,
     pub output: Mutex<TerminalBuffer>,
     /// Cursor used by the compact exec_command/write_stdin surface. The
@@ -210,6 +218,17 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+/// Branch owning the in-flight turn, when the current task is scoped to one.
+/// Returns `None` outside a scoped turn and for a scoped turn that selected no
+/// branch, so callers can treat both as "owner unknown" instead of "root
+/// branch".
+fn active_branch_id() -> Option<String> {
+    ACTIVE_BRANCH_ID
+        .try_with(|branch| branch.clone())
+        .ok()
+        .flatten()
 }
 
 fn now_millis() -> i64 {
@@ -1065,6 +1084,8 @@ async fn start_background_session(
         command,
         cwd: crate::wsl::display_path(&cwd.to_string_lossy()),
         started_at: now_secs(),
+        conv_id: ACTIVE_CONV_ID.try_with(|c| c.clone()).ok(),
+        branch_id: active_branch_id(),
         status: Mutex::new(TerminalStatus::Running),
         output: Mutex::new(TerminalBuffer::new()),
         read_cursor: Mutex::new(0),
@@ -1597,6 +1618,12 @@ pub struct TerminalListEntry {
     pub cwd: String,
     pub started_at: i64,
     pub status: String,
+    /// Owning conversation, or `None` when the session was started outside a
+    /// scoped turn or its owner is no longer known.
+    pub conv_id: Option<String>,
+    /// Owning branch, or `None` when the owner is unknown. Consumers must treat
+    /// an unknown owner as visible rather than assigning it to a branch.
+    pub branch_id: Option<String>,
 }
 
 pub struct TerminalListTool {
@@ -1634,6 +1661,8 @@ impl Tool for TerminalListTool {
                 cwd: s.cwd.clone(),
                 started_at: s.started_at,
                 status: s.status.lock().await.short(),
+                conv_id: s.conv_id.clone(),
+                branch_id: s.branch_id.clone(),
             });
         }
         entries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
@@ -1935,8 +1964,8 @@ mod tests {
     use super::{
         annotate_wsl_access_failure, cache_stable_terminal_poll_history, command_requires_approval,
         now_secs, start_background_session, ShellKind, TerminalBuffer, TerminalExecArgs,
-        TerminalKillArgs, TerminalKillTool, TerminalReadArgs, TerminalReadTool, TerminalSession,
-        TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
+        TerminalKillArgs, TerminalKillTool, TerminalListArgs, TerminalListTool, TerminalReadArgs,
+        TerminalReadTool, TerminalSession, TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]
@@ -1944,6 +1973,7 @@ mod tests {
         ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
         SharedProcessSandbox,
     };
+    use crate::tools::{ACTIVE_BRANCH_ID, ACTIVE_CONV_ID};
     use rig::completion::Message;
     use rig::message::{
         AssistantContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
@@ -2085,6 +2115,8 @@ mod tests {
             command: "cargo test".to_string(),
             cwd: "/workspace".to_string(),
             started_at: now_secs().saturating_sub(2),
+            conv_id: None,
+            branch_id: None,
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(output),
             read_cursor: Mutex::new(0),
@@ -2121,6 +2153,8 @@ mod tests {
             command: "watch".to_string(),
             cwd: "/workspace".to_string(),
             started_at: now_secs(),
+            conv_id: None,
+            branch_id: None,
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(output),
             read_cursor: Mutex::new(0),
@@ -2162,6 +2196,8 @@ mod tests {
             command: "build".to_string(),
             cwd: "/workspace".to_string(),
             started_at: now_secs(),
+            conv_id: None,
+            branch_id: None,
             status: Mutex::new(TerminalStatus::Running),
             output: Mutex::new(TerminalBuffer::new()),
             read_cursor: Mutex::new(0),
@@ -2517,6 +2553,100 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         panic!("killed background process was not reaped");
+    }
+
+    /// A session records the conversation and branch that spawned it, and
+    /// stays unattributed when it has no owning turn. The ownership fields are
+    /// the only thing a product host can use to show a branch its own
+    /// terminals, so `None` must never be reported as a concrete branch.
+    #[tokio::test]
+    async fn background_session_records_owning_conversation_and_branch() {
+        async fn spawn_session(
+            sessions: &TerminalSessions,
+            config: &Arc<Mutex<Config>>,
+            workspace: &Arc<Mutex<Option<String>>>,
+            cwd: &std::path::Path,
+            command: &str,
+        ) -> String {
+            let output = start_background_session(
+                command.to_string(),
+                cwd.to_path_buf(),
+                ShellKind::default_for_platform(),
+                None,
+                sessions,
+                config,
+                workspace,
+                None,
+            )
+            .await
+            .unwrap();
+            serde_json::from_str::<serde_json::Value>(&output).unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        let sessions: TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
+        let current_dir = std::env::current_dir().unwrap();
+        let config = Arc::new(Mutex::new(Config::default()));
+        let workspace = Arc::new(Mutex::new(Some(current_dir.to_string_lossy().to_string())));
+        let command = if cfg!(windows) {
+            "Write-Output ready"
+        } else {
+            "printf ready"
+        };
+
+        let branch_scoped = ACTIVE_CONV_ID
+            .scope(
+                "conv-1".to_string(),
+                ACTIVE_BRANCH_ID.scope(
+                    Some("branch-1".to_string()),
+                    spawn_session(&sessions, &config, &workspace, &current_dir, command),
+                ),
+            )
+            .await;
+        // A turn that selected no branch still attributes the conversation.
+        let conversation_scoped = ACTIVE_CONV_ID
+            .scope(
+                "conv-1".to_string(),
+                ACTIVE_BRANCH_ID.scope(
+                    None,
+                    spawn_session(&sessions, &config, &workspace, &current_dir, command),
+                ),
+            )
+            .await;
+        // No owning turn at all: both owners stay unknown.
+        let unscoped = spawn_session(&sessions, &config, &workspace, &current_dir, command).await;
+
+        let entries = TerminalListTool {
+            sessions: sessions.clone(),
+        }
+        .call(&mut ToolContext::new(), TerminalListArgs {})
+        .await
+        .unwrap();
+
+        let owners = |session_id: &str| {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.session_id == session_id)
+                .expect("listed session");
+            (entry.conv_id.clone(), entry.branch_id.clone())
+        };
+        assert_eq!(
+            owners(&branch_scoped),
+            (Some("conv-1".to_string()), Some("branch-1".to_string()))
+        );
+        assert_eq!(
+            owners(&conversation_scoped),
+            (Some("conv-1".to_string()), None)
+        );
+        assert_eq!(owners(&unscoped), (None, None));
+
+        // The scoped id must not leak into a later unscoped turn.
+        assert_eq!(
+            ACTIVE_BRANCH_ID.try_with(|branch| branch.clone()).ok(),
+            None
+        );
     }
 
     #[test]
