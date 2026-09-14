@@ -451,7 +451,14 @@ pub async fn compose_tool_server_for_role(
         }
     }
     for connection in connections {
-        if allowed_server_ids.is_some_and(|ids| !ids.contains(&connection.server_id)) {
+        // Portable Agent Plugin MCP servers are part of the agent capability
+        // surface, not a role-specific integration selection. Keep them
+        // available to every role even when that role narrows ordinary MCP
+        // servers to an explicit allowlist.
+        let is_agent_plugin = connection.server_id.starts_with("plugin:");
+        if allowed_server_ids
+            .is_some_and(|ids| !ids.contains(&connection.server_id) && !is_agent_plugin)
+        {
             continue;
         }
         let source = &connection.tool_source;
@@ -714,6 +721,41 @@ mod tests {
             .execute("blocked_tool", "{}", &mut ToolContext::new())
             .await;
         assert!(blocked.is_error());
+
+        let plugin_tools = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "plugin_tool",
+                "Plugin tool",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("plugin")) }),
+            ))
+            .run();
+        let plugin_connection = McpConnectionHandle {
+            server_id: "plugin:example:tools".into(),
+            tool_source: McpToolSource {
+                tool_server: plugin_tools,
+                disabled_tools: HashSet::new(),
+            },
+            shutdown_tx: None,
+            task: tokio::spawn(async {}),
+        };
+        let role_tools = compose_tool_server_for_role(
+            ToolServer::new().run(),
+            &[plugin_connection],
+            Some(&["unrelated-server".into()]),
+        )
+        .await;
+        let role_definitions = role_tools
+            .get_tool_defs(None)
+            .await
+            .expect("role tool definitions");
+        assert_eq!(
+            role_definitions
+                .iter()
+                .map(|definition| definition.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plugin_tool"]
+        );
     }
 
     #[tokio::test]
