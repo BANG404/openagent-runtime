@@ -5,7 +5,7 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
-use crate::mcp::compose_tool_server;
+use crate::mcp::compose_tool_server_for_role;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
@@ -453,8 +453,16 @@ impl Tool for DispatchRoleTool {
                     sessions: tool.terminal_sessions.clone(),
                 })
                 .run();
-            let tool_server = compose_tool_server(tool_server, &[]).await;
             let state = run_app.state();
+            // Delegated roles run with their own turn-scoped tool registry, but
+            // must retain access to the same live plugin/MCP connections as a
+            // normal conversation. Apply the role's optional server filter in
+            // the same way as the main chat loop.
+            let connections = state.mcp_join_handles.lock().await;
+            let allowed_mcp =
+                (!role.mcp_server_ids.is_empty()).then_some(role.mcp_server_ids.as_slice());
+            let tool_server =
+                compose_tool_server_for_role(tool_server, &connections, allowed_mcp).await;
             let outcome = send_chat_message_inner_with_profile(
                 run_app.clone(),
                 &state,
