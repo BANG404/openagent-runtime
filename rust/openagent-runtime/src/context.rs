@@ -295,13 +295,10 @@ print('hello')\n\
 
     let mut loaded_skills =
         skills::load_all_skills_with_plugins(workspace_path, plugin_roots).await;
-    if let Some(role) = active_role.filter(|role| !role.skill_ids.is_empty()) {
-        loaded_skills.retain(|skill| {
-            role.skill_ids
-                .iter()
-                .any(|id| id == &format!("{}:{}", skill.scope, skill.dir_name))
-        });
-    }
+    skills::retain_role_skills(
+        &mut loaded_skills,
+        active_role.map(|role| role.skill_ids.as_slice()),
+    );
     let skills_section = skills::format_skills_for_prompt(&loaded_skills, language);
     if !skills_section.is_empty() {
         parts.push(skills_section);

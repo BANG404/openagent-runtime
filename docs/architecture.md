@@ -263,9 +263,12 @@ desktop access.
   primary conversation or a different delegated role may still dispatch it.
 - Saved roles are global and may narrow their execution resources to selected
   global skills and MCP servers. The save boundary rejects non-global skill
-  associations. An empty association preserves the default catalog and tool
-  set; a non-empty association filters the role's skill prompt and live MCP
-  registry without changing built-in tools.
+  associations. Both associations are exhaustive allowlists for exactly what a
+  role can select: a role with no global skill or MCP server association runs
+  with none of them, and one that associates a subset filters the role's skill
+  prompt and live MCP registry to that subset. Built-in tools, workspace skills,
+  and plugin-owned MCP servers are the agent capability surface rather than a
+  role selection, so every role keeps them.
 - Product hosts explicitly start channel supervisors after runtime construction.
   Channel adapters use `OpenAgentFacade` for conversation creation and raw input,
   persist only transport login/routing state beneath the product root, and never

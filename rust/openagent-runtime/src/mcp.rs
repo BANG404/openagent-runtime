@@ -211,6 +211,7 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
 
 pub struct McpConnectionHandle {
     server_id: String,
+    plugin_owned: bool,
     tool_source: McpToolSource,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
@@ -246,6 +247,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
         .map(|cfg| {
             let cfg = cfg.clone();
             let server_id = cfg.id.clone();
+            let plugin_owned = cfg.plugin_owned;
             let tool_server = ToolServer::new().run();
             let tool_source = McpToolSource {
                 tool_server: tool_server.clone(),
@@ -305,6 +307,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
 
             McpConnectionHandle {
                 server_id,
+                plugin_owned,
                 tool_source,
                 shutdown_tx: Some(shutdown_tx),
                 task,
@@ -451,13 +454,14 @@ pub async fn compose_tool_server_for_role(
         }
     }
     for connection in connections {
-        // Portable Agent Plugin MCP servers are part of the agent capability
-        // surface, not a role-specific integration selection. Keep them
-        // available to every role even when that role narrows ordinary MCP
-        // servers to an explicit allowlist.
-        let is_agent_plugin = connection.server_id.starts_with("plugin:");
+        // Plugin-provided MCP servers are part of the agent capability surface,
+        // not a role-specific integration selection. Keep them available to
+        // every role even when that role narrows ordinary MCP servers to an
+        // explicit allowlist, including an empty one.
+        let is_plugin_owned =
+            connection.plugin_owned || connection.server_id.starts_with("plugin:");
         if allowed_server_ids
-            .is_some_and(|ids| !ids.contains(&connection.server_id) && !is_agent_plugin)
+            .is_some_and(|ids| !ids.contains(&connection.server_id) && !is_plugin_owned)
         {
             continue;
         }
@@ -674,6 +678,7 @@ mod tests {
             .run();
         let connection = McpConnectionHandle {
             server_id: "test-server".into(),
+            plugin_owned: false,
             tool_source: McpToolSource {
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
@@ -732,6 +737,7 @@ mod tests {
             .run();
         let plugin_connection = McpConnectionHandle {
             server_id: "plugin:example:tools".into(),
+            plugin_owned: false,
             tool_source: McpToolSource {
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
@@ -755,6 +761,80 @@ mod tests {
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["plugin_tool"]
+        );
+    }
+
+    #[tokio::test]
+    async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
+        async fn connection(
+            server_id: &str,
+            plugin_owned: bool,
+            tool: &str,
+        ) -> McpConnectionHandle {
+            let tools = ToolServer::new()
+                .dynamic_tool(DynamicTool::new(
+                    tool,
+                    "Fixture tool",
+                    serde_json::json!({"type": "object"}),
+                    |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("fixture")) }),
+                ))
+                .run();
+            McpConnectionHandle {
+                server_id: server_id.into(),
+                plugin_owned,
+                tool_source: McpToolSource {
+                    tool_server: tools,
+                    disabled_tools: HashSet::new(),
+                },
+                shutdown_tx: None,
+                task: tokio::spawn(async {}),
+            }
+        }
+
+        async fn composed_names(allowed: Option<&[String]>) -> Vec<String> {
+            let base = ToolServer::new()
+                .dynamic_tool(DynamicTool::new(
+                    "built_in",
+                    "Built in",
+                    serde_json::json!({"type": "object"}),
+                    |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
+                ))
+                .run();
+            let connections = vec![
+                connection("user-server", false, "user_tool").await,
+                // A product host marks a reserved built-in capability without
+                // namespacing its id.
+                connection("cua-driver", true, "cua_tool").await,
+                connection("plugin:example:tools", false, "plugin_tool").await,
+            ];
+            compose_tool_server_for_role(base, &connections, allowed)
+                .await
+                .get_tool_defs(None)
+                .await
+                .expect("composed definitions")
+                .iter()
+                .map(|definition| definition.name.clone())
+                .collect()
+        }
+
+        // No active role keeps the whole catalog.
+        assert_eq!(
+            composed_names(None).await,
+            vec!["built_in", "user_tool", "cua_tool", "plugin_tool"]
+        );
+        // An empty association list means the role has no MCP servers of its
+        // own; built-ins and plugin-owned capabilities stay.
+        assert_eq!(
+            composed_names(Some(&[])).await,
+            vec!["built_in", "cua_tool", "plugin_tool"]
+        );
+        assert_eq!(
+            composed_names(Some(&["user-server".to_string()])).await,
+            vec!["built_in", "user_tool", "cua_tool", "plugin_tool"]
+        );
+        assert_eq!(
+            composed_names(Some(&["unrelated-server".to_string()])).await,
+            vec!["built_in", "cua_tool", "plugin_tool"]
         );
     }
 

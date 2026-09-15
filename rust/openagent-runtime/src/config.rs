@@ -318,6 +318,13 @@ pub struct McpServerConfig {
     /// to agents or dispatchable through the runtime.
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// The entry belongs to a plugin capability surface rather than the user's
+    /// own MCP integration list, so role narrowing keeps it for every role.
+    /// Portable Agent Plugins set this flag and also namespace their id with the
+    /// `plugin:` prefix; product hosts use the flag to mark reserved built-in
+    /// capabilities, such as the Cua Driver plugin.
+    #[serde(default)]
+    pub plugin_owned: bool,
 }
 
 impl McpServerConfig {
@@ -1800,6 +1807,7 @@ network = "restricted"
             env: HashMap::new(),
             cwd: String::new(),
             disabled_tools: vec!["zeta".into(), " alpha ".into(), "alpha".into()],
+            plugin_owned: false,
         }];
 
         normalize_config(&mut config);

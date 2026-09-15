@@ -690,7 +690,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let connections = state.mcp_join_handles.lock().await;
         let allowed_mcp = active_role
             .as_ref()
-            .filter(|role| !role.mcp_server_ids.is_empty())
             .map(|role| role.mcp_server_ids.as_slice());
         crate::mcp::compose_tool_server_for_role(base, &connections, allowed_mcp).await
     };

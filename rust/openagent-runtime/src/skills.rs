@@ -10,6 +10,13 @@ const DEFAULT_FIND_SKILLS: &str = include_str!(concat!(
     "/../static/skills/find-skills/SKILL.md"
 ));
 
+/// Scope of user-installed Skills under `~/.agents/skills`. Workspace Skills
+/// use [`LOCAL_SKILL_SCOPE`]; both are part of a Skill's composite id.
+pub const GLOBAL_SKILL_SCOPE: &str = "global";
+
+/// Scope of workspace Skills under `<workspace>/.agents/skills`.
+pub const LOCAL_SKILL_SCOPE: &str = "local";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SkillMetadata {
     pub name: String,
@@ -154,11 +161,33 @@ pub async fn discover_skills(root: &Path, scope: &str) -> Vec<SkillMetadata> {
 }
 
 pub async fn load_all_skills(workspace: Option<&str>) -> Vec<SkillMetadata> {
-    let mut all = discover_skills(&global_skills_dir(), "global").await;
+    let mut all = discover_skills(&global_skills_dir(), GLOBAL_SKILL_SCOPE).await;
     if let Some(wp) = workspace {
-        all.extend(discover_skills(&local_skills_dir(wp), "local").await);
+        all.extend(discover_skills(&local_skills_dir(wp), LOCAL_SKILL_SCOPE).await);
     }
     all
+}
+
+/// Narrow a loaded Skill catalog to the Skills an active role associates.
+///
+/// The role's `skill_ids` are an allowlist, and an empty allowlist means the
+/// role has no Skills: an Agent Role selects its global Skills explicitly, so
+/// an unassociated role must not inherit the user's whole global catalog.
+/// Workspace Skills are contextual resources of the conversation rather than a
+/// role selection — an Agent Role can only associate global Skills — so every
+/// role keeps them, like plugin-owned MCP servers.
+///
+/// `None` means no role is active, which keeps the full catalog.
+pub fn retain_role_skills(skills: &mut Vec<SkillMetadata>, role_skill_ids: Option<&[String]>) {
+    let Some(role_skill_ids) = role_skill_ids else {
+        return;
+    };
+    skills.retain(|skill| {
+        skill.scope != GLOBAL_SKILL_SCOPE
+            || role_skill_ids
+                .iter()
+                .any(|id| id == &format!("{}:{}", skill.scope, skill.dir_name))
+    });
 }
 
 /// Compatibility shim for embedders compiled against the former plugin-aware
@@ -440,9 +469,68 @@ pub fn name_to_dir(name: &str) -> String {
 mod tests {
     use super::{
         content_with_metadata_category, ensure_default_skills_in, format_skills_for_prompt,
-        global_skills_dir_from, parse_frontmatter, SkillMetadata, DEFAULT_FIND_SKILLS,
+        global_skills_dir_from, parse_frontmatter, retain_role_skills, SkillMetadata,
+        DEFAULT_FIND_SKILLS,
     };
     use std::path::Path;
+
+    fn skill(dir_name: &str, scope: &str) -> SkillMetadata {
+        SkillMetadata {
+            name: dir_name.to_string(),
+            description: format!("{dir_name} description"),
+            category: None,
+            dir_name: dir_name.to_string(),
+            path: format!("{scope}/{dir_name}/SKILL.md"),
+            scope: scope.to_string(),
+        }
+    }
+
+    #[test]
+    fn role_skills_are_an_exhaustive_allowlist_for_global_skills() {
+        let catalog = || vec![skill("browser", "global"), skill("project-notes", "local")];
+
+        let mut no_role = catalog();
+        retain_role_skills(&mut no_role, None);
+        assert_eq!(
+            no_role
+                .iter()
+                .map(|skill| skill.dir_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["browser", "project-notes"]
+        );
+
+        // An empty association list means the role has no global Skills; the
+        // workspace Skill stays, because a role cannot select it.
+        let mut unassociated = catalog();
+        retain_role_skills(&mut unassociated, Some(&[]));
+        assert_eq!(
+            unassociated
+                .iter()
+                .map(|skill| skill.dir_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["project-notes"]
+        );
+
+        let mut selected = catalog();
+        retain_role_skills(&mut selected, Some(&["global:browser".to_string()]));
+        assert_eq!(
+            selected
+                .iter()
+                .map(|skill| skill.dir_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["browser", "project-notes"]
+        );
+
+        let mut unmatched = catalog();
+        retain_role_skills(&mut unmatched, Some(&["global:missing".to_string()]));
+        assert_eq!(
+            unmatched
+                .iter()
+                .map(|skill| skill.dir_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["project-notes"]
+        );
+    }
 
     #[test]
     fn global_skills_live_under_the_user_agents_directory() {

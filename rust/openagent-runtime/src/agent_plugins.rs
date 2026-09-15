@@ -599,6 +599,7 @@ fn parse_mcp_servers(
                         env,
                         cwd: cwd.to_string_lossy().into_owned(),
                         disabled_tools: Vec::new(),
+                        plugin_owned: true,
                     })
                 }
                 "streamable-http" => {
@@ -635,6 +636,7 @@ fn parse_mcp_servers(
                         env: HashMap::new(),
                         cwd: String::new(),
                         disabled_tools: Vec::new(),
+                        plugin_owned: true,
                     })
                 }
                 "sse" => Err("legacy SSE transport is not supported".to_string()),

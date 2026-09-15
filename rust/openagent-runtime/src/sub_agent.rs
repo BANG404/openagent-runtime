@@ -455,12 +455,11 @@ impl Tool for DispatchRoleTool {
                 .run();
             let state = run_app.state();
             // Delegated roles run with their own turn-scoped tool registry, but
-            // must retain access to the same live plugin/MCP connections as a
-            // normal conversation. Apply the role's optional server filter in
-            // the same way as the main chat loop.
+            // must retain access to the same live plugin-owned connections as a
+            // normal conversation. The role's MCP server list is an allowlist;
+            // an empty one means the role has no MCP servers of its own.
             let connections = state.mcp_join_handles.lock().await;
-            let allowed_mcp =
-                (!role.mcp_server_ids.is_empty()).then_some(role.mcp_server_ids.as_slice());
+            let allowed_mcp = Some(role.mcp_server_ids.as_slice());
             let tool_server =
                 compose_tool_server_for_role(tool_server, &connections, allowed_mcp).await;
             let outcome = send_chat_message_inner_with_profile(

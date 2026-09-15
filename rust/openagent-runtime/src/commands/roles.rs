@@ -4,9 +4,10 @@ use crate::state::AppState;
 const GLOBAL_ROLE_SCOPE: &str = "global";
 
 fn validate_global_skill_ids(skill_ids: &[String]) -> Result<(), String> {
+    let prefix = format!("{}:", crate::skills::GLOBAL_SKILL_SCOPE);
     if let Some(skill_id) = skill_ids.iter().find(|skill_id| {
         !skill_id
-            .strip_prefix("global:")
+            .strip_prefix(&prefix)
             .is_some_and(|name| !name.is_empty())
     }) {
         return Err(format!(
