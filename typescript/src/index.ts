@@ -39,6 +39,7 @@ export type {
 } from "./transport";
 export type {
   AgentRole,
+  AgentMemoryEntry,
   AskUserField,
   BranchMeta,
   ChatAttachment,

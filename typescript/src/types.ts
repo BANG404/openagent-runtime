@@ -169,6 +169,19 @@ export interface AgentRole {
   last_used_at: number;
 }
 
+export interface AgentMemoryEntry {
+  id: string;
+  scope: string;
+  content: string;
+  created_at: number;
+  updated_at: number;
+  last_accessed_at: number;
+  last_confirmed_at: number;
+  status: string;
+  source_conv_id: string | null;
+  source_message_id: string | null;
+}
+
 export type AskUserField =
   | { type: "text"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }
   | { type: "textarea"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }

@@ -1211,8 +1211,40 @@ async fn desktop_product_operation(
                 let id = desktop_operation_arg(&request.args, "id")?;
                 desktop_operation_value(super::delete_agent_role(runtime_state, id).await?)
             }
+            "trigger_memory_agent" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(
+                    super::trigger_memory_agent(state.runtime.as_ref(), runtime_state, conv_id)
+                        .await?,
+                )
+            }
             "get_memory_status" => {
                 desktop_operation_value(super::get_memory_status(runtime_state).await?)
+            }
+            "get_memory" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                desktop_operation_value(
+                    super::get_memory(state.runtime.as_ref(), runtime_state, scope).await?,
+                )
+            }
+            "save_memory" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                let content = desktop_operation_arg(&request.args, "content")?;
+                desktop_operation_value(
+                    super::save_memory(state.runtime.as_ref(), runtime_state, scope, content)
+                        .await?,
+                )
+            }
+            "get_agent_memories" => {
+                let scope = desktop_operation_arg(&request.args, "scope")?;
+                let query = desktop_operation_arg(&request.args, "query")?;
+                desktop_operation_value(
+                    super::get_agent_memories(runtime_state, scope, query).await?,
+                )
+            }
+            "delete_agent_memory" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::delete_agent_memory(runtime_state, id).await?)
             }
             "export_memory_backup" => {
                 let scope = desktop_operation_arg(&request.args, "scope")?;

@@ -1,5 +1,6 @@
 import type {
   AgentRole,
+  AgentMemoryEntry,
   AskUserField,
   CheckpointMessage,
   ChatTaskUsage,
@@ -437,7 +438,15 @@ export interface DesktopProductCommandMap {
     response: AgentRole;
   };
   delete_agent_role: { request: { id: string }; response: void };
+  trigger_memory_agent: { request: { convId?: string | null }; response: void };
   get_memory_status: { request: Record<string, never>; response: boolean };
+  get_memory: { request: { scope: string }; response: string };
+  save_memory: { request: { scope: string; content: string }; response: void };
+  get_agent_memories: {
+    request: { scope: string; query?: string | null };
+    response: AgentMemoryEntry[];
+  };
+  delete_agent_memory: { request: { id: string }; response: void };
   export_memory_backup: { request: { scope: string }; response: string };
   import_memory_backup: {
     request: { scope: string; content: string; replace: boolean };
@@ -531,7 +540,12 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_skills",
   "save_agent_role",
   "delete_agent_role",
+  "trigger_memory_agent",
   "get_memory_status",
+  "get_memory",
+  "save_memory",
+  "get_agent_memories",
+  "delete_agent_memory",
   "export_memory_backup",
   "import_memory_backup",
   "clear_memory",
