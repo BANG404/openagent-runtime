@@ -2783,66 +2783,6 @@ fn seek_patch_sequence(
     None
 }
 
-fn apply_patch_hunk(
-    lines: &mut Vec<String>,
-    hunk: &[String],
-    path: &str,
-) -> Result<(), ToolCallError> {
-    apply_patch_hunk_at(lines, hunk, path, None)
-}
-
-fn apply_patch_hunk_at(
-    lines: &mut Vec<String>,
-    hunk: &[String],
-    path: &str,
-    expected_position: Option<usize>,
-) -> Result<(), ToolCallError> {
-    let mut old = Vec::new();
-    let mut new = Vec::new();
-    for line in hunk {
-        let (prefix, text) = line.split_at(1);
-        match prefix {
-            " " => {
-                old.push(text.to_string());
-                new.push(text.to_string());
-            }
-            "-" => old.push(text.to_string()),
-            "+" => new.push(text.to_string()),
-            _ => unreachable!(),
-        }
-    }
-    let position = if old.is_empty() {
-        expected_position.unwrap_or(lines.len())
-    } else if let Some(expected) = expected_position {
-        if lines
-            .get(expected..expected.saturating_add(old.len()))
-            .is_some_and(|window| window == old.as_slice())
-        {
-            expected
-        } else {
-            return Err(ToolCallError(format!(
-                "Patch context did not match {path} at expected line {}",
-                expected + 1
-            )));
-        }
-    } else if let Some(position) = lines
-        .windows(old.len())
-        .position(|window| window == old.as_slice())
-    {
-        position
-    } else {
-        return Err(ToolCallError(format!("Patch context did not match {path}")));
-    };
-    if position > lines.len() {
-        return Err(ToolCallError(format!(
-            "Patch insertion point is outside {path} at line {}",
-            position + 1
-        )));
-    }
-    lines.splice(position..position + old.len(), new);
-    Ok(())
-}
-
 // ─── view_image ──────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -4397,10 +4337,7 @@ async fn grep_native(args: &GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
 
 #[cfg(test)]
 mod agent_tool_surface_tests {
-    use super::{
-        apply_patch_hunk, apply_update_contents, image_media_type, parse_apply_patch,
-        PatchOperation,
-    };
+    use super::{apply_update_contents, image_media_type, parse_apply_patch, PatchOperation};
     use rig::message::ImageMediaType;
 
     #[test]
@@ -4415,22 +4352,30 @@ mod agent_tool_surface_tests {
 
     #[test]
     fn applies_exact_context_and_rejects_stale_context() {
-        let mut lines = vec!["before".to_string(), "old".to_string(), "after".to_string()];
-        apply_patch_hunk(
-            &mut lines,
-            &[
-                " before".into(),
-                "-old".into(),
-                "+new".into(),
-                " after".into(),
-            ],
-            "file.txt",
+        let operations = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: file.txt\n@@\n before\n-old\n+new\n after\n*** End Patch",
         )
-        .expect("context applies");
-        assert_eq!(lines, vec!["before", "new", "after"]);
-        assert!(
-            apply_patch_hunk(&mut lines, &["-missing".into(), "+x".into()], "file.txt").is_err()
+        .expect("patch parses");
+        let PatchOperation::Update { hunks, .. } = &operations[0] else {
+            panic!("expected update operation");
+        };
+        assert_eq!(
+            apply_update_contents("before\nold\nafter\n", hunks, "file.txt")
+                .expect("context applies"),
+            "before\nnew\nafter\n"
         );
+
+        let stale = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: file.txt\n@@\n-missing\n+x\n*** End Patch",
+        )
+        .expect("patch parses");
+        let PatchOperation::Update {
+            hunks: stale_hunks, ..
+        } = &stale[0]
+        else {
+            panic!("expected update operation");
+        };
+        assert!(apply_update_contents("before\nold\nafter\n", stale_hunks, "file.txt").is_err());
     }
 
     #[test]
@@ -4463,15 +4408,11 @@ mod agent_tool_surface_tests {
         let PatchOperation::Update { hunks, .. } = &operations[0] else {
             panic!("expected update operation");
         };
-        let mut lines = vec![
-            "same".to_string(),
-            "old".to_string(),
-            "same".to_string(),
-            "old".to_string(),
-        ];
-        super::apply_patch_hunk_at(&mut lines, &hunks[0].lines, "notes.txt", Some(2))
-            .expect("hunk applies at its declared line");
-        assert_eq!(lines, ["same", "old", "same", "new"]);
+        assert_eq!(
+            apply_update_contents("same\nold\nsame\nold\n", hunks, "notes.txt")
+                .expect("hunk applies at its declared line"),
+            "same\nold\nsame\nnew\n"
+        );
     }
 
     #[test]
