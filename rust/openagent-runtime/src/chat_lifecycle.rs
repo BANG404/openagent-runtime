@@ -28,12 +28,122 @@ use tokio::sync::Mutex;
 
 const TERMINAL_POLL_TOOL_CHOICE: ToolChoice = ToolChoice::Auto;
 
+/// Consecutive turns one run may recover after the model emitted a tool call
+/// that cannot be dispatched. Rig abandons the turn and continues with the
+/// synthetic result, so an unbounded recovery would let a model that keeps
+/// naming unavailable tools consume the run without ever answering.
+const MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS: usize = 3;
+
 /// A private control-flow reason used by the chat runner to restart Rig after
 /// replacing older in-flight messages with a compact summary.
 pub(crate) const CONTEXT_COMPACTION_INTERRUPT_REASON: &str = "openagent:context-compaction";
 /// A private control-flow reason used to stop a provider completion at its
 /// first text delta when the frontend has queued another user message.
 pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message-handoff";
+
+/// Whether the run may answer one more rejected tool call instead of failing.
+///
+/// A turn with no allowed tool cannot be repaired into a valid call, and a
+/// model that repeats unavailable names must not keep the run alive, so both
+/// cases keep the fail-fast error.
+fn may_recover_unavailable_tool_call(allowed_tools: &[String], recoveries: usize) -> bool {
+    !allowed_tools.is_empty() && recoveries < MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS
+}
+
+/// The model-facing text for a tool call this turn cannot dispatch.
+///
+/// The model reads this as the tool result, so it names the rejected tool and
+/// the tools the turn does accept, which is what lets it repair the call
+/// instead of repeating it.
+pub(crate) fn unavailable_tool_call_reason(
+    tool_name: &str,
+    available_tools: &[String],
+    allowed_tools: &[String],
+) -> String {
+    let mut reason = if available_tools.iter().any(|tool| tool == tool_name) {
+        format!("The tool `{tool_name}` is not allowed in this turn, so it was not executed.")
+    } else {
+        format!("The tool `{tool_name}` does not exist, so it was not executed.")
+    };
+    if allowed_tools.is_empty() {
+        reason.push_str("\nNo tools are available in this turn; answer without a tool call.");
+        return reason;
+    }
+    let mut names = allowed_tools.to_vec();
+    names.sort();
+    reason.push_str(&format!(
+        "\nTools available in this turn: {}",
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    reason.push_str("\nCall one of those tools, or answer without a tool call.");
+    reason
+}
+
+/// A model tool call that Rig rejected before dispatch.
+///
+/// Rig emits no assistant `ToolCall` item for a rejected call, so the stream
+/// reducer records the durable `ToolUse` from this record when the synthetic
+/// result arrives. Without it the result would be an orphan and the next
+/// provider request could not be projected from the checkpoint.
+#[derive(Clone)]
+pub(crate) struct UnavailableToolCall {
+    pub(crate) tool_use_id: String,
+    pub(crate) call_id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) input: serde_json::Value,
+    pub(crate) signature: Option<String>,
+    pub(crate) additional_params: Option<serde_json::Value>,
+}
+
+/// Recover the rejected call as the provider emitted it, so the durable
+/// `ToolUse` keeps the call id, signature, and additional parameters that a
+/// provider expects to see replayed beside the paired result.
+///
+/// Rig records the call in the diagnostic history. Name-delta providers may
+/// instead leave only unparseable argument fragments, and a provider that
+/// streamed no call at all leaves nothing, so fall back to the reported
+/// arguments and to an empty input.
+fn rejected_tool_call(
+    chat_history: &[rig::completion::Message],
+    tool_name: &str,
+    tool_call_id: Option<&str>,
+    args: Option<&str>,
+) -> rig::message::ToolCall {
+    let recovered = chat_history.iter().rev().find_map(|message| {
+        let rig::completion::Message::Assistant { content, .. } = message else {
+            return None;
+        };
+        // The partial assistant turn carries the rejected call after every
+        // validated peer, and `OneOrMany` only iterates forward.
+        content
+            .iter()
+            .filter_map(|item| {
+                let rig::message::AssistantContent::ToolCall(call) = item else {
+                    return None;
+                };
+                let matches = match tool_call_id {
+                    Some(tool_call_id) => call.id == tool_call_id,
+                    None => call.function.name == tool_name,
+                };
+                matches.then(|| call.clone())
+            })
+            .last()
+    });
+    recovered.unwrap_or_else(|| {
+        rig::message::ToolCall::new(
+            tool_call_id.unwrap_or_default().to_string(),
+            rig::message::ToolFunction::new(
+                tool_name.to_string(),
+                args.and_then(|args| serde_json::from_str(args).ok())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
+        )
+    })
+}
 
 #[derive(Clone)]
 /// Coordinates the lifecycle of one streamed chat run.
@@ -56,6 +166,13 @@ pub(crate) struct ChatLifecycleHook {
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
     streamed_tool_call_ids: Arc<Mutex<HashMap<String, String>>>,
+    /// Turns this run has continued after Rig rejected a model tool call.
+    /// Reset whenever a tool call dispatches, so a model that repairs itself
+    /// keeps its full recovery budget.
+    unavailable_tool_call_recoveries: Arc<AtomicUsize>,
+    /// Rejected calls keyed by Rig's internal call id. The stream reducer
+    /// consumes an entry when the synthetic result for that call arrives.
+    unavailable_tool_calls: Arc<Mutex<HashMap<String, UnavailableToolCall>>>,
     approval_tool_call_ids_claimed: Arc<Mutex<HashSet<String>>>,
     batch_approval_decisions: Arc<Mutex<HashMap<String, crate::tool_approval::ApprovalDecision>>>,
     pending_pre_tool_context: Arc<Mutex<HashMap<String, Vec<String>>>>,
@@ -687,6 +804,29 @@ impl PromptCheckpointWriter {
         snapshot
     }
 
+    /// Record the assistant `ToolUse` for a call the turn could not dispatch.
+    ///
+    /// Rig rejects the call before its tool-call stream item exists, so the
+    /// reducer replays it here when the synthetic result arrives. A result
+    /// without its call is unprojectable, so the pair is written together
+    /// through [`Self::append_unavailable_tool_call`] and the ordinary result
+    /// append that follows it.
+    pub(crate) async fn append_unavailable_tool_call(&self, call: &UnavailableToolCall) {
+        self.append_stream_message(SerializableMessage::Assistant {
+            id: None,
+            content: vec![SerializableContent::ToolUse {
+                id: call.tool_use_id.clone(),
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
+                input: call.input.clone(),
+                signature: call.signature.clone(),
+                additional_params: call.additional_params.clone(),
+            }],
+            tag: None,
+        })
+        .await;
+    }
+
     /// Reduce a streaming item into the active assistant/user message instead
     /// of turning each transport chunk into an application message.
     pub(crate) async fn append_stream_message(&self, message: SerializableMessage) {
@@ -975,6 +1115,8 @@ impl ChatLifecycleHook {
                 force_compaction_after_tool_result,
             )),
             streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
+            unavailable_tool_call_recoveries: Arc::new(AtomicUsize::new(0)),
+            unavailable_tool_calls: Arc::new(Mutex::new(HashMap::new())),
             approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
             batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
             pending_pre_tool_context: Arc::new(Mutex::new(HashMap::new())),
@@ -988,6 +1130,66 @@ impl ChatLifecycleHook {
     pub(crate) fn with_active_tools(mut self, active_tools: Vec<String>) -> Self {
         self.active_tools = Some(Arc::new(active_tools));
         self
+    }
+
+    /// Remove the rejected-call record the stream reducer needs for a
+    /// synthetic result. Returns `None` for every ordinary tool result.
+    pub(crate) async fn take_unavailable_tool_call(
+        &self,
+        internal_call_id: &str,
+    ) -> Option<UnavailableToolCall> {
+        self.unavailable_tool_calls
+            .lock()
+            .await
+            .remove(internal_call_id)
+    }
+
+    /// The model named a tool this turn can dispatch, so it repaired itself
+    /// and regains its full rejected-call budget.
+    fn note_dispatched_tool_call(&self) {
+        self.unavailable_tool_call_recoveries
+            .store(0, Ordering::SeqCst);
+    }
+
+    /// Decide how the run answers a model tool call it cannot dispatch.
+    ///
+    /// This is the body of [`AgentHook::on_invalid_tool_call`], kept off the
+    /// hook event so the policy is testable without a Rig-owned context.
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_unavailable_tool_call(
+        &self,
+        tool_name: &str,
+        tool_call_id: Option<&str>,
+        internal_call_id: Option<&str>,
+        args: Option<&str>,
+        available_tools: &[String],
+        allowed_tools: &[String],
+        chat_history: &[rig::completion::Message],
+    ) -> Option<rig::agent::InvalidToolCallAction> {
+        let recoveries = self.unavailable_tool_call_recoveries.load(Ordering::SeqCst);
+        if !may_recover_unavailable_tool_call(allowed_tools, recoveries) {
+            return Some(rig::agent::InvalidToolCallAction::fail());
+        }
+        self.unavailable_tool_call_recoveries
+            .fetch_add(1, Ordering::SeqCst);
+
+        let call = rejected_tool_call(chat_history, tool_name, tool_call_id, args);
+        if let Some(internal_call_id) = internal_call_id {
+            self.unavailable_tool_calls.lock().await.insert(
+                internal_call_id.to_string(),
+                UnavailableToolCall {
+                    tool_use_id: call.id,
+                    call_id: call.call_id,
+                    name: tool_name.to_string(),
+                    input: call.function.arguments,
+                    signature: call.signature,
+                    additional_params: call.additional_params,
+                },
+            );
+        }
+        Some(rig::agent::InvalidToolCallAction::skip(
+            unavailable_tool_call_reason(tool_name, available_tools, allowed_tools),
+        ))
     }
 
     fn should_handoff_text_delta(&self) -> bool {
@@ -1141,11 +1343,35 @@ impl AgentHook for ChatLifecycleHook {
         ModelTurnAction::continue_run()
     }
 
+    /// Answer a tool call this turn cannot dispatch with an ordinary tool
+    /// result instead of failing the run.
+    ///
+    /// Rig abandons the rejected turn, commits the synthetic result to its own
+    /// history, and continues with the next model call, so the model sees what
+    /// it got wrong and can repair the call.
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        event: &rig::agent::InvalidToolCallContext,
+    ) -> Option<rig::agent::InvalidToolCallAction> {
+        self.recover_unavailable_tool_call(
+            &event.tool_name,
+            event.tool_call_id.as_deref(),
+            event.internal_call_id.as_deref(),
+            event.args.as_deref(),
+            &event.available_tools,
+            &event.allowed_tools,
+            &event.chat_history,
+        )
+        .await
+    }
+
     async fn on_tool_call(
         &self,
         ctx: &rig::agent::HookContext,
         event: ToolCall<'_>,
     ) -> ToolCallAction {
+        self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
         let messages = crate::automation_hooks::run_automation_hooks(
             self.config.clone(),
@@ -1520,8 +1746,10 @@ fn is_observable_model_response(content: &SerializableContent) -> bool {
 mod tests {
     use super::{
         is_interrupt_tool_result, is_observable_model_response, latest_context_compaction_boundary,
-        latest_text_user_prompt, request_from_checkpoint, ChatLifecycleHook,
-        PromptCheckpointWriter, TERMINAL_POLL_TOOL_CHOICE,
+        latest_text_user_prompt, may_recover_unavailable_tool_call, rejected_tool_call,
+        request_from_checkpoint, unavailable_tool_call_reason, ChatLifecycleHook,
+        PromptCheckpointWriter, UnavailableToolCall, MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS,
+        TERMINAL_POLL_TOOL_CHOICE,
     };
     use crate::checkpoint::{
         checkpoint_agent_messages, messages_from_serializable, AgentMessageTag, AttachmentKind,
@@ -1533,6 +1761,308 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, sync::Arc};
     use tokio::sync::Mutex;
+
+    #[test]
+    fn unavailable_tool_call_reason_names_the_tool_and_the_allowed_set() {
+        let allowed = vec!["apply_patch".to_string(), "exec_command".to_string()];
+
+        let unknown = unavailable_tool_call_reason("web_search", &allowed, &allowed);
+        assert!(unknown.starts_with("The tool `web_search` does not exist"));
+        assert!(unknown.contains("`apply_patch`, `exec_command`"));
+
+        let registered = vec![
+            "apply_patch".to_string(),
+            "exec_command".to_string(),
+            "write_stdin".to_string(),
+        ];
+        let restricted = unavailable_tool_call_reason("exec_command", &registered, &allowed);
+        assert!(restricted.starts_with("The tool `exec_command` is not allowed in this turn"));
+        assert!(restricted.contains("`apply_patch`, `exec_command`"));
+
+        let none = unavailable_tool_call_reason("web_search", &[], &[]);
+        assert!(none.contains("No tools are available in this turn"));
+    }
+
+    #[test]
+    fn unavailable_tool_call_recovery_is_bounded_and_fails_fast() {
+        let allowed = vec!["exec_command".to_string()];
+        assert!(may_recover_unavailable_tool_call(&allowed, 0));
+        assert!(may_recover_unavailable_tool_call(
+            &allowed,
+            MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS - 1
+        ));
+        assert!(!may_recover_unavailable_tool_call(
+            &allowed,
+            MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS
+        ));
+        assert!(!may_recover_unavailable_tool_call(&[], 0));
+    }
+
+    #[test]
+    fn rejected_tool_call_prefers_the_provider_call_from_history() {
+        let history = vec![
+            rig::completion::Message::user("inspect the workspace"),
+            assistant_tool_calls(&[
+                ("call-1", "exec_command", json!({"cmd": "ls"})),
+                ("call-hallucinated", "web_search", json!({"query": "rig"})),
+            ]),
+        ];
+
+        let recovered = rejected_tool_call(
+            &history,
+            "web_search",
+            Some("call-hallucinated"),
+            Some(r#"{"query":"reported"}"#),
+        );
+        assert_eq!(recovered.id, "call-hallucinated");
+        assert_eq!(recovered.function.name, "web_search");
+        assert_eq!(recovered.function.arguments, json!({"query": "rig"}));
+
+        // A provider that streamed no correlation id still recovers the
+        // recorded call rather than the reported arguments.
+        let uncorrelated = rejected_tool_call(&history, "web_search", None, Some(r#"{"q":1}"#));
+        assert_eq!(uncorrelated.id, "call-hallucinated");
+        assert_eq!(uncorrelated.function.arguments, json!({"query": "rig"}));
+
+        // Name-delta providers may leave only argument fragments. Rig records
+        // no call for them, so the reported payload is the only identity.
+        let unrecorded = rejected_tool_call(&history, "gone", None, Some(r#"{"q":1}"#));
+        assert_eq!(unrecorded.function.name, "gone");
+        assert_eq!(unrecorded.function.arguments, json!({"q": 1}));
+
+        let absent = rejected_tool_call(&history, "gone", Some("call-2"), Some("{"));
+        assert_eq!(absent.id, "call-2");
+        assert_eq!(absent.function.arguments, serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_call_answers_with_skip_and_stashes_the_call() {
+        let hook = test_hook();
+        let allowed = vec!["exec_command".to_string()];
+        let history = vec![assistant_tool_calls(&[(
+            "call-1",
+            "web_search",
+            json!({"query": "rig"}),
+        )])];
+
+        let action = hook
+            .recover_unavailable_tool_call(
+                "web_search",
+                Some("call-1"),
+                Some("internal-1"),
+                Some("{}"),
+                &allowed,
+                &allowed,
+                &history,
+            )
+            .await;
+
+        let Some(rig::agent::InvalidToolCallAction::Skip { reason }) = action else {
+            panic!("an unavailable tool call must be answered, not failed: {action:?}");
+        };
+        assert!(reason.contains("`web_search` does not exist"));
+
+        let stored = hook
+            .take_unavailable_tool_call("internal-1")
+            .await
+            .expect("the synthetic result needs its assistant call");
+        assert_eq!(stored.tool_use_id, "call-1");
+        assert_eq!(stored.name, "web_search");
+        // A dispatched call consumes it, so the reducer cannot pair it twice.
+        assert!(hook
+            .take_unavailable_tool_call("internal-1")
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_call_recovery_stops_without_repair() {
+        let hook = test_hook();
+        let allowed = vec!["exec_command".to_string()];
+        let history = vec![assistant_tool_calls(&[(
+            "call-1",
+            "web_search",
+            json!({"query": "rig"}),
+        )])];
+        // `id` also keys the stashed call, so a distinct one per attempt keeps
+        // the assertion about the failed attempt unambiguous.
+        let recover = |id: &'static str| {
+            hook.recover_unavailable_tool_call(
+                "web_search",
+                Some("call-1"),
+                Some(id),
+                Some("{}"),
+                &allowed,
+                &allowed,
+                &history,
+            )
+        };
+
+        for id in ["internal-1", "internal-2", "internal-3"] {
+            let action = recover(id).await;
+            assert!(
+                matches!(action, Some(rig::agent::InvalidToolCallAction::Skip { .. })),
+                "{id} should still be answered: {action:?}"
+            );
+        }
+        let exhausted = recover("internal-exhausted").await;
+        assert_eq!(exhausted, Some(rig::agent::InvalidToolCallAction::fail()));
+        assert!(
+            hook.take_unavailable_tool_call("internal-exhausted")
+                .await
+                .is_none(),
+            "a failed recovery must not leave a synthetic result to pair"
+        );
+
+        // Repairing the call restores the budget for the rest of the run.
+        hook.note_dispatched_tool_call();
+        let repaired = recover("internal-repaired").await;
+        assert!(matches!(
+            repaired,
+            Some(rig::agent::InvalidToolCallAction::Skip { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unavailable_tool_call_result_stays_paired_in_the_checkpoint() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            Vec::new(),
+        );
+        writer
+            .begin_request(
+                &[],
+                &rig::completion::Message::user("inspect the workspace"),
+            )
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "checking".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .append_unavailable_tool_call(&UnavailableToolCall {
+                tool_use_id: "call-1".into(),
+                call_id: None,
+                name: "web_search".into(),
+                input: json!({"query": "rig"}),
+                signature: None,
+                additional_params: None,
+            })
+            .await;
+        writer
+            .append_stream_message(rejected_tool_result("call-1"))
+            .await;
+
+        let snapshot = snapshots
+            .lock()
+            .await
+            .get("conversation")
+            .cloned()
+            .expect("live snapshot");
+        let assistant = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+            .expect("the refused turn is recorded");
+        assert!(assistant.content.iter().any(|content| matches!(
+            content,
+            SerializableContent::ToolUse { id, name, .. }
+                if id == "call-1" && name == "web_search"
+        )));
+
+        let (history, prompt) =
+            request_from_checkpoint(snapshot).expect("the paired result is projectable");
+        assert!(matches!(
+            history.last(),
+            Some(rig::completion::Message::Assistant { .. })
+        ));
+        assert!(matches!(prompt, rig::completion::Message::User { .. }));
+
+        // The same result without its call is not projectable, which is why
+        // the reducer records the rejected call beside the synthetic result.
+        let orphan_snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let orphan_writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            orphan_snapshots.clone(),
+            "conversation".into(),
+            None,
+            Vec::new(),
+        );
+        orphan_writer
+            .begin_request(
+                &[],
+                &rig::completion::Message::user("inspect the workspace"),
+            )
+            .await;
+        orphan_writer
+            .append_stream_message(rejected_tool_result("call-1"))
+            .await;
+        assert!(request_from_checkpoint(
+            orphan_snapshots
+                .lock()
+                .await
+                .get("conversation")
+                .cloned()
+                .expect("live snapshot")
+        )
+        .is_none());
+    }
+
+    fn test_hook() -> ChatLifecycleHook {
+        ChatLifecycleHook::new(
+            Arc::new(Mutex::new(crate::config::Config::default())),
+            crate::state::SharedRuntimeHandle::default(),
+            crate::RuntimeEventBus::default().emitter(),
+            "conversation".into(),
+            None,
+            false,
+            24_000,
+            Arc::new(ChatCancellation::new()),
+            Arc::new(Mutex::new(None)),
+            None,
+        )
+    }
+
+    fn assistant_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> rig::completion::Message {
+        let content = calls
+            .iter()
+            .map(|(id, name, arguments)| {
+                rig::message::AssistantContent::ToolCall(rig::message::ToolCall::new(
+                    (*id).to_string(),
+                    rig::message::ToolFunction::new((*name).to_string(), arguments.clone()),
+                ))
+            })
+            .collect::<Vec<_>>();
+        rig::completion::Message::Assistant {
+            id: None,
+            content: rig::OneOrMany::many(content).expect("tool calls"),
+        }
+    }
+
+    fn rejected_tool_result(tool_use_id: &str) -> SerializableMessage {
+        SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: tool_use_id.into(),
+                call_id: None,
+                content: vec![rig::message::ToolResultContent::text(
+                    "The tool `web_search` does not exist, so it was not executed.",
+                )],
+            }],
+            tag: None,
+        }
+    }
 
     #[test]
     fn terminal_poll_allows_provider_compatible_automatic_tool_choice() {

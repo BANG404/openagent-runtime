@@ -1136,7 +1136,7 @@ macro_rules! stream_chat_agent_tracked {
                     // ── Tool result ─────────────────────────────────────────
                     MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
                         tool_result,
-                        ..
+                        internal_call_id,
                     }) => {
                         let tool_use_id = tool_result.id.clone();
                         let call_id = tool_result.call_id.clone();
@@ -1144,6 +1144,40 @@ macro_rules! stream_chat_agent_tracked {
                         let content = crate::checkpoint::tool_result_text(&result_content);
                         let is_temporary_terminal_poll =
                             crate::terminal::is_temporary_terminal_result(&result_content);
+                        // A call the turn could not dispatch never reached the
+                        // tool-call item above, so record its assistant ToolUse
+                        // here: the synthetic result must keep its durable pair
+                        // or the next provider request cannot be projected from
+                        // the checkpoint. Rig already rolled the turn back, so
+                        // this reproduces the one call the model sees.
+                        let unavailable_tool_call = $lifecycle_hook
+                            .take_unavailable_tool_call(&internal_call_id)
+                            .await;
+                        if let Some(call) = unavailable_tool_call.as_ref() {
+                            $checkpoint_writer
+                                .append_unavailable_tool_call(call)
+                                .await;
+                            let args = call
+                                .input
+                                .as_str()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| {
+                                    serde_json::to_string_pretty(&call.input)
+                                        .unwrap_or_else(|_| call.input.to_string())
+                                });
+                            stream_items.push(serde_json::json!({
+                                "type": "tool_call",
+                                "name": &call.name,
+                                "args": args,
+                            }));
+                            runtime_events.emit("chat-tool-call", serde_json::json!({
+                                "conv_id": $cid,
+                                "tool_use_id": &call.tool_use_id,
+                                "name": &call.name,
+                                "args": &call.input,
+                            }))
+                            .ok();
+                        }
                         $checkpoint_writer.append_stream_message(
                             crate::checkpoint::SerializableMessage::User {
                                 content: vec![crate::checkpoint::SerializableContent::ToolResult {
@@ -1191,21 +1225,25 @@ macro_rules! stream_chat_agent_tracked {
                             }
                         }
 
-                        // Match with corresponding pre-write snapshot
-                        if let Some(Some(snapshots)) = $snapshot_q.pop_front() {
-                            for file_change in crate::commands::chat_common::file_changes_from_snapshots(
-                                snapshots,
-                                $cid,
-                                $ck_id,
-                                $pending_fc.len(),
-                            )
-                            .await
-                            {
-                                $pending_fc.push(file_change.clone());
-                                runtime_events.emit("chat-file-change", serde_json::json!({
-                                    "conv_id": $cid,
-                                    "change": file_change,
-                                })).ok();
+                        // Match with corresponding pre-write snapshot. An
+                        // undispatched call queued none, and popping here would
+                        // attribute a later call's file changes to this result.
+                        if unavailable_tool_call.is_none() {
+                            if let Some(Some(snapshots)) = $snapshot_q.pop_front() {
+                                for file_change in crate::commands::chat_common::file_changes_from_snapshots(
+                                    snapshots,
+                                    $cid,
+                                    $ck_id,
+                                    $pending_fc.len(),
+                                )
+                                .await
+                                {
+                                    $pending_fc.push(file_change.clone());
+                                    runtime_events.emit("chat-file-change", serde_json::json!({
+                                        "conv_id": $cid,
+                                        "change": file_change,
+                                    })).ok();
+                                }
                             }
                         }
                     }

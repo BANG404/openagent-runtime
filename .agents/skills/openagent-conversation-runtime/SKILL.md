@@ -116,6 +116,20 @@ state transition over reconciliation or reconstruction heuristics.
   arguments are missing. Let the tool dispatcher return its ordinary schema
   error so the model can repair the call; only executable calls belong in the
   approval and interrupt-resume path.
+- Answer a tool call the turn cannot dispatch instead of failing the run. A call
+  whose name is not in the turn's tool set gets a synthetic tool result naming
+  the unavailable tool and, when the turn allows tools, listing the tools it may
+  call, so the model corrects itself in the same run and the transcript shows
+  the rejected call. Keep the fail-fast error when the turn allows no tools, and
+  bound consecutive recoveries so a model that keeps naming unavailable tools
+  cannot hold the run open without answering; a dispatched call restores the
+  allowance.
+- Record a rejected call as a paired assistant `ToolUse` carrying the provider
+  identity recovered from the partial assistant turn. Rig emits no `ToolCall`
+  item for a call it rejects, so persisting the synthetic result alone would
+  leave the orphan `ToolResult` that Provider projection forbids and make the
+  next provider request unprojectable. The call was never dispatched, so its
+  result consumes no queued pre-write snapshot.
 - Cancellation must add cancellation results for unmatched tool calls, mark
   trailing assistant records aborted, and append the durable UI-only
   `runtime_interrupted` record. Failure appends `runtime_error`, retaining all
