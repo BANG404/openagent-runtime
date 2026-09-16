@@ -798,6 +798,13 @@ pub(super) async fn build_user_prompt(
 
     let mut content = Vec::new();
     let mut durable_content = Vec::new();
+    let message_metadata = crate::context::current_user_message_metadata();
+    content.push(crate::checkpoint::provider_message_metadata_user_content(
+        &message_metadata,
+    ));
+    durable_content.push(SerializableContent::ProviderMetadata {
+        metadata: message_metadata,
+    });
     if !memory_entries.is_empty() {
         content.push(crate::checkpoint::memory_context_user_content(
             memory_entries,

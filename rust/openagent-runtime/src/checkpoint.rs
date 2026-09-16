@@ -325,6 +325,7 @@ pub fn finalize_cancelled_checkpoint(data: &mut CheckpointData, completed_at: i6
         first_token_at: None,
         completed_at: Some(completed_at),
         tags: Vec::new(),
+        metadata: None,
     });
 }
 
@@ -419,6 +420,22 @@ pub struct CheckpointMessage {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub tags: Vec<AgentMessageTag>,
+    /// Provider-only metadata attached to the user message that started the
+    /// turn. It is restored into a hidden provider text block and never
+    /// rendered as user-authored transcript content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ProviderMessageMetadata>,
+}
+
+/// Stable environment facts captured when a user submits a message.
+///
+/// Keep this deliberately small: it is carried through every retry and
+/// interrupt resume so the model sees the environment at message-send time,
+/// rather than the environment of a later provider request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderMessageMetadata {
+    pub local_date: String,
+    pub utc_offset: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -446,13 +463,14 @@ impl CheckpointMessage {
             first_token_at: record.first_token_at,
             completed_at: record.completed_at,
             tags: Vec::new(),
+            metadata: None,
         }
     }
 }
 
 impl CheckpointMessage {
     pub(crate) fn from_provider(message: SerializableMessage) -> Self {
-        let (role, content, tag) = match message {
+        let (role, mut content, tag) = match message {
             SerializableMessage::User { content, tag } => ("user", content, tag),
             SerializableMessage::Assistant { content, tag, .. } => ("assistant", content, tag),
             SerializableMessage::System { content, tag } => (
@@ -461,6 +479,11 @@ impl CheckpointMessage {
                 tag,
             ),
         };
+        let metadata = content.iter().find_map(|item| match item {
+            SerializableContent::ProviderMetadata { metadata } => Some(metadata.clone()),
+            _ => None,
+        });
+        content.retain(|item| !matches!(item, SerializableContent::ProviderMetadata { .. }));
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             role: role.to_string(),
@@ -471,6 +494,7 @@ impl CheckpointMessage {
             first_token_at: None,
             completed_at: None,
             tags: tag.into_iter().collect(),
+            metadata,
         }
     }
 
@@ -777,6 +801,11 @@ pub fn is_text_user_message(message: &SerializableMessage) -> bool {
 pub enum SerializableContent {
     #[serde(rename = "text")]
     Text { text: String },
+    /// Provider-only metadata carried by a user message. It is converted to a
+    /// hidden text block only at the provider boundary and omitted from UI
+    /// rendering and durable message content.
+    #[serde(rename = "provider_metadata")]
+    ProviderMetadata { metadata: ProviderMessageMetadata },
     /// Turn-scoped recalled context. It is durable so retries and interrupt
     /// resumes reuse the same retrieval result, but product projections never
     /// render it as user-authored transcript content.
@@ -845,6 +874,31 @@ const MEMORY_CONTEXT_PREFIX: &str = "<openagent-memory-context>\n";
 const MEMORY_CONTEXT_SUFFIX: &str = "\n</openagent-memory-context>";
 const QUOTED_CONTEXT_PREFIX: &str = "<openagent-quoted-context>\n";
 const QUOTED_CONTEXT_SUFFIX: &str = "\n</openagent-quoted-context>";
+const PROVIDER_METADATA_PREFIX: &str = "\u{2063}<openagent-provider-message-metadata>";
+const PROVIDER_METADATA_SUFFIX: &str = "</openagent-provider-message-metadata>\u{2063}";
+
+fn format_provider_message_metadata(metadata: &ProviderMessageMetadata) -> String {
+    let encoded = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
+    format!("{PROVIDER_METADATA_PREFIX}{encoded}{PROVIDER_METADATA_SUFFIX}")
+}
+
+fn parse_provider_message_metadata(text: &str) -> Option<ProviderMessageMetadata> {
+    let body = text
+        .strip_prefix(PROVIDER_METADATA_PREFIX)?
+        .strip_suffix(PROVIDER_METADATA_SUFFIX)?;
+    serde_json::from_str(body).ok()
+}
+
+pub(crate) fn provider_message_metadata_user_content(
+    metadata: &ProviderMessageMetadata,
+) -> UserContent {
+    UserContent::Text(Text {
+        text: format_provider_message_metadata(metadata),
+        additional_params: Some(serde_json::json!({
+            "openagent_provider_message_metadata": metadata,
+        })),
+    })
+}
 
 fn format_memory_context(entries: &[String]) -> String {
     let encoded = serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string());
@@ -1235,7 +1289,7 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();
-            let content = match tag {
+            let mut content = match tag {
                 Some(AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap) => {
                     let text = message
                         .content
@@ -1266,6 +1320,11 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
                 }
                 _ => message.content.clone(),
             };
+            if message.role == "user" {
+                if let Some(metadata) = message.metadata.clone() {
+                    content.insert(0, SerializableContent::ProviderMetadata { metadata });
+                }
+            }
             match message.role.as_str() {
                 "system" => Some(SerializableMessage::System {
                     content: checkpoint_message_text(&content),
@@ -1328,6 +1387,10 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
                                     source_message_id,
                                 }
                             })
+                        })
+                        .or_else(|| {
+                            parse_provider_message_metadata(&t.text)
+                                .map(|metadata| SerializableContent::ProviderMetadata { metadata })
                         })
                         .unwrap_or_else(|| SerializableContent::Text {
                             text: t.text.clone(),
@@ -1785,6 +1848,9 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             text,
                             source_message_id.as_deref(),
                         )),
+                        SerializableContent::ProviderMetadata { metadata } => {
+                            Some(provider_message_metadata_user_content(metadata))
+                        }
                         SerializableContent::ToolResult {
                             tool_use_id,
                             call_id,
@@ -1936,6 +2002,72 @@ mod checkpoint_message_tests {
     use super::*;
 
     #[test]
+    fn provider_message_metadata_is_durable_and_projects_as_hidden_text() {
+        let metadata = ProviderMessageMetadata {
+            local_date: "2026-09-17".into(),
+            utc_offset: "+08:00".into(),
+        };
+        let stored = SerializableMessage::User {
+            content: vec![
+                SerializableContent::ProviderMetadata {
+                    metadata: metadata.clone(),
+                },
+                SerializableContent::Text {
+                    text: "What time is it here?".into(),
+                },
+            ],
+            tag: None,
+        };
+
+        let checkpoint = CheckpointMessage::from_provider(stored);
+        assert_eq!(checkpoint.metadata.as_ref(), Some(&metadata));
+        assert_eq!(
+            serde_json::to_value(&checkpoint).expect("checkpoint serializes")["metadata"],
+            serde_json::json!({
+                "local_date": "2026-09-17",
+                "utc_offset": "+08:00",
+            })
+        );
+        assert_eq!(
+            checkpoint.content,
+            vec![SerializableContent::Text {
+                text: "What time is it here?".into(),
+            }]
+        );
+
+        let restored = checkpoint_agent_messages(std::slice::from_ref(&checkpoint));
+        let provider = messages_from_serializable(&restored);
+        let Message::User { content } = &provider[0] else {
+            panic!("expected user message");
+        };
+        let mut provider_content = content.iter();
+        let UserContent::Text(hidden) = provider_content.next().expect("metadata block") else {
+            panic!("expected hidden metadata text");
+        };
+        assert!(hidden.text.starts_with(PROVIDER_METADATA_PREFIX));
+        assert!(hidden.text.contains("2026-09-17"));
+        assert_eq!(
+            hidden
+                .additional_params
+                .as_ref()
+                .and_then(|value| value.get("openagent_provider_message_metadata")),
+            Some(&serde_json::json!({
+                "local_date": "2026-09-17",
+                "utc_offset": "+08:00",
+            }))
+        );
+        let UserContent::Text(visible) = provider_content.next().expect("user text") else {
+            panic!("expected visible user text");
+        };
+        assert_eq!(visible.text, "What time is it here?");
+        assert_eq!(checkpoint_message_display_text(&checkpoint), visible.text);
+
+        let round_trip = CheckpointMessage::from_provider(to_serializable(&provider[0]));
+        assert_eq!(round_trip.metadata, Some(metadata));
+        assert_eq!(round_trip.content, checkpoint.content);
+    }
+
+    #[test]
     fn memory_content_round_trips_through_provider_text_without_rendering() {
         let stored = SerializableMessage::User {
             content: vec![
@@ -2059,6 +2191,7 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             },
             CheckpointMessage {
                 id: "assistant-1".into(),
@@ -2070,6 +2203,7 @@ mod checkpoint_message_tests {
                 first_token_at: Some(120),
                 completed_at: Some(150),
                 tags: Vec::new(),
+                metadata: None,
             },
         ];
 
@@ -2299,6 +2433,7 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            metadata: None,
         }];
 
         let messages = unify_checkpoint_messages(provider, display, &[]);
@@ -2481,6 +2616,7 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            metadata: None,
         };
         let mut messages = vec![original.clone()];
 
@@ -2552,6 +2688,7 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             },
             CheckpointMessage {
                 id: "assistant".into(),
@@ -2565,6 +2702,7 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: Some(3),
                 tags: Vec::new(),
+                metadata: None,
             },
         ];
 
@@ -2598,6 +2736,7 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            metadata: None,
         };
 
         let messages =

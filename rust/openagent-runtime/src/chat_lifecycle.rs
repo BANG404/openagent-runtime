@@ -587,6 +587,7 @@ impl PromptCheckpointWriter {
                 first_token_at: None,
                 completed_at: Some(timestamp),
                 tags: Vec::new(),
+                metadata: None,
             });
         }
         self.persist_current_snapshot().await
@@ -934,6 +935,7 @@ impl PromptCheckpointWriter {
                     first_token_at: None,
                     completed_at: None,
                     tags: Vec::new(),
+                    metadata: None,
                 });
             }
             if phase != CheckpointPhase::Interrupted {
@@ -2337,6 +2339,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
         );
 
@@ -2472,6 +2475,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
         );
         writer
@@ -2555,6 +2559,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
         );
         writer
@@ -2629,6 +2634,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
         );
         let reason = "[1/2] primary\nupstream unavailable\n\n[2/2] fallback\ninvalid payload";
@@ -2692,6 +2698,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
         );
         let prompt = rig::completion::Message::user("continue");

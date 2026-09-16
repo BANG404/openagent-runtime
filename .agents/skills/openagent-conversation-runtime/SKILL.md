@@ -273,6 +273,12 @@ state transition over reconciliation or reconstruction heuristics.
   polling tool's instruction rather than in a narrowed tool set.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
+- Capture the submitting user's local date and UTC offset in provider-only
+  metadata on every user message. Persist it as `CheckpointMessage.metadata`
+  so retries and interrupt resumes reuse the send-time environment; restore it
+  only as a UI-hidden provider text block at the request boundary. Do not put
+  this volatile value, global/project memory files, DESIGN.md path probes, or
+  conversation-recall context into the system prompt.
 - Keep recalled memory in a typed `memory` item on the triggering user message.
   Persist that item for deterministic retry and interrupt resume, omit it from
   product rendering, memory maintenance, and compaction transcripts, and map it

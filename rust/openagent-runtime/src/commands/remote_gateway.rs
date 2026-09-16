@@ -4635,6 +4635,7 @@ mod tests {
                     first_token_at: None,
                     completed_at: Some(1),
                     tags: Vec::new(),
+                    metadata: None,
                 }],
                 file_change_ids: Vec::new(),
                 phase: Some(CheckpointPhase::FinalCompleted),
@@ -4723,6 +4724,7 @@ mod tests {
                     first_token_at: None,
                     completed_at: Some(0),
                     tags: Vec::new(),
+                    metadata: None,
                 },
                 CheckpointMessage {
                     id: "assistant-1".into(),
@@ -4751,6 +4753,7 @@ mod tests {
                     first_token_at: None,
                     completed_at: Some(1),
                     tags: Vec::new(),
+                    metadata: None,
                 },
             ],
             interrupts: Vec::new(),

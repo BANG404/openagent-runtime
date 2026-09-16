@@ -517,6 +517,7 @@ fn build_context_compaction_seed(threshold_tokens: usize, pending_text: &str) ->
         first_token_at: None,
         completed_at: Some(now),
         tags: Vec::new(),
+        metadata: None,
     };
     let mut seed = CheckpointData {
         // plan_compaction requires at least three historical provider messages.
@@ -1312,6 +1313,7 @@ mod tests {
             first_token_at: None,
             completed_at: None,
             tags: vec![AgentMessageTag::ContextCompaction],
+            metadata: None,
         };
         let snapshot = CheckpointData {
             messages: vec![
@@ -1347,6 +1349,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::Interrupted),
@@ -1382,6 +1385,7 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                metadata: None,
             }],
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::Interrupted),
