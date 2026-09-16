@@ -254,8 +254,9 @@ state transition over reconciliation or reconstruction heuristics.
   terminal-status observation restores the complete
   persisted chain to subsequent provider requests. Keep `tool_choice` automatic
   on temporary terminal-poll continuations because thinking-capable providers
-  may reject required or named choices; enforce the continuation through the
-  narrowed terminal-tool set and model instruction instead.
+  may reject required or named choices, and keep their advertised tool surface
+  identical to every other round: the continuation requirement lives in the
+  polling tool's instruction rather than in a narrowed tool set.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
 - Keep recalled memory in a typed `memory` item on the triggering user message.

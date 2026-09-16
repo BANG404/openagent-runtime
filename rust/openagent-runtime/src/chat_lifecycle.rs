@@ -1472,21 +1472,15 @@ impl AgentHook for ChatLifecycleHook {
             });
             has_request_patch = true;
         }
-        let is_terminal_poll = terminal_poll_history.is_some();
         if let Some(history) = terminal_poll_history {
             request_patch = request_patch.history(history);
             request_patch = request_patch.tool_choice(TERMINAL_POLL_TOOL_CHOICE);
             has_request_patch = true;
         }
-        let active_tools = self.active_tools.as_deref().map(Vec::as_slice);
-        if is_terminal_poll {
-            let terminal_tools = ["write_stdin", "graph_read"];
-            let active_terminal_tools = terminal_tools.into_iter().filter(|tool| {
-                active_tools.is_none_or(|active_tools| active_tools.iter().any(|name| name == tool))
-            });
-            request_patch = request_patch.active_tools(active_terminal_tools);
-            has_request_patch = true;
-        } else if let Some(active_tools) = active_tools {
+        // A poll continuation round advertises the ordinary active surface: the
+        // continuation requirement lives in the polling tool's instruction, not
+        // in narrowing what the model may call.
+        if let Some(active_tools) = self.active_tools.as_deref() {
             request_patch = request_patch.active_tools(active_tools.iter().cloned());
             has_request_patch = true;
         }

@@ -67,11 +67,13 @@ for its model-selected duration while a background process is running, returns
 early when the process exits, and accumulates output from the supplied cursor.
 Each observation includes elapsed execution metadata. Running reads and writes,
 plus the Agent messages they trigger,
-remain in durable checkpoints for frontend projection; the next model request
-must continue through a read, write, or kill. Older polling rounds and
-display-only Agent content are omitted only from active provider requests to
-preserve their stable cache prefix. Terminal completion or an explicit kill
-restores the complete durable chain to the provider projection.
+remain in durable checkpoints for frontend projection, and their tool
+instruction asks the next model request to continue through a read, write, or
+kill. Older polling rounds and display-only Agent content are omitted only from
+active provider requests to preserve their stable cache prefix, and a polling
+round advertises the same active tool surface as every other round. Terminal
+completion or an explicit kill restores the complete durable chain to the
+provider projection.
 Interactive product hosts may use the typed desktop operation boundary to list
 the Runtime's in-memory background terminal sessions, read buffered output
 without waiting, write to stdin, and terminate a selected session. This
