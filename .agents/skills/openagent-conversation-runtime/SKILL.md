@@ -277,8 +277,22 @@ state transition over reconciliation or reconstruction heuristics.
   metadata on every user message. Persist it as `CheckpointMessage.metadata`
   so retries and interrupt resumes reuse the send-time environment; restore it
   only as a UI-hidden provider text block at the request boundary. Do not put
-  this volatile value, global/project memory files, DESIGN.md path probes, or
-  conversation-recall context into the system prompt.
+  this volatile value, DESIGN.md path probes, or conversation-recall context
+  into the system prompt.
+- Do put the user-written memory files into the system prompt as contextual
+  sections: the global file (`<OPENAGENT_HOME>/memory.md`) in every
+  conversation, and the workspace file (`<workspace>/.agents/memory.md`) only
+  while that workspace is active. Resolve them through
+  `config::global_memory_path` and `config::project_memory_path`. A missing,
+  unreadable, or whitespace-only file contributes no section, so an unused
+  scope leaves the prompt unchanged. Cap each scope at `MAX_USER_MEMORY_CHARS`
+  and append an explicit truncation note when the file exceeds it. State in the
+  section itself that the notes are user-authored standing context that the
+  current explicit request overrides. Both sections precede the workspace and
+  compaction context, so the volatile values there stay after cached content.
+  These files are user-authored prompt input; if the agent ever gains write
+  access to them, they become model-writable system-prompt text and this trust
+  boundary must be revisited.
 - Keep recalled memory in a typed `memory` item on the triggering user message.
   Persist that item for deterministic retry and interrupt resume, omit it from
   product rendering, memory maintenance, and compaction transcripts, and map it

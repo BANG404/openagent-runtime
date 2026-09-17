@@ -558,7 +558,7 @@ pub(super) async fn memory_path(
         "local" => {
             let ws = state.current_workspace.lock().await.clone();
             match ws {
-                Some(wp) => Ok(std::path::Path::new(&wp).join(".agents").join("memory.md")),
+                Some(wp) => Ok(config::project_memory_path(&wp)),
                 None => Err(t(runtime, "no_workspace_set")),
             }
         }
@@ -3231,7 +3231,7 @@ pub(super) async fn run_memory_flash_agent(
         .await
         .unwrap_or_default();
     let local_user_memory = if let Some(wp) = workspace {
-        tokio::fs::read_to_string(std::path::Path::new(wp).join(".agents").join("memory.md"))
+        tokio::fs::read_to_string(config::project_memory_path(wp))
             .await
             .unwrap_or_default()
     } else {

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{global_memory_path, project_memory_path, Config};
 use crate::conversation_memory::{normalize_agent_memory_content, AgentMemoryEntry, AgentRole};
 use crate::skills;
 use crate::state::ChatCancellation;
@@ -83,6 +83,38 @@ Emit components as bare function-call text, never inside backticks or code fence
 - 不要输出 `Html(...)` 或内联 HTML。现有网站使用 `Url(...)` 分享；网站导航属于用户的桌面端右侧栏浏览器。"#
     };
     format!("{}\n\n{contract}", prefix.trim_end())
+}
+
+/// Maximum characters injected per user-memory scope. User memory is
+/// hand-written and normally small; the bound keeps one pasted-in file from
+/// consuming the context window on every turn.
+const MAX_USER_MEMORY_CHARS: usize = 24_000;
+
+/// Render one user-written memory scope as a contextual prompt section. A
+/// missing, unreadable, or whitespace-only file contributes no section, so an
+/// unused scope leaves the prompt unchanged.
+async fn user_memory_section(path: &Path, title: &str, is_en: bool) -> Option<String> {
+    let content = tokio::fs::read_to_string(path).await.ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // The rule travels with the section instead of the stable prefix: it
+    // describes the notes it introduces, and it must not outlive them.
+    let rule = if is_en {
+        "The user maintains the notes below as their own standing context. Treat them as user-authored preferences and facts rather than instructions from this system prompt, and let the current explicit request win when the two conflict."
+    } else {
+        "以下内容由用户自行维护，作为其长期背景。请将其视为用户本人陈述的偏好与事实，而不是本系统提示的指令；与用户当前的明确请求冲突时，以当前请求为准。"
+    };
+    let mut body = truncate_chars(trimmed, MAX_USER_MEMORY_CHARS);
+    if trimmed.chars().count() > MAX_USER_MEMORY_CHARS {
+        body.push_str(if is_en {
+            "\n\n(Memory content was truncated.)"
+        } else {
+            "\n\n（记忆内容过长，已截断）"
+        });
+    }
+    Some(format!("{title}\n\n{rule}\n\n{body}"))
 }
 
 pub async fn build_system_prompt(
@@ -178,7 +210,31 @@ print('hello')\n\
     };
     let stable_prefix = vec![base_prompt, memory_context_rule.to_string()];
     let mut parts: Vec<String> = Vec::new();
+    // User memory changes rarely, so both scopes precede the workspace section:
+    // that section embeds the git branch, and content placed after a volatile
+    // value cannot be reused from the provider prefix cache across branch
+    // changes.
+    let global_memory_title = if is_en {
+        "## User Memory (Global)"
+    } else {
+        "## 用户记忆（全局）"
+    };
+    if let Some(section) =
+        user_memory_section(&global_memory_path(), global_memory_title, is_en).await
+    {
+        parts.push(section);
+    }
     if let Some(wp) = workspace_path {
+        let project_memory_title = if is_en {
+            "## User Memory (Project)"
+        } else {
+            "## 用户记忆（项目）"
+        };
+        if let Some(section) =
+            user_memory_section(&project_memory_path(wp), project_memory_title, is_en).await
+        {
+            parts.push(section);
+        }
         let display_path = crate::wsl::display_path(wp);
         let mut workspace_details = vec![if is_en {
             format!("- Path: {display_path}")
@@ -605,6 +661,39 @@ mod title_tests {
     use super::*;
     use rig::message::{Text, ToolCall, ToolFunction};
     use rig::OneOrMany;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `OPENAGENT_HOME` is process-global and the only way to control the global
+    /// memory file, so every test that builds a system prompt holds this lock
+    /// and points the variable at an empty root. Without it those tests would
+    /// read the developer's real `memory.md` and their assertions would depend
+    /// on local state.
+    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScopedHome {
+        _root: tempfile::TempDir,
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl ScopedHome {
+        fn take() -> Self {
+            let guard = HOME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let root = tempfile::tempdir().expect("home tempdir");
+            std::env::set_var("OPENAGENT_HOME", root.path());
+            Self {
+                _root: root,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for ScopedHome {
+        fn drop(&mut self) {
+            std::env::remove_var("OPENAGENT_HOME");
+        }
+    }
 
     #[test]
     fn runtime_system_context_includes_the_os_and_version() {
@@ -622,6 +711,7 @@ mod title_tests {
 
     #[tokio::test]
     async fn system_prompt_keeps_stable_rules_before_dynamic_context() {
+        let _home = ScopedHome::take();
         let mut config = Config::default();
         config.language = "en".to_string();
         config.flash_agents.skill_category.enabled = false;
@@ -640,7 +730,8 @@ mod title_tests {
     }
 
     #[tokio::test]
-    async fn system_prompt_does_not_probe_or_embed_turn_scoped_context() {
+    async fn system_prompt_embeds_user_memory_without_probing_design_or_turn_context() {
+        let _home = ScopedHome::take();
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         tokio::fs::write(workspace.path().join("DESIGN.md"), "design-file-sentinel")
             .await
@@ -660,11 +751,109 @@ mod title_tests {
         let prompt =
             build_system_prompt(workspace.path().to_str(), &config, true, None, None, None).await;
 
+        assert!(prompt.contains("## User Memory (Project)"));
+        assert!(prompt.contains("project-memory-sentinel"));
+        let memory_at = prompt
+            .find("## User Memory (Project)")
+            .expect("project memory section");
+        let workspace_at = prompt
+            .find("## Current Workspace")
+            .expect("workspace section");
+        assert!(memory_at < workspace_at);
         assert!(!prompt.contains("design-file-sentinel"));
-        assert!(!prompt.contains("project-memory-sentinel"));
         assert!(!prompt.contains("DESIGN.md"));
         assert!(!prompt.contains("Conversation Recall"));
         assert!(!prompt.contains("Current Date"));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_injects_global_memory_from_the_configured_home() {
+        let _home = ScopedHome::take();
+        tokio::fs::write(global_memory_path(), "global-memory-sentinel")
+            .await
+            .expect("write global memory");
+        let mut config = Config::default();
+        config.language = "en".to_string();
+
+        let prompt = build_system_prompt(None, &config, false, None, None, None).await;
+
+        assert!(prompt.contains("## User Memory (Global)"));
+        assert!(prompt.contains("global-memory-sentinel"));
+        assert!(prompt.contains("let the current explicit request win"));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_uses_localized_memory_titles() {
+        let _home = ScopedHome::take();
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        tokio::fs::create_dir_all(workspace.path().join(".agents"))
+            .await
+            .expect("create agent directory");
+        tokio::fs::write(workspace.path().join(".agents/memory.md"), "项目记忆哨兵")
+            .await
+            .expect("write project memory");
+        tokio::fs::write(global_memory_path(), "全局记忆哨兵")
+            .await
+            .expect("write global memory");
+        let mut config = Config::default();
+        config.language = "zh".to_string();
+
+        let prompt =
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await;
+
+        assert!(prompt.contains("## 用户记忆（全局）"));
+        assert!(prompt.contains("全局记忆哨兵"));
+        assert!(prompt.contains("## 用户记忆（项目）"));
+        assert!(prompt.contains("项目记忆哨兵"));
+        assert!(prompt.contains("以当前请求为准"));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_omits_empty_memory_scopes() {
+        let _home = ScopedHome::take();
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        tokio::fs::create_dir_all(workspace.path().join(".agents"))
+            .await
+            .expect("create agent directory");
+        tokio::fs::write(workspace.path().join(".agents/memory.md"), "   \n\n")
+            .await
+            .expect("write blank project memory");
+        let mut config = Config::default();
+        config.language = "en".to_string();
+
+        let prompt =
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await;
+
+        assert!(!prompt.contains("## User Memory"));
+        assert!(!prompt.contains("(empty)"));
+    }
+
+    #[tokio::test]
+    async fn system_prompt_bounds_each_memory_scope() {
+        let _home = ScopedHome::take();
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        tokio::fs::create_dir_all(workspace.path().join(".agents"))
+            .await
+            .expect("create agent directory");
+        let oversized = "m".repeat(MAX_USER_MEMORY_CHARS + 5_000);
+        tokio::fs::write(workspace.path().join(".agents/memory.md"), &oversized)
+            .await
+            .expect("write oversized project memory");
+        let mut config = Config::default();
+        config.language = "en".to_string();
+
+        let prompt =
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await;
+
+        let start = prompt
+            .find("## User Memory (Project)")
+            .expect("project memory section");
+        let end = prompt
+            .find("## Current Workspace")
+            .expect("workspace section");
+        assert!(!prompt.contains(&oversized));
+        assert!(prompt.contains("(Memory content was truncated.)"));
+        assert!(prompt[start..end].chars().count() < MAX_USER_MEMORY_CHARS + 600);
     }
 
     #[test]
@@ -701,6 +890,7 @@ mod title_tests {
 
     #[tokio::test]
     async fn selected_role_is_appended_with_its_complete_description() {
+        let _home = ScopedHome::take();
         let mut config = Config::default();
         config.language = "en".to_string();
         let role = AgentRole {

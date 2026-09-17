@@ -1150,6 +1150,13 @@ pub fn global_memory_path() -> PathBuf {
     config_dir().join("memory.md")
 }
 
+/// Workspace-scoped user memory. Workspace state lives under the workspace
+/// itself, so this path derives from the workspace rather than the application
+/// root.
+pub fn project_memory_path(workspace: &str) -> PathBuf {
+    Path::new(workspace).join(".agents").join("memory.md")
+}
+
 pub fn load_config() -> Result<Config> {
     let path = config_path();
     if !path.exists() {
