@@ -63,6 +63,9 @@ state transition over reconciliation or reconstruction heuristics.
   canonical in-memory snapshot is current and the per-conversation run guard is
   released. Clients use terminal events to dispatch queued follow-up turns, so
   observing one must mean that the next ordinary run can acquire the guard.
+  Every terminal event carries both the current streamed assistant message ID
+  and the stable logical Turn response ID so clients can reject a stale event
+  and reconcile an already-hydrated terminal checkpoint without duplication.
 - Treat Flash memory, hook, and suggestion agents as background work. Memory and
   hook scheduling may update the single pending/coalescing slot before a terminal
   event, but the slot mutex must be released in an explicit scope before awaiting

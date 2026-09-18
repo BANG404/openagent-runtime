@@ -725,7 +725,8 @@ export interface OpenAgentEventMap {
   };
   "chat.done": {
     conv_id: string;
-    asst_msg_id?: string;
+    asst_msg_id?: string | null;
+    turn_id?: string | null;
     error?: string | null;
   };
   "chat.follow_up_suggestions": {
@@ -738,8 +739,17 @@ export interface OpenAgentEventMap {
     language: "zh" | "en";
     suggestions: string[];
   };
-  "chat.interrupted": { conv_id: string; request_id: string };
-  "chat.cancelled": { conv_id: string };
+  "chat.interrupted": {
+    conv_id: string;
+    request_id: string;
+    asst_msg_id?: string | null;
+    turn_id?: string | null;
+  };
+  "chat.cancelled": {
+    conv_id: string;
+    asst_msg_id?: string | null;
+    turn_id?: string | null;
+  };
 }
 
 export interface ChatRunStartedEvent {
@@ -784,7 +794,12 @@ export interface ChatEventHandlers {
     stage: ContextCompactionStage,
     error?: string | null,
   ) => void;
-  onDone: (convId: string, assistantMessageId?: string, error?: string | null) => void;
+  onDone: (
+    convId: string,
+    assistantMessageId?: string,
+    error?: string | null,
+    turnId?: string,
+  ) => void;
   onFollowUpSuggestions: (
     convId: string,
     assistantMessageId: string,
@@ -795,6 +810,11 @@ export interface ChatEventHandlers {
     language: "zh" | "en",
     suggestions: string[],
   ) => void;
-  onInterrupted: (convId: string, requestId: string) => void;
-  onCancelled: (convId: string) => void;
+  onInterrupted: (
+    convId: string,
+    requestId: string,
+    assistantMessageId?: string,
+    turnId?: string,
+  ) => void;
+  onCancelled: (convId: string, assistantMessageId?: string, turnId?: string) => void;
 }

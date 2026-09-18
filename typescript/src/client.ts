@@ -280,8 +280,8 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.compaction_progress", ({ conv_id, stage, error }) =>
         handlers.onCompactionProgress(conv_id, stage, error),
       ),
-      this.transport.subscribe("chat.done", ({ conv_id, asst_msg_id, error }) =>
-        handlers.onDone(conv_id, asst_msg_id, error),
+      this.transport.subscribe("chat.done", ({ conv_id, asst_msg_id, turn_id, error }) =>
+        handlers.onDone(conv_id, asst_msg_id ?? undefined, error, turn_id ?? undefined),
       ),
       this.transport.subscribe(
         "chat.follow_up_suggestions",
@@ -293,11 +293,18 @@ export class OpenAgentClient {
         ({ workspace, language, suggestions }) =>
           handlers.onNewConversationSuggestions(workspace, language, suggestions),
       ),
-      this.transport.subscribe("chat.interrupted", ({ conv_id, request_id }) =>
-        handlers.onInterrupted(conv_id, request_id),
+      this.transport.subscribe(
+        "chat.interrupted",
+        ({ conv_id, request_id, asst_msg_id, turn_id }) =>
+          handlers.onInterrupted(
+            conv_id,
+            request_id,
+            asst_msg_id ?? undefined,
+            turn_id ?? undefined,
+          ),
       ),
-      this.transport.subscribe("chat.cancelled", ({ conv_id }) =>
-        handlers.onCancelled(conv_id),
+      this.transport.subscribe("chat.cancelled", ({ conv_id, asst_msg_id, turn_id }) =>
+        handlers.onCancelled(conv_id, asst_msg_id ?? undefined, turn_id ?? undefined),
       ),
     ]);
 

@@ -1274,7 +1274,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
 
-    let mut backend_asst_msg_id: Option<String> = None;
     {
         let mem = state.conversation_memory.lock().await;
         if let Some(ref cm) = *mem {
@@ -1289,19 +1288,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             let _ = cm
                 .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
                 .await;
-
-            backend_asst_msg_id = if backend_persistence.persist_assistant
-                && !persisted_response.is_empty()
-                && interrupt.is_none()
-            {
-                let asst_msg_id = backend_persistence
-                    .assistant_msg_id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                Some(asst_msg_id)
-            } else {
-                None
-            };
 
             let _ = cm
                 .update_conversation(
@@ -1369,6 +1355,10 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .as_ref()
         .map(|turn| turn.id.as_str())
         .unwrap_or("");
+    let terminal_response_message_id = terminal_turn
+        .as_ref()
+        .map(|turn| turn.response_message_id.as_str());
+    let terminal_assistant_message_id = backend_persistence.assistant_msg_id.as_deref();
     let terminal_duration_ms = terminal_turn
         .as_ref()
         .and_then(|turn| turn.duration_ms)
@@ -1416,16 +1406,23 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // that follow-up immediately without colliding with this completed run.
     emit_after_run_guard_released(_run_guard, || {
         let emit_result = if was_cancelled {
-            state
-                .events
-                .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+            state.events.emit(
+                "chat-cancelled",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "asst_msg_id": terminal_assistant_message_id,
+                    "turn_id": terminal_response_message_id,
+                }),
+            )
         } else if let Some(ref intr) = interrupt {
             state.events.emit(
                 "chat-interrupted",
                 serde_json::json!({
                     "conv_id": conv_id,
                     "request_id": intr.request.request_id,
-                    "kind": "ask_user"
+                    "kind": "ask_user",
+                    "asst_msg_id": terminal_assistant_message_id,
+                    "turn_id": terminal_response_message_id,
                 }),
             )
         } else {
@@ -1433,8 +1430,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 "chat-done",
                 serde_json::json!({
                     "conv_id": conv_id,
-                    "asst_msg_id": backend_asst_msg_id,
-                    "error": stream_error
+                    "asst_msg_id": terminal_assistant_message_id,
+                    "turn_id": terminal_response_message_id,
+                    "error": stream_error,
                 }),
             )
         };

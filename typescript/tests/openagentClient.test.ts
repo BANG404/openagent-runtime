@@ -215,14 +215,18 @@ describe("OpenAgentClient", () => {
     const starts = [];
     const followUps = [];
     const newConversationSuggestions = [];
+    const terminalEvents = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
       onRunStarted: (event) => starts.push(event),
       onChunk: (...args) => chunks.push(args),
       onMemoryRetrieval: (...args) => memoryStages.push(args),
       onRetry: (...args) => retries.push(args),
+      onDone: (...args) => terminalEvents.push(["done", ...args]),
       onFollowUpSuggestions: (...args) => followUps.push(args),
       onNewConversationSuggestions: (...args) => newConversationSuggestions.push(args),
+      onInterrupted: (...args) => terminalEvents.push(["interrupted", ...args]),
+      onCancelled: (...args) => terminalEvents.push(["cancelled", ...args]),
     }));
 
     const started = {
@@ -262,6 +266,23 @@ describe("OpenAgentClient", () => {
       language: "en",
       suggestions: ["alpha", "beta", "gamma"],
     });
+    transport.emit("chat.done", {
+      conv_id: "conversation-1",
+      asst_msg_id: "assistant-1",
+      turn_id: "turn-1",
+      error: null,
+    });
+    transport.emit("chat.interrupted", {
+      conv_id: "conversation-1",
+      request_id: "request-1",
+      asst_msg_id: "assistant-2",
+      turn_id: "turn-1",
+    });
+    transport.emit("chat.cancelled", {
+      conv_id: "conversation-1",
+      asst_msg_id: "assistant-2",
+      turn_id: "turn-1",
+    });
 
     expect(starts).toEqual([started]);
     expect(chunks).toEqual([["conversation-1", "hello"]]);
@@ -274,6 +295,11 @@ describe("OpenAgentClient", () => {
     ]);
     expect(newConversationSuggestions).toEqual([
       ["/workspace", "en", ["alpha", "beta", "gamma"]],
+    ]);
+    expect(terminalEvents).toEqual([
+      ["done", "conversation-1", "assistant-1", null, "turn-1"],
+      ["interrupted", "conversation-1", "request-1", "assistant-2", "turn-1"],
+      ["cancelled", "conversation-1", "assistant-2", "turn-1"],
     ]);
 
     unsubscribe();

@@ -472,7 +472,9 @@ pub(super) async fn resume_interrupted_chat_impl(
                 serde_json::json!({
                     "conv_id": conv_id,
                     "request_id": next.id,
-                    "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" }
+                    "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" },
+                    "asst_msg_id": assistant_message_id,
+                    "turn_id": turn_response_message_id,
                 }),
             )
             .ok();
@@ -650,7 +652,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     )
     .with_branch_id(branch_id.clone())
     .with_assistant_message_id(Some(assistant_message_id.clone()))
-    .with_turn_response_message_id(Some(turn_response_message_id))
+    .with_turn_response_message_id(Some(turn_response_message_id.clone()))
     .with_provider_roles(provider_roles.clone());
     prompt_checkpoint_writer.adopt_existing_snapshot().await;
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
@@ -894,7 +896,14 @@ pub(super) async fn resume_interrupted_chat_impl(
         if was_cancelled {
             state
                 .events
-                .emit("chat-cancelled", serde_json::json!({ "conv_id": conv_id }))
+                .emit(
+                    "chat-cancelled",
+                    serde_json::json!({
+                        "conv_id": conv_id,
+                        "asst_msg_id": assistant_message_id,
+                        "turn_id": turn_response_message_id,
+                    }),
+                )
                 .ok();
         } else if let Some(ref intr) = interrupt {
             state
@@ -904,7 +913,9 @@ pub(super) async fn resume_interrupted_chat_impl(
                     serde_json::json!({
                         "conv_id": conv_id,
                         "request_id": intr.request.request_id,
-                        "kind": "ask_user"
+                        "kind": "ask_user",
+                        "asst_msg_id": assistant_message_id,
+                        "turn_id": turn_response_message_id,
                     }),
                 )
                 .ok();
@@ -916,7 +927,8 @@ pub(super) async fn resume_interrupted_chat_impl(
                     serde_json::json!({
                         "conv_id": conv_id,
                         "asst_msg_id": assistant_message_id,
-                        "error": stream_error
+                        "turn_id": turn_response_message_id,
+                        "error": stream_error,
                     }),
                 )
                 .ok();

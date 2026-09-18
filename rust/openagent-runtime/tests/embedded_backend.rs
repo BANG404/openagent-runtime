@@ -603,6 +603,20 @@ async fn cancellation_during_retry_delay_preserves_the_failed_attempt() {
         .expect("cancelled retry timeout")
         .expect("cancelled retry join")
         .expect("cancelled retry result");
+    let terminal_event = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("cancelled terminal event timeout")
+            .expect("cancelled terminal event");
+        if event.name == "chat-cancelled" {
+            break event;
+        }
+    };
+    assert_eq!(
+        terminal_event.payload["asst_msg_id"],
+        "cancel-retry-assistant"
+    );
+    assert_eq!(terminal_event.payload["turn_id"], "cancel-retry-assistant");
 
     let checkpoints = facade
         .renderable_checkpoints("cancel-retry-delay".to_string())
