@@ -9,7 +9,6 @@ import type {
   DesktopProductCommandMap,
   AttachmentPreviewPayload,
   ForkRemoteRunRequest,
-  HtmlPreviewFile,
   RemoteConversation,
   RemoteConversationState,
   RemoteConversationMeta,
@@ -226,10 +225,6 @@ export class OpenAgentClient {
     convId?: string,
   ): Promise<WorkspaceMediaSource> {
     return this.transport.request("workspace.resolve_media", { path, kind, convId });
-  }
-
-  readHtmlPreview(path: string, convId?: string): Promise<HtmlPreviewFile> {
-    return this.transport.request("workspace.read_html_preview", { path, convId });
   }
 
   subscribeToConversationState(

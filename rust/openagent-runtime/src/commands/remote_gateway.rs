@@ -133,8 +133,7 @@ struct GatewaySession {
 
 #[derive(Clone)]
 struct RemoteAssetGrant {
-    root: PathBuf,
-    exact_file: Option<PathBuf>,
+    file: PathBuf,
     expires_at: Instant,
 }
 
@@ -474,12 +473,6 @@ struct RemoteWorkspaceMediaSource {
     mime_type: String,
 }
 
-#[derive(Serialize)]
-struct RemoteHtmlPreviewFile {
-    content: String,
-    asset_base_url: String,
-}
-
 #[derive(Debug)]
 struct GatewayError {
     status: StatusCode,
@@ -675,7 +668,6 @@ fn gateway_router(state: GatewayState) -> Router {
             get(remote_attachment_preview).post(repair_remote_attachment),
         )
         .route("/api/media-assets/{token}", get(remote_media_asset))
-        .route("/api/html-assets/{token}/{*path}", get(remote_html_asset))
         .route("/api/conversations", post(create_conversation))
         .route(
             "/api/conversations/{conv_id}",
@@ -717,10 +709,6 @@ fn gateway_router(state: GatewayState) -> Router {
         .route(
             "/api/conversations/{conv_id}/workspace/media",
             post(resolve_remote_workspace_media),
-        )
-        .route(
-            "/api/conversations/{conv_id}/workspace/html-preview",
-            post(read_remote_html_preview),
         )
         .route(
             "/api/conversations/{conv_id}/file-changes/{change_id}/revert",
@@ -2819,59 +2807,10 @@ async fn resolve_remote_workspace_media(
     let resolved = resolve_remote_workspace_path(&workspace, &request.path, "Media", true).await?;
     let mime_type = remote_workspace_media_mime(&resolved, &request.kind)
         .ok_or_else(|| GatewayError::bad_request("Unsupported media file extension"))?;
-    let root = resolved
-        .parent()
-        .ok_or_else(|| GatewayError::bad_request("Media file has no parent directory"))?
-        .to_path_buf();
-    let token = register_remote_asset_grant(&state, root, Some(resolved)).await;
+    let token = register_remote_asset_grant(&state, resolved).await;
     Ok(Json(RemoteWorkspaceMediaSource {
         url: format!("/api/media-assets/{token}"),
         mime_type: mime_type.to_string(),
-    }))
-}
-
-async fn read_remote_html_preview(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(conv_id): AxumPath<String>,
-    Json(request): Json<WorkspacePathRequest>,
-) -> Result<Json<RemoteHtmlPreviewFile>, GatewayError> {
-    const MAX_HTML_BYTES: u64 = 10 * 1024 * 1024;
-
-    authorize_write(&state, &headers).await?;
-    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
-    let resolved =
-        resolve_remote_workspace_path(&workspace, &request.path, "HTML preview", true).await?;
-    let extension = resolved
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "html" | "htm") {
-        return Err(GatewayError::bad_request(
-            "HTML preview only supports .html or .htm files",
-        ));
-    }
-    let metadata = tokio::fs::metadata(&resolved)
-        .await
-        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    if metadata.len() > MAX_HTML_BYTES {
-        return Err(GatewayError::bad_request(format!(
-            "HTML file is too large: {} bytes (max {MAX_HTML_BYTES})",
-            metadata.len()
-        )));
-    }
-    let content = tokio::fs::read_to_string(&resolved)
-        .await
-        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    let root = resolved
-        .parent()
-        .ok_or_else(|| GatewayError::bad_request("HTML preview has no parent directory"))?
-        .to_path_buf();
-    let token = register_remote_asset_grant(&state, root, None).await;
-    Ok(Json(RemoteHtmlPreviewFile {
-        content,
-        asset_base_url: format!("/api/html-assets/{token}/"),
     }))
 }
 
@@ -2882,51 +2821,10 @@ async fn remote_media_asset(
 ) -> Result<Response, GatewayError> {
     authorize_read(&state, &headers).await?;
     let grant = remote_asset_grant(&state, &token).await?;
-    let path = grant
-        .exact_file
-        .ok_or_else(|| GatewayError::forbidden("Asset grant does not authorize a media file"))?;
-    serve_remote_asset(path, &headers).await
+    serve_remote_asset(grant.file, &headers).await
 }
 
-async fn remote_html_asset(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath((token, relative)): AxumPath<(String, String)>,
-) -> Result<Response, GatewayError> {
-    authorize_read(&state, &headers).await?;
-    let grant = remote_asset_grant(&state, &token).await?;
-    if grant.exact_file.is_some() {
-        return Err(GatewayError::forbidden(
-            "Asset grant does not authorize HTML resources",
-        ));
-    }
-    let relative = Path::new(&relative);
-    if !relative
-        .components()
-        .all(|component| matches!(component, std::path::Component::Normal(_)))
-    {
-        return Err(GatewayError::forbidden("Invalid HTML asset path"));
-    }
-    let candidate = grant.root.join(relative);
-    let resolved = tokio::fs::canonicalize(&candidate)
-        .await
-        .map_err(|_| GatewayError {
-            status: StatusCode::NOT_FOUND,
-            message: "HTML asset not found".to_string(),
-        })?;
-    if !resolved.starts_with(&grant.root) {
-        return Err(GatewayError::forbidden(
-            "HTML asset path escapes the preview root",
-        ));
-    }
-    serve_remote_asset(resolved, &headers).await
-}
-
-async fn register_remote_asset_grant(
-    state: &GatewayState,
-    root: PathBuf,
-    exact_file: Option<PathBuf>,
-) -> String {
+async fn register_remote_asset_grant(state: &GatewayState, file: PathBuf) -> String {
     const ASSET_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
     const MAX_ASSET_GRANTS: usize = 512;
 
@@ -2946,8 +2844,7 @@ async fn register_remote_asset_grant(
     grants.insert(
         token.clone(),
         RemoteAssetGrant {
-            root,
-            exact_file,
+            file,
             expires_at: now + ASSET_LIFETIME,
         },
     );

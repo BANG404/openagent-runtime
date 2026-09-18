@@ -50,10 +50,7 @@ export function runtimeAssetUrl(source: string): string {
   const url = new URL(source, RUNTIME_PROXY_ORIGIN);
   if (
     url.origin !== RUNTIME_PROXY_ORIGIN ||
-    !(
-      url.pathname.startsWith("/api/media-assets/") ||
-      url.pathname.startsWith("/api/html-assets/")
-    )
+    !url.pathname.startsWith("/api/media-assets/")
   ) {
     throw new Error("Runtime asset URL is outside the supervised asset boundary");
   }
@@ -124,13 +121,6 @@ export class TauriTransport implements OpenAgentTransport {
         const media = response as OpenAgentOperationMap["workspace.resolve_media"]["response"];
         return { ...media, url: runtimeAssetUrl(media.url) } as OpenAgentOperationMap[Operation]["response"];
       }
-      if (operation === "workspace.read_html_preview") {
-        const preview = response as OpenAgentOperationMap["workspace.read_html_preview"]["response"];
-        return {
-          ...preview,
-          assetBaseUrl: runtimeAssetUrl(preview.assetBaseUrl),
-        } as OpenAgentOperationMap[Operation]["response"];
-      }
       return response;
     }
     if (operation === "attachment.repair_blob") {
@@ -168,14 +158,6 @@ export class TauriTransport implements OpenAgentTransport {
         url: convertFileSrc(result.path),
         mimeType: result.mime_type,
       })) as Promise<OpenAgentOperationMap[Operation]["response"]>;
-    }
-    if (operation === "workspace.read_html_preview") {
-      const { path } = request as OpenAgentOperationMap["workspace.read_html_preview"]["request"];
-      return invoke<{ content: string; preview_id: string }>("read_html_preview_file", { path })
-        .then((result) => ({
-          content: result.content,
-          assetBaseUrl: convertFileSrc(result.preview_id, "openagent-html"),
-        })) as Promise<OpenAgentOperationMap[Operation]["response"]>;
     }
     const command = commandNames[operation as keyof typeof commandNames];
     if (!command) {

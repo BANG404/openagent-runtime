@@ -106,62 +106,6 @@ pub async fn resolve_open_path(path: String, state: &AppState) -> Result<String,
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-#[derive(Serialize)]
-pub struct HtmlPreviewFile {
-    pub content: String,
-    pub preview_id: String,
-}
-
-pub async fn read_html_preview_file(
-    path: String,
-    state: &AppState,
-) -> Result<HtmlPreviewFile, String> {
-    let resolved = resolve_workspace_existing_file(&path, &state, "HTML preview").await?;
-
-    let ext = resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "html" | "htm") {
-        return Err(format!(
-            "HTML preview only supports .html or .htm files: {}",
-            resolved.display()
-        ));
-    }
-
-    let content = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
-        format!(
-            "Failed to read HTML preview file {}: {e}",
-            resolved.display()
-        )
-    })?;
-    let asset_root = resolved.parent().ok_or_else(|| {
-        format!(
-            "HTML preview has no parent directory: {}",
-            resolved.display()
-        )
-    })?;
-    let preview_id = {
-        let mut roots = state
-            .html_preview_roots
-            .write()
-            .map_err(|_| "HTML preview asset registry is unavailable".to_string())?;
-        if let Some((preview_id, _)) = roots.iter().find(|(_, root)| *root == asset_root) {
-            preview_id.clone()
-        } else {
-            let preview_id = uuid::Uuid::new_v4().to_string();
-            roots.insert(preview_id.clone(), asset_root.to_path_buf());
-            preview_id
-        }
-    };
-
-    Ok(HtmlPreviewFile {
-        content,
-        preview_id,
-    })
-}
-
 pub async fn read_text_file(path: String) -> Result<String, String> {
     let path = PathBuf::from(path);
     let metadata = tokio::fs::metadata(&path)

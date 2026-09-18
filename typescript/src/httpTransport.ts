@@ -223,18 +223,6 @@ export class HttpTransport implements OpenAgentTransport {
           mimeType: result.mime_type,
         } as OpenAgentOperationMap[Operation]["response"];
       }
-      case "workspace.read_html_preview": {
-        const input = request as OpenAgentOperationMap["workspace.read_html_preview"]["request"];
-        const convId = this.requireConversationId(input.convId, operation);
-        const result = await this.write<{ content: string; asset_base_url: string }>(
-          `/api/conversations/${encodeURIComponent(convId)}/workspace/html-preview`,
-          { path: input.path },
-        );
-        return {
-          content: result.content,
-          assetBaseUrl: this.url(result.asset_base_url),
-        } as OpenAgentOperationMap[Operation]["response"];
-      }
       case "agent.submit_input": {
         const input = request as OpenAgentOperationMap["agent.submit_input"]["request"];
         if (!input.userMessageId || !input.assistantMessageId) {

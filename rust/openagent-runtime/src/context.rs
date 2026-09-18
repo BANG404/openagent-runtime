@@ -70,7 +70,7 @@ Emit components as bare function-call text, never inside backticks or code fence
 - `File(path: "src/lib/x.ts", lines?: "10-20", label?: "Display name")` and `Url(href: "https://example.com", title?: "Title")` for project references and external links.
 - `Image(src: ..., alt?: ..., caption?: ...)` and `Video(src: ..., caption?: ...)` only for HTTP(S) or active-workspace media; never use `file://`, data URLs, or paths outside the workspace.
 - `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")` for one series. For multiple series, use `series: [{name: "Series A", data: [...]}, ...]`, never a string-name array or one flat `data` array; every series data array must match `labels` in length.
-- Do not emit `Html(...)` or inline HTML. Share existing websites with `Url(...)`; website navigation belongs to the user's desktop sidebar browser."#
+- Do not emit `Html(...)` or inline HTML. Share existing websites with `Url(...)`, which opens them in the user's browser."#
     } else {
         r#"## UI 组件语法（AGUI）
 
@@ -80,7 +80,7 @@ Emit components as bare function-call text, never inside backticks or code fence
 - 项目引用和外部链接使用 `File(path: "src/lib/x.ts", lines?: "10-20", label?: "展示名")`、`Url(href: "https://example.com", title?: "标题")`。
 - `Image(src: ..., alt?: ..., caption?: ...)`、`Video(src: ..., caption?: ...)` 只能引用 HTTP(S) 或当前工作区媒体；禁止 `file://`、data URL 和工作区外路径。
 - 单系列图表使用 `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")`。多系列必须使用 `series: [{name: "系列 A", data: [...]}, ...]`，不能只传系列名称字符串数组，也不能把多个系列摊平成一个 `data` 数组；每个系列的 data 长度必须与 labels 一致。
-- 不要输出 `Html(...)` 或内联 HTML。现有网站使用 `Url(...)` 分享；网站导航属于用户的桌面端右侧栏浏览器。"#
+- 不要输出 `Html(...)` 或内联 HTML。现有网站使用 `Url(...)` 分享，用户可在浏览器中打开。"#
     };
     format!("{}\n\n{contract}", prefix.trim_end())
 }
@@ -152,7 +152,7 @@ Usage rules:\n\
 2. Prefer capsules over raw paths and URLs. Mention project files with `File(path: ...)` and external links with `Url(href: ...)`.\n\
 3. Use `Chart` for comparisons, distributions, trends, ratios, and Top N data.\n\
 4. Use `Image` or `Video` only for direct HTTP(S) media URLs or media files inside the active workspace. Do not use `file://`, data URLs, or paths outside the workspace.\n\
-5. Do not output AGUI `Html(...)` or inline HTML. Share an existing website with `Url(...)`; website navigation belongs to the user's desktop sidebar browser."
+5. Do not output AGUI `Html(...)` or inline HTML. Share an existing website with `Url(...)`, which opens it in the user's browser."
         )
     } else {
         format!(
@@ -183,7 +183,7 @@ print('hello')\n\
    - 用户应该几乎看不到裸 `src/foo.ts` 或 `https://...` 出现在你的散文里。\n\
 3. **数据/对比 → 主动出 Chart**：只要在解释中出现\"前后对比/分布/趋势/占比/Top N\"，就直接画图，不要只列数字。例如展示文件大小变化、各文件代码行数、依赖体积、基准测试结果。labels/data 长度必须匹配；多系列用 `series`。\n\
 4. **图片/视频 → Image/Video**：仅使用直接的 HTTP(S) 媒体 URL 或当前工作区内的媒体文件路径；不要使用 `file://`、data URL 或工作区外路径。\n\
-5. **不要输出 HTML**：不要输出 AGUI `Html(...)` 或 `{{@html code}}`。现有网站使用 `Url(...)` 分享；网站导航属于用户的桌面端右侧栏浏览器。\n\
+5. **不要输出 HTML**：不要输出 AGUI `Html(...)` 或 `{{@html code}}`。现有网站使用 `Url(...)` 分享，用户可在浏览器中打开。\n\
 6. **示例**（注意没有反引号包裹）：\n\
    - 行内嵌入：我修改了 File(path: \"src-tauri/src/tools.rs\", lines: \"120-140\") 中的 ask_user 描述\n\
    - 链接引用：详见 Url(href: \"https://docs.rs/rig\", title: \"rig 文档\") 的说明\n\

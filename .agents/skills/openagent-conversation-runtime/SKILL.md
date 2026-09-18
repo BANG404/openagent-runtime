@@ -228,10 +228,10 @@ state transition over reconciliation or reconstruction heuristics.
   whitespace-tolerant context search; a stale patch still fails when no bounded
   match exists. Every added line normally carries `+`; the parser also accepts
   Codex's bare blank update-context line.
-- Keep website navigation out of the model-facing tool registry. The desktop
-  right sidebar owns its browser address and navigation state; agents expose
-  websites as ordinary `Url` references rather than mounting remote content in
-  the transcript.
+- Keep website navigation out of the model-facing tool registry and transcript.
+  Agents expose websites as ordinary `Url` references, which users open in
+  their browser. Do not restore `render_web`, AGUI `Html(...)`, HTML-preview
+  configuration, or a general-purpose browser sidebar.
 - Keep `ask_user` option schemas as portable string arrays while normalizing the
   common provider-emitted `{ value }`, `{ label }`, and `{ text }` option-object
   shapes into that same string representation before execution. Provider

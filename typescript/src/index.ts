@@ -11,7 +11,6 @@ export type {
   ChatRunStartedEvent,
   ChatModelBinding,
   ForkRemoteRunRequest,
-  HtmlPreviewFile,
   RemoteConversation,
   RemoteConversationMeta,
   RemoteConversationHistory,

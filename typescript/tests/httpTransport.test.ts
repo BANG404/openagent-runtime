@@ -38,7 +38,6 @@ describe("HttpTransport", () => {
       if (url.endsWith("/history")) return json({ checkpoints: [], branches: [], active_branch_tip: null, file_changes: [] });
       if (url.endsWith("/workspace/text-snippet")) return json({ start_line: 4, lines: ["line 4"] });
       if (url.endsWith("/workspace/media")) return json({ url: "/api/media-assets/media-1", mime_type: "image/png" });
-      if (url.endsWith("/workspace/html-preview")) return json({ content: "<img src='chart.png'>", asset_base_url: "/api/html-assets/html-1/" });
       if (url.endsWith("/api/conversations")) {
         return json({ conv_id: "conversation-1", branch_id: "branch-1" });
       }
@@ -140,11 +139,6 @@ describe("HttpTransport", () => {
       .resolves.toEqual({
         url: "https://agent.test/api/media-assets/media-1",
         mimeType: "image/png",
-      });
-    await expect(client.readHtmlPreview("output/index.html", "conversation-1"))
-      .resolves.toEqual({
-        content: "<img src='chart.png'>",
-        assetBaseUrl: "https://agent.test/api/html-assets/html-1/",
       });
     await expect(client.forkRemoteConversationRun({
       convId: "conversation-1",

@@ -13,8 +13,7 @@ use rig::completion::Message;
 use rig::tool::server::ToolServerHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc, RwLock as StdRwLock, Weak};
+use std::sync::{atomic::AtomicBool, Arc, Weak};
 use tokio::sync::{oneshot, Mutex, OnceCell, OwnedMutexGuard, RwLock};
 
 pub type EmbeddingModel = Arc<Mutex<Option<Arc<fastembed::TextEmbedding>>>>;
@@ -28,8 +27,6 @@ pub struct PendingInterrupt {
 }
 
 pub type InterruptChannels = Arc<Mutex<HashMap<String, PendingInterrupt>>>;
-pub type HtmlPreviewRoots = Arc<StdRwLock<HashMap<String, PathBuf>>>;
-
 pub struct RuntimeAsset {
     pub bytes: Vec<u8>,
     pub mime_type: String,
@@ -337,9 +334,6 @@ pub struct AppState {
     pub conversation_run_locks: ConversationRunLocks,
     pub session_ids: Arc<Mutex<HashMap<String, String>>>,
     pub current_workspace: WorkspaceArc,
-    /// Canonical workspace directories exposed through the HTML preview
-    /// protocol, keyed by an opaque per-process identifier.
-    pub html_preview_roots: HtmlPreviewRoots,
     pub memory_lock: Arc<RwLock<()>>,
     pub is_memory_syncing: Arc<AtomicBool>,
     /// Set once the frontend has applied its startup snapshot and revealed the
@@ -391,7 +385,6 @@ impl AppState {
         tool_server: ToolServerHandle,
         recall_tool_server: ToolServerHandle,
         current_workspace: WorkspaceArc,
-        html_preview_roots: HtmlPreviewRoots,
         interrupt_channels: InterruptChannels,
         cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
         runtime_handle: SharedRuntimeHandle,
@@ -411,7 +404,6 @@ impl AppState {
             conversation_run_locks: ConversationRunLocks::default(),
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             current_workspace,
-            html_preview_roots,
             memory_lock: Arc::new(RwLock::new(())),
             is_memory_syncing: Arc::new(AtomicBool::new(false)),
             startup_window_revealed: Arc::new(AtomicBool::new(false)),

@@ -61,12 +61,9 @@ function chatHandlers(overrides = {}) {
 }
 
 describe("Tauri Runtime asset URLs", () => {
-  test("maps only supervised media and HTML assets to the private scheme", () => {
+  test("maps only supervised media assets to the private scheme", () => {
     expect(runtimeAssetUrl("http://openagent.runtime/api/media-assets/token")).toBe(
       "openagent-runtime://localhost/api/media-assets/token",
-    );
-    expect(runtimeAssetUrl("/api/html-assets/token/index.css")).toBe(
-      "openagent-runtime://localhost/api/html-assets/token/index.css",
     );
     expect(() => runtimeAssetUrl("/api/desktop/bootstrap")).toThrow();
     expect(() => runtimeAssetUrl("https://example.com/api/media-assets/token")).toThrow();
@@ -125,7 +122,6 @@ describe("OpenAgentClient", () => {
     await client.openWorkspacePath("src/main.ts", "conversation-1");
     await client.readWorkspaceTextSnippet("src/main.ts", 2, 5, "conversation-1");
     await client.resolveWorkspaceMedia("output/chart.png", "image", "conversation-1");
-    await client.readHtmlPreview("output/index.html", "conversation-1");
     await client.repairAttachmentBlob("sha256:abc", "file.png", "YWJj");
     await client.listAgentCommands();
     await client.getRemotePreferences();
@@ -147,10 +143,6 @@ describe("OpenAgentClient", () => {
       {
         operation: "workspace.resolve_media",
         request: { path: "output/chart.png", kind: "image", convId: "conversation-1" },
-      },
-      {
-        operation: "workspace.read_html_preview",
-        request: { path: "output/index.html", convId: "conversation-1" },
       },
       {
         operation: "attachment.repair_blob",

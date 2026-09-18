@@ -229,7 +229,7 @@ The shared cross-transport surface currently covers:
 | Durable history, branch switching, edit-and-fork | Typed commands | Conversation history and branch endpoints |
 | `ask_user`, approvals, direct render responses | Runtime interrupt commands | Interrupt resources using the same durable IDs |
 | Attachment upload, preview, digest-verified repair | Local attachment commands | Authenticated attachment resources |
-| File rollback, snippets, media, HTML, open path | Workspace commands | Conversation-scoped named capabilities and opaque asset grants |
+| File rollback, snippets, media, open path | Workspace commands | Conversation-scoped named capabilities and opaque asset grants |
 | Workspace, role, model, command, theme, language discovery | Local state | Read-only authenticated projections |
 | Desktop configuration, roles, hooks, plugins, memory, and workspace state | Finite typed product commands | Bearer-only finite desktop-operation map |
 | Browser-local links and downloads | OS opener/download commands | Browser UI capability; no controlled-PC side effect |
@@ -237,7 +237,7 @@ The shared cross-transport surface currently covers:
 
 Presentation capabilities are named SDK operations. The host application maps them to the
 existing desktop commands; HTTP maps them to conversation-scoped routes. This
-lets `MessageList`, AGUI file/media/HTML rendering, and tool-result cards use
+lets `MessageList`, AGUI file/media rendering, and tool-result cards use
 one component tree without exposing a generic IPC-over-HTTP endpoint.
 The desktop product-operation envelope follows the same rule: its command union
 is closed in source and each Rust match arm deserializes named arguments into the

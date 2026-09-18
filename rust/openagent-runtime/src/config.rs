@@ -429,20 +429,6 @@ pub enum ApprovalMode {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct HtmlPreviewConfig {
-    #[serde(default = "default_html_preview_fixed_height")]
-    pub fixed_height: usize,
-}
-
-impl Default for HtmlPreviewConfig {
-    fn default() -> Self {
-        Self {
-            fixed_height: default_html_preview_fixed_height(),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RecentWorkspace {
     pub path: String,
     pub name: String,
@@ -647,8 +633,11 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(default, skip_serializing, rename = "web_search")]
     pub removed_web_search: Option<toml::Value>,
-    #[serde(default)]
-    pub html_preview: HtmlPreviewConfig,
+    /// Read-and-discard tombstone for configurations written before HTML
+    /// transcript previews were removed. It is never exposed or persisted again.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "html_preview")]
+    pub removed_html_preview: Option<toml::Value>,
     /// Read-and-discard tombstone for configurations written before webpage
     /// fetching was removed. It is never exposed or persisted again.
     #[doc(hidden)]
@@ -833,10 +822,6 @@ fn default_context_compaction_recent_message_count() -> usize {
     5
 }
 
-fn default_html_preview_fixed_height() -> usize {
-    480
-}
-
 pub fn normalize_config(config: &mut Config) {
     config.config_version = CURRENT_CONFIG_VERSION;
     if !valid_quick_chat_shortcut(&config.quick_chat_shortcut) {
@@ -890,10 +875,6 @@ pub fn normalize_config(config: &mut Config) {
         config.context_compaction_threshold.clamp(1_000, 1_000_000);
     config.context_compaction_recent_message_count =
         config.context_compaction_recent_message_count.min(20);
-    if config.html_preview.fixed_height == 0 {
-        config.html_preview.fixed_height = default_html_preview_fixed_height();
-    }
-    config.html_preview.fixed_height = config.html_preview.fixed_height.clamp(160, 1200);
     config.model_retry.retry_count = config.model_retry.retry_count.min(10);
     config.model_retry.retry_delay_ms = config.model_retry.retry_delay_ms.min(60_000);
     config
@@ -1075,7 +1056,7 @@ impl Default for Config {
             theme: "system".to_string(),
             language: "zh".to_string(),
             removed_web_search: None,
-            html_preview: HtmlPreviewConfig::default(),
+            removed_html_preview: None,
             removed_fetch: None,
             launch_on_startup: false,
             onboarding_completed: false,
@@ -1398,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn removed_web_tools_settings_are_ignored_and_not_reserialized() {
+    fn removed_web_capability_settings_are_ignored_and_not_reserialized() {
         let config: Config = toml::from_str(
             r#"
 [web_search]
@@ -1407,13 +1388,17 @@ tavily_api_key = "retained-secret"
 
 [fetch]
 page_size = 24000
+
+[html_preview]
+fixed_height = 480
 "#,
         )
-        .expect("removed web search settings should not block startup");
+        .expect("removed web capability settings should not block startup");
 
         let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
         assert!(!serialized.contains("web_search"));
         assert!(!serialized.contains("[fetch]"));
+        assert!(!serialized.contains("html_preview"));
         assert!(!serialized.contains("retained-secret"));
     }
 

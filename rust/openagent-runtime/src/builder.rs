@@ -4,8 +4,7 @@ use crate::conversation_memory::ConversationMemory;
 use crate::model::{ModelBackend, SharedModelBackend};
 use crate::process_sandbox::{ProcessSandbox, SharedProcessSandbox};
 use crate::state::{
-    AppState, ChatCancellation, HtmlPreviewRoots, InterruptChannels, OpenAgentRuntime,
-    SharedRuntimeHandle,
+    AppState, ChatCancellation, InterruptChannels, OpenAgentRuntime, SharedRuntimeHandle,
 };
 use crate::RuntimeEventBus;
 use crate::{mcp, terminal, tools};
@@ -13,7 +12,7 @@ use rig::tool::server::ToolServerHandle;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 /// Dependencies used to construct an embeddable execution engine.
@@ -154,7 +153,6 @@ impl RuntimeBuilder {
         let terminal_sessions: terminal::TerminalSessions = Arc::new(Mutex::new(HashMap::new()));
         let terminal_approval_grants: terminal::TerminalApprovalGrants =
             Arc::new(Mutex::new(HashSet::new()));
-        let html_preview_roots: HtmlPreviewRoots = Arc::new(RwLock::new(HashMap::new()));
         let conversation_memory = Arc::new(Mutex::new(self.conversation_memory));
         let embedding_model: crate::state::EmbeddingModel = Arc::new(Mutex::new(None));
         let cancel_flags = Arc::new(Mutex::new(HashMap::<String, Arc<ChatCancellation>>::new()));
@@ -200,7 +198,6 @@ impl RuntimeBuilder {
             tool_server,
             recall_tool_server,
             workspace,
-            html_preview_roots.clone(),
             interrupt_channels,
             cancel_flags,
             runtime_handle.clone(),
@@ -217,7 +214,6 @@ impl RuntimeBuilder {
         Ok(RuntimeBootstrap {
             initial_locale,
             runtime,
-            html_preview_roots,
         })
     }
 }
@@ -226,7 +222,6 @@ impl RuntimeBuilder {
 pub struct RuntimeBootstrap {
     pub initial_locale: String,
     pub runtime: Arc<OpenAgentRuntime>,
-    pub html_preview_roots: HtmlPreviewRoots,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

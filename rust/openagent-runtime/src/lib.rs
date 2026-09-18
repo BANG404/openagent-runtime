@@ -11,7 +11,6 @@ pub mod context_compaction;
 pub mod conversation_memory;
 pub mod embedding;
 pub mod goal;
-pub mod html_preview_protocol;
 pub mod mcp;
 pub mod model;
 pub mod permissions;

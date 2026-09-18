@@ -215,11 +215,6 @@ export interface WorkspaceMediaSource {
   mimeType: string;
 }
 
-export interface HtmlPreviewFile {
-  content: string;
-  assetBaseUrl: string;
-}
-
 export type ResolvedAgentInput =
   | { type: "chat"; text: string }
   | {
@@ -692,10 +687,6 @@ export interface OpenAgentOperationMap {
   "workspace.resolve_media": {
     request: { convId?: string; path: string; kind: "image" | "video" };
     response: WorkspaceMediaSource;
-  };
-  "workspace.read_html_preview": {
-    request: { convId?: string; path: string };
-    response: HtmlPreviewFile;
   };
 }
 
