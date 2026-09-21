@@ -10,6 +10,7 @@ import type {
   ContextCompactionStage,
   FileChange,
   RenderableCheckpoint,
+  TaskTokenUsage,
 } from "./types";
 
 export const OPENAGENT_PROTOCOL_VERSION = 2;
@@ -694,6 +695,7 @@ export interface OpenAgentEventMap {
   "conversation.state": RemoteConversationState;
   "chat.run_started": ChatRunStartedEvent;
   "chat.response_started": { conv_id: string };
+  "chat.model_usage": ChatModelUsageEvent;
   "chat.memory_retrieval": { conv_id: string; stage: ChatMemoryRetrievalStage };
   "chat.chunk": { conv_id: string; text: string };
   "chat.thinking_chunk": { conv_id: string; text: string };
@@ -771,9 +773,16 @@ export interface ChatRunStartedEvent {
   is_new: boolean;
 }
 
+export interface ChatModelUsageEvent {
+  conv_id: string;
+  turn: number;
+  usage: TaskTokenUsage;
+}
+
 export interface ChatEventHandlers {
   onRunStarted: (event: ChatRunStartedEvent) => void;
   onResponseStarted: (convId: string) => void;
+  onModelUsage: (convId: string, usage: TaskTokenUsage, turn: number) => void;
   onMemoryRetrieval: (convId: string, stage: ChatMemoryRetrievalStage) => void;
   onChunk: (convId: string, text: string) => void;
   onThinkingChunk: (convId: string, text: string) => void;

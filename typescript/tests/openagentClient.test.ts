@@ -42,6 +42,7 @@ function chatHandlers(overrides = {}) {
   return {
     onRunStarted() {},
     onResponseStarted() {},
+    onModelUsage() {},
     onMemoryRetrieval() {},
     onChunk() {},
     onThinkingChunk() {},
@@ -212,6 +213,7 @@ describe("OpenAgentClient", () => {
     const chunks = [];
     const retries = [];
     const memoryStages = [];
+    const modelUsages = [];
     const starts = [];
     const followUps = [];
     const newConversationSuggestions = [];
@@ -221,6 +223,7 @@ describe("OpenAgentClient", () => {
       onRunStarted: (event) => starts.push(event),
       onChunk: (...args) => chunks.push(args),
       onMemoryRetrieval: (...args) => memoryStages.push(args),
+      onModelUsage: (...args) => modelUsages.push(args),
       onRetry: (...args) => retries.push(args),
       onDone: (...args) => terminalEvents.push(["done", ...args]),
       onFollowUpSuggestions: (...args) => followUps.push(args),
@@ -244,6 +247,19 @@ describe("OpenAgentClient", () => {
     };
     transport.emit("chat.run_started", started);
     transport.emit("chat.chunk", { conv_id: "conversation-1", text: "hello" });
+    transport.emit("chat.model_usage", {
+      conv_id: "conversation-1",
+      turn: 2,
+      usage: {
+        input_tokens: 101000,
+        output_tokens: 500,
+        total_tokens: 101500,
+        cached_input_tokens: 90000,
+        cache_creation_input_tokens: 0,
+        tool_use_prompt_tokens: 0,
+        reasoning_tokens: 0,
+      },
+    });
     transport.emit("chat.memory_retrieval", {
       conv_id: "conversation-1",
       stage: "searching",
@@ -287,6 +303,21 @@ describe("OpenAgentClient", () => {
     expect(starts).toEqual([started]);
     expect(chunks).toEqual([["conversation-1", "hello"]]);
     expect(memoryStages).toEqual([["conversation-1", "searching"]]);
+    expect(modelUsages).toEqual([
+      [
+        "conversation-1",
+        {
+          input_tokens: 101000,
+          output_tokens: 500,
+          total_tokens: 101500,
+          cached_input_tokens: 90000,
+          cache_creation_input_tokens: 0,
+          tool_use_prompt_tokens: 0,
+          reasoning_tokens: 0,
+        },
+        2,
+      ],
+    ]);
     expect(retries).toEqual([
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
@@ -303,6 +334,6 @@ describe("OpenAgentClient", () => {
     ]);
 
     unsubscribe();
-    expect(transport.unsubscribed).toHaveLength(16);
+    expect(transport.unsubscribed).toHaveLength(17);
   });
 });

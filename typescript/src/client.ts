@@ -244,6 +244,9 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.response_started", ({ conv_id }) =>
         handlers.onResponseStarted(conv_id),
       ),
+      this.transport.subscribe("chat.model_usage", ({ conv_id, usage, turn }) =>
+        handlers.onModelUsage(conv_id, usage, turn),
+      ),
       this.transport.subscribe("chat.memory_retrieval", ({ conv_id, stage }) =>
         handlers.onMemoryRetrieval(conv_id, stage),
       ),
