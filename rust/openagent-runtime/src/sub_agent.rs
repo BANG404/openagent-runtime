@@ -5,7 +5,7 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
-use crate::mcp::compose_tool_server_for_role;
+use crate::mcp::compose_tool_server_for_role_with_embedding;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
@@ -460,8 +460,13 @@ impl Tool for DispatchRoleTool {
             // an empty one means the role has no MCP servers of its own.
             let connections = state.mcp_join_handles.lock().await;
             let allowed_mcp = Some(role.mcp_server_ids.as_slice());
-            let tool_server =
-                compose_tool_server_for_role(tool_server, &connections, allowed_mcp).await;
+            let tool_server = compose_tool_server_for_role_with_embedding(
+                tool_server,
+                &connections,
+                allowed_mcp,
+                tool.embedding_model.clone(),
+            )
+            .await;
             let outcome = send_chat_message_inner_with_profile(
                 run_app.clone(),
                 &state,

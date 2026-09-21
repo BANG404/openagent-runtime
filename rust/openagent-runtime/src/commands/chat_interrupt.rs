@@ -302,8 +302,13 @@ pub(super) async fn resume_interrupted_chat_impl(
             let allowed_mcp = active_role
                 .as_ref()
                 .map(|role| role.mcp_server_ids.as_slice());
-            let tool_server =
-                crate::mcp::compose_tool_server_for_role(base, &connections, allowed_mcp).await;
+            let tool_server = crate::mcp::compose_tool_server_for_role_with_embedding(
+                base,
+                &connections,
+                allowed_mcp,
+                state.embedding_model.clone(),
+            )
+            .await;
             match crate::tools::ACTIVE_CONV_ID
                 .scope(
                     conv_id.clone(),
@@ -640,8 +645,13 @@ pub(super) async fn resume_interrupted_chat_impl(
     let allowed_mcp = active_role
         .as_ref()
         .map(|role| role.mcp_server_ids.as_slice());
-    let tool_server_handle =
-        crate::mcp::compose_tool_server_for_role(base_tool_server, &connections, allowed_mcp).await;
+    let tool_server_handle = crate::mcp::compose_tool_server_for_role_with_embedding(
+        base_tool_server,
+        &connections,
+        allowed_mcp,
+        state.embedding_model.clone(),
+    )
+    .await;
     let prompt_checkpoint_writer = crate::chat_lifecycle::PromptCheckpointWriter::new(
         state.conversation_memory.clone(),
         state.conversation_histories.clone(),

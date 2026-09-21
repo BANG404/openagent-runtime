@@ -691,7 +691,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let allowed_mcp = active_role
             .as_ref()
             .map(|role| role.mcp_server_ids.as_slice());
-        crate::mcp::compose_tool_server_for_role(base, &connections, allowed_mcp).await
+        crate::mcp::compose_tool_server_for_role_with_embedding(
+            base,
+            &connections,
+            allowed_mcp,
+            state.embedding_model.clone(),
+        )
+        .await
     };
     // A compaction before this turn's first provider request has no tool hook
     // through which to persist itself. Write the complete recovery snapshot
