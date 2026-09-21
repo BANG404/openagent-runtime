@@ -554,6 +554,11 @@ impl PromptCheckpointWriter {
     /// Retain one failed provider attempt as durable, UI-only transcript data.
     /// Call this after restoring the request checkpoint so the failed attempt's
     /// provider-facing messages do not leak into the next request.
+    ///
+    /// The record repeats only the attempt output the restored snapshot does
+    /// not already render: an attempt can fail after an earlier round of the
+    /// same turn became durable, and repeating that output here would display
+    /// it twice in the transcript and duplicate its payload.
     pub(crate) async fn append_retry_attempt(
         &self,
         items: Vec<serde_json::Value>,
@@ -562,21 +567,22 @@ impl PromptCheckpointWriter {
         model: &str,
         error: &str,
     ) -> Result<(), String> {
-        let persisted_items = serde_json::to_string(&vec![serde_json::json!({
-            "type": "retry",
-            "items": items,
-            "attempt": attempt,
-            "maxAttempts": max_attempts,
-            "model": model,
-            "error": error,
-        })])
-        .map_err(|error| error.to_string())?;
         let timestamp = Self::now_ms();
         {
             let mut snapshots = self.conversation_snapshots.lock().await;
             let snapshot = snapshots.get_mut(&self.conv_id).ok_or_else(|| {
                 "Cannot append a retry to an empty conversation snapshot".to_string()
             })?;
+            let items = DurableTurnOutput::from_messages(&snapshot.messages).retain_absent(items);
+            let persisted_items = serde_json::to_string(&vec![serde_json::json!({
+                "type": "retry",
+                "items": items,
+                "attempt": attempt,
+                "maxAttempts": max_attempts,
+                "model": model,
+                "error": error,
+            })])
+            .map_err(|error| error.to_string())?;
             snapshot.messages.push(CheckpointMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 role: "assistant".to_string(),
@@ -592,7 +598,119 @@ impl PromptCheckpointWriter {
         }
         self.persist_current_snapshot().await
     }
+}
 
+/// The assistant output one turn's durable checkpoint messages already render.
+///
+/// A failed attempt is restored to its last durable request boundary, so
+/// everything it streamed before that boundary is already transcript content
+/// ([`PromptCheckpointWriter::append_retry_attempt`] must not repeat it). The
+/// comparison stays inside the turn the attempt belongs to: an earlier turn
+/// with identical text or a repeated tool call must not hide output that is
+/// not durable yet.
+#[derive(Default)]
+struct DurableTurnOutput {
+    texts: Vec<String>,
+    reasonings: Vec<String>,
+    tool_calls: Vec<(String, serde_json::Value)>,
+}
+
+impl DurableTurnOutput {
+    fn from_messages(messages: &[CheckpointMessage]) -> Self {
+        let turn_start = messages
+            .iter()
+            .rposition(|message| {
+                message.role == "user"
+                    && message
+                        .content
+                        .iter()
+                        .any(|content| matches!(content, SerializableContent::Text { .. }))
+            })
+            .map_or(0, |index| index + 1);
+        let mut durable = Self::default();
+        for message in messages[turn_start..]
+            .iter()
+            .filter(|message| message.role == "assistant")
+        {
+            for content in &message.content {
+                match content {
+                    // The durable part keeps every chunk verbatim while a
+                    // stream item trims the leading whitespace of the chunk
+                    // that opens it.
+                    SerializableContent::Text { text } => {
+                        durable.texts.push(text.trim_start().to_string())
+                    }
+                    SerializableContent::Reasoning { text, .. } => {
+                        durable.reasonings.push(text.trim_start().to_string())
+                    }
+                    SerializableContent::ToolUse { name, input, .. } => {
+                        durable.tool_calls.push((name.clone(), input.clone()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        durable
+    }
+
+    /// Reduce one failed attempt's stream items to the output the turn has not
+    /// persisted yet.
+    fn retain_absent(mut self, items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        items
+            .into_iter()
+            .filter(|item| !self.take_covering(item))
+            .collect()
+    }
+
+    /// Consume the durable entry that renders `item`, if the turn has one. One
+    /// durable part covers one stream item, so the second of two identical
+    /// calls still survives when the turn persisted only the first.
+    fn take_covering(&mut self, item: &serde_json::Value) -> bool {
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("text") => take_durable_text(&mut self.texts, item),
+            Some("thinking") => take_durable_text(&mut self.reasonings, item),
+            Some("tool_call") => self.take_tool_call(item),
+            _ => false,
+        }
+    }
+
+    fn take_tool_call(&mut self, item: &serde_json::Value) -> bool {
+        let (Some(name), Some(args)) = (
+            item.get("name").and_then(serde_json::Value::as_str),
+            item.get("args").and_then(serde_json::Value::as_str),
+        ) else {
+            return false;
+        };
+        // An item renders the payload the transport delivered: an object was
+        // pretty-printed for display, an already-encoded string was kept as
+        // it arrived. Both forms describe the provider payload the durable
+        // call stored.
+        let arguments = serde_json::from_str::<serde_json::Value>(args)
+            .unwrap_or_else(|_| serde_json::Value::String(args.to_string()));
+        let Some(index) = self.tool_calls.iter().position(|(durable_name, input)| {
+            durable_name == name
+                && (*input == arguments
+                    || matches!(input, serde_json::Value::String(encoded) if encoded == args))
+        }) else {
+            return false;
+        };
+        self.tool_calls.remove(index);
+        true
+    }
+}
+
+fn take_durable_text(durable: &mut Vec<String>, item: &serde_json::Value) -> bool {
+    let Some(content) = item.get("content").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(index) = durable.iter().position(|text| text == content) else {
+        return false;
+    };
+    durable.remove(index);
+    true
+}
+
+impl PromptCheckpointWriter {
     pub(crate) async fn stage_compaction(
         &self,
         prompt: &rig::completion::Message,
@@ -2430,6 +2548,206 @@ mod tests {
             vec![SerializableContent::Text {
                 text: "first second".into(),
             }]
+        );
+    }
+
+    fn retry_test_writer(
+        snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
+    ) -> PromptCheckpointWriter {
+        PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots,
+            "conversation".into(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    fn retry_record(snapshot: &CheckpointData) -> serde_json::Value {
+        let message = snapshot.messages.last().expect("retry record");
+        assert_eq!(message.role, "assistant");
+        assert!(message.content.is_empty());
+        let record = serde_json::from_str::<serde_json::Value>(
+            message.items.as_deref().expect("retry items"),
+        )
+        .expect("retry payload");
+        record[0].clone()
+    }
+
+    async fn append_durable_turn(
+        writer: &PromptCheckpointWriter,
+        prompt: &str,
+        content: Vec<SerializableContent>,
+    ) {
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: prompt.into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content,
+                tag: None,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn retry_record_repeats_only_attempt_output_the_turn_has_not_persisted() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = retry_test_writer(snapshots.clone());
+        append_durable_turn(
+            &writer,
+            "今日的科技新闻",
+            vec![
+                SerializableContent::Text {
+                    text: "我为您搜索今天的科技新闻。".into(),
+                },
+                SerializableContent::ToolUse {
+                    id: "call-1".into(),
+                    call_id: None,
+                    name: "web_search_exa".into(),
+                    input: json!({"query": "今日科技新闻"}),
+                    signature: None,
+                    additional_params: None,
+                },
+            ],
+        )
+        .await;
+
+        writer
+            .append_retry_attempt(
+                vec![
+                    json!({"type": "text", "content": "我为您搜索今天的科技新闻。"}),
+                    json!({
+                        "type": "tool_call",
+                        "name": "web_search_exa",
+                        "args": "{\n  \"query\": \"今日科技新闻\"\n}",
+                        "result": "Title: RAMageddon",
+                    }),
+                    json!({"type": "text", "content": "搜索失败前的临时输出"}),
+                ],
+                1,
+                4,
+                "MiniMax-M3",
+                "invalid status code 400",
+            )
+            .await
+            .expect("retry record");
+
+        let snapshots = snapshots.lock().await;
+        let record = retry_record(&snapshots["conversation"]);
+        assert_eq!(record["attempt"], 1);
+        assert_eq!(record["maxAttempts"], 4);
+        assert_eq!(record["model"], "MiniMax-M3");
+        assert_eq!(record["error"], "invalid status code 400");
+        assert_eq!(
+            record["items"],
+            json!([{"type": "text", "content": "搜索失败前的临时输出"}]),
+            "output the restored snapshot already renders must not repeat in the retry record"
+        );
+        assert_eq!(
+            checkpoint_agent_messages(&snapshots["conversation"].messages).len(),
+            2,
+            "the retry record stays UI-only"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_record_keeps_attempt_output_only_an_earlier_turn_renders() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = retry_test_writer(snapshots.clone());
+        append_durable_turn(
+            &writer,
+            "first request",
+            vec![SerializableContent::Text {
+                text: "same words".into(),
+            }],
+        )
+        .await;
+        writer
+            .append_stream_message(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "second request".into(),
+                }],
+                tag: None,
+            })
+            .await;
+
+        writer
+            .append_retry_attempt(
+                vec![json!({"type": "text", "content": "same words"})],
+                2,
+                4,
+                "MiniMax-M3",
+                "boom",
+            )
+            .await
+            .expect("retry record");
+
+        let snapshots = snapshots.lock().await;
+        assert_eq!(
+            retry_record(&snapshots["conversation"])["items"],
+            json!([{"type": "text", "content": "same words"}]),
+            "an earlier turn's identical text must not hide this attempt's output"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_record_matches_calls_by_payload_and_keeps_the_repeats_the_turn_missed() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let writer = retry_test_writer(snapshots.clone());
+        append_durable_turn(
+            &writer,
+            "inspect the workspace",
+            vec![
+                SerializableContent::ToolUse {
+                    id: "call-1".into(),
+                    call_id: None,
+                    name: "exec_command".into(),
+                    input: json!({"cmd": "ls"}),
+                    signature: None,
+                    additional_params: None,
+                },
+                // A provider may deliver the arguments as an encoded string,
+                // and the item then carries them verbatim.
+                SerializableContent::ToolUse {
+                    id: "call-2".into(),
+                    call_id: None,
+                    name: "exec_command".into(),
+                    input: json!("{\"cmd\":\"pwd\"}"),
+                    signature: None,
+                    additional_params: None,
+                },
+            ],
+        )
+        .await;
+
+        writer
+            .append_retry_attempt(
+                vec![
+                    json!({"type": "tool_call", "name": "exec_command", "args": "{\n  \"cmd\": \"ls\"\n}"}),
+                    json!({"type": "tool_call", "name": "exec_command", "args": "{\"cmd\":\"pwd\"}"}),
+                    json!({"type": "tool_call", "name": "exec_command", "args": "{\n  \"cmd\": \"ls\"\n}"}),
+                ],
+                1,
+                4,
+                "MiniMax-M3",
+                "boom",
+            )
+            .await
+            .expect("retry record");
+
+        let snapshots = snapshots.lock().await;
+        assert_eq!(
+            retry_record(&snapshots["conversation"])["items"],
+            json!([{"type": "tool_call", "name": "exec_command", "args": "{\n  \"cmd\": \"ls\"\n}"}]),
+            "a durable call covers one item, so the unpersisted repeat survives"
         );
     }
 

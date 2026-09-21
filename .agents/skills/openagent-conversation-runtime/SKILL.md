@@ -151,9 +151,15 @@ state transition over reconciliation or reconstruction heuristics.
   cancellation-aware, retain explicit user settings, and emit each failed
   attempt in order within the same logical assistant turn. After restoring the
   request checkpoint, append that failed attempt as a durable UI-only checkpoint
-  message before entering the retry delay. Provider projection must omit the
-  display record, while terminal success, failure, or cancellation retains its
-  streamed items, model, attempt ordinal, and error for transcript restoration.
+  message before entering the retry delay, carrying only the output the restored
+  snapshot does not already render: an attempt that failed after an earlier
+  round of the same turn was persisted would otherwise display that round twice
+  and duplicate its payload. Compare against the current turn's durable messages
+  only, and let each durable part cover one stream item, so an earlier turn's
+  identical text or repeated tool call cannot hide attempt output that is not
+  durable yet. Provider projection must omit the display record, while terminal
+  success, failure, or cancellation retains its streamed items, model, attempt
+  ordinal, and error for transcript restoration.
 - When a provider explicitly rejects a request for exceeding its context window,
   force one checkpoint-backed compaction for that oversized projection and
   replay it immediately. Do not compact its immediate replay again when the
