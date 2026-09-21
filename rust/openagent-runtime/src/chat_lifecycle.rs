@@ -1403,6 +1403,21 @@ impl AgentHook for ChatLifecycleHook {
         ctx: &rig::agent::HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
+        // Publish the provider's per-request usage before tool execution or a
+        // follow-up model round. The desktop composer uses this event for its
+        // live context indicator; the full trace remains Inspector-only.
+        if event.usage.has_values() {
+            self.events
+                .emit(
+                    "chat-model-usage",
+                    serde_json::json!({
+                        "conv_id": self.conv_id,
+                        "turn": event.turn,
+                        "usage": crate::checkpoint::TaskTokenUsage::from(event.usage),
+                    }),
+                )
+                .ok();
+        }
         let config = self.config.lock().await.clone();
         let calls = event
             .content

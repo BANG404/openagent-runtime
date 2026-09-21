@@ -7,6 +7,7 @@ export type {
   BackgroundTerminalSession,
   BackgroundTerminalWriteResult,
   ChatEventHandlers,
+  ChatModelUsageEvent,
   ChatMemoryRetrievalStage,
   ChatRunStartedEvent,
   ChatModelBinding,

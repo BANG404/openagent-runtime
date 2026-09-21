@@ -103,6 +103,11 @@ state transition over reconciliation or reconstruction heuristics.
   prompts, completions, tools, and system prompts confined to Inspector
   diagnostics; their unbounded payload must not cross the ordinary desktop
   product-operation path.
+- Emit a bounded `chat-model-usage` runtime event from every Rig
+  `ModelTurnFinished` hook when the provider reports usage. Include only the
+  conversation ID, turn ordinal, and token counters so live product surfaces can
+  update during tool-follow-up streaming without exposing task-trace payloads;
+  persisted task usage remains the restore and event-loss fallback.
 - During startup restoration, scan only conversations owned by the starting
   workspace and atomically recover a run whose latest checkpoint is a linear
   `before_completion` tail descending from the selected branch head. This

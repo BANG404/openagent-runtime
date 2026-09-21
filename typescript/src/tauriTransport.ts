@@ -27,6 +27,7 @@ const commandNames = {
 const eventNames = {
   "chat.run_started": "chat-run-started",
   "chat.response_started": "chat-response-started",
+  "chat.model_usage": "chat-model-usage",
   "chat.memory_retrieval": "chat-memory-retrieval",
   "chat.chunk": "chat-chunk",
   "chat.thinking_chunk": "chat-thinking-chunk",
