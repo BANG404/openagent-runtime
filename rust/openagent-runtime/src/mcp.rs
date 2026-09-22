@@ -1,4 +1,8 @@
 use crate::agent_plugins::AgentPluginRoots;
+use crate::chat_groups::{
+    ChatGroupAddMemberTool, ChatGroupCreateTool, ChatGroupListMembersTool, ChatGroupReadTool,
+    ChatGroupSendTool,
+};
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
 use crate::process_sandbox::SharedProcessSandbox;
@@ -137,17 +141,49 @@ pub fn build_base_tool_server(
             sessions: terminal_sessions.clone(),
         })
         .tool(DispatchRoleTool {
-            config,
-            workspace,
-            runtime_handle,
-            interrupt_channels,
+            config: config.clone(),
+            workspace: workspace.clone(),
+            runtime_handle: runtime_handle.clone(),
+            interrupt_channels: interrupt_channels.clone(),
             conversation_memory: conversation_memory.clone(),
-            embedding_model,
-            terminal_sessions,
-            terminal_approval_grants,
-            process_sandbox,
-            cancel_flags,
-            agent_plugin_roots,
+            embedding_model: embedding_model.clone(),
+            terminal_sessions: terminal_sessions.clone(),
+            terminal_approval_grants: terminal_approval_grants.clone(),
+            process_sandbox: process_sandbox.clone(),
+            cancel_flags: cancel_flags.clone(),
+            agent_plugin_roots: agent_plugin_roots.clone(),
+        });
+    // Keep the descriptors registered so a settings toggle can take effect
+    // without rebuilding the Runtime tool server. Each tool checks the live
+    // plugin flag before touching durable group state.
+    let server = server
+        .tool(ChatGroupCreateTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
+            runtime_handle: runtime_handle.clone(),
+        })
+        .tool(ChatGroupAddMemberTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
+            runtime_handle: runtime_handle.clone(),
+        })
+        .tool(ChatGroupListMembersTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
+        })
+        .tool(ChatGroupSendTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
+            runtime_handle: runtime_handle.clone(),
+        })
+        .tool(ChatGroupReadTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
         });
     if conversation_recall_enabled {
         server

@@ -1,4 +1,5 @@
 use crate::cancellation::register_child_cancellation;
+use crate::chat_groups::{ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool};
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
@@ -451,6 +452,22 @@ impl Tool for DispatchRoleTool {
                 })
                 .tool(WriteStdinTool {
                     sessions: tool.terminal_sessions.clone(),
+                })
+                .tool(ChatGroupListMembersTool {
+                    config: tool.config.clone(),
+                    workspace: tool.workspace.clone(),
+                    conversation_memory: tool.conversation_memory.clone(),
+                })
+                .tool(ChatGroupReadTool {
+                    config: tool.config.clone(),
+                    workspace: tool.workspace.clone(),
+                    conversation_memory: tool.conversation_memory.clone(),
+                })
+                .tool(ChatGroupSendTool {
+                    config: tool.config.clone(),
+                    workspace: tool.workspace.clone(),
+                    conversation_memory: tool.conversation_memory.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
                 })
                 .run();
             let state = run_app.state();

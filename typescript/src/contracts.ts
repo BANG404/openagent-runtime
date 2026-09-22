@@ -11,6 +11,10 @@ import type {
   FileChange,
   RenderableCheckpoint,
   TaskTokenUsage,
+  ChatGroup,
+  ChatGroupMember,
+  ChatGroupMessage,
+  ChatGroupReadResult,
 } from "./types";
 
 export const OPENAGENT_PROTOCOL_VERSION = 2;
@@ -387,6 +391,37 @@ export interface DesktopProductCommandMap {
     request: { sessionId: string };
     response: BackgroundTerminalKillResult;
   };
+  list_chat_groups: {
+    request: { workspace?: string | null };
+    response: ChatGroup[];
+  };
+  create_chat_group: { request: { title: string }; response: ChatGroup };
+  list_chat_group_members: {
+    request: { groupId: string };
+    response: ChatGroupMember[];
+  };
+  add_chat_group_member: {
+    request: {
+      groupId: string;
+      conversationId: string;
+      roleId?: string | null;
+      roleName?: string | null;
+    };
+    response: ChatGroupMember;
+  };
+  send_chat_group_message: {
+    request: { groupId: string; content: string; mentions?: string[] };
+    response: ChatGroupMessage;
+  };
+  read_chat_group_messages: {
+    request: {
+      groupId: string;
+      fromSeq?: number | null;
+      waitSecs?: number | null;
+      limit?: number | null;
+    };
+    response: ChatGroupReadResult;
+  };
   get_workspace_launch_context: { request: Record<string, never>; response: unknown };
   get_settings: { request: Record<string, never>; response: unknown };
   save_settings: {
@@ -513,6 +548,12 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "read_background_terminal",
   "write_background_terminal",
   "kill_background_terminal",
+  "list_chat_groups",
+  "create_chat_group",
+  "list_chat_group_members",
+  "add_chat_group_member",
+  "send_chat_group_message",
+  "read_chat_group_messages",
   "get_workspace_launch_context",
   "get_settings",
   "save_settings",
@@ -752,6 +793,9 @@ export interface OpenAgentEventMap {
     asst_msg_id?: string | null;
     turn_id?: string | null;
   };
+  "chat.group_message": ChatGroupMessage;
+  "chat.group_updated": ChatGroup;
+  "chat.group_member_changed": ChatGroupMember;
 }
 
 export interface ChatRunStartedEvent {

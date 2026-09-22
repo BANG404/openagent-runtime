@@ -92,6 +92,8 @@ mod roles;
 pub use roles::*;
 mod terminal_sessions;
 pub use terminal_sessions::*;
+mod chat_groups;
+pub use chat_groups::*;
 mod skills_files_mcp;
 pub use skills_files_mcp::*;
 #[cfg(debug_assertions)]

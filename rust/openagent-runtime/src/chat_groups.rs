@@ -1,0 +1,731 @@
+//! Optional chat-group collaboration capability.
+//!
+//! Groups are a durable message log separate from conversation checkpoints.
+//! `dispatch_role` remains the owner of role conversations; these tools only
+//! let an existing role join a group, record messages, and wake explicit
+//! mentions.
+
+use crate::commands::OpenAgentFacade;
+use crate::config::Config;
+use crate::conversation_memory::ConversationMemory;
+use crate::state::SharedRuntimeHandle;
+use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
+use openagent_protocol::AgentInputRequest;
+use rig::tool::{Tool, ToolContext};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+
+const MAX_READ_WAIT_SECS: u64 = 60;
+const DEFAULT_READ_WAIT_SECS: u64 = 10;
+const DEFAULT_READ_LIMIT: usize = 50;
+const MAX_READ_LIMIT: usize = 200;
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatGroup {
+    pub id: String,
+    pub workspace: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatGroupMember {
+    pub id: String,
+    pub group_id: String,
+    pub conversation_id: String,
+    pub role_id: Option<String>,
+    pub role_name: String,
+    pub joined_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatGroupMessage {
+    pub id: String,
+    pub group_id: String,
+    pub seq: i64,
+    pub sender_type: String,
+    pub sender_id: Option<String>,
+    pub content: String,
+    pub mentions: Vec<String>,
+    pub created_at: i64,
+}
+
+fn ensure_enabled(
+    config: &Arc<Mutex<Config>>,
+) -> impl std::future::Future<Output = Result<(), ToolCallError>> + '_ {
+    async move {
+        if config.lock().await.chat_groups_enabled {
+            Ok(())
+        } else {
+            Err(ToolCallError("Chat groups are disabled in settings".into()))
+        }
+    }
+}
+
+impl ConversationMemory {
+    pub async fn get_chat_group(&self, group_id: String) -> anyhow::Result<Option<ChatGroup>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            conn.query_row(
+                "SELECT id, workspace, title, created_at, updated_at FROM chat_groups WHERE id = ?1",
+                rusqlite::params![group_id],
+                |row| {
+                    Ok(ChatGroup {
+                        id: row.get(0)?,
+                        workspace: row.get(1)?,
+                        title: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await?
+    }
+
+    pub async fn conversation_workspace(
+        &self,
+        conversation_id: String,
+    ) -> anyhow::Result<Option<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            conn.query_row(
+                "SELECT workspace FROM conversations WHERE id = ?1",
+                rusqlite::params![conversation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await?
+    }
+
+    pub async fn create_chat_group(
+        &self,
+        workspace: String,
+        title: String,
+    ) -> anyhow::Result<ChatGroup> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO chat_groups (id, workspace, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+                rusqlite::params![id, workspace, title, now],
+            )?;
+            Ok(ChatGroup { id, workspace, title, created_at: now, updated_at: now })
+        })
+        .await?
+    }
+
+    pub async fn list_chat_groups(
+        &self,
+        workspace: Option<String>,
+    ) -> anyhow::Result<Vec<ChatGroup>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, workspace, title, created_at, updated_at FROM chat_groups WHERE (?1 IS NULL OR workspace = ?1) ORDER BY updated_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![workspace], |row| {
+                Ok(ChatGroup {
+                    id: row.get(0)?, workspace: row.get(1)?, title: row.get(2)?,
+                    created_at: row.get(3)?, updated_at: row.get(4)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+
+    pub async fn add_chat_group_member(
+        &self,
+        group_id: String,
+        conversation_id: String,
+        role_id: Option<String>,
+        role_name: String,
+    ) -> anyhow::Result<ChatGroupMember> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO chat_group_members (id, group_id, conversation_id, role_id, role_name, joined_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(group_id, conversation_id) DO UPDATE SET role_id = excluded.role_id, role_name = excluded.role_name",
+                rusqlite::params![id, group_id, conversation_id, role_id, role_name, now],
+            )?;
+            conn.query_row(
+                "SELECT id, group_id, conversation_id, role_id, role_name, joined_at FROM chat_group_members WHERE group_id = ?1 AND conversation_id = ?2",
+                rusqlite::params![group_id, conversation_id],
+                |row| Ok(ChatGroupMember {
+                    id: row.get(0)?, group_id: row.get(1)?, conversation_id: row.get(2)?,
+                    role_id: row.get(3)?, role_name: row.get(4)?, joined_at: row.get(5)?,
+                }),
+            ).map_err(Into::into)
+        })
+        .await?
+    }
+
+    pub async fn list_chat_group_members(
+        &self,
+        group_id: String,
+    ) -> anyhow::Result<Vec<ChatGroupMember>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, group_id, conversation_id, role_id, role_name, joined_at FROM chat_group_members WHERE group_id = ?1 ORDER BY joined_at, id",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![group_id], |row| {
+                Ok(ChatGroupMember {
+                    id: row.get(0)?, group_id: row.get(1)?, conversation_id: row.get(2)?,
+                    role_id: row.get(3)?, role_name: row.get(4)?, joined_at: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+
+    pub async fn append_chat_group_message(
+        &self,
+        group_id: String,
+        sender_type: String,
+        sender_id: Option<String>,
+        content: String,
+        mentions: Vec<String>,
+    ) -> anyhow::Result<ChatGroupMessage> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = rusqlite::Connection::open(db_path)?;
+            let tx = conn.transaction()?;
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_group_messages WHERE group_id = ?1",
+                rusqlite::params![group_id], |row| row.get(0),
+            )?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let created_at = now_millis();
+            let mentions_json = serde_json::to_string(&mentions)?;
+            tx.execute(
+                "INSERT INTO chat_group_messages (id, group_id, seq, sender_type, sender_id, content, mentions, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![id, group_id, seq, sender_type, sender_id, content, mentions_json, created_at],
+            )?;
+            tx.execute("UPDATE chat_groups SET updated_at = ?1 WHERE id = ?2", rusqlite::params![created_at, group_id])?;
+            tx.commit()?;
+            Ok(ChatGroupMessage { id, group_id, seq, sender_type, sender_id, content, mentions, created_at })
+        })
+        .await?
+    }
+
+    pub async fn read_chat_group_messages(
+        &self,
+        group_id: String,
+        from_seq: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ChatGroupMessage>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, group_id, seq, sender_type, sender_id, content, mentions, created_at FROM chat_group_messages WHERE group_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![group_id, from_seq, limit as i64], |row| {
+                let raw_mentions: String = row.get(6)?;
+                Ok(ChatGroupMessage {
+                    id: row.get(0)?, group_id: row.get(1)?, seq: row.get(2)?, sender_type: row.get(3)?,
+                    sender_id: row.get(4)?, content: row.get(5)?,
+                    mentions: serde_json::from_str(&raw_mentions).unwrap_or_default(), created_at: row.get(7)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+}
+
+async fn store(
+    memory: &Arc<Mutex<Option<ConversationMemory>>>,
+) -> Result<ConversationMemory, ToolCallError> {
+    let db_path = memory
+        .lock()
+        .await
+        .as_ref()
+        .map(|value| value.db_path.clone())
+        .ok_or_else(|| ToolCallError("Chat group storage is not initialized".into()))?;
+    Ok(ConversationMemory::from_path(db_path))
+}
+
+async fn current_workspace(workspace: &WorkspaceArc) -> String {
+    workspace.lock().await.clone().unwrap_or_default()
+}
+
+async fn require_group(
+    memory: &ConversationMemory,
+    group_id: &str,
+    workspace: &str,
+) -> Result<ChatGroup, ToolCallError> {
+    let group = memory
+        .get_chat_group(group_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+        .ok_or_else(|| ToolCallError("Chat group not found".into()))?;
+    if group.workspace != workspace {
+        return Err(ToolCallError(
+            "Chat group is outside the current workspace".into(),
+        ));
+    }
+    Ok(group)
+}
+
+fn emit_message(runtime_handle: &SharedRuntimeHandle, message: &ChatGroupMessage) {
+    if let Some(runtime) = runtime_handle.get() {
+        let _ = runtime.state().events.emit("chat-group-message", message);
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatGroupCreateTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupCreateArgs {
+    pub title: String,
+}
+
+impl Tool for ChatGroupCreateTool {
+    const NAME: &'static str = "chat_group_create";
+    type Error = ToolCallError;
+    type Args = ChatGroupCreateArgs;
+    type Output = ChatGroup;
+
+    fn description(&self) -> String {
+        "Create a durable collaboration group. Group messages are recorded but do not wake roles unless they are explicitly mentioned.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"title":{"type":"string","description":"Human-readable group title."}},"required":["title"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatGroupCreateArgs,
+    ) -> Result<ChatGroup, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let title = args.title.trim().to_string();
+        if title.is_empty() {
+            return Err(ToolCallError("title is empty".into()));
+        }
+        let workspace = self.workspace.lock().await.clone().unwrap_or_default();
+        let group = store(&self.conversation_memory)
+            .await?
+            .create_chat_group(workspace, title)
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))?;
+        if let Some(runtime) = self.runtime_handle.get() {
+            let _ = runtime.state().events.emit("chat-group-updated", &group);
+        }
+        Ok(group)
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatGroupAddMemberTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupAddMemberArgs {
+    pub group_id: String,
+    pub conversation_id: String,
+    #[serde(default)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub role_name: Option<String>,
+}
+
+impl Tool for ChatGroupAddMemberTool {
+    const NAME: &'static str = "chat_group_add_member";
+    type Error = ToolCallError;
+    type Args = ChatGroupAddMemberArgs;
+    type Output = ChatGroupMember;
+
+    fn description(&self) -> String {
+        "Add an existing dispatched role conversation to a collaboration group.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"conversation_id":{"type":"string"},"role_id":{"type":"string"},"role_name":{"type":"string"}},"required":["group_id","conversation_id"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatGroupAddMemberArgs,
+    ) -> Result<ChatGroupMember, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let memory = store(&self.conversation_memory).await?;
+        let workspace = current_workspace(&self.workspace).await;
+        require_group(&memory, &args.group_id, &workspace).await?;
+        let conversation_workspace = memory
+            .conversation_workspace(args.conversation_id.clone())
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?
+            .ok_or_else(|| ToolCallError("Conversation not found".into()))?;
+        if conversation_workspace != workspace {
+            return Err(ToolCallError(
+                "Conversation is outside the current workspace".into(),
+            ));
+        }
+        let member = memory
+            .add_chat_group_member(
+                args.group_id,
+                args.conversation_id,
+                args.role_id,
+                args.role_name.unwrap_or_else(|| "role".into()),
+            )
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))?;
+        if let Some(runtime) = self.runtime_handle.get() {
+            let _ = runtime
+                .state()
+                .events
+                .emit("chat-group-member-changed", &member);
+        }
+        Ok(member)
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatGroupListMembersTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupListMembersArgs {
+    pub group_id: String,
+}
+
+impl Tool for ChatGroupListMembersTool {
+    const NAME: &'static str = "chat_group_list_members";
+    type Error = ToolCallError;
+    type Args = ChatGroupListMembersArgs;
+    type Output = Vec<ChatGroupMember>;
+    fn description(&self) -> String {
+        "List the roles currently joined to a collaboration group.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"}},"required":["group_id"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatGroupListMembersArgs,
+    ) -> Result<Vec<ChatGroupMember>, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let memory = store(&self.conversation_memory).await?;
+        let workspace = current_workspace(&self.workspace).await;
+        require_group(&memory, &args.group_id, &workspace).await?;
+        memory
+            .list_chat_group_members(args.group_id)
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatGroupSendTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupSendArgs {
+    pub group_id: String,
+    pub content: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+}
+
+impl Tool for ChatGroupSendTool {
+    const NAME: &'static str = "chat_group_send_message";
+    type Error = ToolCallError;
+    type Args = ChatGroupSendArgs;
+    type Output = ChatGroupMessage;
+
+    fn description(&self) -> String {
+        "Record a message in a collaboration group. Messages only wake roles listed in mentions; the role's final answer is not automatically copied into the group.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake explicitly."}},"required":["group_id","content"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatGroupSendArgs,
+    ) -> Result<ChatGroupMessage, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let content = args.content.trim().to_string();
+        if content.is_empty() {
+            return Err(ToolCallError("content is empty".into()));
+        }
+        let sender_id = ACTIVE_CONV_ID.try_with(Clone::clone).ok();
+        let memory = store(&self.conversation_memory).await?;
+        let workspace = current_workspace(&self.workspace).await;
+        require_group(&memory, &args.group_id, &workspace).await?;
+        let mentions = args
+            .mentions
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let members = memory
+            .list_chat_group_members(args.group_id.clone())
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
+        if mentions
+            .iter()
+            .any(|mention| !members.iter().any(|member| member.id == *mention))
+        {
+            return Err(ToolCallError(
+                "mentions must reference members of this chat group".into(),
+            ));
+        }
+        let sender_type = if sender_id.is_some() {
+            "conversation"
+        } else {
+            "user"
+        };
+        let message = memory
+            .append_chat_group_message(
+                args.group_id.clone(),
+                sender_type.into(),
+                sender_id,
+                content.clone(),
+                mentions.clone(),
+            )
+            .await
+            .map_err(|e| ToolCallError(e.to_string()))?;
+        emit_message(&self.runtime_handle, &message);
+        let runtime_handle = self.runtime_handle.clone();
+        let group_id = message.group_id.clone();
+        let message_id = message.id.clone();
+        let message_content = message.content.clone();
+        tokio::spawn(async move {
+            let Some(runtime) = runtime_handle.get() else {
+                return;
+            };
+            let facade = OpenAgentFacade::new(runtime.clone());
+            for member in members
+                .into_iter()
+                .filter(|member| mentions.iter().any(|id| id == &member.id))
+            {
+                let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Only publish a group update by explicitly calling chat_group_send_message.", group_id, message_id, message_content);
+                let request = AgentInputRequest {
+                    conv_id: member.conversation_id,
+                    text: prompt,
+                    parent_checkpoint_id: None,
+                    branch_id: None,
+                    attachments: Vec::new(),
+                    contexts: Vec::new(),
+                    model_binding: None,
+                    user_message_id: None,
+                    assistant_message_id: None,
+                };
+                if let Err(error) = facade.submit_agent_input(request).await {
+                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                }
+            }
+        });
+        Ok(message)
+    }
+}
+
+#[derive(Clone)]
+pub struct ChatGroupReadTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupReadArgs {
+    pub group_id: String,
+    #[serde(default)]
+    pub from_seq: Option<i64>,
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatGroupReadOutput {
+    pub messages: Vec<ChatGroupMessage>,
+    pub next_seq: i64,
+    pub temporary: bool,
+}
+
+impl Tool for ChatGroupReadTool {
+    const NAME: &'static str = "chat_group_read_messages";
+    type Error = ToolCallError;
+    type Args = ChatGroupReadArgs;
+    type Output = ChatGroupReadOutput;
+
+    fn description(&self) -> String {
+        "Read durable collaboration-group messages incrementally. Use from_seq from the previous result; wait_secs can hold the tool for new messages without waking roles.".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"from_seq":{"type":"integer"},"wait_secs":{"type":"integer","minimum":0,"maximum":60},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["group_id"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatGroupReadArgs,
+    ) -> Result<ChatGroupReadOutput, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let from_seq = args.from_seq.unwrap_or(0).max(0);
+        let wait_secs = args
+            .wait_secs
+            .unwrap_or(DEFAULT_READ_WAIT_SECS)
+            .min(MAX_READ_WAIT_SECS);
+        let limit = args
+            .limit
+            .unwrap_or(DEFAULT_READ_LIMIT)
+            .clamp(1, MAX_READ_LIMIT);
+        let memory = store(&self.conversation_memory).await?;
+        let workspace = current_workspace(&self.workspace).await;
+        require_group(&memory, &args.group_id, &workspace).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        loop {
+            let messages = memory
+                .read_chat_group_messages(args.group_id.clone(), from_seq, limit)
+                .await
+                .map_err(|e| ToolCallError(e.to_string()))?;
+            if !messages.is_empty() || tokio::time::Instant::now() >= deadline {
+                let next_seq = messages
+                    .last()
+                    .map(|message| message.seq)
+                    .unwrap_or(from_seq);
+                return Ok(ChatGroupReadOutput {
+                    messages,
+                    next_seq,
+                    temporary: wait_secs > 0,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn group_messages_are_durable_and_cursor_ordered() {
+        let root = tempfile::tempdir().expect("temporary store");
+        let memory = ConversationMemory::try_new(root.path().to_path_buf()).expect("schema");
+        let group = memory
+            .create_chat_group("/workspace".into(), "Build room".into())
+            .await
+            .expect("group");
+        let member = memory
+            .add_chat_group_member(
+                group.id.clone(),
+                "conversation-1".into(),
+                Some("role-1".into()),
+                "Reviewer".into(),
+            )
+            .await
+            .expect("member");
+        assert_eq!(member.role_name, "Reviewer");
+        let first = memory
+            .append_chat_group_message(
+                group.id.clone(),
+                "user".into(),
+                None,
+                "hello".into(),
+                vec![member.id.clone(), member.id.clone()],
+            )
+            .await
+            .expect("message");
+        let second = memory
+            .append_chat_group_message(
+                group.id.clone(),
+                "user".into(),
+                None,
+                "follow up".into(),
+                Vec::new(),
+            )
+            .await
+            .expect("message");
+        assert_eq!(first.seq, 1);
+        assert_eq!(second.seq, 2);
+        let messages = memory
+            .read_chat_group_messages(group.id, 1, 10)
+            .await
+            .expect("messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].seq, 2);
+        assert_eq!(messages[0].content, "follow up");
+    }
+
+    #[tokio::test]
+    async fn disabled_plugin_rejects_group_tools() {
+        let root = tempfile::tempdir().expect("temporary store");
+        let memory = ConversationMemory::try_new(root.path().to_path_buf()).expect("schema");
+        let config = Arc::new(Mutex::new(Config {
+            chat_groups_enabled: false,
+            ..Config::default()
+        }));
+        let tool = ChatGroupCreateTool {
+            config,
+            workspace: Arc::new(Mutex::new(Some("/workspace".into()))),
+            conversation_memory: Arc::new(Mutex::new(Some(memory))),
+            runtime_handle: SharedRuntimeHandle::default(),
+        };
+        let result = tool
+            .call(
+                &mut ToolContext::new(),
+                ChatGroupCreateArgs {
+                    title: "disabled".into(),
+                },
+            )
+            .await;
+        assert!(result
+            .expect_err("disabled tool")
+            .to_string()
+            .contains("disabled"));
+    }
+}

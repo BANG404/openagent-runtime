@@ -648,6 +648,9 @@ pub struct Config {
     pub permission_profile: PermissionProfile,
     #[serde(default)]
     pub mcp: McpSettings,
+    /// Enables the optional persisted chat-group collaboration tools and UI.
+    #[serde(default = "default_enabled")]
+    pub chat_groups_enabled: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -1089,6 +1092,7 @@ impl Default for Config {
             approval_mode: ApprovalMode::Off,
             permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
+            chat_groups_enabled: true,
             theme: "system".to_string(),
             language: "zh".to_string(),
             removed_web_search: None,

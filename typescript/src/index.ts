@@ -54,4 +54,8 @@ export type {
   RenderableCheckpoint,
   TaskTokenUsage,
   UserInputRequest,
+  ChatGroup,
+  ChatGroupMember,
+  ChatGroupMessage,
+  ChatGroupReadResult,
 } from "./types";

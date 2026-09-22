@@ -73,7 +73,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 5;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -359,7 +359,46 @@ fn validate_schema(
 
 fn validate_current_schema(conn: &Connection) -> Result<()> {
     validate_schema(conn, true, true)?;
-    require_columns(conn, "agent_roles", &["skill_ids", "mcp_server_ids"])
+    require_columns(conn, "agent_roles", &["skill_ids", "mcp_server_ids"])?;
+    require_columns(
+        conn,
+        "chat_groups",
+        &["id", "workspace", "title", "created_at", "updated_at"],
+    )?;
+    require_columns(
+        conn,
+        "chat_group_members",
+        &[
+            "id",
+            "group_id",
+            "conversation_id",
+            "role_id",
+            "role_name",
+            "joined_at",
+        ],
+    )?;
+    require_columns(
+        conn,
+        "chat_group_messages",
+        &[
+            "id",
+            "group_id",
+            "seq",
+            "sender_type",
+            "sender_id",
+            "content",
+            "mentions",
+            "created_at",
+        ],
+    )?;
+    for index in [
+        "idx_chat_groups_workspace",
+        "idx_chat_group_members_group",
+        "idx_chat_group_messages_group_seq",
+    ] {
+        require_schema_object(conn, "index", index)?;
+    }
+    Ok(())
 }
 
 fn contains_application_tables(conn: &Connection) -> Result<bool> {
@@ -371,7 +410,8 @@ fn contains_application_tables(conn: &Connection) -> Result<bool> {
                AND name IN (
                    'agent_memories', 'agent_roles', 'conversations', 'branches',
                    'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes',
-                   'follow_up_suggestions', 'new_conversation_suggestions'
+                   'follow_up_suggestions', 'new_conversation_suggestions',
+                   'chat_groups', 'chat_group_members', 'chat_group_messages'
                )
          )",
         [],
@@ -870,7 +910,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=3).contains(&version) {
+        if (1..=4).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -916,10 +956,47 @@ impl ConversationMemory {
                 "TEXT NOT NULL DEFAULT '[]'",
             )?;
             transaction
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS chat_groups (
+                     id TEXT PRIMARY KEY,
+                     workspace TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_chat_groups_workspace
+                     ON chat_groups(workspace, updated_at DESC, id DESC);
+                 CREATE TABLE IF NOT EXISTS chat_group_members (
+                     id TEXT PRIMARY KEY,
+                     group_id TEXT NOT NULL,
+                     conversation_id TEXT NOT NULL,
+                     role_id TEXT,
+                     role_name TEXT NOT NULL,
+                     joined_at INTEGER NOT NULL,
+                     UNIQUE(group_id, conversation_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
+                     ON chat_group_members(group_id, joined_at, id);
+                 CREATE TABLE IF NOT EXISTS chat_group_messages (
+                     id TEXT PRIMARY KEY,
+                     group_id TEXT NOT NULL,
+                     seq INTEGER NOT NULL,
+                     sender_type TEXT NOT NULL,
+                     sender_id TEXT,
+                     content TEXT NOT NULL,
+                     mentions TEXT NOT NULL DEFAULT '[]',
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(group_id, seq)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_chat_group_messages_group_seq
+                     ON chat_group_messages(group_id, seq);",
+                )
+                .context("Failed to migrate chat groups")?;
+            transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
             transaction.commit().with_context(|| {
-                format!("Failed to migrate SQLite schema from version {version} to 4")
+                format!("Failed to migrate SQLite schema from version {version} to 5")
             })?;
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
@@ -1007,6 +1084,42 @@ impl ConversationMemory {
                  INSERT INTO agent_roles_fts(rowid, name, description)
                  VALUES(new.rowid, new.name, new.description);
              END;
+
+             -- Optional chat-group collaboration log. This is separate from
+             -- conversation checkpoints and only stores explicit group sends.
+             CREATE TABLE IF NOT EXISTS chat_groups (
+                 id TEXT PRIMARY KEY,
+                 workspace TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_groups_workspace
+                 ON chat_groups(workspace, updated_at DESC, id DESC);
+             CREATE TABLE IF NOT EXISTS chat_group_members (
+                 id TEXT PRIMARY KEY,
+                 group_id TEXT NOT NULL,
+                 conversation_id TEXT NOT NULL,
+                 role_id TEXT,
+                 role_name TEXT NOT NULL,
+                 joined_at INTEGER NOT NULL,
+                 UNIQUE(group_id, conversation_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
+                 ON chat_group_members(group_id, joined_at, id);
+             CREATE TABLE IF NOT EXISTS chat_group_messages (
+                 id TEXT PRIMARY KEY,
+                 group_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 sender_type TEXT NOT NULL,
+                 sender_id TEXT,
+                 content TEXT NOT NULL,
+                 mentions TEXT NOT NULL DEFAULT '[]',
+                 created_at INTEGER NOT NULL,
+                 UNIQUE(group_id, seq)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_group_messages_group_seq
+                 ON chat_group_messages(group_id, seq);
 
              -- Conversation metadata (replaces localStorage conversation list)
              CREATE TABLE IF NOT EXISTS conversations (
@@ -4386,7 +4499,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE future_data (value TEXT NOT NULL);
              INSERT INTO future_data VALUES ('untouched');
-             PRAGMA user_version = 5;",
+             PRAGMA user_version = 6;",
         )
         .unwrap();
         drop(conn);
@@ -4398,7 +4511,7 @@ mod tests {
             .to_string()
             .contains("newer than this OpenAgent build"));
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 5);
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION + 1);
         let value: String = conn
             .query_row("SELECT value FROM future_data", [], |row| row.get(0))
             .unwrap();

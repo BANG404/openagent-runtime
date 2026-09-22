@@ -42,6 +42,9 @@ const eventNames = {
   "conversation.new_suggestions": "new-conversation-suggestions-updated",
   "chat.interrupted": "chat-interrupted",
   "chat.cancelled": "chat-cancelled",
+  "chat.group_message": "chat-group-message",
+  "chat.group_updated": "chat-group-updated",
+  "chat.group_member_changed": "chat-group-member-changed",
 } as const satisfies Partial<Record<OpenAgentEvent, string>>;
 
 const RUNTIME_PROXY_ORIGIN = "http://openagent.runtime";

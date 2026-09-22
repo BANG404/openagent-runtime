@@ -169,6 +169,40 @@ export interface AgentRole {
   last_used_at: number;
 }
 
+export interface ChatGroup {
+  id: string;
+  workspace: string;
+  title: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatGroupMember {
+  id: string;
+  group_id: string;
+  conversation_id: string;
+  role_id: string | null;
+  role_name: string;
+  joined_at: number;
+}
+
+export interface ChatGroupMessage {
+  id: string;
+  group_id: string;
+  seq: number;
+  sender_type: string;
+  sender_id: string | null;
+  content: string;
+  mentions: string[];
+  created_at: number;
+}
+
+export interface ChatGroupReadResult {
+  messages: ChatGroupMessage[];
+  next_seq: number;
+  temporary: boolean;
+}
+
 export interface AgentMemoryEntry {
   id: string;
   scope: string;
