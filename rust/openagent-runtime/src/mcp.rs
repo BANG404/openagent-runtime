@@ -19,6 +19,7 @@ use rmcp::model::ClientInfo;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::ServiceExt;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -37,6 +38,16 @@ const MAX_TOOL_SEARCH_LIMIT: usize = 20;
 pub struct McpProbeResult {
     pub tools: Vec<String>,
     pub resources: Vec<String>,
+    pub fingerprint: String,
+}
+
+fn discovery_fingerprint(tools: &[String], resources: &[String]) -> String {
+    let mut tools = tools.to_vec();
+    let mut resources = resources.to_vec();
+    tools.sort();
+    resources.sort();
+    let payload = serde_json::to_vec(&(tools, resources)).unwrap_or_default();
+    format!("sha256:{:x}", Sha256::digest(payload))
 }
 
 pub fn build_base_tool_server(
@@ -1157,15 +1168,20 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
         Vec::new()
     };
     let _ = service.cancel().await;
-    Ok(McpProbeResult { tools, resources })
+    let fingerprint = discovery_fingerprint(&tools, &resources);
+    Ok(McpProbeResult {
+        tools,
+        resources,
+        fingerprint,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
-        McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER, TOOL_CALL_NAME,
-        TOOL_SEARCH_NAME,
+        discovery_fingerprint, McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER,
+        TOOL_CALL_NAME, TOOL_SEARCH_NAME,
     };
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
@@ -1178,6 +1194,20 @@ mod tests {
     };
     use rmcp::service::{RequestContext, RoleServer};
     use rmcp::{ErrorData, ServerHandler, ServiceExt};
+
+    #[test]
+    fn discovery_fingerprint_is_order_independent() {
+        assert_eq!(
+            discovery_fingerprint(
+                &["z".to_string(), "a".to_string()],
+                &["resource://z".to_string(), "resource://a".to_string()]
+            ),
+            discovery_fingerprint(
+                &["a".to_string(), "z".to_string()],
+                &["resource://a".to_string(), "resource://z".to_string()]
+            )
+        );
+    }
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::time::Duration;

@@ -287,6 +287,24 @@ pub enum McpTransport {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct McpServerCatalog {
+    /// Stable digest of the advertised tool and resource names used to decide
+    /// whether the cached discovery summary is still valid.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// Short, model-generated capability family such as `browser automation`.
+    #[serde(default)]
+    pub category: String,
+    /// Short, model-generated description of the server's useful capabilities.
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
@@ -325,6 +343,9 @@ pub struct McpServerConfig {
     /// capabilities, such as the Cua Driver plugin.
     #[serde(default)]
     pub plugin_owned: bool,
+    /// Cached discovery metadata. It contains no URL, token, command, or env.
+    #[serde(default)]
+    pub catalog: Option<McpServerCatalog>,
 }
 
 impl McpServerConfig {
@@ -409,6 +430,9 @@ pub struct FlashAgentsConfig {
     /// Assigns and persists compact discovery categories for skills that do not declare one.
     #[serde(default)]
     pub skill_category: FlashAgentConfig,
+    /// Classifies MCP servers for compact capability discovery in the system prompt.
+    #[serde(default)]
+    pub mcp_server_category: FlashAgentConfig,
     /// Generates actionable follow-up suggestions after completed turns and title updates.
     #[serde(default)]
     pub suggestions: FlashAgentConfig,
@@ -928,6 +952,18 @@ pub fn normalize_config(config: &mut Config) {
             server.enabled = false;
         }
         normalize_string_list(&mut server.disabled_tools);
+        if let Some(catalog) = server.catalog.as_mut() {
+            catalog.fingerprint = catalog.fingerprint.trim().to_string();
+            catalog.category = catalog.category.trim().to_string();
+            catalog.summary = catalog.summary.trim().to_string();
+            normalize_string_list(&mut catalog.tools);
+            normalize_string_list(&mut catalog.resources);
+            catalog.tools.truncate(128);
+            catalog.resources.truncate(128);
+            if catalog.fingerprint.is_empty() || catalog.category.is_empty() {
+                server.catalog = None;
+            }
+        }
     }
 
     let is_valid_binding = |binding: &DefaultModelBinding| {
@@ -1800,6 +1836,7 @@ network = "restricted"
             cwd: String::new(),
             disabled_tools: vec!["zeta".into(), " alpha ".into(), "alpha".into()],
             plugin_owned: false,
+            catalog: None,
         }];
 
         normalize_config(&mut config);

@@ -372,6 +372,10 @@ pub async fn save_mcp_servers(
     })
     .await?;
     reload_mcp_tool_servers(&state, &config).await;
+    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+        state.runtime_handle.clone(),
+        state.model_backends.clone(),
+    );
     Ok(())
 }
 
@@ -382,6 +386,10 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeRes
 pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
     let config = state.config.lock().await.clone();
     reload_mcp_tool_servers(&state, &config).await;
+    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+        state.runtime_handle.clone(),
+        state.model_backends.clone(),
+    );
     Ok(())
 }
 

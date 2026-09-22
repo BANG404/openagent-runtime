@@ -118,6 +118,10 @@ pub async fn save_settings(
         workspace,
         state.model_backends.clone(),
     );
+    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+        state.runtime_handle.clone(),
+        state.model_backends.clone(),
+    );
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     Ok(saved)
 }
@@ -210,6 +214,10 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             runtime.state().events.clone(),
             runtime.state().config.clone(),
             workspace,
+            runtime.state().model_backends.clone(),
+        );
+        super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+            runtime.state().runtime_handle.clone(),
             runtime.state().model_backends.clone(),
         );
         if let Err(error) = super::skills_files_mcp::refresh_mcp_servers(runtime.state()).await {

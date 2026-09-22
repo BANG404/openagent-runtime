@@ -68,6 +68,13 @@ pub enum FlashBenchmarkTask {
     SkillCategory {
         skills: Vec<BenchmarkSkill>,
     },
+    McpServerCategory {
+        server_id: String,
+        server_name: String,
+        tools: Vec<String>,
+        resources: Vec<String>,
+        fingerprint: String,
+    },
     FollowUpSuggestions {
         user_messages: Vec<String>,
     },
