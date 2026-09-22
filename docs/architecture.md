@@ -74,8 +74,9 @@ the current turn's tool server, so an unselected integration tool is neither
 model-visible nor dispatchable. Role MCP allowlists are applied while building
 the catalog, and plugin-owned sources remain available to every role.
 Terminal tools retain their process-oriented lifecycle. `terminal_read` waits
-for its model-selected duration while a background process is running, returns
-early when the process exits, and accumulates output from the supplied cursor.
+for its model-selected duration while a background process is running (up to
+600 seconds), returns early when the process exits, and accumulates output from
+the supplied cursor.
 Each observation includes elapsed execution metadata. Running reads and writes,
 plus the Agent messages they trigger,
 remain in durable checkpoints for frontend projection, and their tool

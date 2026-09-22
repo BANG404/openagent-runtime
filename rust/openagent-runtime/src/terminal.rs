@@ -43,7 +43,7 @@ const MAX_ACTIVE_SESSIONS: usize = 20;
 const DEFAULT_FG_TIMEOUT_SECS: u64 = 30;
 const MAX_FG_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_READ_WAIT_SECS: u64 = 10;
-const MAX_READ_WAIT_SECS: u64 = 60;
+const MAX_READ_WAIT_SECS: u64 = 600;
 const TERMINAL_POLL_METADATA_KIND: &str = "terminal_poll";
 
 #[derive(Clone, Debug, Serialize)]
@@ -1290,7 +1290,7 @@ impl Tool for TerminalReadTool {
             "properties": {
                 "session_id": { "type": "string", "description": "Session id returned by terminal_start or terminal_exec with background=true." },
                 "from_byte": { "type": "integer", "description": "Absolute byte offset to start from (use next_cursor from the previous read)." },
-                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_READ_WAIT_SECS, "description": "While the process is running, wait this full duration before returning accumulated incremental output (default 10, max 60). Process completion returns early. Use 0 for an immediate snapshot." }
+                "wait_secs": { "type": "integer", "minimum": 0, "maximum": MAX_READ_WAIT_SECS, "description": "While the process is running, wait this full duration before returning accumulated incremental output (default 10, max 600). Process completion returns early. Use 0 for an immediate snapshot." }
             },
             "required": ["session_id"]
         })
