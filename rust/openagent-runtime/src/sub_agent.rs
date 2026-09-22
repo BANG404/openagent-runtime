@@ -139,11 +139,92 @@ impl Tool for SearchRolesTool {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CreateRoleArgs {
+    pub role_name: String,
+    pub role_description: String,
+}
+
+#[derive(Clone)]
+pub struct CreateRoleTool {
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub embedding_model: EmbeddingModel,
+}
+
+impl Tool for CreateRoleTool {
+    const NAME: &'static str = "create_role";
+    type Error = ToolCallError;
+    type Args = CreateRoleArgs;
+    type Output = AgentRole;
+
+    fn description(&self) -> String {
+        "Create or update a reusable global role. Provide a stable role name and the complete workflow that should be appended to delegated agents' system prompts. Call this before dispatch_role when the role does not already exist.".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "role_name": {
+                    "type": "string",
+                    "description": "Stable, reusable global role name."
+                },
+                "role_description": {
+                    "type": "string",
+                    "description": "Complete reusable workflow, responsibilities, boundaries, and output requirements."
+                }
+            },
+            "required": ["role_name", "role_description"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: CreateRoleArgs,
+    ) -> Result<AgentRole, ToolCallError> {
+        let role_name = args.role_name.trim().to_string();
+        let role_description = args.role_description.trim().to_string();
+        if role_name.is_empty() {
+            return Err(ToolCallError("role_name is empty".into()));
+        }
+        if role_description.is_empty() {
+            return Err(ToolCallError("role_description is empty".into()));
+        }
+        let role_vector = embed_text(
+            &self.embedding_model,
+            format!("{role_name}\n{role_description}"),
+        )
+        .await
+        .map(|embedding| {
+            embedding
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>()
+        });
+        let role_db_path = {
+            let memory = self.conversation_memory.lock().await;
+            memory.as_ref().map(|value| value.db_path.clone())
+        }
+        .ok_or_else(|| ToolCallError("Role storage is not initialized".into()))?;
+        ConversationMemory::from_path(role_db_path)
+            .use_agent_role(
+                role_name,
+                Some(role_description),
+                Some(GLOBAL_ROLE_SCOPE.to_string()),
+                Vec::new(),
+                role_vector,
+            )
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchRoleArgs {
     pub role_name: String,
     pub instruction: String,
-    #[serde(default)]
-    pub role_description: Option<String>,
     #[serde(default = "default_return_role_output")]
     pub return_output: bool,
 }
@@ -190,7 +271,7 @@ impl Tool for DispatchRoleTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Dispatch a reusable global role other than the current conversation's active role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. For a new role, provide role_name, role_description, and instruction; the role is saved globally automatically. For an existing role, provide role_name and instruction. The saved role description is appended to the delegated agent's system prompt as its workflow. Use search_roles to discover a different saved role.".to_string()
+        "Dispatch an existing reusable global role other than the current conversation's active role. Create missing roles first with create_role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. Use search_roles to discover a different saved role.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -205,10 +286,6 @@ impl Tool for DispatchRoleTool {
                 "instruction": {
                     "type": "string",
                     "description": "Detailed instruction for this dispatch. Include all task-specific context, file paths, expected outputs, and constraints."
-                },
-                "role_description": {
-                    "type": "string",
-                    "description": "Reusable role workflow appended to the delegated agent's system prompt. Required only when creating a role; omit it when reusing a saved role."
                 },
                 "return_output": {
                     "type": "boolean",
@@ -242,30 +319,6 @@ impl Tool for DispatchRoleTool {
         if task.is_empty() {
             return Err(ToolCallError("instruction is empty".into()));
         }
-        let role_description = args
-            .role_description
-            .map(|description| description.trim().to_string())
-            .filter(|description| !description.is_empty());
-        let create_scope = role_description
-            .as_ref()
-            .map(|_| GLOBAL_ROLE_SCOPE.to_string());
-        let visible_scopes = if role_description.is_none() {
-            visible_role_scopes()
-        } else {
-            Vec::new()
-        };
-        let role_vector = if let Some(description) = role_description.as_ref() {
-            embed_text(&self.embedding_model, format!("{role_name}\n{description}"))
-                .await
-                .map(|embedding| {
-                    embedding
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect::<Vec<_>>()
-                })
-        } else {
-            None
-        };
         let role_db_path = {
             let memory = self.conversation_memory.lock().await;
             memory.as_ref().map(|value| value.db_path.clone())
@@ -273,13 +326,7 @@ impl Tool for DispatchRoleTool {
         .ok_or_else(|| ToolCallError("Role storage is not initialized".into()))?;
         let role_memory = ConversationMemory::from_path(role_db_path);
         let role = role_memory
-            .use_agent_role(
-                role_name,
-                role_description,
-                create_scope,
-                visible_scopes,
-                role_vector,
-            )
+            .use_agent_role(role_name, None, None, visible_role_scopes(), None)
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
         let role_id = role.id.clone();
@@ -606,10 +653,26 @@ mod tests {
         let result = serde_json::from_value::<DispatchRoleArgs>(serde_json::json!({
             "role_name": "Reviewer",
             "instruction": "Review the change",
-            "scope": "project"
+            "role_description": "No longer accepted"
         }));
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn create_role_requires_name_and_description() {
+        let args: CreateRoleArgs = serde_json::from_value(serde_json::json!({
+            "role_name": "Reviewer",
+            "role_description": "Review changes"
+        }))
+        .expect("create args should deserialize");
+        assert_eq!(args.role_name, "Reviewer");
+        assert_eq!(args.role_description, "Review changes");
+
+        assert!(serde_json::from_value::<CreateRoleArgs>(serde_json::json!({
+            "role_name": "Reviewer"
+        }))
+        .is_err());
     }
 
     #[test]

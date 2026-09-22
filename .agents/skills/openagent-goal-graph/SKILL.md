@@ -97,7 +97,9 @@ service or event-derived state machine.
 - Treat the active role as the current conversation's execution identity, not a
   reusable role candidate. Exclude it from role search, state that boundary in
   the active-role system prompt and tool descriptions, and reject dispatch to
-  the same role before creating a child conversation.
+  the same role before creating a child conversation. Role persistence is owned
+  by `create_role`; `dispatch_role` only resolves an existing saved role and
+  starts its child conversation.
 
 ## Verification
 

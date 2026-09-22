@@ -7,7 +7,7 @@ use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
-use crate::sub_agent::{DispatchRoleTool, SearchRolesTool};
+use crate::sub_agent::{CreateRoleTool, DispatchRoleTool, SearchRolesTool};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
     ApplyPatchTool, AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool,
@@ -102,6 +102,10 @@ pub fn build_base_tool_server(
         .tool(SearchRolesTool {
             conversation_memory: conversation_memory.clone(),
             workspace: workspace.clone(),
+            embedding_model: embedding_model.clone(),
+        })
+        .tool(CreateRoleTool {
+            conversation_memory: conversation_memory.clone(),
             embedding_model: embedding_model.clone(),
         })
         .tool(CreateGoalTool {
