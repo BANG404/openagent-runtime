@@ -1,5 +1,7 @@
 use crate::cancellation::register_child_cancellation;
-use crate::chat_groups::{ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool};
+use crate::chat_groups::{
+    ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool, ChatSendMessageTool,
+};
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
@@ -421,6 +423,12 @@ impl Tool for DispatchRoleTool {
                     plugin_roots: tool.agent_plugin_roots.clone(),
                 });
             let tool_server = sub_tools
+                .tool(ChatSendMessageTool {
+                    config: tool.config.clone(),
+                    workspace: tool.workspace.clone(),
+                    conversation_memory: tool.conversation_memory.clone(),
+                    runtime_handle: tool.runtime_handle.clone(),
+                })
                 .tool(RenderMermaidTool {
                     runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),

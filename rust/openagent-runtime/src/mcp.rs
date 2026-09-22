@@ -1,7 +1,7 @@
 use crate::agent_plugins::AgentPluginRoots;
 use crate::chat_groups::{
     ChatGroupAddMemberTool, ChatGroupCreateTool, ChatGroupListMembersTool, ChatGroupReadTool,
-    ChatGroupSendTool,
+    ChatGroupSendTool, ChatSendMessageTool,
 };
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
@@ -157,6 +157,12 @@ pub fn build_base_tool_server(
     // without rebuilding the Runtime tool server. Each tool checks the live
     // plugin flag before touching durable group state.
     let server = server
+        .tool(ChatSendMessageTool {
+            config: config.clone(),
+            workspace: workspace.clone(),
+            conversation_memory: conversation_memory.clone(),
+            runtime_handle: runtime_handle.clone(),
+        })
         .tool(ChatGroupCreateTool {
             config: config.clone(),
             workspace: workspace.clone(),

@@ -62,6 +62,12 @@ pub struct ChatGroupMessage {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessageSendResult {
+    pub conversation_id: String,
+    pub accepted: bool,
+}
+
 fn ensure_enabled(
     config: &Arc<Mutex<Config>>,
 ) -> impl std::future::Future<Output = Result<(), ToolCallError>> + '_ {
@@ -307,6 +313,108 @@ pub struct ChatGroupCreateTool {
     pub workspace: WorkspaceArc,
     pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     pub runtime_handle: SharedRuntimeHandle,
+}
+
+#[derive(Clone)]
+pub struct ChatSendMessageTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSendMessageArgs {
+    pub conversation_id: String,
+    pub content: String,
+}
+
+impl Tool for ChatSendMessageTool {
+    const NAME: &'static str = "chat_send_message";
+    type Error = ToolCallError;
+    type Args = ChatSendMessageArgs;
+    type Output = ChatMessageSendResult;
+
+    fn description(&self) -> String {
+        "Send a private one-to-one message to an existing conversation. The message is persisted in that conversation and does not enter any chat group.".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "conversation_id": {"type": "string", "description": "Target conversation id."},
+                "content": {"type": "string", "description": "Message delivered privately to the target conversation."}
+            },
+            "required": ["conversation_id", "content"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: ChatSendMessageArgs,
+    ) -> Result<ChatMessageSendResult, ToolCallError> {
+        ensure_enabled(&self.config).await?;
+        let conversation_id = args.conversation_id.trim().to_string();
+        let content = args.content.trim().to_string();
+        if conversation_id.is_empty() {
+            return Err(ToolCallError("conversation_id is empty".into()));
+        }
+        if content.is_empty() {
+            return Err(ToolCallError("content is empty".into()));
+        }
+        if ACTIVE_CONV_ID
+            .try_with(|active| active == &conversation_id)
+            .unwrap_or(false)
+        {
+            return Err(ToolCallError(
+                "A conversation cannot send a private message to itself".into(),
+            ));
+        }
+        let memory = store(&self.conversation_memory).await?;
+        let workspace = current_workspace(&self.workspace).await;
+        let target_workspace = memory
+            .conversation_workspace(conversation_id.clone())
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?
+            .ok_or_else(|| ToolCallError("Conversation not found".into()))?;
+        if target_workspace != workspace {
+            return Err(ToolCallError(
+                "Conversation is outside the current workspace".into(),
+            ));
+        }
+        let runtime = self
+            .runtime_handle
+            .get()
+            .ok_or_else(|| ToolCallError("OpenAgent runtime not initialized".into()))?;
+        let request = AgentInputRequest {
+            conv_id: conversation_id.clone(),
+            text: content,
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: None,
+            assistant_message_id: None,
+        };
+        let delivery_conversation_id = conversation_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = OpenAgentFacade::new(runtime)
+                .submit_agent_input(request)
+                .await
+            {
+                tracing::warn!(%error, conversation_id = %delivery_conversation_id, "private chat message delivery failed");
+            }
+        });
+        Ok(ChatMessageSendResult {
+            conversation_id,
+            accepted: true,
+        })
+    }
 }
 
 #[derive(Deserialize)]
