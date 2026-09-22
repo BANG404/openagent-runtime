@@ -29,6 +29,7 @@ const EXECUTION_TIMEOUT_PARAMETER: &str = "execution_timeout_secs";
 const DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 60;
 const MAX_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 600;
 const TOOL_SEARCH_NAME: &str = "tool_search";
+const TOOL_CALL_NAME: &str = "tool_call";
 const DEFAULT_TOOL_SEARCH_LIMIT: usize = 8;
 const MAX_TOOL_SEARCH_LIMIT: usize = 20;
 
@@ -433,6 +434,159 @@ fn proxy_tool(
     ))
 }
 
+fn schema_type_matches(value: &serde_json::Value, schema_type: &str) -> bool {
+    match schema_type {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn schema_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// Validate the JSON subset used by MCP tool schemas before dispatching it to
+/// a remote server. MCP schemas are model-facing data, so a serde decode alone
+/// cannot reject unknown fields or provide a useful path to a malformed value.
+fn validate_schema_value(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(expected) = schema.get("enum").and_then(serde_json::Value::as_array) {
+        if !expected.iter().any(|candidate| candidate == value) {
+            return Err(format!("{path} must be one of {expected:?}"));
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        if expected != value {
+            return Err(format!("{path} must equal {expected}"));
+        }
+    }
+
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(keyword).and_then(serde_json::Value::as_array) {
+            if !variants
+                .iter()
+                .any(|variant| validate_schema_value(variant, value, path).is_ok())
+            {
+                return Err(format!("{path} does not match any allowed schema variant"));
+            }
+        }
+    }
+    if let Some(variants) = schema.get("allOf").and_then(serde_json::Value::as_array) {
+        for variant in variants {
+            validate_schema_value(variant, value, path)?;
+        }
+    }
+
+    if let Some(expected) = schema.get("type") {
+        let matches = match expected {
+            serde_json::Value::String(expected) => schema_type_matches(value, expected),
+            serde_json::Value::Array(expected) => expected
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|expected| schema_type_matches(value, expected)),
+            _ => true,
+        };
+        if !matches {
+            return Err(format!(
+                "{path} must be {}, got {}",
+                expected,
+                schema_type_name(value)
+            ));
+        }
+    }
+
+    if let Some(properties) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    {
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{path} must be an object"))?;
+        if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+            for name in required.iter().filter_map(serde_json::Value::as_str) {
+                if !object.contains_key(name) {
+                    return Err(format!("{path}.{name} is required"));
+                }
+            }
+        }
+        let additional = schema.get("additionalProperties");
+        for (name, child) in object {
+            let child_path = format!("{path}.{name}");
+            if let Some(child_schema) = properties.get(name) {
+                validate_schema_value(child_schema, child, &child_path)?;
+            } else if additional == Some(&serde_json::Value::Bool(false)) {
+                return Err(format!("{child_path} is not a recognized argument"));
+            } else if let Some(child_schema) = additional.filter(|value| value.is_object()) {
+                validate_schema_value(child_schema, child, &child_path)?;
+            }
+        }
+        for (name, child_schema) in properties {
+            if let Some(child) = object.get(name) {
+                validate_schema_value(child_schema, child, &format!("{path}.{name}"))?;
+            }
+        }
+    }
+
+    if let Some(items) = schema.get("items") {
+        let array = value
+            .as_array()
+            .ok_or_else(|| format!("{path} must be an array"))?;
+        for (index, child) in array.iter().enumerate() {
+            validate_schema_value(items, child, &format!("{path}[{index}]"))?;
+        }
+    }
+
+    if let Some(string) = value.as_str() {
+        if let Some(minimum) = schema.get("minLength").and_then(serde_json::Value::as_u64) {
+            if string.chars().count() < minimum as usize {
+                return Err(format!("{path} must contain at least {minimum} characters"));
+            }
+        }
+        if let Some(maximum) = schema.get("maxLength").and_then(serde_json::Value::as_u64) {
+            if string.chars().count() > maximum as usize {
+                return Err(format!("{path} must contain at most {maximum} characters"));
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if let Some(minimum) = schema.get("minimum").and_then(serde_json::Value::as_f64) {
+            if number < minimum {
+                return Err(format!("{path} must be at least {minimum}"));
+            }
+        }
+        if let Some(maximum) = schema.get("maximum").and_then(serde_json::Value::as_f64) {
+            if number > maximum {
+                return Err(format!("{path} must be at most {maximum}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_arguments(
+    schema: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Result<(), ToolExecutionError> {
+    validate_schema_value(schema, arguments, "arguments").map_err(ToolExecutionError::invalid_args)
+}
+
 #[derive(Clone)]
 struct DeferredTool {
     definition: rig::completion::ToolDefinition,
@@ -462,6 +616,14 @@ struct ToolSearchArgs {
     semantic: Option<bool>,
 }
 
+#[derive(serde::Deserialize)]
+struct ToolCallArgs {
+    name: String,
+    arguments: serde_json::Value,
+    #[serde(default)]
+    server_id: Option<String>,
+}
+
 fn tool_search_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -473,12 +635,12 @@ fn tool_search_schema() -> serde_json::Value {
             },
             "server_id": {
                 "type": "string",
-                "description": "Optional exact MCP/plugin server id filter."
+                "description": "Optional exact MCP server id filter."
             },
             "category": {
                 "type": "string",
-                "enum": ["mcp", "plugin"],
-                "description": "Optional source category filter."
+                "enum": ["mcp"],
+                "description": "Optional source category filter; only deferred MCP tools are searchable."
             },
             "limit": {
                 "type": "integer",
@@ -489,6 +651,36 @@ fn tool_search_schema() -> serde_json::Value {
             "semantic": {
                 "type": "boolean",
                 "description": "Use the bundled embedding model when available (default true)."
+            }
+        }
+    })
+}
+
+fn tool_call_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "arguments"],
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Exact name returned by tool_search."
+            },
+            "server_id": {
+                "type": "string",
+                "description": "Required only when more than one MCP server exposes the same tool name."
+            },
+            "arguments": {
+                "type": "object",
+                "description": "Arguments matching the selected tool's parameters schema."
+            },
+            EXECUTION_TIMEOUT_PARAMETER: {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_TOOL_EXECUTION_TIMEOUT_SECS,
+                "description": format!(
+                    "Stop the selected MCP tool if it has not completed after this many seconds (default {DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS}, max {MAX_TOOL_EXECUTION_TIMEOUT_SECS})."
+                )
             }
         }
     })
@@ -567,12 +759,14 @@ async fn build_deferred_catalog(
     for connection in connections {
         let is_plugin_owned =
             connection.plugin_owned || connection.server_id.starts_with("plugin:");
+        if is_plugin_owned {
+            continue;
+        }
         if allowed_server_ids
             .is_some_and(|ids| !ids.contains(&connection.server_id) && !is_plugin_owned)
         {
             continue;
         }
-        let category = if is_plugin_owned { "plugin" } else { "mcp" };
         let definitions = connection
             .tool_source
             .tool_server
@@ -580,7 +774,7 @@ async fn build_deferred_catalog(
             .await
             .unwrap_or_default();
         for definition in definitions {
-            if definition.name == TOOL_SEARCH_NAME
+            if matches!(definition.name.as_str(), TOOL_SEARCH_NAME | TOOL_CALL_NAME)
                 || connection
                     .tool_source
                     .disabled_tools
@@ -594,7 +788,7 @@ async fn build_deferred_catalog(
                 definition,
                 source: connection.tool_source.tool_server.clone(),
                 server_id: connection.server_id.clone(),
-                category,
+                category: "mcp",
                 search_text,
                 embedding,
             });
@@ -607,16 +801,14 @@ async fn build_deferred_catalog(
 
 fn build_tool_search_tool(
     catalog: DeferredToolCatalog,
-    target: ToolServerHandle,
     embedding_model: EmbeddingModel,
 ) -> DynamicTool {
     DynamicTool::new(
         TOOL_SEARCH_NAME,
-        "Search deferred MCP and plugin tools by capability, source category, server id, and semantic similarity. Call this before using an integration tool that is not already listed. Matching tools are loaded into the current turn.",
+        "Search deferred MCP tools by capability, server id, and semantic similarity. The result includes each matching tool's complete input schema; call tool_call with an exact name and schema-valid arguments to execute it. Plugin-owned tools are already listed as direct tools.",
         tool_search_schema(),
         move |_context, arguments| {
             let catalog = catalog.clone();
-            let target = target.clone();
             let embedding_model = embedding_model.clone();
             Box::pin(async move {
                 let args: ToolSearchArgs = serde_json::from_value(arguments).map_err(|error| {
@@ -625,9 +817,9 @@ fn build_tool_search_tool(
                 let query = args.query.unwrap_or_default().trim().to_string();
                 let category = args.category.as_deref().map(str::trim).filter(|value| !value.is_empty());
                 let server_id = args.server_id.as_deref().map(str::trim).filter(|value| !value.is_empty());
-                if category.is_some_and(|value| !matches!(value, "mcp" | "plugin")) {
+                if category.is_some_and(|value| value != "mcp") {
                     return Err(ToolExecutionError::invalid_args(
-                        "category must be either 'mcp' or 'plugin'".to_string(),
+                        "category must be 'mcp'; plugin-owned tools are direct tools".to_string(),
                     ));
                 }
                 let limit = args.limit.unwrap_or(DEFAULT_TOOL_SEARCH_LIMIT);
@@ -680,13 +872,10 @@ fn build_tool_search_tool(
                     if !query.is_empty() && score <= 0.0 {
                         continue;
                     }
-                    let Some(proxy) = proxy_tool(tool.definition.clone(), tool.source.clone()).ok() else {
-                        continue;
-                    };
-                    target.add_dynamic_tool(proxy).await;
                     loaded.push(serde_json::json!({
                         "name": tool.definition.name,
                         "description": tool.definition.description,
+                        "parameters": tool.definition.parameters,
                         "server_id": tool.server_id,
                         "category": tool.category,
                         "score": score,
@@ -698,6 +887,7 @@ fn build_tool_search_tool(
                         "query": query,
                         "tools": loaded,
                         "loaded": loaded_count,
+                        "next": format!("Call {TOOL_CALL_NAME} with the selected name and arguments."),
                     })
                     .to_string(),
                 ))
@@ -706,10 +896,95 @@ fn build_tool_search_tool(
     )
 }
 
+fn build_tool_call_tool(catalog: DeferredToolCatalog) -> DynamicTool {
+    DynamicTool::new(
+        TOOL_CALL_NAME,
+        "Execute one MCP tool returned by tool_search. Pass the exact tool name and arguments that satisfy the returned parameters schema; the result or the complete validation/upstream error is returned to you.",
+        tool_call_schema(),
+        move |context, mut arguments| {
+            let catalog = catalog.clone();
+            Box::pin(async move {
+                validate_tool_arguments(&tool_call_schema(), &arguments)?;
+                let timeout = take_execution_timeout(&mut arguments)?;
+                let args: ToolCallArgs = serde_json::from_value(arguments).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "invalid {TOOL_CALL_NAME} arguments: {error}"
+                    ))
+                })?;
+                let name = args.name.trim();
+                if name.is_empty() {
+                    return Err(ToolExecutionError::invalid_args(
+                        "name must not be empty; use the exact name returned by tool_search".to_string(),
+                    ));
+                }
+                let server_id = args
+                    .server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let matches = catalog
+                    .tools
+                    .iter()
+                    .filter(|tool| {
+                        tool.definition.name == name
+                            && server_id.is_none_or(|server| tool.server_id == server)
+                    })
+                    .collect::<Vec<_>>();
+                let tool = match matches.as_slice() {
+                    [] => {
+                        return Err(ToolExecutionError::not_found(format!(
+                            "MCP tool '{name}' was not found in the current tool_search catalog; call tool_search again and use an exact returned name"
+                        )))
+                    }
+                    [tool] => *tool,
+                    _ if server_id.is_none() => {
+                        let servers = matches
+                            .iter()
+                            .map(|tool| tool.server_id.as_str())
+                            .collect::<Vec<_>>();
+                        return Err(ToolExecutionError::invalid_args(format!(
+                            "MCP tool '{name}' is exposed by multiple servers ({servers:?}); repeat the call with server_id"
+                        )));
+                    }
+                    _ => unreachable!("server_id filtered duplicate MCP tools"),
+                };
+                validate_tool_arguments(&tool.definition.parameters, &args.arguments).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "invalid arguments for MCP tool '{}': {}",
+                        tool.definition.name,
+                        error.message()
+                    ))
+                })?;
+                let serialized = serde_json::to_string(&args.arguments).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "failed to serialize arguments for MCP tool '{}': {error}",
+                        tool.definition.name
+                    ))
+                    .with_source(error)
+                })?;
+                let execute = tool.source.execute(&tool.definition.name, &serialized, context);
+                let result = tokio::time::timeout(timeout, execute).await.map_err(|_| {
+                    ToolExecutionError::timeout(format!(
+                        "MCP tool '{}' timed out after {} seconds",
+                        tool.definition.name,
+                        timeout.as_secs()
+                    ))
+                })?;
+                if let Some(error) = result.error().or_else(|| result.refusal()) {
+                    Err(error.clone())
+                } else {
+                    Ok(result.output().clone())
+                }
+            })
+        },
+    )
+}
+
 /// Build a turn-scoped tool registry from the current built-ins and live MCP
-/// sources. External tools remain deferred in a role-scoped catalog and are
-/// dynamically registered only after `tool_search` selects them. Disabled MCP
-/// tools are omitted from the catalog and dispatch.
+/// sources. Plugin-owned tools are registered directly; user MCP tools remain
+/// in a role-scoped catalog and are dispatched only through `tool_call` after
+/// `tool_search` returns their schema. Disabled MCP tools are omitted from the
+/// catalog and dispatch.
 pub async fn compose_tool_server(
     base: ToolServerHandle,
     connections: &[McpConnectionHandle],
@@ -747,12 +1022,53 @@ pub async fn compose_tool_server_for_role_with_embedding(
     }
     let composed = composed.run();
     let catalog = build_deferred_catalog(connections, allowed_server_ids, &embedding_model).await;
+    let mut exposed = composed
+        .get_tool_defs(None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<HashSet<_>>();
+    for connection in connections {
+        let is_plugin_owned =
+            connection.plugin_owned || connection.server_id.starts_with("plugin:");
+        if !is_plugin_owned {
+            continue;
+        }
+        let definitions = connection
+            .tool_source
+            .tool_server
+            .get_tool_defs(None)
+            .await
+            .unwrap_or_default();
+        for definition in definitions {
+            if matches!(definition.name.as_str(), TOOL_SEARCH_NAME | TOOL_CALL_NAME)
+                || connection
+                    .tool_source
+                    .disabled_tools
+                    .contains(&definition.name)
+            {
+                continue;
+            }
+            if !exposed.insert(definition.name.clone()) {
+                tracing::warn!(
+                    tool = %definition.name,
+                    server = %connection.server_id,
+                    "skipping plugin tool because its name is already exposed"
+                );
+                continue;
+            }
+            match proxy_tool(definition, connection.tool_source.tool_server.clone()) {
+                Ok(tool) => composed.add_dynamic_tool(tool).await,
+                Err(error) => tracing::warn!(error, "skipping invalid plugin tool definition"),
+            }
+        }
+    }
     composed
-        .add_dynamic_tool(build_tool_search_tool(
-            catalog,
-            composed.clone(),
-            embedding_model,
-        ))
+        .add_dynamic_tool(build_tool_search_tool(catalog.clone(), embedding_model))
+        .await;
+    composed
+        .add_dynamic_tool(build_tool_call_tool(catalog))
         .await;
     composed
 }
@@ -815,7 +1131,8 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
-        McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER, TOOL_SEARCH_NAME,
+        McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER, TOOL_CALL_NAME,
+        TOOL_SEARCH_NAME,
     };
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
@@ -974,7 +1291,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in", "tool_search"]
+            vec!["built_in", "tool_search", "tool_call"]
         );
 
         let composed = compose_tool_server(base, &[connection]).await;
@@ -987,7 +1304,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in", "tool_search"]
+            vec!["built_in", "tool_search", "tool_call"]
         );
 
         let search = composed
@@ -1002,8 +1319,8 @@ mod tests {
         let definitions = composed
             .get_tool_defs(None)
             .await
-            .expect("loaded definitions");
-        assert!(definitions
+            .expect("definitions remain stable after search");
+        assert!(!definitions
             .iter()
             .any(|definition| definition.name == "allowed_tool"));
 
@@ -1018,12 +1335,20 @@ mod tests {
         assert!(missing.output().render().contains(r#""loaded":0"#));
 
         let allowed = composed
-            .execute("allowed_tool", "{}", &mut ToolContext::new())
+            .execute(
+                TOOL_CALL_NAME,
+                r#"{"name":"allowed_tool","arguments":{}}"#,
+                &mut ToolContext::new(),
+            )
             .await;
         assert!(allowed.is_success());
         assert_eq!(allowed.output().render(), "allowed");
         let blocked = composed
-            .execute("blocked_tool", "{}", &mut ToolContext::new())
+            .execute(
+                TOOL_CALL_NAME,
+                r#"{"name":"blocked_tool","arguments":{}}"#,
+                &mut ToolContext::new(),
+            )
             .await;
         assert!(blocked.is_error());
 
@@ -1060,7 +1385,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["tool_search"]
+            vec!["plugin_tool", "tool_search", "tool_call"]
         );
         let search = role_tools
             .execute(
@@ -1069,8 +1394,15 @@ mod tests {
                 &mut ToolContext::new(),
             )
             .await;
-        assert!(search.is_success());
-        assert!(search.output().render().contains("plugin_tool"));
+        assert!(search.is_error());
+        assert!(search
+            .error()
+            .is_some_and(|error| error.to_string().contains("category must be 'mcp'")));
+        let plugin = role_tools
+            .execute("plugin_tool", "{}", &mut ToolContext::new())
+            .await;
+        assert!(plugin.is_success());
+        assert_eq!(plugin.output().render(), "plugin");
     }
 
     #[tokio::test]
@@ -1126,22 +1458,109 @@ mod tests {
                 .collect()
         }
 
-        // No active role keeps the whole catalog.
-        assert_eq!(composed_names(None).await, vec!["built_in", "tool_search"]);
+        // No active role keeps the whole catalog and exposes plugin tools directly.
+        assert_eq!(
+            composed_names(None).await,
+            vec![
+                "built_in",
+                "cua_tool",
+                "plugin_tool",
+                "tool_search",
+                "tool_call"
+            ]
+        );
         // An empty association list means the role has no MCP servers of its
         // own; built-ins and plugin-owned capabilities stay.
         assert_eq!(
             composed_names(Some(&[])).await,
-            vec!["built_in", "tool_search"]
+            vec![
+                "built_in",
+                "cua_tool",
+                "plugin_tool",
+                "tool_search",
+                "tool_call"
+            ]
         );
         assert_eq!(
             composed_names(Some(&["user-server".to_string()])).await,
-            vec!["built_in", "tool_search"]
+            vec![
+                "built_in",
+                "cua_tool",
+                "plugin_tool",
+                "tool_search",
+                "tool_call"
+            ]
         );
         assert_eq!(
             composed_names(Some(&["unrelated-server".to_string()])).await,
-            vec!["built_in", "tool_search"]
+            vec![
+                "built_in",
+                "cua_tool",
+                "plugin_tool",
+                "tool_search",
+                "tool_call"
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn tool_call_validates_the_schema_before_dispatch() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let observed = calls.clone();
+        let mcp_tools = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "requires_text",
+                "Requires text",
+                serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["text"],
+                    "properties": { "text": { "type": "string" } }
+                }),
+                move |_context, _arguments| {
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        *observed.lock().await += 1;
+                        Ok(ToolOutput::text("called"))
+                    })
+                },
+            ))
+            .run();
+        let connection = McpConnectionHandle {
+            server_id: "mcp-validation".into(),
+            plugin_owned: false,
+            tool_source: McpToolSource {
+                tool_server: mcp_tools,
+                disabled_tools: HashSet::new(),
+            },
+            shutdown_tx: None,
+            task: tokio::spawn(async {}),
+        };
+        let composed = compose_tool_server(ToolServer::new().run(), &[connection]).await;
+
+        let invalid = composed
+            .execute(
+                TOOL_CALL_NAME,
+                r#"{"name":"requires_text","arguments":{"text":3}}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+        assert!(invalid.is_error());
+        assert!(invalid
+            .error()
+            .is_some_and(|error| error.to_string().contains("arguments.text")));
+        assert_eq!(*calls.lock().await, 0);
+
+        let valid = composed
+            .execute(
+                TOOL_CALL_NAME,
+                r#"{"name":"requires_text","arguments":{"text":"ok"}}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+        assert!(valid.is_success());
+        assert_eq!(valid.output().render(), "called");
+        assert_eq!(*calls.lock().await, 1);
     }
 
     #[tokio::test]
@@ -1242,6 +1661,9 @@ mod tests {
         let composed = compose_tool_server(server.run(), &[]).await;
 
         for definition in composed.get_tool_defs(None).await.expect("definitions") {
+            if definition.name == TOOL_CALL_NAME {
+                continue;
+            }
             assert!(definition
                 .parameters
                 .get("properties")

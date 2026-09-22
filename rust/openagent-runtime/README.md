@@ -11,6 +11,15 @@ policy. MCP servers retain their own live Rig registries so list-change
 notifications continue to update discovery, while each Agent turn composes a
 dispatchable registry that excludes disabled names.
 
+MCP tools are exposed through a bounded two-step surface: `tool_search` returns
+the matching tool name, server id, description, and input schema; `tool_call`
+validates the supplied JSON against that schema before dispatching to the live
+MCP registry and returns the complete upstream result or an actionable error.
+Plugin-owned MCP entries are the exception: their tools are registered directly
+as Rig tools for every role, while user MCP entries remain unavailable until a
+search result is selected. This keeps the normal provider tool list compact
+without hiding trusted plugin capabilities.
+
 Rust applications that own their configuration and lifecycle construct it with
 `RuntimeBuilder`. The builder does not inspect environment variables, select an
 application directory, install bundled skills, open a database implicitly, or
