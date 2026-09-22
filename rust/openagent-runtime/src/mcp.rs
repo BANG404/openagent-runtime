@@ -646,7 +646,8 @@ fn tool_search_schema() -> serde_json::Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_TOOL_SEARCH_LIMIT,
-                "default": DEFAULT_TOOL_SEARCH_LIMIT
+                "default": DEFAULT_TOOL_SEARCH_LIMIT,
+                "description": "Maximum number of MCP server tool sets to return."
             },
             "semantic": {
                 "type": "boolean",
@@ -805,7 +806,7 @@ fn build_tool_search_tool(
 ) -> DynamicTool {
     DynamicTool::new(
         TOOL_SEARCH_NAME,
-        "Search deferred MCP tools by capability, server id, and semantic similarity. The result includes each matching tool's complete input schema; call tool_call with an exact name and schema-valid arguments to execute it. Plugin-owned tools are already listed as direct tools.",
+        "Search deferred MCP servers by capability, server id, and semantic similarity. A match returns the complete available tool set for each MCP server, including every tool's input schema; call tool_call with an exact server_id, name, and schema-valid arguments to execute one. Plugin-owned tools are already listed as direct tools.",
         tool_search_schema(),
         move |_context, arguments| {
             let catalog = catalog.clone();
@@ -867,27 +868,59 @@ fn build_tool_search_tool(
                         .then_with(|| left.definition.name.cmp(&right.definition.name))
                 });
 
-                let mut loaded = Vec::new();
-                for (score, tool) in matches.into_iter().take(limit) {
+                let mut grouped = HashMap::<String, (f32, &'static str)>::new();
+                for (score, tool) in matches {
                     if !query.is_empty() && score <= 0.0 {
                         continue;
                     }
+                    grouped
+                        .entry(tool.server_id.clone())
+                        .and_modify(|entry| entry.0 = entry.0.max(score))
+                        .or_insert((score, tool.category));
+                }
+                let mut servers = grouped
+                    .into_iter()
+                    .map(|(server_id, (score, category))| (score, server_id, category))
+                    .collect::<Vec<_>>();
+                servers.sort_by(|(left_score, left_id, _), (right_score, right_id, _)| {
+                    right_score
+                        .partial_cmp(left_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left_id.cmp(right_id))
+                });
+                let mut loaded = Vec::new();
+                for (score, server_id, category) in servers.into_iter().take(limit) {
+                    let mut tools = catalog
+                        .tools
+                        .iter()
+                        .filter(|tool| tool.server_id == server_id)
+                        .map(|tool| {
+                            serde_json::json!({
+                                "name": tool.definition.name,
+                                "description": tool.definition.description,
+                                "parameters": tool.definition.parameters,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    tools.sort_by(|left, right| {
+                        left.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .cmp(&right.get("name").and_then(serde_json::Value::as_str))
+                    });
                     loaded.push(serde_json::json!({
-                        "name": tool.definition.name,
-                        "description": tool.definition.description,
-                        "parameters": tool.definition.parameters,
-                        "server_id": tool.server_id,
-                        "category": tool.category,
+                        "server_id": server_id,
+                        "category": category,
                         "score": score,
+                        "tools": tools,
                     }));
                 }
                 let loaded_count = loaded.len();
                 Ok(ToolOutput::text(
                     serde_json::json!({
                         "query": query,
-                        "tools": loaded,
+                        "servers": loaded,
                         "loaded": loaded_count,
-                        "next": format!("Call {TOOL_CALL_NAME} with the selected name and arguments."),
+                        "next": format!("Call {TOOL_CALL_NAME} with the selected server_id, name, and arguments."),
                     })
                     .to_string(),
                 ))
@@ -1265,6 +1298,12 @@ mod tests {
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("blocked")) }),
             ))
+            .dynamic_tool(DynamicTool::new(
+                "other_tool",
+                "Separate operation",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("other")) }),
+            ))
             .run();
         let connection = McpConnectionHandle {
             server_id: "test-server".into(),
@@ -1310,12 +1349,25 @@ mod tests {
         let search = composed
             .execute(
                 TOOL_SEARCH_NAME,
-                r#"{"query":"allowed tool"}"#,
+                r#"{"query":"allowed"}"#,
                 &mut ToolContext::new(),
             )
             .await;
         assert!(search.is_success());
-        assert!(search.output().render().contains("allowed_tool"));
+        let search_result: serde_json::Value =
+            serde_json::from_str(&search.output().render()).expect("search result JSON");
+        assert_eq!(search_result["loaded"], 1);
+        let servers = search_result["servers"].as_array().expect("server results");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["server_id"], "test-server");
+        let tool_names = servers[0]["tools"]
+            .as_array()
+            .expect("complete server tool set")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_names, vec!["allowed_tool", "other_tool"]);
+        assert!(!tool_names.contains(&"blocked_tool"));
         let definitions = composed
             .get_tool_defs(None)
             .await

@@ -12,9 +12,10 @@ notifications continue to update discovery, while each Agent turn composes a
 dispatchable registry that excludes disabled names.
 
 MCP tools are exposed through a bounded two-step surface: `tool_search` returns
-the matching tool name, server id, description, and input schema; `tool_call`
-validates the supplied JSON against that schema before dispatching to the live
-MCP registry and returns the complete upstream result or an actionable error.
+complete MCP server tool sets (server id plus every available tool's name,
+description, and input schema); `tool_call` validates the supplied JSON against
+the selected schema before dispatching to the live MCP registry and returns the
+complete upstream result or an actionable error.
 Plugin-owned MCP entries are the exception: their tools are registered directly
 as Rig tools for every role, while user MCP entries remain unavailable until a
 search result is selected. This keeps the normal provider tool list compact
