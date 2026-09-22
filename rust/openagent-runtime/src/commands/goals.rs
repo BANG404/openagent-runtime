@@ -154,6 +154,7 @@ pub(super) async fn run_goal_loop(
             completed_at: None,
             system_prompt: None,
             tools: None,
+            tags: Vec::new(),
         });
         if !first {
             emit_goal_iteration_started(
@@ -262,6 +263,7 @@ pub(super) async fn run_graph_loop(
             completed_at: None,
             system_prompt: None,
             tools: None,
+            tags: Vec::new(),
         });
         if !first {
             emit_goal_iteration_started(
@@ -715,6 +717,7 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             completed_at: None,
             system_prompt: None,
             tools: None,
+            tags: Vec::new(),
         };
         if iteration == 1 {
             state

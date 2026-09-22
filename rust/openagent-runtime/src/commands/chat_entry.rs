@@ -116,6 +116,11 @@ async fn run_chat_input(
         completed_at: None,
         system_prompt: None,
         tools: None,
+        tags: if text.starts_with("[chat_group:") {
+            vec![crate::checkpoint::AgentMessageTag::ChatGroupMention]
+        } else {
+            Vec::new()
+        },
     };
 
     send_chat_message_inner(
@@ -195,6 +200,7 @@ pub async fn create_context_compaction_diagnostic(
         completed_at: None,
         system_prompt: None,
         tools: None,
+        tags: Vec::new(),
     };
     let runtime_for_task = runtime;
     let conv_id_for_task = conv_id.clone();

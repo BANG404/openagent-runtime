@@ -83,6 +83,8 @@ pub struct ChatMessageRecord {
     /// JSON-serialized complete tool definitions available for this turn.
     #[serde(default)]
     pub tools: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<AgentMessageTag>,
 }
 
 /// A locally persisted, read-only record of a background model task. These are
@@ -263,6 +265,7 @@ fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
             matches!(
                 tag,
                 AgentMessageTag::ContextCompaction
+                    | AgentMessageTag::ChatGroupMention
                     | AgentMessageTag::GoalContinuation
                     | AgentMessageTag::GraphContinuation
                     | AgentMessageTag::GraphNodeContinuation
@@ -462,7 +465,7 @@ impl CheckpointMessage {
             timestamp: record.timestamp,
             first_token_at: record.first_token_at,
             completed_at: record.completed_at,
-            tags: Vec::new(),
+            tags: record.tags.clone(),
             metadata: None,
         }
     }
@@ -566,6 +569,7 @@ pub(crate) fn append_serializable_message(
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageTag {
     ContextCompaction,
+    ChatGroupMention,
     TerminalPoll,
     GoalBootstrap,
     GraphBootstrap,
@@ -2151,6 +2155,7 @@ mod checkpoint_message_tests {
             completed_at: None,
             system_prompt: None,
             tools: None,
+            tags: Vec::new(),
         });
         let protocol = CheckpointMessage::from_provider(SerializableMessage::User {
             content: vec![SerializableContent::Text {

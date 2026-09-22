@@ -1547,6 +1547,7 @@ pub async fn run_background_chat_hook(
         completed_at: None,
         system_prompt: None,
         tools: None,
+        tags: Vec::new(),
     };
     {
         let mem = state.conversation_memory.lock().await;

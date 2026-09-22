@@ -669,8 +669,19 @@ impl Tool for ChatGroupSendTool {
                     user_message_id: None,
                     assistant_message_id: None,
                 };
-                if let Err(error) = facade.submit_agent_input(request).await {
-                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                loop {
+                    match facade.submit_agent_input(request.clone()).await {
+                        Ok(_) => break,
+                        Err(error) if error.contains("A chat run is already active") => {
+                            // Preserve the wake-up as an internal user-message queue item
+                            // until the role's running checkpoint releases its turn lock.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                            break;
+                        }
+                    }
                 }
             }
         });

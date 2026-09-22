@@ -453,6 +453,7 @@ impl Tool for DispatchRoleTool {
             completed_at: None,
             system_prompt: None,
             tools: None,
+            tags: Vec::new(),
         };
         let run_app = app.clone();
         let run = async move {
