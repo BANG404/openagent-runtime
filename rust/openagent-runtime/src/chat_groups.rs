@@ -1,10 +1,11 @@
 //! Optional chat-group collaboration capability.
 //!
 //! Groups are a durable message log separate from conversation checkpoints.
-//! `chat_group_start` creates role conversations and joins them to a group;
-//! these tools record messages and wake explicit mentions.
+//! `chat_group_start` creates the group and records its first message;
+//! role conversations are created lazily for explicit mentions.
 
-use crate::checkpoint::ConversationMeta;
+use crate::cancellation::register_child_cancellation;
+use crate::checkpoint::{BranchMeta, ConversationMeta};
 use crate::commands::OpenAgentFacade;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
@@ -29,6 +30,13 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -465,6 +473,99 @@ async fn ensure_group_member(
         .map_err(|error| ToolCallError(error.to_string()))
 }
 
+async fn ensure_group_member_with_role(
+    memory: &ConversationMemory,
+    group_id: &str,
+    conversation_id: &str,
+    role_id: String,
+    role_name: String,
+) -> Result<ChatGroupMember, ToolCallError> {
+    memory
+        .add_chat_group_member(
+            group_id.to_string(),
+            conversation_id.to_string(),
+            Some(role_id),
+            role_name,
+        )
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))
+}
+
+async fn create_group_role_conversation(
+    memory: &ConversationMemory,
+    workspace: &str,
+    role_name: &str,
+    title_hint: &str,
+    runtime_handle: &SharedRuntimeHandle,
+) -> Result<(String, String, String), ToolCallError> {
+    let role = memory
+        .use_agent_role(
+            role_name.to_string(),
+            None,
+            None,
+            crate::sub_agent::visible_role_scopes(),
+            None,
+        )
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let conversation_id = uuid::Uuid::new_v4().to_string();
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let now = now_secs();
+    memory
+        .create_conversation(ConversationMeta {
+            id: conversation_id.clone(),
+            title: format!("{} · {}", role.name, title_hint),
+            workspace: workspace.to_string(),
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            is_last_active: false,
+            parent_conv_id: ACTIVE_CONV_ID.try_with(Clone::clone).ok(),
+            compacted_from_conv_id: None,
+            flow_kind: None,
+            flow_status: None,
+            role_id: Some(role.id.clone()),
+        })
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    memory
+        .create_branch(BranchMeta {
+            id: branch_id,
+            conv_id: conversation_id.clone(),
+            parent_branch_id: None,
+            forked_from_checkpoint_id: None,
+            forked_from_message_id: None,
+            head_checkpoint_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let parent_conv_id = ACTIVE_CONV_ID.try_with(Clone::clone).ok();
+    if let Some(runtime) = runtime_handle.get() {
+        let _cancellation = register_child_cancellation(
+            &runtime.state().cancel_flags,
+            parent_conv_id.as_deref(),
+            &conversation_id,
+        )
+        .await;
+        let _ = runtime.state().events.emit(
+            "subagent-started",
+            serde_json::json!({
+                "parent_conv_id": parent_conv_id,
+                "sub_conv_id": conversation_id.clone(),
+                "title": format!("{} · {}", role.name, title_hint),
+                "task": title_hint,
+                "role_id": role.id.clone(),
+                "role_name": role.name.clone(),
+                "started": false,
+                "workspace": workspace,
+            }),
+        );
+    }
+    Ok((conversation_id, role.id, role.name))
+}
+
 #[derive(Clone)]
 pub struct ChatGroupCreateTool {
     pub config: Arc<Mutex<Config>>,
@@ -809,20 +910,29 @@ impl Tool for ChatGroupSendTool {
                 }
                 continue;
             }
-            if let Some(conversation) = memory
-                .find_conversation_for_role_name(workspace.clone(), name)
-                .await
-                .map_err(|error| ToolCallError(error.to_string()))?
-            {
-                if let Some(member) =
-                    ensure_group_member(&memory, &args.group_id, &workspace, &conversation.id)
-                        .await?
-                {
-                    if !mentions.contains(&member.id) {
-                        mentions.push(member.id.clone());
-                    }
-                    members.push(member);
+            let title_hint = content.chars().take(32).collect::<String>();
+            let (conversation_id, role_id, role_name) = create_group_role_conversation(
+                &memory,
+                &workspace,
+                &name,
+                &title_hint,
+                &self.runtime_handle,
+            )
+            .await?;
+            let member = ensure_group_member_with_role(
+                &memory,
+                &args.group_id,
+                &conversation_id,
+                role_id,
+                role_name,
+            )
+            .await
+            .map(Some)?;
+            if let Some(member) = member {
+                if !mentions.contains(&member.id) {
+                    mentions.push(member.id.clone());
                 }
+                members.push(member);
             }
         }
         if mentions
@@ -832,6 +942,14 @@ impl Tool for ChatGroupSendTool {
             return Err(ToolCallError(
                 "mentions must reference members of this chat group".into(),
             ));
+        }
+        if let Some(runtime) = self.runtime_handle.get() {
+            for member in &members {
+                let _ = runtime
+                    .state()
+                    .events
+                    .emit("chat-group-member-changed", member);
+            }
         }
         let sender_type = if sender_id.is_some() {
             "conversation"

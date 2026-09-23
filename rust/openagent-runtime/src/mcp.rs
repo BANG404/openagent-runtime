@@ -65,7 +65,7 @@ pub fn build_base_tool_server(
     conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     embedding_model: EmbeddingModel,
     conversation_recall_enabled: bool,
-    cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
+    _cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
     agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
     let server = ToolServer::new()
@@ -148,14 +148,7 @@ pub fn build_base_tool_server(
             config: config.clone(),
             workspace: workspace.clone(),
             runtime_handle: runtime_handle.clone(),
-            interrupt_channels: interrupt_channels.clone(),
             conversation_memory: conversation_memory.clone(),
-            embedding_model: embedding_model.clone(),
-            terminal_sessions: terminal_sessions.clone(),
-            terminal_approval_grants: terminal_approval_grants.clone(),
-            process_sandbox: process_sandbox.clone(),
-            cancel_flags: cancel_flags.clone(),
-            agent_plugin_roots: agent_plugin_roots.clone(),
         });
     // Keep the descriptors registered so a settings toggle can take effect
     // without rebuilding the Runtime tool server. Each tool checks the live
