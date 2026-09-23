@@ -5,6 +5,7 @@
 //! let an existing role join a group, record messages, and wake explicit
 //! mentions.
 
+use crate::checkpoint::ConversationMeta;
 use crate::commands::OpenAgentFacade;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
@@ -118,6 +119,61 @@ impl ConversationMemory {
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await?
+    }
+
+    pub async fn list_chat_group_conversation_senders(
+        &self,
+        group_id: String,
+    ) -> anyhow::Result<Vec<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT sender_id FROM chat_group_messages WHERE group_id = ?1 AND sender_type = 'conversation' AND sender_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![group_id], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        })
+        .await?
+    }
+
+    pub async fn find_conversation_for_role_name(
+        &self,
+        workspace: String,
+        role_name: String,
+    ) -> anyhow::Result<Option<ConversationMeta>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            conn.query_row(
+                "SELECT c.id, c.title, c.workspace, c.created_at, c.updated_at, c.pinned, c.is_last_active, c.parent_conv_id, c.compacted_from_conv_id, c.flow_kind, c.flow_status, c.role_id
+                 FROM conversations c
+                 JOIN agent_roles r ON r.id = c.role_id
+                 WHERE c.workspace = ?1 AND r.name = ?2 COLLATE NOCASE
+                 ORDER BY c.updated_at DESC, c.id DESC
+                 LIMIT 1",
+                rusqlite::params![workspace, role_name],
+                |row| {
+                    Ok(ConversationMeta {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        workspace: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        pinned: row.get::<_, i64>(5)? != 0,
+                        is_last_active: row.get::<_, i64>(6).unwrap_or(0) != 0,
+                        parent_conv_id: row.get(7).unwrap_or(None),
+                        compacted_from_conv_id: row.get(8).unwrap_or(None),
+                        flow_kind: row.get(9).unwrap_or(None),
+                        flow_status: row.get(10).unwrap_or(None),
+                        role_id: row.get(11).unwrap_or(None),
+                    })
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
         })
         .await?
     }
@@ -305,6 +361,99 @@ fn emit_message(runtime_handle: &SharedRuntimeHandle, message: &ChatGroupMessage
     if let Some(runtime) = runtime_handle.get() {
         let _ = runtime.state().events.emit("chat-group-message", message);
     }
+}
+
+async fn sync_group_members(
+    memory: &ConversationMemory,
+    group_id: &str,
+    workspace: &str,
+) -> Result<Vec<ChatGroupMember>, ToolCallError> {
+    let mut members = memory
+        .list_chat_group_members(group_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let known_conversations = members
+        .iter()
+        .map(|member| member.conversation_id.clone())
+        .collect::<HashSet<_>>();
+    for conversation_id in memory
+        .list_chat_group_conversation_senders(group_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+    {
+        if known_conversations.contains(&conversation_id) {
+            continue;
+        }
+        let Some(conversation) = memory
+            .get_conversation(conversation_id.clone())
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?
+        else {
+            continue;
+        };
+        if conversation.workspace != workspace {
+            continue;
+        }
+        let Some(role_id) = conversation.role_id.clone() else {
+            continue;
+        };
+        let Some(role) = memory
+            .get_agent_role(&role_id)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?
+        else {
+            continue;
+        };
+        let member = memory
+            .add_chat_group_member(
+                group_id.to_string(),
+                conversation_id.clone(),
+                Some(role_id),
+                role.name,
+            )
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
+        members.push(member);
+    }
+    Ok(members)
+}
+
+async fn ensure_group_member(
+    memory: &ConversationMemory,
+    group_id: &str,
+    workspace: &str,
+    conversation_id: &str,
+) -> Result<Option<ChatGroupMember>, ToolCallError> {
+    let Some(conversation) = memory
+        .get_conversation(conversation_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if conversation.workspace != workspace {
+        return Ok(None);
+    }
+    let Some(role_id) = conversation.role_id else {
+        return Ok(None);
+    };
+    let Some(role) = memory
+        .get_agent_role(&role_id)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    memory
+        .add_chat_group_member(
+            group_id.to_string(),
+            conversation_id.to_string(),
+            Some(role_id),
+            role.name,
+        )
+        .await
+        .map(Some)
+        .map_err(|error| ToolCallError(error.to_string()))
 }
 
 #[derive(Clone)]
@@ -577,10 +726,7 @@ impl Tool for ChatGroupListMembersTool {
         let memory = store(&self.conversation_memory).await?;
         let workspace = current_workspace(&self.workspace).await;
         require_group(&memory, &args.group_id, &workspace).await?;
-        memory
-            .list_chat_group_members(args.group_id)
-            .await
-            .map_err(|e| ToolCallError(e.to_string()))
+        sync_group_members(&memory, &args.group_id, &workspace).await
     }
 }
 
@@ -608,10 +754,10 @@ impl Tool for ChatGroupSendTool {
     type Output = ChatGroupMessage;
 
     fn description(&self) -> String {
-        "Record a message in a collaboration group. Messages only wake roles listed in mentions; the role's final answer is not automatically copied into the group.".into()
+        "Record a message in a collaboration group. Explicit mentions and @role names in the message wake matching joined roles; the role's final answer is not automatically copied into the group.".into()
     }
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake explicitly."}},"required":["group_id","content"]})
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake explicitly; @role names in content are resolved automatically."}},"required":["group_id","content"]})
     }
     async fn call(
         &self,
@@ -627,16 +773,51 @@ impl Tool for ChatGroupSendTool {
         let memory = store(&self.conversation_memory).await?;
         let workspace = current_workspace(&self.workspace).await;
         require_group(&memory, &args.group_id, &workspace).await?;
-        let mentions = args
-            .mentions
-            .into_iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        let members = memory
-            .list_chat_group_members(args.group_id.clone())
-            .await
-            .map_err(|error| ToolCallError(error.to_string()))?;
+        let mut members = sync_group_members(&memory, &args.group_id, &workspace).await?;
+        if let Some(sender_id) = sender_id.as_deref() {
+            if let Some(member) =
+                ensure_group_member(&memory, &args.group_id, &workspace, sender_id).await?
+            {
+                if !members
+                    .iter()
+                    .any(|item| item.conversation_id == member.conversation_id)
+                {
+                    members.push(member);
+                }
+            }
+        }
+        let mut mentions = Vec::new();
+        for mention in args.mentions {
+            if !mentions.contains(&mention) {
+                mentions.push(mention);
+            }
+        }
+        for name in openagent_protocol::extract_mentions(&content) {
+            if let Some(member) = members
+                .iter()
+                .find(|member| member.role_name.eq_ignore_ascii_case(&name))
+            {
+                if !mentions.contains(&member.id) {
+                    mentions.push(member.id.clone());
+                }
+                continue;
+            }
+            if let Some(conversation) = memory
+                .find_conversation_for_role_name(workspace.clone(), name)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+            {
+                if let Some(member) =
+                    ensure_group_member(&memory, &args.group_id, &workspace, &conversation.id)
+                        .await?
+                {
+                    if !mentions.contains(&member.id) {
+                        mentions.push(member.id.clone());
+                    }
+                    members.push(member);
+                }
+            }
+        }
         if mentions
             .iter()
             .any(|mention| !members.iter().any(|member| member.id == *mention))
@@ -845,6 +1026,72 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].seq, 2);
         assert_eq!(messages[0].content, "follow up");
+    }
+
+    #[tokio::test]
+    async fn member_listing_reconciles_role_conversations_from_group_history() {
+        let root = tempfile::tempdir().expect("temporary store");
+        let memory = ConversationMemory::try_new(root.path().to_path_buf()).expect("schema");
+        let role = memory
+            .save_agent_role(
+                None,
+                "global".into(),
+                "Reviewer".into(),
+                "Reviews group messages".into(),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("role");
+        let conversation_id = "conversation-reviewer".to_string();
+        memory
+            .create_conversation(ConversationMeta {
+                id: conversation_id.clone(),
+                title: "Reviewer conversation".into(),
+                workspace: "/workspace".into(),
+                created_at: 1,
+                updated_at: 2,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: Some(role.id.clone()),
+            })
+            .await
+            .expect("conversation");
+        let group = memory
+            .create_chat_group("/workspace".into(), "Build room".into())
+            .await
+            .expect("group");
+        memory
+            .append_chat_group_message(
+                group.id.clone(),
+                "conversation".into(),
+                Some(conversation_id.clone()),
+                "@Reviewer please review this".into(),
+                Vec::new(),
+            )
+            .await
+            .expect("message");
+
+        let members = sync_group_members(&memory, &group.id, "/workspace")
+            .await
+            .expect("members");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].conversation_id, conversation_id);
+        assert_eq!(members[0].role_name, "Reviewer");
+        assert_eq!(
+            memory
+                .find_conversation_for_role_name("/workspace".into(), "reviewer".into())
+                .await
+                .expect("lookup")
+                .expect("role conversation")
+                .id,
+            "conversation-reviewer"
+        );
     }
 
     #[tokio::test]

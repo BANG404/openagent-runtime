@@ -103,6 +103,10 @@ touches the host application's transcript UI, read the host repository's
 
 - `submit_agent_input` is the single route for ordinary chat, `/compact`,
   `/goal`, and `/graph`. Adapters must not choose the flow themselves.
+- Chat-group sends persist explicit member IDs and resolve boundary-safe `@role`
+  tokens in message content against the active workspace. Reading members also
+  reconciles role conversations that already authored group messages, so older
+  groups remain inspectable without rewriting their message log.
 - Each desktop window owns one supervised Runtime and one mutable
   `current_workspace`. Ordinary workspace- and conversation-targeted navigation
   switches that Runtime and current shell in place. Only an explicit user-created
