@@ -764,12 +764,12 @@ impl Tool for ChatGroupStartTool {
             ChatGroupCreateArgs { title },
         )
         .await?;
-        let message = ChatGroupSendTool {
+        let message = match (ChatGroupSendTool {
             config: self.config.clone(),
             workspace: self.workspace.clone(),
             conversation_memory: self.conversation_memory.clone(),
             runtime_handle: self.runtime_handle.clone(),
-        }
+        })
         .call(
             &mut rig::tool::ToolContext::new(),
             ChatGroupSendArgs {
@@ -778,19 +778,37 @@ impl Tool for ChatGroupStartTool {
                 mentions: Vec::new(),
             },
         )
-        .await?;
-        let members = ChatGroupListMembersTool {
+        .await
+        {
+            Ok(message) => message,
+            Err(error) => {
+                if let Ok(memory) = crate::chat_groups::store(&self.conversation_memory).await {
+                    let _ = memory.delete_chat_group(group.id.clone()).await;
+                }
+                return Err(error);
+            }
+        };
+        let members = match (ChatGroupListMembersTool {
             config: self.config.clone(),
             workspace: self.workspace.clone(),
             conversation_memory: self.conversation_memory.clone(),
-        }
+        })
         .call(
             &mut rig::tool::ToolContext::new(),
             ChatGroupListMembersArgs {
                 group_id: group.id.clone(),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(members) => members,
+            Err(error) => {
+                if let Ok(memory) = crate::chat_groups::store(&self.conversation_memory).await {
+                    let _ = memory.delete_chat_group(group.id.clone()).await;
+                }
+                return Err(error);
+            }
+        };
         Ok(ChatGroupStartResult {
             group,
             members,

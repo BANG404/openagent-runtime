@@ -225,6 +225,30 @@ impl ConversationMemory {
         .await?
     }
 
+    pub async fn delete_chat_group(&self, group_id: String) -> anyhow::Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = rusqlite::Connection::open(db_path)?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM chat_group_messages WHERE group_id = ?1",
+                rusqlite::params![group_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_group_members WHERE group_id = ?1",
+                rusqlite::params![group_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_groups WHERE id = ?1",
+                rusqlite::params![group_id],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
     pub async fn add_chat_group_member(
         &self,
         group_id: String,
@@ -340,7 +364,7 @@ impl ConversationMemory {
     }
 }
 
-async fn store(
+pub(crate) async fn store(
     memory: &Arc<Mutex<Option<ConversationMemory>>>,
 ) -> Result<ConversationMemory, ToolCallError> {
     let db_path = memory
@@ -354,6 +378,29 @@ async fn store(
 
 async fn current_workspace(workspace: &WorkspaceArc) -> String {
     workspace.lock().await.clone().unwrap_or_default()
+}
+
+async fn validate_content_mentions(
+    memory: &ConversationMemory,
+    content: &str,
+) -> Result<(), ToolCallError> {
+    let mentions = openagent_protocol::extract_mentions(content);
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let roles = memory
+        .list_agent_roles(&["global".to_string()])
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    for mention in mentions {
+        if !roles
+            .iter()
+            .any(|role| role.name.eq_ignore_ascii_case(&mention))
+        {
+            return Err(ToolCallError(format!("Unknown role '{mention}'")));
+        }
+    }
+    Ok(())
 }
 
 async fn require_group(
@@ -881,6 +928,10 @@ impl Tool for ChatGroupSendTool {
         let memory = store(&self.conversation_memory).await?;
         let workspace = current_workspace(&self.workspace).await;
         require_group(&memory, &args.group_id, &workspace).await?;
+        // Validate every @mention before creating any role child conversation.
+        // A malformed later mention must not leave earlier children or a
+        // partially initialized group behind when this tool fails.
+        validate_content_mentions(&memory, &content).await?;
         let mut members = sync_group_members(&memory, &args.group_id, &workspace).await?;
         if let Some(sender_id) = sender_id.as_deref() {
             if let Some(member) =
@@ -899,6 +950,14 @@ impl Tool for ChatGroupSendTool {
             if !mentions.contains(&mention) {
                 mentions.push(mention);
             }
+        }
+        if mentions
+            .iter()
+            .any(|mention| !members.iter().any(|member| member.id == *mention))
+        {
+            return Err(ToolCallError(
+                "mentions must reference members of this chat group".into(),
+            ));
         }
         for name in openagent_protocol::extract_mentions(&content) {
             if let Some(member) = members
@@ -934,14 +993,6 @@ impl Tool for ChatGroupSendTool {
                 }
                 members.push(member);
             }
-        }
-        if mentions
-            .iter()
-            .any(|mention| !members.iter().any(|member| member.id == *mention))
-        {
-            return Err(ToolCallError(
-                "mentions must reference members of this chat group".into(),
-            ));
         }
         if let Some(runtime) = self.runtime_handle.get() {
             for member in &members {
