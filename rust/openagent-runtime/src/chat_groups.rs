@@ -253,12 +253,15 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = rusqlite::Connection::open(db_path)?;
             let mut stmt = conn.prepare(
-                "SELECT members.id, members.group_id, members.conversation_id, members.role_id,
+                "SELECT members.id, members.group_id, members.conversation_id,
+                        COALESCE(members.role_id, conversations.role_id),
                         CASE WHEN members.role_name IS NULL OR members.role_name = '' OR members.role_name = 'role'
-                             THEN roles.name ELSE members.role_name END,
+                             THEN COALESCE(roles.name, conversations.title, 'role')
+                             ELSE members.role_name END,
                         members.joined_at
                  FROM chat_group_members AS members
-                 LEFT JOIN agent_roles AS roles ON roles.id = members.role_id
+                 LEFT JOIN conversations ON conversations.id = members.conversation_id
+                 LEFT JOIN agent_roles AS roles ON roles.id = COALESCE(members.role_id, conversations.role_id)
                  WHERE members.group_id = ?1
                  ORDER BY members.joined_at, members.id",
             )?;
@@ -663,30 +666,28 @@ impl Tool for ChatGroupAddMemberTool {
                 "Conversation is outside the current workspace".into(),
             ));
         }
+        let role_id = match args.role_id.as_deref() {
+            Some(role_id) if !role_id.trim().is_empty() => Some(role_id.to_string()),
+            _ => memory
+                .get_conversation(args.conversation_id.clone())
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+                .and_then(|conversation| conversation.role_id),
+        };
         let role_name = match args.role_name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.to_string(),
-            _ => {
-                let role_id = match args.role_id.as_deref() {
-                    Some(role_id) => Some(role_id.to_string()),
-                    None => memory
-                        .get_conversation(args.conversation_id.clone())
-                        .await
-                        .map_err(|error| ToolCallError(error.to_string()))?
-                        .and_then(|conversation| conversation.role_id),
-                };
-                match role_id {
-                    Some(role_id) => memory
-                        .get_agent_role(&role_id)
-                        .await
-                        .map_err(|error| ToolCallError(error.to_string()))?
-                        .map(|role| role.name)
-                        .unwrap_or_else(|| "role".into()),
-                    None => "role".into(),
-                }
-            }
+            _ => match role_id.as_deref() {
+                Some(role_id) => memory
+                    .get_agent_role(role_id)
+                    .await
+                    .map_err(|error| ToolCallError(error.to_string()))?
+                    .map(|role| role.name)
+                    .unwrap_or_else(|| "role".into()),
+                None => "role".into(),
+            },
         };
         let member = memory
-            .add_chat_group_member(args.group_id, args.conversation_id, args.role_id, role_name)
+            .add_chat_group_member(args.group_id, args.conversation_id, role_id, role_name)
             .await
             .map_err(|e| ToolCallError(e.to_string()))?;
         if let Some(runtime) = self.runtime_handle.get() {
@@ -882,6 +883,11 @@ impl Tool for ChatGroupSendTool {
                     .iter()
                     .any(|active_id| active_id == &conversation_id);
                 if active {
+                    // A mention is a new, explicit user-level turn for the
+                    // role. Stop its stale in-flight request, then submit the
+                    // wake prompt after the run guard is released. Submitting
+                    // immediately would race the existing run and silently
+                    // drop the wake-up behind the lock.
                     if let Some(control) = runtime
                         .state()
                         .cancel_flags
@@ -890,8 +896,29 @@ impl Tool for ChatGroupSendTool {
                         .get(&conversation_id)
                         .cloned()
                     {
-                        control.enqueue_user_message(prompt.clone()).await;
+                        control.cancel();
                     }
+                    let retry_facade = facade.clone();
+                    let retry_runtime = runtime.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..60 {
+                            if !retry_runtime
+                                .state()
+                                .conversation_run_locks
+                                .active_conversations()
+                                .await
+                                .iter()
+                                .any(|active_id| active_id == &conversation_id)
+                            {
+                                if let Err(error) = retry_facade.submit_agent_input(request).await {
+                                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        tracing::warn!(member_id = %member.id, "timed out waiting for active chat group member to stop");
+                    });
                     continue;
                 }
                 if let Err(error) = facade.submit_agent_input(request).await {
