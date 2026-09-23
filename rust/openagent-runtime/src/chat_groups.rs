@@ -1,9 +1,8 @@
 //! Optional chat-group collaboration capability.
 //!
 //! Groups are a durable message log separate from conversation checkpoints.
-//! `dispatch_role` remains the owner of role conversations; these tools only
-//! let an existing role join a group, record messages, and wake explicit
-//! mentions.
+//! `chat_group_start` creates role conversations and joins them to a group;
+//! these tools record messages and wake explicit mentions.
 
 use crate::checkpoint::ConversationMeta;
 use crate::commands::OpenAgentFacade;

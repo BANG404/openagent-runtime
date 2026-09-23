@@ -272,9 +272,9 @@ desktop access.
   aligned whenever the rendered component grammar changes.
 - `submit_agent_input` remains the single raw-input route. Adapters never choose
   chat, Goal, or Graph execution themselves.
-- A delegated role cannot dispatch the same saved role again. The runtime
-  rejects that self-delegation before creating a child conversation, while a
-  primary conversation or a different delegated role may still dispatch it.
+- `chat_group_start` cannot create a member for the active role. The runtime
+  rejects that self-membership before creating the child conversation, while
+  a primary conversation or a different role may start the group.
 - Saved roles are global and may narrow their execution resources to selected
   global skills and MCP servers. The save boundary rejects non-global skill
   associations. Both associations are exhaustive allowlists for exactly what a

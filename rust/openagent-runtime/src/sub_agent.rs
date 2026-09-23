@@ -1,6 +1,8 @@
 use crate::cancellation::register_child_cancellation;
 use crate::chat_groups::{
-    ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool, ChatSendMessageTool,
+    ChatGroup, ChatGroupAddMemberArgs, ChatGroupAddMemberTool, ChatGroupCreateArgs,
+    ChatGroupCreateTool, ChatGroupListMembersTool, ChatGroupMember, ChatGroupMessage,
+    ChatGroupReadTool, ChatGroupSendArgs, ChatGroupSendTool, ChatSendMessageTool,
 };
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
@@ -206,7 +208,7 @@ impl Tool for CreateRoleTool {
     type Output = AgentRole;
 
     fn description(&self) -> String {
-        "Create or update a reusable global role. Provide a stable role name and the complete workflow that should be appended to delegated agents' system prompts. Call this before dispatch_role when the role does not already exist.".to_string()
+        "Create or update a reusable global role. Provide a stable role name and the complete workflow that should be appended to role agents' system prompts. Call this before chat_group_start when the role does not already exist.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -321,6 +323,125 @@ pub struct DispatchRoleTool {
     /// sub-agent by its persisted sub-conversation id.
     pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<ChatCancellation>>>>,
     pub agent_plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
+}
+
+struct ChildConversation {
+    sub_conv_id: String,
+    role: AgentRole,
+}
+
+impl DispatchRoleTool {
+    async fn create_child_conversation(
+        &self,
+        role_name: String,
+        title_hint: &str,
+    ) -> Result<ChildConversation, ToolCallError> {
+        let parent_conv_id = ACTIVE_CONV_ID.try_with(|c| c.clone()).ok();
+        let sub_conv_id = uuid::Uuid::new_v4().to_string();
+        let workspace = self.workspace.lock().await.clone();
+        let role_name = role_name.trim().to_string();
+        if role_name.is_empty() {
+            return Err(ToolCallError("role_name is empty".into()));
+        }
+        let role_db_path = {
+            let memory = self.conversation_memory.lock().await;
+            memory.as_ref().map(|value| value.db_path.clone())
+        }
+        .ok_or_else(|| ToolCallError("Role storage is not initialized".into()))?;
+        let role_memory = ConversationMemory::from_path(role_db_path);
+        let role = role_memory
+            .use_agent_role(role_name, None, None, visible_role_scopes(), None)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
+        let parent_role_id = match parent_conv_id.as_deref() {
+            Some(parent_conv_id) => role_memory
+                .get_conversation(parent_conv_id.to_string())
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+                .and_then(|conversation| conversation.role_id),
+            None => None,
+        };
+        let parent_role = match parent_role_id.as_deref() {
+            Some(role_id) => role_memory
+                .get_agent_role(role_id)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?,
+            None => None,
+        };
+        let role = merge_role_resources(parent_role.as_ref(), &role);
+        let role_id = role.id.clone();
+        if is_self_role_dispatch(parent_role_id.as_deref(), &role_id) {
+            return Err(ToolCallError(
+                "A delegated role cannot dispatch itself. Delegate to a different role or continue the task directly."
+                    .into(),
+            ));
+        }
+        let task_msg_id = uuid::Uuid::new_v4().to_string();
+        let asst_msg_id = uuid::Uuid::new_v4().to_string();
+        let branch_id = uuid::Uuid::new_v4().to_string();
+        let title = format!("{} · {}", role.name, title_hint);
+        {
+            let mem = self.conversation_memory.lock().await;
+            if let Some(ref cm) = *mem {
+                let now = now_secs();
+                cm.create_conversation(ConversationMeta {
+                    id: sub_conv_id.clone(),
+                    title: title.clone(),
+                    workspace: workspace.clone().unwrap_or_default(),
+                    created_at: now,
+                    updated_at: now,
+                    pinned: false,
+                    is_last_active: false,
+                    parent_conv_id: parent_conv_id.clone(),
+                    compacted_from_conv_id: None,
+                    flow_kind: None,
+                    flow_status: None,
+                    role_id: Some(role_id.clone()),
+                })
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?;
+                cm.create_branch(BranchMeta {
+                    id: branch_id.clone(),
+                    conv_id: sub_conv_id.clone(),
+                    parent_branch_id: None,
+                    forked_from_checkpoint_id: None,
+                    forked_from_message_id: None,
+                    head_checkpoint_id: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?;
+            }
+        }
+        let _cancellation = register_child_cancellation(
+            &self.cancel_flags,
+            parent_conv_id.as_deref(),
+            &sub_conv_id,
+        )
+        .await;
+        if let Some(app) = self.runtime_handle.get() {
+            app.state()
+                .events
+                .emit(
+                    "subagent-started",
+                    serde_json::json!({
+                        "parent_conv_id": parent_conv_id,
+                        "sub_conv_id": sub_conv_id,
+                        "title": title,
+                        "task": title_hint,
+                        "role_id": role_id,
+                        "role_name": role.name,
+                        "task_msg_id": task_msg_id,
+                        "asst_msg_id": asst_msg_id,
+                        "branch_id": branch_id,
+                        "workspace": workspace,
+                    }),
+                )
+                .ok();
+        }
+        Ok(ChildConversation { sub_conv_id, role })
+    }
 }
 
 impl Tool for DispatchRoleTool {
@@ -686,6 +807,165 @@ impl Tool for DispatchRoleTool {
                 String::new(),
             ))
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatGroupStartArgs {
+    pub title: String,
+    pub roles: Vec<String>,
+    pub content: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct ChatGroupStartResult {
+    pub group: ChatGroup,
+    pub members: Vec<ChatGroupMember>,
+    pub message: ChatGroupMessage,
+}
+
+#[derive(Clone)]
+pub struct ChatGroupStartTool {
+    pub config: Arc<Mutex<Config>>,
+    pub workspace: WorkspaceArc,
+    pub runtime_handle: SharedRuntimeHandle,
+    pub interrupt_channels: InterruptChannels,
+    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
+    pub embedding_model: EmbeddingModel,
+    pub terminal_sessions: TerminalSessions,
+    pub terminal_approval_grants: TerminalApprovalGrants,
+    pub process_sandbox: Option<crate::process_sandbox::SharedProcessSandbox>,
+    pub cancel_flags: Arc<Mutex<std::collections::HashMap<String, Arc<ChatCancellation>>>>,
+    pub agent_plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
+}
+
+impl ChatGroupStartTool {
+    fn dispatcher(&self) -> DispatchRoleTool {
+        DispatchRoleTool {
+            config: self.config.clone(),
+            workspace: self.workspace.clone(),
+            runtime_handle: self.runtime_handle.clone(),
+            interrupt_channels: self.interrupt_channels.clone(),
+            conversation_memory: self.conversation_memory.clone(),
+            embedding_model: self.embedding_model.clone(),
+            terminal_sessions: self.terminal_sessions.clone(),
+            terminal_approval_grants: self.terminal_approval_grants.clone(),
+            process_sandbox: self.process_sandbox.clone(),
+            cancel_flags: self.cancel_flags.clone(),
+            agent_plugin_roots: self.agent_plugin_roots.clone(),
+        }
+    }
+}
+
+impl Tool for ChatGroupStartTool {
+    const NAME: &'static str = "chat_group_start";
+    type Error = ToolCallError;
+    type Args = ChatGroupStartArgs;
+    type Output = ChatGroupStartResult;
+
+    fn description(&self) -> String {
+        "Create a collaboration group with fresh role conversations and send its first message. Use @role names in content to wake selected members.".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title": {"type": "string"},
+                "roles": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "content": {"type": "string"}
+            },
+            "required": ["title", "roles", "content"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ChatGroupStartArgs,
+    ) -> Result<ChatGroupStartResult, ToolCallError> {
+        if !self.config.lock().await.chat_groups_enabled {
+            return Err(ToolCallError("Chat groups are disabled in settings".into()));
+        }
+        let title = args.title.trim().to_string();
+        let content = args.content.trim().to_string();
+        let roles = args
+            .roles
+            .into_iter()
+            .map(|role| role.trim().to_string())
+            .filter(|role| !role.is_empty())
+            .collect::<Vec<_>>();
+        if title.is_empty() || content.is_empty() || roles.is_empty() {
+            return Err(ToolCallError(
+                "title, roles, and content are required".into(),
+            ));
+        }
+        let group = ChatGroupCreateTool {
+            config: self.config.clone(),
+            workspace: self.workspace.clone(),
+            conversation_memory: self.conversation_memory.clone(),
+            runtime_handle: self.runtime_handle.clone(),
+        }
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            ChatGroupCreateArgs { title },
+        )
+        .await?;
+        let dispatcher = self.dispatcher();
+        let mut members = Vec::new();
+        for role_name in roles {
+            let child = dispatcher
+                .create_child_conversation(role_name, &content)
+                .await?;
+            let member = ChatGroupAddMemberTool {
+                config: self.config.clone(),
+                workspace: self.workspace.clone(),
+                conversation_memory: self.conversation_memory.clone(),
+                runtime_handle: self.runtime_handle.clone(),
+            }
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                ChatGroupAddMemberArgs {
+                    group_id: group.id.clone(),
+                    conversation_id: child.sub_conv_id,
+                    role_id: Some(child.role.id.clone()),
+                    role_name: Some(child.role.name.clone()),
+                },
+            )
+            .await?;
+            members.push(member);
+        }
+        let mentions = openagent_protocol::extract_mentions(&content)
+            .into_iter()
+            .filter_map(|name| {
+                members
+                    .iter()
+                    .find(|member| member.role_name.eq_ignore_ascii_case(&name))
+                    .map(|member| member.id.clone())
+            })
+            .collect();
+        let message = ChatGroupSendTool {
+            config: self.config.clone(),
+            workspace: self.workspace.clone(),
+            conversation_memory: self.conversation_memory.clone(),
+            runtime_handle: self.runtime_handle.clone(),
+        }
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            ChatGroupSendArgs {
+                group_id: group.id.clone(),
+                content,
+                mentions,
+            },
+        )
+        .await?;
+        Ok(ChatGroupStartResult {
+            group,
+            members,
+            message,
+        })
     }
 }
 
