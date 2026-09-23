@@ -283,6 +283,11 @@ desktop access.
   prompt and live MCP registry to that subset. Built-in tools, workspace skills,
   and plugin-owned MCP servers are the agent capability surface rather than a
   role selection, so every role keeps them.
+- Roles created from an active delegated role inherit that role's selected
+  global skills and MCP servers. Dispatching a child role also carries the
+  parent's selected resources forward, merging them with the child role's own
+  allowlist without duplicates; this preserves capability continuity through
+  nested delegation.
 - Product hosts explicitly start channel supervisors after runtime construction.
   Channel adapters use `OpenAgentFacade` for conversation creation and raw input,
   persist only transport login/routing state beneath the product root, and never

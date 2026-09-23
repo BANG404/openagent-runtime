@@ -150,6 +150,55 @@ pub struct CreateRoleTool {
     pub embedding_model: EmbeddingModel,
 }
 
+async fn active_role_for_current_conversation(
+    conversation_memory: &Arc<Mutex<Option<ConversationMemory>>>,
+) -> Result<Option<AgentRole>, ToolCallError> {
+    let Some(conversation_id) = ACTIVE_CONV_ID
+        .try_with(|conversation_id| conversation_id.clone())
+        .ok()
+    else {
+        return Ok(None);
+    };
+    let db_path = {
+        let memory = conversation_memory.lock().await;
+        memory.as_ref().map(|value| value.db_path.clone())
+    };
+    let Some(db_path) = db_path else {
+        return Ok(None);
+    };
+    let memory = ConversationMemory::from_path(db_path);
+    let Some(role_id) = memory
+        .get_conversation(conversation_id)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+        .and_then(|conversation| conversation.role_id)
+    else {
+        return Ok(None);
+    };
+    memory
+        .get_agent_role(&role_id)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))
+}
+
+fn merge_role_resources(parent: Option<&AgentRole>, child: &AgentRole) -> AgentRole {
+    let Some(parent) = parent else {
+        return child.clone();
+    };
+    let mut merged = child.clone();
+    for skill_id in &parent.skill_ids {
+        if !merged.skill_ids.iter().any(|id| id == skill_id) {
+            merged.skill_ids.push(skill_id.clone());
+        }
+    }
+    for server_id in &parent.mcp_server_ids {
+        if !merged.mcp_server_ids.iter().any(|id| id == server_id) {
+            merged.mcp_server_ids.push(server_id.clone());
+        }
+    }
+    merged
+}
+
 impl Tool for CreateRoleTool {
     const NAME: &'static str = "create_role";
     type Error = ToolCallError;
@@ -207,14 +256,24 @@ impl Tool for CreateRoleTool {
             memory.as_ref().map(|value| value.db_path.clone())
         }
         .ok_or_else(|| ToolCallError("Role storage is not initialized".into()))?;
-        ConversationMemory::from_path(role_db_path)
+        let role_memory = ConversationMemory::from_path(role_db_path);
+        let inherited_role =
+            active_role_for_current_conversation(&self.conversation_memory).await?;
+        let role = role_memory
             .use_agent_role(
-                role_name,
+                role_name.clone(),
                 Some(role_description),
                 Some(GLOBAL_ROLE_SCOPE.to_string()),
                 Vec::new(),
                 role_vector,
             )
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
+        let Some(parent) = inherited_role else {
+            return Ok(role);
+        };
+        role_memory
+            .update_agent_role_resources(&role.id, parent.skill_ids, parent.mcp_server_ids)
             .await
             .map_err(|error| ToolCallError(error.to_string()))
     }
@@ -329,7 +388,6 @@ impl Tool for DispatchRoleTool {
             .use_agent_role(role_name, None, None, visible_role_scopes(), None)
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
-        let role_id = role.id.clone();
         let parent_role_id = match parent_conv_id.as_deref() {
             Some(parent_conv_id) => role_memory
                 .get_conversation(parent_conv_id.to_string())
@@ -338,6 +396,15 @@ impl Tool for DispatchRoleTool {
                 .and_then(|conversation| conversation.role_id),
             None => None,
         };
+        let parent_role = match parent_role_id.as_deref() {
+            Some(role_id) => role_memory
+                .get_agent_role(role_id)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?,
+            None => None,
+        };
+        let role = merge_role_resources(parent_role.as_ref(), &role);
+        let role_id = role.id.clone();
         if is_self_role_dispatch(parent_role_id.as_deref(), &role_id) {
             return Err(ToolCallError(
                 "A delegated role cannot dispatch itself. Delegate to a different role or continue the task directly."
@@ -681,5 +748,40 @@ mod tests {
         assert!(is_self_role_dispatch(Some("role-a"), "role-a"));
         assert!(!is_self_role_dispatch(Some("role-a"), "role-b"));
         assert!(!is_self_role_dispatch(None, "role-a"));
+    }
+
+    #[test]
+    fn delegated_role_inherits_parent_resources_without_duplicates() {
+        let parent = AgentRole {
+            id: "parent".into(),
+            scope: "global".into(),
+            name: "Parent".into(),
+            description: "parent".into(),
+            skill_ids: vec!["global:review".into(), "global:shared".into()],
+            mcp_server_ids: vec!["docs".into(), "shared".into()],
+            usage_count: 0,
+            created_at: 0,
+            updated_at: 0,
+            last_used_at: 0,
+        };
+        let child = AgentRole {
+            id: "child".into(),
+            scope: "global".into(),
+            name: "Child".into(),
+            description: "child".into(),
+            skill_ids: vec!["global:shared".into(), "global:code".into()],
+            mcp_server_ids: vec!["shared".into(), "browser".into()],
+            usage_count: 0,
+            created_at: 0,
+            updated_at: 0,
+            last_used_at: 0,
+        };
+
+        let merged = merge_role_resources(Some(&parent), &child);
+        assert_eq!(
+            merged.skill_ids,
+            ["global:shared", "global:code", "global:review"]
+        );
+        assert_eq!(merged.mcp_server_ids, ["shared", "browser", "docs"]);
     }
 }

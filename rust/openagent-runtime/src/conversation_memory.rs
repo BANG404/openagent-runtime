@@ -3123,6 +3123,33 @@ impl ConversationMemory {
         .await?
     }
 
+    pub async fn update_agent_role_resources(
+        &self,
+        id: &str,
+        skill_ids: Vec<String>,
+        mcp_server_ids: Vec<String>,
+    ) -> Result<AgentRole> {
+        let db_path = self.db_path.clone();
+        let id = id.to_string();
+        let skill_ids = serde_json::to_string(&skill_ids)?;
+        let mcp_server_ids = serde_json::to_string(&mcp_server_ids)?;
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE agent_roles SET skill_ids = ?1, mcp_server_ids = ?2 WHERE id = ?3",
+                params![skill_ids, mcp_server_ids, id],
+            )?;
+            conn.query_row(
+                "SELECT id, scope, name, description, skill_ids, mcp_server_ids, usage_count, created_at, updated_at, last_used_at
+                 FROM agent_roles WHERE id = ?1",
+                params![id],
+                row_to_agent_role,
+            )
+            .map_err(Into::into)
+        })
+        .await?
+    }
+
     pub async fn hybrid_search_agent_roles(
         &self,
         query: &str,
