@@ -105,6 +105,9 @@ pub(super) async fn start_goal_or_graph_loop(
             model_binding,
             user_message_id,
             assistant_message_id,
+            None,
+            None,
+            true,
         )
         .await
     }
@@ -123,12 +126,17 @@ pub(super) async fn run_goal_loop(
     model_binding: Option<ChatModelBinding>,
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
+    initial_goal: Option<GoalState>,
+    initial_prompt: Option<String>,
+    initial_first: bool,
 ) -> Result<(), String> {
     let mut conv_id = conv_id;
-    let mut prompt = user_text.unwrap_or_else(|| format!("/goal {objective}"));
+    let mut prompt = initial_prompt
+        .or(user_text)
+        .unwrap_or_else(|| format!("/goal {objective}"));
     let mut parent_checkpoint_id = parent_checkpoint_id;
-    let mut first = true;
-    let mut goal = GoalState::new(objective);
+    let mut first = initial_first;
+    let mut goal = initial_goal.unwrap_or_else(|| GoalState::new(objective));
 
     for iteration in 1..=MAX_AUTONOMOUS_ITERATIONS {
         goal.iteration = iteration;
@@ -217,6 +225,40 @@ pub(super) async fn run_goal_loop(
         first = false;
     }
     Ok(())
+}
+
+pub(super) async fn continue_running_goal_after_chat(
+    app: Arc<OpenAgentRuntime>,
+    state: &AppState,
+    conv_id: String,
+    previous_output: String,
+) -> Result<(), String> {
+    let Some(goal) = checkpoint_goal_state(state, &conv_id).await else {
+        return Ok(());
+    };
+    if goal.status.is_terminal() {
+        return Ok(());
+    }
+    let prompt = build_goal_continuation_prompt(&goal, &previous_output);
+    let parent_checkpoint_id = latest_checkpoint_id(state, &conv_id).await;
+    run_goal_loop(
+        app,
+        state,
+        conv_id,
+        goal.objective.clone(),
+        None,
+        parent_checkpoint_id,
+        None,
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        Some(goal),
+        Some(prompt),
+        false,
+    )
+    .await
 }
 
 pub(super) async fn run_graph_loop(

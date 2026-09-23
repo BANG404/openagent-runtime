@@ -348,7 +348,9 @@ pub fn extract_mentions(input: &str) -> Vec<String> {
             continue;
         }
         let start = index;
-        while index < chars.len() && !chars[index].is_whitespace() {
+        while index < chars.len()
+            && (chars[index].is_alphanumeric() || matches!(chars[index], '_' | '-'))
+        {
             index += 1;
         }
         if index > start {
@@ -509,6 +511,10 @@ mod tests {
         assert_eq!(
             extract_mentions(r#"@"role \"with\" quotes""#),
             vec![r#"role "with" quotes"#.to_string()]
+        );
+        assert_eq!(
+            extract_mentions("请 @Socrates，请先发言；然后 @Iris。"),
+            vec!["Socrates".to_string(), "Iris".to_string()]
         );
     }
 

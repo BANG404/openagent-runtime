@@ -102,6 +102,7 @@ async fn run_chat_input(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
 ) -> Result<(), String> {
+    let continuation_conv_id = conv_id.clone();
     let user_msg_id = user_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let user_msg = ChatMessageRecord {
         id: user_msg_id.clone(),
@@ -123,8 +124,8 @@ async fn run_chat_input(
         },
     };
 
-    send_chat_message_inner(
-        runtime,
+    let outcome = send_chat_message_inner(
+        runtime.clone(),
         state,
         conv_id,
         "chat",
@@ -145,8 +146,16 @@ async fn run_chat_input(
         None,
         None,
     )
+    .await?;
+
+    // Continue a Goal created by ordinary chat after the current run guard is released.
+    crate::commands::continue_running_goal_after_chat(
+        runtime,
+        state,
+        continuation_conv_id,
+        outcome.persisted_response,
+    )
     .await
-    .map(|_| ())
 }
 
 /// Start a real, isolated conversation that exercises the boundary between a

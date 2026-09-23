@@ -436,6 +436,7 @@ impl DispatchRoleTool {
                         "asst_msg_id": asst_msg_id,
                         "branch_id": branch_id,
                         "workspace": workspace,
+                        "started": false,
                     }),
                 )
                 .ok();

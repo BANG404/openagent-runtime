@@ -30,6 +30,10 @@ service or event-derived state machine.
 ## Provider boundary and continuation
 
 - Route `/goal` and `/graph` through `submit_agent_input`.
+- When ordinary chat creates a checkpoint Goal with `create_goal`, the runtime
+  releases the current turn guard and starts the same hidden continuation loop;
+  the Goal must not remain `running` solely because the model ended its first
+  ordinary response.
 - A `/goal` run starts with checkpoint Goal state already initialized. Exclude
   `create_goal` from every provider request in that run while keeping
   `update_goal` and the rest of the shared tool registry available; do not
