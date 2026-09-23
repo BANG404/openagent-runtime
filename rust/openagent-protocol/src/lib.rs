@@ -311,14 +311,18 @@ pub fn submission_requires_synchronous_outcome(input: &str) -> Result<bool, Inpu
 
 /// Extract backend-owned `@mention` tokens from raw user input.
 ///
-/// Mentions begin at the start of the input or after whitespace. Quoted
-/// mentions support whitespace and backslash-escaped quotes.
+/// Mentions begin at the start of the input or after a non-word character.
+/// Quoted mentions support whitespace and backslash-escaped quotes.
 pub fn extract_mentions(input: &str) -> Vec<String> {
     let chars = input.chars().collect::<Vec<_>>();
     let mut mentions = Vec::new();
     let mut index = 0usize;
     while index < chars.len() {
-        if chars[index] != '@' || (index > 0 && !chars[index.saturating_sub(1)].is_whitespace()) {
+        if chars[index] != '@'
+            || (index > 0
+                && (chars[index.saturating_sub(1)].is_alphanumeric()
+                    || chars[index.saturating_sub(1)] == '_'))
+        {
             index += 1;
             continue;
         }
@@ -514,6 +518,10 @@ mod tests {
         );
         assert_eq!(
             extract_mentions("请 @Socrates，请先发言；然后 @Iris。"),
+            vec!["Socrates".to_string(), "Iris".to_string()]
+        );
+        assert_eq!(
+            extract_mentions("**@Socrates**，请 @Iris（主持人）发言。"),
             vec!["Socrates".to_string(), "Iris".to_string()]
         );
     }
