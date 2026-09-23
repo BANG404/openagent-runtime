@@ -198,7 +198,14 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = rusqlite::Connection::open(db_path)?;
             let mut stmt = conn.prepare(
-                "SELECT id, group_id, conversation_id, role_id, role_name, joined_at FROM chat_group_members WHERE group_id = ?1 ORDER BY joined_at, id",
+                "SELECT members.id, members.group_id, members.conversation_id, members.role_id,
+                        CASE WHEN members.role_name IS NULL OR members.role_name = '' OR members.role_name = 'role'
+                             THEN roles.name ELSE members.role_name END,
+                        members.joined_at
+                 FROM chat_group_members AS members
+                 LEFT JOIN agent_roles AS roles ON roles.id = members.role_id
+                 WHERE members.group_id = ?1
+                 ORDER BY members.joined_at, members.id",
             )?;
             let rows = stmt.query_map(rusqlite::params![group_id], |row| {
                 Ok(ChatGroupMember {
