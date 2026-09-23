@@ -1,7 +1,7 @@
 use crate::agent_plugins::AgentPluginRoots;
 use crate::chat_groups::{
-    ChatGroupAddMemberTool, ChatGroupCreateTool, ChatGroupListMembersTool, ChatGroupReadTool,
-    ChatGroupSendTool, ChatSendMessageTool,
+    ChatGroupAddMemberTool, ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool,
+    ChatSendMessageTool,
 };
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
@@ -162,12 +162,6 @@ pub fn build_base_tool_server(
     // plugin flag before touching durable group state.
     let server = server
         .tool(ChatSendMessageTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(ChatGroupCreateTool {
             config: config.clone(),
             workspace: workspace.clone(),
             conversation_memory: conversation_memory.clone(),
@@ -1856,6 +1850,14 @@ mod tests {
         for name in ["exec_command", "write_stdin", "apply_patch", "view_image"] {
             assert!(names.contains(name), "new tool is not exposed: {name}");
         }
+        assert!(
+            names.contains("chat_group_start"),
+            "chat_group_start must remain exposed"
+        );
+        assert!(
+            !names.contains("chat_group_create"),
+            "chat_group_create must be folded into chat_group_start"
+        );
 
         let gemini = rig::providers::gemini::completion::gemini_api_types::Tool::try_from(
             definitions.clone(),
