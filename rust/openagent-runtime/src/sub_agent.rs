@@ -230,7 +230,7 @@ pub struct DispatchRoleArgs {
 }
 
 fn default_return_role_output() -> bool {
-    true
+    false
 }
 
 fn dispatch_role_result(return_output: bool, sub_conv_id: &str, output: String) -> String {
@@ -271,7 +271,7 @@ impl Tool for DispatchRoleTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Dispatch an existing reusable global role other than the current conversation's active role. Create missing roles first with create_role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. Use return_output=false for independent work that the parent does not need to block on: the tool returns immediately after dispatch succeeds while the role continues in the background. Use return_output=true only when the parent must wait for and consume the role's final output. Use search_roles to discover a different saved role.".to_string()
+        "Dispatch an existing reusable global role other than the current conversation's active role. Create missing roles first with create_role. A role cannot reuse or dispatch itself; continue the task directly when it belongs to the current role. The user can browse the delegated role's complete trajectory in its child conversation, including progress and tool activity. By default this returns immediately while the role continues in the background. Set return_output=true only when the parent must wait for and consume the role's final output. Use search_roles to discover a different saved role.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -640,13 +640,13 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_role_returns_output_by_default() {
+    fn dispatch_role_runs_in_background_by_default() {
         let args: DispatchRoleArgs = serde_json::from_value(serde_json::json!({
             "role_name": "Reviewer",
             "instruction": "Review the change"
         }))
         .expect("dispatch args should deserialize");
-        assert!(args.return_output);
+        assert!(!args.return_output);
     }
 
     #[test]
