@@ -508,13 +508,30 @@ impl Tool for ChatGroupAddMemberTool {
                 "Conversation is outside the current workspace".into(),
             ));
         }
+        let role_name = match args.role_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => {
+                let role_id = match args.role_id.as_deref() {
+                    Some(role_id) => Some(role_id.to_string()),
+                    None => memory
+                        .get_conversation(args.conversation_id.clone())
+                        .await
+                        .map_err(|error| ToolCallError(error.to_string()))?
+                        .and_then(|conversation| conversation.role_id),
+                };
+                match role_id {
+                    Some(role_id) => memory
+                        .get_agent_role(&role_id)
+                        .await
+                        .map_err(|error| ToolCallError(error.to_string()))?
+                        .map(|role| role.name)
+                        .unwrap_or_else(|| "role".into()),
+                    None => "role".into(),
+                }
+            }
+        };
         let member = memory
-            .add_chat_group_member(
-                args.group_id,
-                args.conversation_id,
-                args.role_id,
-                args.role_name.unwrap_or_else(|| "role".into()),
-            )
+            .add_chat_group_member(args.group_id, args.conversation_id, args.role_id, role_name)
             .await
             .map_err(|e| ToolCallError(e.to_string()))?;
         if let Some(runtime) = self.runtime_handle.get() {
