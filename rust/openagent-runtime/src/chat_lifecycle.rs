@@ -1805,6 +1805,23 @@ impl AgentHook for ChatLifecycleHook {
         }
         let mut request_patch = RequestPatch::new();
         let mut has_request_patch = false;
+        if let Some(message) = self.turn_control.take_user_message().await {
+            let queued = crate::checkpoint::SerializableMessage::User {
+                content: vec![crate::checkpoint::SerializableContent::Text {
+                    text: message.clone(),
+                }],
+                tag: Some(crate::checkpoint::AgentMessageTag::ChatGroupMention),
+            };
+            if let Some(writer) = &self.checkpoint_writer {
+                writer.append_stream_message(queued.clone()).await;
+            }
+            request_patch = RequestPatch::new().context(rig::completion::Document {
+                id: format!("chat-group-mention-{}", event.turn),
+                text: message,
+                additional_props: HashMap::new(),
+            });
+            has_request_patch = true;
+        }
         let mut automation_context = std::mem::take(&mut *self.pending_model_context.lock().await);
         automation_context.extend(lifecycle_context);
         automation_context.extend(

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
@@ -18,6 +18,7 @@ pub struct ChatCancellation {
     memory_retrieval_skipped: AtomicBool,
     memory_retrieval_sender: watch::Sender<bool>,
     queued_message_pending: AtomicBool,
+    queued_messages: Mutex<VecDeque<String>>,
     disconnect_generation: AtomicU64,
     disconnect_sender: watch::Sender<u64>,
     active_model_requests: AtomicUsize,
@@ -55,6 +56,7 @@ impl ChatCancellation {
             memory_retrieval_skipped: AtomicBool::new(false),
             memory_retrieval_sender,
             queued_message_pending: AtomicBool::new(false),
+            queued_messages: Mutex::new(VecDeque::new()),
             disconnect_generation: AtomicU64::new(0),
             disconnect_sender,
             active_model_requests: AtomicUsize::new(0),
@@ -120,6 +122,26 @@ impl ChatCancellation {
 
     pub fn has_queued_message_pending(&self) -> bool {
         self.queued_message_pending.load(Ordering::SeqCst)
+    }
+
+    pub async fn enqueue_user_message(&self, message: String) {
+        self.queued_messages.lock().await.push_back(message);
+        self.set_queued_message_pending(true);
+    }
+
+    pub async fn take_user_message(&self) -> Option<String> {
+        let mut queue = self.queued_messages.lock().await;
+        let message = queue.pop_front();
+        let empty = queue.is_empty();
+        drop(queue);
+        if empty {
+            self.set_queued_message_pending(false);
+        }
+        message
+    }
+
+    pub async fn has_queued_user_messages(&self) -> bool {
+        !self.queued_messages.lock().await.is_empty()
     }
 
     pub fn begin_model_request(self: &Arc<Self>) -> ActiveModelRequestGuard {
@@ -229,6 +251,18 @@ mod tests {
 
         assert!(!cancellation.is_cancelled());
         assert!(cancellation.has_queued_message_pending());
+    }
+
+    #[tokio::test]
+    async fn queued_user_messages_are_fifo_and_clear_pending_after_drain() {
+        let cancellation = ChatCancellation::new();
+        cancellation.enqueue_user_message("first".into()).await;
+        cancellation.enqueue_user_message("second".into()).await;
+
+        assert_eq!(cancellation.take_user_message().await.as_deref(), Some("first"));
+        assert!(cancellation.has_queued_message_pending());
+        assert_eq!(cancellation.take_user_message().await.as_deref(), Some("second"));
+        assert!(!cancellation.has_queued_message_pending());
     }
 
     #[tokio::test]

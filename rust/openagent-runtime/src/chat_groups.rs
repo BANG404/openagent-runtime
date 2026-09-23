@@ -658,9 +658,10 @@ impl Tool for ChatGroupSendTool {
                 .filter(|member| mentions.iter().any(|id| id == &member.id))
             {
                 let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Only publish a group update by explicitly calling chat_group_send_message.", group_id, message_id, message_content);
+                let conversation_id = member.conversation_id.clone();
                 let request = AgentInputRequest {
-                    conv_id: member.conversation_id,
-                    text: prompt,
+                    conv_id: conversation_id.clone(),
+                    text: prompt.clone(),
                     parent_checkpoint_id: None,
                     branch_id: None,
                     attachments: Vec::new(),
@@ -669,19 +670,28 @@ impl Tool for ChatGroupSendTool {
                     user_message_id: None,
                     assistant_message_id: None,
                 };
-                loop {
-                    match facade.submit_agent_input(request.clone()).await {
-                        Ok(_) => break,
-                        Err(error) if error.contains("A chat run is already active") => {
-                            // Preserve the wake-up as an internal user-message queue item
-                            // until the role's running checkpoint releases its turn lock.
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
-                            break;
-                        }
+                let active = runtime
+                    .state()
+                    .conversation_run_locks
+                    .active_conversations()
+                    .await
+                    .iter()
+                    .any(|active_id| active_id == &conversation_id);
+                if active {
+                    if let Some(control) = runtime
+                        .state()
+                        .cancel_flags
+                        .lock()
+                        .await
+                        .get(&conversation_id)
+                        .cloned()
+                    {
+                        control.enqueue_user_message(prompt.clone()).await;
                     }
+                    continue;
+                }
+                if let Err(error) = facade.submit_agent_input(request).await {
+                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
                 }
             }
         });
