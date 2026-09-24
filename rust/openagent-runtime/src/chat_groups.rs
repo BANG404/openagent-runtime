@@ -1172,60 +1172,22 @@ impl Tool for ChatGroupSendTool {
                     .iter()
                     .any(|active_id| active_id == &conversation_id);
                 if active {
-                    // A mention is a new, explicit user-level turn for the
-                    // role. Let an in-flight turn finish naturally, then
-                    // submit the wake prompt after the run guard is released.
-                    // Cancelling here truncates otherwise healthy role turns
-                    // when several group messages mention the same role.
-                    let retry_facade = facade.clone();
-                    let retry_runtime = runtime.clone();
-                    let retry_memory = ConversationMemory {
-                        db_path: memory.db_path.clone(),
-                    };
-                    let retry_member = member.clone();
-                    let retry_prompt = prompt.clone();
-                    tokio::spawn(async move {
-                        for _ in 0..60 {
-                            if !retry_runtime
-                                .state()
-                                .conversation_run_locks
-                                .active_conversations()
-                                .await
-                                .iter()
-                                .any(|active_id| active_id == &conversation_id)
-                            {
-                                let parent_checkpoint_id = match branch_parent_checkpoint(
-                                    &retry_memory,
-                                    &retry_member,
-                                )
-                                .await
-                                {
-                                    Ok(parent_checkpoint_id) => parent_checkpoint_id,
-                                    Err(error) => {
-                                        tracing::warn!(%error, member_id = %retry_member.id, "chat group branch lookup failed");
-                                        return;
-                                    }
-                                };
-                                let request = AgentInputRequest {
-                                    conv_id: conversation_id.clone(),
-                                    text: retry_prompt.clone(),
-                                    parent_checkpoint_id,
-                                    branch_id: retry_member.branch_id.clone(),
-                                    attachments: Vec::new(),
-                                    contexts: Vec::new(),
-                                    model_binding: None,
-                                    user_message_id: None,
-                                    assistant_message_id: None,
-                                };
-                                if let Err(error) = retry_facade.submit_agent_input(request).await {
-                                    tracing::warn!(%error, member_id = %retry_member.id, "chat group mention wake failed");
-                                }
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        tracing::warn!(member_id = %member.id, "timed out waiting for active chat group member to stop");
-                    });
+                    // Use the same runtime handoff queue as a user message.
+                    // The lifecycle hook stops at a text boundary, persists
+                    // the current round, and injects this prompt into the
+                    // next model request without cancelling the turn.
+                    let cancellation = runtime
+                        .state()
+                        .cancel_flags
+                        .lock()
+                        .await
+                        .get(&conversation_id)
+                        .cloned();
+                    if let Some(cancellation) = cancellation {
+                        cancellation.enqueue_user_message(prompt).await;
+                    } else {
+                        tracing::warn!(member_id = %member.id, "active chat group member has no runtime queue");
+                    }
                     continue;
                 }
                 let parent_checkpoint_id = match branch_parent_checkpoint(&memory, &member).await {
