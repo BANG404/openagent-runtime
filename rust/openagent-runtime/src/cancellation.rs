@@ -125,8 +125,18 @@ impl ChatCancellation {
     }
 
     pub async fn enqueue_user_message(&self, message: String) {
-        self.queued_messages.lock().await.push_back(message);
+        let mut queue = self.queued_messages.lock().await;
+        if self.is_cancelled() {
+            return;
+        }
+        queue.push_back(message);
         self.set_queued_message_pending(true);
+    }
+
+    pub async fn clear_queued_user_messages(&self) {
+        let mut queue = self.queued_messages.lock().await;
+        queue.clear();
+        self.set_queued_message_pending(false);
     }
 
     pub async fn take_user_message(&self) -> Option<String> {
@@ -259,9 +269,15 @@ mod tests {
         cancellation.enqueue_user_message("first".into()).await;
         cancellation.enqueue_user_message("second".into()).await;
 
-        assert_eq!(cancellation.take_user_message().await.as_deref(), Some("first"));
+        assert_eq!(
+            cancellation.take_user_message().await.as_deref(),
+            Some("first")
+        );
         assert!(cancellation.has_queued_message_pending());
-        assert_eq!(cancellation.take_user_message().await.as_deref(), Some("second"));
+        assert_eq!(
+            cancellation.take_user_message().await.as_deref(),
+            Some("second")
+        );
         assert!(!cancellation.has_queued_message_pending());
     }
 

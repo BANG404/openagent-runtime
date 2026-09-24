@@ -39,6 +39,7 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
     // SQLite and must not delay cancellation of an in-flight model request.
     if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
         flag.cancel();
+        flag.clear_queued_user_messages().await;
     }
 
     super::cancel_active_goal_graph(state, &conv_id).await?;
@@ -76,14 +77,17 @@ pub(crate) async fn cancel_descendant_chat_messages(
         }
     }
 
-    let flags = state.cancel_flags.lock().await;
-    for id in cancelled_ids {
-        if id == conv_id {
-            continue;
-        }
-        if let Some(flag) = flags.get(&id) {
-            flag.cancel();
-        }
+    let descendant_flags = {
+        let flags = state.cancel_flags.lock().await;
+        cancelled_ids
+            .into_iter()
+            .filter(|id| id != conv_id)
+            .filter_map(|id| flags.get(&id).cloned())
+            .collect::<Vec<_>>()
+    };
+    for flag in descendant_flags {
+        flag.cancel();
+        flag.clear_queued_user_messages().await;
     }
     Ok(())
 }

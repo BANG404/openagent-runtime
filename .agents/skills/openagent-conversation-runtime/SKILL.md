@@ -151,7 +151,8 @@ state transition over reconciliation or reconstruction heuristics.
 - Chat-group wake submissions are delayed tasks and can arrive after the
   sender's cancellation request. Bind each wake to a child cancellation that
   inherits the current parent state; never reset a pre-cancelled child flag at
-  the ordinary input boundary.
+  the ordinary input boundary. Cancellation also discards queued group wakes,
+  and a cancelled queue must reject a late enqueue.
 - Automatic model recovery retries each distinct provider request against each
   configured model three times by default and waits the configured delay between
   failed attempts; the default delay is 30 seconds. Reset the retry budget after
