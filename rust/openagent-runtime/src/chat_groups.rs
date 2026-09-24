@@ -10,7 +10,7 @@ use crate::commands::OpenAgentFacade;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::state::SharedRuntimeHandle;
-use crate::tools::{ACTIVE_CONV_ID, ToolCallError, WorkspaceArc};
+use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
 use openagent_protocol::AgentInputRequest;
 use rig::tool::{Tool, ToolContext};
 use rusqlite::OptionalExtension;
@@ -465,6 +465,15 @@ fn emit_message(runtime_handle: &SharedRuntimeHandle, message: &ChatGroupMessage
     if let Some(runtime) = runtime_handle.get() {
         let _ = runtime.state().events.emit("chat-group-message", message);
     }
+}
+
+fn should_wake_member(
+    member: &ChatGroupMember,
+    mentions: &[String],
+    sender_conversation_id: Option<&str>,
+) -> bool {
+    sender_conversation_id != Some(member.conversation_id.as_str())
+        && mentions.iter().any(|id| id == &member.id)
 }
 
 async fn sync_group_members(
@@ -1123,6 +1132,7 @@ impl Tool for ChatGroupSendTool {
         } else {
             "user"
         };
+        let sender_conversation_id = sender_id.clone();
         let message = memory
             .append_chat_group_message(
                 args.group_id.clone(),
@@ -1143,11 +1153,10 @@ impl Tool for ChatGroupSendTool {
                 return;
             };
             let facade = OpenAgentFacade::new(runtime.clone());
-            for member in members
-                .into_iter()
-                .filter(|member| mentions.iter().any(|id| id == &member.id))
-            {
-                let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Only publish a group update by explicitly calling chat_group_send_message.", group_id, message_id, message_content);
+            for member in members.into_iter().filter(|member| {
+                should_wake_member(member, &mentions, sender_conversation_id.as_deref())
+            }) {
+                let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Your final answer is not visible in the group automatically: you must publish the answer by calling chat_group_send_message with this group_id, and only finish after that tool call succeeds.", group_id, message_id, message_content);
                 let conversation_id = member.conversation_id.clone();
                 let active = runtime
                     .state()
@@ -1331,6 +1340,34 @@ impl Tool for ChatGroupReadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_member(conversation_id: &str, id: &str) -> ChatGroupMember {
+        ChatGroupMember {
+            id: id.into(),
+            group_id: "group".into(),
+            conversation_id: conversation_id.into(),
+            branch_id: Some("branch".into()),
+            role_id: Some("role".into()),
+            role_name: "Role".into(),
+            joined_at: 0,
+        }
+    }
+
+    #[test]
+    fn group_message_does_not_wake_the_sending_role() {
+        let member = test_member("conversation-1", "member-1");
+        assert!(!should_wake_member(
+            &member,
+            &["member-1".into()],
+            Some("conversation-1"),
+        ));
+        assert!(should_wake_member(
+            &member,
+            &["member-1".into()],
+            Some("conversation-2"),
+        ));
+        assert!(should_wake_member(&member, &["member-1".into()], None));
+    }
 
     #[tokio::test]
     async fn group_messages_are_durable_and_cursor_ordered() {
