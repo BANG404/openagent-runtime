@@ -123,6 +123,7 @@ async fn run_chat_input(
             Vec::new()
         },
     };
+    let is_chat_group_wake = text.starts_with("[chat_group:");
 
     let outcome = send_chat_message_inner(
         runtime.clone(),
@@ -144,7 +145,11 @@ async fn run_chat_input(
         },
         Some(user_msg_id),
         None,
-        None,
+        if is_chat_group_wake {
+            Some(ToolChoice::Required)
+        } else {
+            None
+        },
     )
     .await?;
 

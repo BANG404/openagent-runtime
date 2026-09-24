@@ -478,7 +478,7 @@ fn should_wake_member(
 
 fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &str) -> String {
     format!(
-        "[chat_group:{group_id} message:{message_id}] You were explicitly mentioned with @ in a chat group. This @ mention is a wake-up request: reply in the chat group. Read the group with chat_group_read_messages before responding, then publish your response by calling chat_group_send_message with this group_id. Your final answer in this role conversation is not visible in the group automatically. Do not finish this turn until the group message is successfully published.\n\nGroup message:\n{message_content}"
+        "[chat_group:{group_id} message:{message_id}] You were explicitly mentioned with @ in a chat group. This @ mention is a wake-up request: reply in the chat group. You MUST call chat_group_send_message with this group_id before finishing this turn; your final answer in this role conversation is not visible in the group automatically. You may call chat_group_read_messages first if context is needed, but do not finish until chat_group_send_message has successfully published the response.\n\nGroup message:\n{message_content}"
     )
 }
 
@@ -1334,7 +1334,7 @@ mod tests {
         assert!(prompt.contains("reply in the chat group"));
         assert!(prompt.contains("chat_group_send_message"));
         assert!(prompt
-            .contains("Do not finish this turn until the group message is successfully published"));
+            .contains("do not finish until chat_group_send_message has successfully published"));
     }
 
     #[tokio::test]

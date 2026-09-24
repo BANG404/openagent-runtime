@@ -113,6 +113,9 @@ touches the host application's transcript UI, read the host repository's
   A role that sends a group message is never included in that message's wake
   targets, even when it mentions itself. A woken role's final answer is visible
   in the group only after it explicitly calls `chat_group_send_message`.
+  Wake-up turns force a tool-capable model request; queued wake-ups apply the
+  same requirement to their next model round so a role cannot finish with only
+  private assistant text.
   Validate every content mention before creating any child so a later unknown
   role cannot leave earlier children or a partially initialized group behind.
   Reading members also reconciles role conversations that already authored group
