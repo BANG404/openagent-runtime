@@ -476,6 +476,12 @@ fn should_wake_member(
         && mentions.iter().any(|id| id == &member.id)
 }
 
+fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &str) -> String {
+    format!(
+        "[chat_group:{group_id} message:{message_id}] You were explicitly mentioned with @ in a chat group. This @ mention is a wake-up request: reply in the chat group. Read the group with chat_group_read_messages before responding, then publish your response by calling chat_group_send_message with this group_id. Your final answer in this role conversation is not visible in the group automatically. Do not finish this turn until the group message is successfully published.\n\nGroup message:\n{message_content}"
+    )
+}
+
 async fn sync_group_members(
     memory: &ConversationMemory,
     group_id: &str,
@@ -1027,7 +1033,7 @@ impl Tool for ChatGroupSendTool {
     type Output = ChatGroupMessage;
 
     fn description(&self) -> String {
-        "Record a message in a collaboration group. Explicit mentions and @role names in the message wake matching joined roles; the role's final answer is not automatically copied into the group.".into()
+        "Record a message in a collaboration group. An explicit @role mention is a wake-up request: the matching role must read the group and publish its reply by calling chat_group_send_message. A role's final answer is not copied into the group automatically.".into()
     }
     fn parameters(&self) -> serde_json::Value {
         serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake explicitly; @role names in content are resolved automatically."}},"required":["group_id","content"]})
@@ -1156,7 +1162,7 @@ impl Tool for ChatGroupSendTool {
             for member in members.into_iter().filter(|member| {
                 should_wake_member(member, &mentions, sender_conversation_id.as_deref())
             }) {
-                let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Your final answer is not visible in the group automatically: you must publish the answer by calling chat_group_send_message with this group_id, and only finish after that tool call succeeds.", group_id, message_id, message_content);
+                let prompt = chat_group_wake_prompt(&group_id, &message_id, &message_content);
                 let conversation_id = member.conversation_id.clone();
                 let active = runtime
                     .state()
@@ -1367,6 +1373,16 @@ mod tests {
             Some("conversation-2"),
         ));
         assert!(should_wake_member(&member, &["member-1".into()], None));
+    }
+
+    #[test]
+    fn wake_prompt_requires_a_chat_group_reply() {
+        let prompt = chat_group_wake_prompt("group-1", "message-1", "@Role please review this");
+        assert!(prompt.contains("@ mention is a wake-up request"));
+        assert!(prompt.contains("reply in the chat group"));
+        assert!(prompt.contains("chat_group_send_message"));
+        assert!(prompt
+            .contains("Do not finish this turn until the group message is successfully published"));
     }
 
     #[tokio::test]
