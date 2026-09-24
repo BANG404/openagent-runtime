@@ -1,4 +1,5 @@
 use super::*;
+use crate::cancellation::register_child_cancellation;
 use crate::checkpoint::normalize_message_metadata_for_provider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,23 +243,24 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // guard. Stop can arrive as soon as submit_agent_input is dispatched; no
     // configuration, role, storage, or provider preflight may open a race in
     // which that request observes no cancellation handle.
-    let cancel_flag = {
+    let cancel_flag = if let Some(parent_conv_id) = run_profile.parent_conv_id.as_deref() {
+        register_child_cancellation(&state.cancel_flags, Some(parent_conv_id), &conv_id).await
+    } else {
         let mut flags = state.cancel_flags.lock().await;
-        let flag = if let Some(cancellation) = run_profile.cancellation.as_ref() {
+        if let Some(cancellation) = run_profile.cancellation.as_ref() {
             flags.insert(conv_id.clone(), cancellation.clone());
-            cancellation
+            cancellation.clone()
         } else {
             let flag = flags
                 .entry(conv_id.clone())
                 .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()));
             flag.reset();
-            flag
-        };
-        if run_profile.cancel_on_start {
-            flag.cancel();
+            flag.clone()
         }
-        flag.clone()
     };
+    if run_profile.cancel_on_start {
+        cancel_flag.cancel();
+    }
     let (config, workspace) = {
         let c = state.config.lock().await.clone();
         let w = state.current_workspace.lock().await.clone();

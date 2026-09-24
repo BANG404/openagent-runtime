@@ -1459,6 +1459,7 @@ pub(crate) struct ChatRunProfile {
     pub(crate) schedule_flash_agents: bool,
     pub(crate) cancel_on_start: bool,
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
+    pub(crate) parent_conv_id: Option<String>,
 }
 
 impl Default for ChatRunProfile {
@@ -1469,6 +1470,7 @@ impl Default for ChatRunProfile {
             schedule_flash_agents: true,
             cancel_on_start: false,
             cancellation: None,
+            parent_conv_id: None,
         }
     }
 }

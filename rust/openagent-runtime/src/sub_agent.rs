@@ -636,6 +636,7 @@ impl Tool for DispatchRoleTool {
                     schedule_flash_agents: false,
                     cancel_on_start: false,
                     cancellation: Some(child_cancellation),
+                    parent_conv_id: None,
                 },
             )
             .await

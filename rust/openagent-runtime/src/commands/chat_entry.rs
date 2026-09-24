@@ -125,7 +125,17 @@ async fn run_chat_input(
     };
     let is_chat_group_wake = text.starts_with("[chat_group:");
 
-    let outcome = send_chat_message_inner(
+    // Group wake tasks are spawned after the sender's tool call returns. A
+    // parent cancellation can therefore race with this submission. Bind the
+    // wake to a freshly registered child cancellation so an already-cancelled
+    // parent is inherited instead of being cleared by the ordinary turn reset.
+    let run_profile = if is_chat_group_wake {
+        group_wake_run_profile(state, &conv_id).await
+    } else {
+        ChatRunProfile::default()
+    };
+
+    let outcome = send_chat_message_inner_with_profile(
         runtime.clone(),
         state,
         conv_id,
@@ -150,6 +160,7 @@ async fn run_chat_input(
         } else {
             None
         },
+        run_profile,
     )
     .await?;
 
@@ -161,6 +172,30 @@ async fn run_chat_input(
         outcome.persisted_response,
     )
     .await
+}
+
+async fn group_wake_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
+    let parent_conv_id = {
+        let memory = state.conversation_memory.lock().await;
+        let Some(memory) = memory.as_ref() else {
+            return ChatRunProfile::default();
+        };
+        memory
+            .get_conversation(conv_id.to_string())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|conversation| conversation.parent_conv_id)
+    };
+
+    let Some(parent_conv_id) = parent_conv_id else {
+        return ChatRunProfile::default();
+    };
+
+    ChatRunProfile {
+        parent_conv_id: Some(parent_conv_id),
+        ..ChatRunProfile::default()
+    }
 }
 
 /// Start a real, isolated conversation that exercises the boundary between a

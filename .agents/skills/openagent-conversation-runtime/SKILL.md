@@ -148,6 +148,10 @@ state transition over reconciliation or reconstruction heuristics.
   starting the child, so a child created concurrently with Stop cannot escape
   the cascade. Detached child tasks must retain ownership long enough to persist
   their normal cancelled terminal checkpoint and emit `chat-cancelled`.
+- Chat-group wake submissions are delayed tasks and can arrive after the
+  sender's cancellation request. Bind each wake to a child cancellation that
+  inherits the current parent state; never reset a pre-cancelled child flag at
+  the ordinary input boundary.
 - Automatic model recovery retries each distinct provider request against each
   configured model three times by default and waits the configured delay between
   failed attempts; the default delay is 30 seconds. Reset the retry budget after
