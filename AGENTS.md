@@ -106,11 +106,15 @@ touches the host application's transcript UI, read the host repository's
 - Chat-group sends persist explicit member IDs and resolve boundary-safe `@role`
   tokens in message content against the active workspace. Group creation never
   creates role conversations; the first mention creates a fresh role child
-  conversation and wakes it. Validate every content mention before creating any
-  child so a later unknown role cannot leave earlier children or a partially
-  initialized group behind. Reading members also reconciles role conversations
-  that already authored group messages, so older groups remain inspectable
-  without rewriting their message log.
+  conversation and a dedicated branch in the group's workspace, stores that
+  branch on the member, and wakes it. Later mentions always continue that
+  member branch with its latest checkpoint as the parent. Legacy or manually
+  added members without a branch receive one lazily on their first wake-up.
+  Validate every content mention before creating any child so a later unknown
+  role cannot leave earlier children or a partially initialized group behind.
+  Reading members also reconciles role conversations that already authored group
+  messages, so older groups remain inspectable without rewriting their message
+  log.
 - Each desktop window owns one supervised Runtime and one mutable
   `current_workspace`. Ordinary workspace- and conversation-targeted navigation
   switches that Runtime and current shell in place. Only an explicit user-created

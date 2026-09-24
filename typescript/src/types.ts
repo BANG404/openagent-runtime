@@ -182,6 +182,8 @@ export interface ChatGroupMember {
   id: string;
   group_id: string;
   conversation_id: string;
+  /** Dedicated branch used for this group's role wake-ups. */
+  branch_id?: string | null;
   role_id: string | null;
   role_name: string;
   joined_at: number;
