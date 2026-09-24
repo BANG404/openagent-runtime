@@ -73,7 +73,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -372,6 +372,7 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
             "id",
             "group_id",
             "conversation_id",
+            "branch_id",
             "role_id",
             "role_name",
             "joined_at",
@@ -910,7 +911,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=4).contains(&version) {
+        if (1..=5).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -970,6 +971,7 @@ impl ConversationMemory {
                      id TEXT PRIMARY KEY,
                      group_id TEXT NOT NULL,
                      conversation_id TEXT NOT NULL,
+                     branch_id TEXT,
                      role_id TEXT,
                      role_name TEXT NOT NULL,
                      joined_at INTEGER NOT NULL,
@@ -992,11 +994,14 @@ impl ConversationMemory {
                      ON chat_group_messages(group_id, seq);",
                 )
                 .context("Failed to migrate chat groups")?;
+            add_column_if_missing(&transaction, "chat_group_members", "branch_id", "TEXT")?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
             transaction.commit().with_context(|| {
-                format!("Failed to migrate SQLite schema from version {version} to 5")
+                format!(
+                    "Failed to migrate SQLite schema from version {version} to {CURRENT_SCHEMA_VERSION}"
+                )
             })?;
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
@@ -1100,6 +1105,7 @@ impl ConversationMemory {
                  id TEXT PRIMARY KEY,
                  group_id TEXT NOT NULL,
                  conversation_id TEXT NOT NULL,
+                 branch_id TEXT,
                  role_id TEXT,
                  role_name TEXT NOT NULL,
                  joined_at INTEGER NOT NULL,

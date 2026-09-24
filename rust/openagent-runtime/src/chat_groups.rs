@@ -10,7 +10,7 @@ use crate::commands::OpenAgentFacade;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
 use crate::state::SharedRuntimeHandle;
-use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
+use crate::tools::{ACTIVE_CONV_ID, ToolCallError, WorkspaceArc};
 use openagent_protocol::AgentInputRequest;
 use rig::tool::{Tool, ToolContext};
 use rusqlite::OptionalExtension;
@@ -53,6 +53,9 @@ pub struct ChatGroupMember {
     pub id: String,
     pub group_id: String,
     pub conversation_id: String,
+    /// Dedicated branch used for this group's role wake-ups.
+    /// Legacy members are populated lazily on their first wake-up.
+    pub branch_id: Option<String>,
     pub role_id: Option<String>,
     pub role_name: String,
     pub joined_at: i64,
@@ -266,11 +269,11 @@ impl ConversationMemory {
                 rusqlite::params![id, group_id, conversation_id, role_id, role_name, now],
             )?;
             conn.query_row(
-                "SELECT id, group_id, conversation_id, role_id, role_name, joined_at FROM chat_group_members WHERE group_id = ?1 AND conversation_id = ?2",
+                "SELECT id, group_id, conversation_id, branch_id, role_id, role_name, joined_at FROM chat_group_members WHERE group_id = ?1 AND conversation_id = ?2",
                 rusqlite::params![group_id, conversation_id],
                 |row| Ok(ChatGroupMember {
                     id: row.get(0)?, group_id: row.get(1)?, conversation_id: row.get(2)?,
-                    role_id: row.get(3)?, role_name: row.get(4)?, joined_at: row.get(5)?,
+                    branch_id: row.get(3)?, role_id: row.get(4)?, role_name: row.get(5)?, joined_at: row.get(6)?,
                 }),
             ).map_err(Into::into)
         })
@@ -286,6 +289,7 @@ impl ConversationMemory {
             let conn = rusqlite::Connection::open(db_path)?;
             let mut stmt = conn.prepare(
                 "SELECT members.id, members.group_id, members.conversation_id,
+                        members.branch_id,
                         COALESCE(members.role_id, conversations.role_id),
                         CASE WHEN members.role_name IS NULL OR members.role_name = '' OR members.role_name = 'role'
                              THEN COALESCE(roles.name, conversations.title, 'role')
@@ -300,10 +304,46 @@ impl ConversationMemory {
             let rows = stmt.query_map(rusqlite::params![group_id], |row| {
                 Ok(ChatGroupMember {
                     id: row.get(0)?, group_id: row.get(1)?, conversation_id: row.get(2)?,
-                    role_id: row.get(3)?, role_name: row.get(4)?, joined_at: row.get(5)?,
+                    branch_id: row.get(3)?, role_id: row.get(4)?, role_name: row.get(5)?, joined_at: row.get(6)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+
+    pub async fn set_chat_group_member_branch(
+        &self,
+        member_id: String,
+        branch_id: String,
+    ) -> anyhow::Result<Option<ChatGroupMember>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            conn.execute(
+                "UPDATE chat_group_members SET branch_id = ?1 WHERE id = ?2",
+                rusqlite::params![branch_id, member_id],
+            )?;
+            conn.query_row(
+                "SELECT members.id, members.group_id, members.conversation_id,
+                        members.branch_id,
+                        COALESCE(members.role_id, conversations.role_id),
+                        CASE WHEN members.role_name IS NULL OR members.role_name = '' OR members.role_name = 'role'
+                             THEN COALESCE(roles.name, conversations.title, 'role')
+                             ELSE members.role_name END,
+                        members.joined_at
+                 FROM chat_group_members AS members
+                 LEFT JOIN conversations ON conversations.id = members.conversation_id
+                 LEFT JOIN agent_roles AS roles ON roles.id = COALESCE(members.role_id, conversations.role_id)
+                 WHERE members.id = ?1",
+                rusqlite::params![member_id],
+                |row| Ok(ChatGroupMember {
+                    id: row.get(0)?, group_id: row.get(1)?, conversation_id: row.get(2)?,
+                    branch_id: row.get(3)?, role_id: row.get(4)?, role_name: row.get(5)?, joined_at: row.get(6)?,
+                }),
+            )
+            .optional()
+            .map_err(Into::into)
         })
         .await?
     }
@@ -524,10 +564,11 @@ async fn ensure_group_member_with_role(
     memory: &ConversationMemory,
     group_id: &str,
     conversation_id: &str,
+    branch_id: &str,
     role_id: String,
     role_name: String,
 ) -> Result<ChatGroupMember, ToolCallError> {
-    memory
+    let member = memory
         .add_chat_group_member(
             group_id.to_string(),
             conversation_id.to_string(),
@@ -535,7 +576,75 @@ async fn ensure_group_member_with_role(
             role_name,
         )
         .await
-        .map_err(|error| ToolCallError(error.to_string()))
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    memory
+        .set_chat_group_member_branch(member.id, branch_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+        .ok_or_else(|| ToolCallError("Chat group member disappeared while binding branch".into()))
+}
+
+async fn ensure_group_member_branch(
+    memory: &ConversationMemory,
+    member: &ChatGroupMember,
+) -> Result<ChatGroupMember, ToolCallError> {
+    if member.branch_id.is_some() {
+        return Ok(member.clone());
+    }
+    let branches = memory
+        .get_branches(member.conversation_id.clone())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let active_tip = memory
+        .get_active_branch_tip(member.conversation_id.clone())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let parent_branch = active_tip.as_ref().and_then(|tip| {
+        branches
+            .iter()
+            .find(|branch| branch.head_checkpoint_id.as_deref() == Some(tip.as_str()))
+    });
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let now = now_secs();
+    memory
+        .create_branch(BranchMeta {
+            id: branch_id.clone(),
+            conv_id: member.conversation_id.clone(),
+            parent_branch_id: parent_branch.map(|branch| branch.id.clone()),
+            forked_from_checkpoint_id: active_tip,
+            forked_from_message_id: None,
+            head_checkpoint_id: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    memory
+        .set_chat_group_member_branch(member.id.clone(), branch_id)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?
+        .ok_or_else(|| ToolCallError("Chat group member disappeared while binding branch".into()))
+}
+
+async fn branch_parent_checkpoint(
+    memory: &ConversationMemory,
+    member: &ChatGroupMember,
+) -> Result<Option<String>, ToolCallError> {
+    let Some(branch_id) = member.branch_id.as_deref() else {
+        return Ok(None);
+    };
+    let branches = memory
+        .get_branches(member.conversation_id.clone())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    Ok(branches
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .and_then(|branch| {
+            branch
+                .head_checkpoint_id
+                .or(branch.forked_from_checkpoint_id)
+        }))
 }
 
 async fn create_group_role_conversation(
@@ -544,7 +653,7 @@ async fn create_group_role_conversation(
     role_name: &str,
     title_hint: &str,
     runtime_handle: &SharedRuntimeHandle,
-) -> Result<(String, String, String), ToolCallError> {
+) -> Result<(String, String, String, String), ToolCallError> {
     let role = memory
         .use_agent_role(
             role_name.to_string(),
@@ -577,7 +686,7 @@ async fn create_group_role_conversation(
         .map_err(|error| ToolCallError(error.to_string()))?;
     memory
         .create_branch(BranchMeta {
-            id: branch_id,
+            id: branch_id.clone(),
             conv_id: conversation_id.clone(),
             parent_branch_id: None,
             forked_from_checkpoint_id: None,
@@ -610,7 +719,7 @@ async fn create_group_role_conversation(
             }),
         );
     }
-    Ok((conversation_id, role.id, role.name))
+    Ok((conversation_id, branch_id, role.id, role.name))
 }
 
 #[derive(Clone)]
@@ -970,7 +1079,7 @@ impl Tool for ChatGroupSendTool {
                 continue;
             }
             let title_hint = content.chars().take(32).collect::<String>();
-            let (conversation_id, role_id, role_name) = create_group_role_conversation(
+            let (conversation_id, branch_id, role_id, role_name) = create_group_role_conversation(
                 &memory,
                 &workspace,
                 &name,
@@ -982,6 +1091,7 @@ impl Tool for ChatGroupSendTool {
                 &memory,
                 &args.group_id,
                 &conversation_id,
+                &branch_id,
                 role_id,
                 role_name,
             )
@@ -992,6 +1102,12 @@ impl Tool for ChatGroupSendTool {
                     mentions.push(member.id.clone());
                 }
                 members.push(member);
+            }
+        }
+        for member in &mut members {
+            if mentions.iter().any(|id| id == &member.id) {
+                let current = member.clone();
+                *member = ensure_group_member_branch(&memory, &current).await?;
             }
         }
         if let Some(runtime) = self.runtime_handle.get() {
@@ -1033,17 +1149,6 @@ impl Tool for ChatGroupSendTool {
             {
                 let prompt = format!("[chat_group:{} message:{}] A group message mentioned you:\n{}\nRead the group with chat_group_read_messages before responding. Only publish a group update by explicitly calling chat_group_send_message.", group_id, message_id, message_content);
                 let conversation_id = member.conversation_id.clone();
-                let request = AgentInputRequest {
-                    conv_id: conversation_id.clone(),
-                    text: prompt.clone(),
-                    parent_checkpoint_id: None,
-                    branch_id: None,
-                    attachments: Vec::new(),
-                    contexts: Vec::new(),
-                    model_binding: None,
-                    user_message_id: None,
-                    assistant_message_id: None,
-                };
                 let active = runtime
                     .state()
                     .conversation_run_locks
@@ -1069,6 +1174,11 @@ impl Tool for ChatGroupSendTool {
                     }
                     let retry_facade = facade.clone();
                     let retry_runtime = runtime.clone();
+                    let retry_memory = ConversationMemory {
+                        db_path: memory.db_path.clone(),
+                    };
+                    let retry_member = member.clone();
+                    let retry_prompt = prompt.clone();
                     tokio::spawn(async move {
                         for _ in 0..60 {
                             if !retry_runtime
@@ -1079,8 +1189,31 @@ impl Tool for ChatGroupSendTool {
                                 .iter()
                                 .any(|active_id| active_id == &conversation_id)
                             {
+                                let parent_checkpoint_id = match branch_parent_checkpoint(
+                                    &retry_memory,
+                                    &retry_member,
+                                )
+                                .await
+                                {
+                                    Ok(parent_checkpoint_id) => parent_checkpoint_id,
+                                    Err(error) => {
+                                        tracing::warn!(%error, member_id = %retry_member.id, "chat group branch lookup failed");
+                                        return;
+                                    }
+                                };
+                                let request = AgentInputRequest {
+                                    conv_id: conversation_id.clone(),
+                                    text: retry_prompt.clone(),
+                                    parent_checkpoint_id,
+                                    branch_id: retry_member.branch_id.clone(),
+                                    attachments: Vec::new(),
+                                    contexts: Vec::new(),
+                                    model_binding: None,
+                                    user_message_id: None,
+                                    assistant_message_id: None,
+                                };
                                 if let Err(error) = retry_facade.submit_agent_input(request).await {
-                                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                                    tracing::warn!(%error, member_id = %retry_member.id, "chat group mention wake failed");
                                 }
                                 return;
                             }
@@ -1090,6 +1223,24 @@ impl Tool for ChatGroupSendTool {
                     });
                     continue;
                 }
+                let parent_checkpoint_id = match branch_parent_checkpoint(&memory, &member).await {
+                    Ok(parent_checkpoint_id) => parent_checkpoint_id,
+                    Err(error) => {
+                        tracing::warn!(%error, member_id = %member.id, "chat group branch lookup failed");
+                        continue;
+                    }
+                };
+                let request = AgentInputRequest {
+                    conv_id: conversation_id.clone(),
+                    text: prompt,
+                    parent_checkpoint_id,
+                    branch_id: member.branch_id.clone(),
+                    attachments: Vec::new(),
+                    contexts: Vec::new(),
+                    model_binding: None,
+                    user_message_id: None,
+                    assistant_message_id: None,
+                };
                 if let Err(error) = facade.submit_agent_input(request).await {
                     tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
                 }
