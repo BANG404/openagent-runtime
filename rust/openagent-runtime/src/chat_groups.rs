@@ -24,6 +24,7 @@ const MAX_READ_WAIT_SECS: u64 = 60;
 const DEFAULT_READ_WAIT_SECS: u64 = 10;
 const DEFAULT_READ_LIMIT: usize = 50;
 const MAX_READ_LIMIT: usize = 200;
+const DEFAULT_ROLE_NAME: &str = "OpenAgent";
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -513,22 +514,25 @@ async fn sync_group_members(
         if conversation.workspace != workspace {
             continue;
         }
-        let Some(role_id) = conversation.role_id.clone() else {
-            continue;
-        };
-        let Some(role) = memory
-            .get_agent_role(&role_id)
-            .await
-            .map_err(|error| ToolCallError(error.to_string()))?
-        else {
-            continue;
+        let (role_id, role_name) = match conversation.role_id.clone() {
+            Some(role_id) => {
+                let Some(role) = memory
+                    .get_agent_role(&role_id)
+                    .await
+                    .map_err(|error| ToolCallError(error.to_string()))?
+                else {
+                    continue;
+                };
+                (Some(role_id), role.name)
+            }
+            None => (None, DEFAULT_ROLE_NAME.to_string()),
         };
         let member = memory
             .add_chat_group_member(
                 group_id.to_string(),
                 conversation_id.clone(),
-                Some(role_id),
-                role.name,
+                role_id,
+                role_name,
             )
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
@@ -553,22 +557,25 @@ async fn ensure_group_member(
     if conversation.workspace != workspace {
         return Ok(None);
     }
-    let Some(role_id) = conversation.role_id else {
-        return Ok(None);
-    };
-    let Some(role) = memory
-        .get_agent_role(&role_id)
-        .await
-        .map_err(|error| ToolCallError(error.to_string()))?
-    else {
-        return Ok(None);
+    let (role_id, role_name) = match conversation.role_id {
+        Some(role_id) => {
+            let Some(role) = memory
+                .get_agent_role(&role_id)
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?
+            else {
+                return Ok(None);
+            };
+            (Some(role_id), role.name)
+        }
+        None => (None, DEFAULT_ROLE_NAME.to_string()),
     };
     memory
         .add_chat_group_member(
             group_id.to_string(),
             conversation_id.to_string(),
-            Some(role_id),
-            role.name,
+            role_id,
+            role_name,
         )
         .await
         .map(Some)
@@ -1450,6 +1457,52 @@ mod tests {
                 .id,
             "conversation-reviewer"
         );
+    }
+
+    #[tokio::test]
+    async fn member_listing_reconciles_default_openagent_conversations_from_history() {
+        let root = tempfile::tempdir().expect("temporary store");
+        let memory = ConversationMemory::try_new(root.path().to_path_buf()).expect("schema");
+        let conversation_id = "conversation-openagent".to_string();
+        memory
+            .create_conversation(ConversationMeta {
+                id: conversation_id.clone(),
+                title: "A conversation".into(),
+                workspace: "/workspace".into(),
+                created_at: 1,
+                updated_at: 2,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .expect("conversation");
+        let group = memory
+            .create_chat_group("/workspace".into(), "Build room".into())
+            .await
+            .expect("group");
+        memory
+            .append_chat_group_message(
+                group.id.clone(),
+                "conversation".into(),
+                Some(conversation_id.clone()),
+                "hello from OpenAgent".into(),
+                Vec::new(),
+            )
+            .await
+            .expect("message");
+
+        let members = sync_group_members(&memory, &group.id, "/workspace")
+            .await
+            .expect("members");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].conversation_id, conversation_id);
+        assert_eq!(members[0].role_name, DEFAULT_ROLE_NAME);
+        assert_eq!(members[0].role_id, None);
     }
 
     #[tokio::test]
