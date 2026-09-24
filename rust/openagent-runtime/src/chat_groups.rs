@@ -1173,20 +1173,10 @@ impl Tool for ChatGroupSendTool {
                     .any(|active_id| active_id == &conversation_id);
                 if active {
                     // A mention is a new, explicit user-level turn for the
-                    // role. Stop its stale in-flight request, then submit the
-                    // wake prompt after the run guard is released. Submitting
-                    // immediately would race the existing run and silently
-                    // drop the wake-up behind the lock.
-                    if let Some(control) = runtime
-                        .state()
-                        .cancel_flags
-                        .lock()
-                        .await
-                        .get(&conversation_id)
-                        .cloned()
-                    {
-                        control.cancel();
-                    }
+                    // role. Let an in-flight turn finish naturally, then
+                    // submit the wake prompt after the run guard is released.
+                    // Cancelling here truncates otherwise healthy role turns
+                    // when several group messages mention the same role.
                     let retry_facade = facade.clone();
                     let retry_runtime = runtime.clone();
                     let retry_memory = ConversationMemory {
