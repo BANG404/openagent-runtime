@@ -2253,7 +2253,11 @@ impl Tool for ApplyPatchTool {
                     let original = fs::read_to_string(&source)
                         .await
                         .map_err(|e| ToolCallError(format!("Cannot read {path} for patch: {e}")))?;
-                    let content = apply_update_contents(&original, &hunks, &path)?;
+                    let content = if hunks.is_empty() {
+                        original.clone()
+                    } else {
+                        apply_update_contents(&original, &hunks, &path)?
+                    };
                     if !seen_paths.insert(source.clone()) {
                         return Err(ToolCallError(format!(
                             "Patch contains more than one operation for {path}"
