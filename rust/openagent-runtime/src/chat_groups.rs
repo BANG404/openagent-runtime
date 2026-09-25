@@ -1296,7 +1296,11 @@ impl Tool for ChatGroupSendTool {
                 else {
                     continue;
                 };
-                if sender_conversation_id.as_deref() == Some(member.conversation_id.as_str()) {
+                if !should_wake_member(
+                    &member,
+                    std::slice::from_ref(&member_id),
+                    sender_conversation_id.as_deref(),
+                ) {
                     continue;
                 }
                 dispatch_chat_group_wake(
