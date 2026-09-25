@@ -353,7 +353,7 @@ pub fn extract_mentions(input: &str) -> Vec<String> {
         }
         let start = index;
         while index < chars.len()
-            && (chars[index].is_alphanumeric() || matches!(chars[index], '_' | '-'))
+            && (chars[index].is_alphanumeric() || matches!(chars[index], '_' | '-' | '/' | '.'))
         {
             index += 1;
         }
@@ -523,6 +523,13 @@ mod tests {
         assert_eq!(
             extract_mentions("**@Socrates**，请 @Iris（主持人）发言。"),
             vec!["Socrates".to_string(), "Iris".to_string()]
+        );
+        assert_eq!(
+            extract_mentions("参考 @草稿/项目/规划/重构.md 和 @README.md。"),
+            vec![
+                "草稿/项目/规划/重构.md".to_string(),
+                "README.md".to_string()
+            ]
         );
     }
 

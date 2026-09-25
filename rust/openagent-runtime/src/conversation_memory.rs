@@ -4529,11 +4529,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("messages.db");
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "CREATE TABLE future_data (value TEXT NOT NULL);
              INSERT INTO future_data VALUES ('untouched');
-             PRAGMA user_version = 6;",
-        )
+             PRAGMA user_version = {};",
+            CURRENT_SCHEMA_VERSION + 1
+        ))
         .unwrap();
         drop(conn);
 
