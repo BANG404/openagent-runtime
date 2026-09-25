@@ -150,6 +150,14 @@ impl ChatCancellation {
         message
     }
 
+    pub async fn take_queued_user_message(&self, expected: &str) -> Option<String> {
+        let mut queue = self.queued_messages.lock().await;
+        let index = queue.iter().position(|message| message == expected)?;
+        let message = queue.remove(index);
+        self.set_queued_message_pending(!queue.is_empty());
+        message
+    }
+
     pub async fn has_queued_user_messages(&self) -> bool {
         !self.queued_messages.lock().await.is_empty()
     }
@@ -277,6 +285,27 @@ mod tests {
         assert_eq!(
             cancellation.take_user_message().await.as_deref(),
             Some("second")
+        );
+        assert!(!cancellation.has_queued_message_pending());
+    }
+
+    #[tokio::test]
+    async fn queued_user_message_handoff_preserves_other_messages() {
+        let cancellation = ChatCancellation::new();
+        cancellation.enqueue_user_message("first".into()).await;
+        cancellation.enqueue_user_message("second".into()).await;
+
+        assert_eq!(
+            cancellation
+                .take_queued_user_message("second")
+                .await
+                .as_deref(),
+            Some("second")
+        );
+        assert!(cancellation.has_queued_message_pending());
+        assert_eq!(
+            cancellation.take_user_message().await.as_deref(),
+            Some("first")
         );
         assert!(!cancellation.has_queued_message_pending());
     }

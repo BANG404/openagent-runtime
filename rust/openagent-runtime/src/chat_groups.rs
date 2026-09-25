@@ -9,7 +9,7 @@ use crate::checkpoint::{BranchMeta, ConversationMeta};
 use crate::commands::OpenAgentFacade;
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
-use crate::state::SharedRuntimeHandle;
+use crate::state::{OpenAgentRuntime, SharedRuntimeHandle};
 use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
 use openagent_protocol::AgentInputRequest;
 use rig::tool::{Tool, ToolContext};
@@ -25,6 +25,8 @@ const DEFAULT_READ_WAIT_SECS: u64 = 10;
 const DEFAULT_READ_LIMIT: usize = 50;
 const MAX_READ_LIMIT: usize = 200;
 const DEFAULT_ROLE_NAME: &str = "OpenAgent";
+const GROUP_WAKE_RETRY_LIMIT: usize = 20;
+const GROUP_WAKE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -38,6 +40,10 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+fn is_active_run_conflict(error: &str) -> bool {
+    error.contains("already active for this conversation")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -481,6 +487,101 @@ fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &st
     format!(
         "[chat_group:{group_id} message:{message_id}] You were explicitly mentioned with @ in a chat group. This @ mention is a wake-up request: reply in the chat group. You MUST call chat_group_send_message with this group_id before finishing this turn; your final answer in this role conversation is not visible in the group automatically. You may call chat_group_read_messages first if context is needed, but do not finish until chat_group_send_message has successfully published the response.\n\nGroup message:\n{message_content}"
     )
+}
+
+async fn dispatch_chat_group_wake(
+    runtime: Arc<OpenAgentRuntime>,
+    memory: ConversationMemory,
+    member: ChatGroupMember,
+    group_id: String,
+    message_id: String,
+    message_content: String,
+) {
+    let conversation_id = member.conversation_id.clone();
+    let prompt = chat_group_wake_prompt(&group_id, &message_id, &message_content);
+    let facade = OpenAgentFacade::new(runtime.clone());
+
+    for attempt in 0..=GROUP_WAKE_RETRY_LIMIT {
+        let active = runtime
+            .state()
+            .conversation_run_locks
+            .active_conversations()
+            .await
+            .iter()
+            .any(|active_id| active_id == &conversation_id);
+
+        if active {
+            let cancellation = runtime
+                .state()
+                .cancel_flags
+                .lock()
+                .await
+                .get(&conversation_id)
+                .cloned();
+            let Some(cancellation) = cancellation else {
+                tracing::warn!(member_id = %member.id, "active chat group member has no runtime queue");
+                return;
+            };
+            cancellation.enqueue_user_message(prompt.clone()).await;
+
+            // The active turn consumes queued mentions at a model boundary.
+            // Once it releases the run guard, take back only this message if
+            // it was still pending at the terminal boundary.
+            let guard = runtime
+                .state()
+                .conversation_run_locks
+                .acquire(&conversation_id)
+                .await;
+            let queued = cancellation.take_queued_user_message(&prompt).await;
+            drop(guard);
+            if let Some(queued) = queued {
+                if let Err(error) =
+                    submit_chat_group_wake(&facade, &memory, &member, queued, &conversation_id)
+                        .await
+                {
+                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                }
+            }
+            return;
+        }
+
+        match submit_chat_group_wake(&facade, &memory, &member, prompt.clone(), &conversation_id)
+            .await
+        {
+            Ok(()) => return,
+            Err(error) if is_active_run_conflict(&error) && attempt < GROUP_WAKE_RETRY_LIMIT => {
+                tokio::time::sleep(GROUP_WAKE_RETRY_DELAY).await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
+                return;
+            }
+        }
+    }
+}
+
+async fn submit_chat_group_wake(
+    facade: &OpenAgentFacade,
+    memory: &ConversationMemory,
+    member: &ChatGroupMember,
+    prompt: String,
+    conversation_id: &str,
+) -> Result<(), String> {
+    let parent_checkpoint_id = branch_parent_checkpoint(memory, member)
+        .await
+        .map_err(|error| error.to_string())?;
+    let request = AgentInputRequest {
+        conv_id: conversation_id.to_string(),
+        text: prompt,
+        parent_checkpoint_id,
+        branch_id: member.branch_id.clone(),
+        attachments: Vec::new(),
+        contexts: Vec::new(),
+        model_binding: None,
+        user_message_id: None,
+        assistant_message_id: None,
+    };
+    facade.submit_agent_input(request).await.map(|_| ())
 }
 
 async fn sync_group_members(
@@ -1158,6 +1259,9 @@ impl Tool for ChatGroupSendTool {
             .map_err(|e| ToolCallError(e.to_string()))?;
         emit_message(&self.runtime_handle, &message);
         let runtime_handle = self.runtime_handle.clone();
+        let memory_for_wake = ConversationMemory {
+            db_path: memory.db_path.clone(),
+        };
         let group_id = message.group_id.clone();
         let message_id = message.id.clone();
         let message_content = message.content.clone();
@@ -1165,59 +1269,20 @@ impl Tool for ChatGroupSendTool {
             let Some(runtime) = runtime_handle.get() else {
                 return;
             };
-            let facade = OpenAgentFacade::new(runtime.clone());
             for member in members.into_iter().filter(|member| {
                 should_wake_member(member, &mentions, sender_conversation_id.as_deref())
             }) {
-                let prompt = chat_group_wake_prompt(&group_id, &message_id, &message_content);
-                let conversation_id = member.conversation_id.clone();
-                let active = runtime
-                    .state()
-                    .conversation_run_locks
-                    .active_conversations()
-                    .await
-                    .iter()
-                    .any(|active_id| active_id == &conversation_id);
-                if active {
-                    // Use the same runtime handoff queue as a user message.
-                    // The lifecycle hook stops at a text boundary, persists
-                    // the current round, and injects this prompt into the
-                    // next model request without cancelling the turn.
-                    let cancellation = runtime
-                        .state()
-                        .cancel_flags
-                        .lock()
-                        .await
-                        .get(&conversation_id)
-                        .cloned();
-                    if let Some(cancellation) = cancellation {
-                        cancellation.enqueue_user_message(prompt).await;
-                    } else {
-                        tracing::warn!(member_id = %member.id, "active chat group member has no runtime queue");
-                    }
-                    continue;
-                }
-                let parent_checkpoint_id = match branch_parent_checkpoint(&memory, &member).await {
-                    Ok(parent_checkpoint_id) => parent_checkpoint_id,
-                    Err(error) => {
-                        tracing::warn!(%error, member_id = %member.id, "chat group branch lookup failed");
-                        continue;
-                    }
-                };
-                let request = AgentInputRequest {
-                    conv_id: conversation_id.clone(),
-                    text: prompt,
-                    parent_checkpoint_id,
-                    branch_id: member.branch_id.clone(),
-                    attachments: Vec::new(),
-                    contexts: Vec::new(),
-                    model_binding: None,
-                    user_message_id: None,
-                    assistant_message_id: None,
-                };
-                if let Err(error) = facade.submit_agent_input(request).await {
-                    tracing::warn!(%error, member_id = %member.id, "chat group mention wake failed");
-                }
+                dispatch_chat_group_wake(
+                    runtime.clone(),
+                    ConversationMemory {
+                        db_path: memory_for_wake.db_path.clone(),
+                    },
+                    member,
+                    group_id.clone(),
+                    message_id.clone(),
+                    message_content.clone(),
+                )
+                .await;
             }
         });
         Ok(message)
@@ -1305,6 +1370,14 @@ impl Tool for ChatGroupReadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_run_conflicts_are_retryable_but_other_errors_are_terminal() {
+        assert!(is_active_run_conflict(
+            "A chat run is already active for this conversation"
+        ));
+        assert!(!is_active_run_conflict("api key is not configured"));
+    }
 
     fn test_member(conversation_id: &str, id: &str) -> ChatGroupMember {
         ChatGroupMember {

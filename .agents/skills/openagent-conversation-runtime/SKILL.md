@@ -153,6 +153,11 @@ state transition over reconciliation or reconstruction heuristics.
   inherits the current parent state; never reset a pre-cancelled child flag at
   the ordinary input boundary. Cancellation also discards queued group wakes,
   and a cancelled queue must reject a late enqueue.
+- A group mention queued into an active role must remain owned until the role
+  consumes it or releases its run lock. At release, recover only that mention's
+  unique queued prompt and submit it on the member branch. Retry a direct wake
+  only when another run acquired the role between the active check and submit;
+  do not replay provider or configuration failures.
 - Automatic model recovery retries each distinct provider request against each
   configured model three times by default and waits the configured delay between
   failed attempts; the default delay is 30 seconds. Reset the retry budget after
