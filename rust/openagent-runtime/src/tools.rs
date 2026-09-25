@@ -2189,7 +2189,7 @@ impl Tool for ApplyPatchTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Apply a Codex-compatible patch. Use *** Begin Patch and *** End Patch with one *** Add File: path, *** Update File: path, or *** Delete File: path operation per path. Add lines start with +; update hunks may use @@, @@ context, or standard @@ -old_start,old_count +new_start,new_count @@ headers. Updates may include *** Move to: path and *** End of File. Every blank content line must retain its + or leading-space marker. Paths are relative to the workspace.".to_string()
+        "Apply a Codex-compatible patch. Use *** Begin Patch and *** End Patch with one *** Add File: path, *** Update File: path, or *** Delete File: path operation per path. Add File requires one or more + lines; update hunks may use @@, @@ context, or standard @@ -old_start,old_count +new_start,new_count @@ headers. Updates may include *** Move to: path without hunks and *** End of File. Every blank content line must retain its + or leading-space marker. Paths are relative to the workspace.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -2197,7 +2197,7 @@ impl Tool for ApplyPatchTool {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "patch": { "type": "string", "description": "Codex-compatible apply_patch text. Supports Add File, Update File, Delete File, Move to, @@ context hunks, and End of File. Every added or context line, including blank lines, must have its marker." }
+                "patch": { "type": "string", "description": "Codex-compatible apply_patch text. Supports Add File, Update File, Delete File, Move to, @@ context hunks, and End of File. Add File requires one or more + lines. Every added or context line, including blank lines, must have its marker." }
             },
             "required": ["patch"]
         })
@@ -2405,6 +2405,11 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
         }
         match kind {
             "add" => {
+                if body.is_empty() {
+                    return Err(ToolCallError(format!(
+                        "Add File {path} must contain at least one + line"
+                    )));
+                }
                 let mut added = Vec::with_capacity(body.len());
                 for (body_line, line) in body.iter().enumerate() {
                     let Some(line) = line.strip_prefix('+') else {
@@ -2462,15 +2467,6 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
                                 new_count: None,
                                 end_of_file: false,
                             });
-                        } else if line.is_empty() {
-                            current = Some(PatchHunk {
-                                lines: vec![" ".to_string()],
-                                context: None,
-                                old_start: None,
-                                old_count: None,
-                                new_count: None,
-                                end_of_file: false,
-                            });
                         } else if !line.starts_with("\\ No newline") {
                             return Err(ToolCallError(format!(
                                 "Update File {path} line {} is malformed; every hunk line must start with a space, +, or -",
@@ -2496,18 +2492,6 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
                             })
                             .lines
                             .push(line.to_string());
-                    } else if line.is_empty() {
-                        current
-                            .get_or_insert_with(|| PatchHunk {
-                                lines: Vec::new(),
-                                context: None,
-                                old_start: None,
-                                old_count: None,
-                                new_count: None,
-                                end_of_file: false,
-                            })
-                            .lines
-                            .push(" ".to_string());
                     } else if !line.starts_with("\\ No newline") {
                         return Err(ToolCallError(format!(
                             "Update File {path} line {} is malformed; every hunk line must start with a space, +, or -",
@@ -2519,7 +2503,7 @@ fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> 
                     validate_patch_hunk(&hunk, path)?;
                     hunks.push(hunk);
                 }
-                if hunks.is_empty() {
+                if hunks.is_empty() && move_path.is_none() {
                     return Err(ToolCallError(format!("Update File {path} has no hunks")));
                 }
                 operations.push(PatchOperation::Update {
@@ -4391,12 +4375,19 @@ mod agent_tool_surface_tests {
     }
 
     #[test]
-    fn accepts_codex_blank_context_lines() {
-        let operations = parse_apply_patch(
+    fn rejects_empty_add_files_like_codex_grammar() {
+        let error = parse_apply_patch("*** Begin Patch\n*** Add File: empty.txt\n*** End Patch")
+            .expect_err("Add File requires at least one marked line");
+        assert!(error.to_string().contains("at least one + line"));
+    }
+
+    #[test]
+    fn rejects_unmarked_blank_context_lines() {
+        let error = parse_apply_patch(
             "*** Begin Patch\n*** Update File: notes.txt\n # title\n\n+body\n*** End Patch",
         )
-        .expect("Codex treats a bare blank update line as context");
-        assert!(matches!(operations[0], PatchOperation::Update { .. }));
+        .expect_err("Codex requires a marker on blank context lines");
+        assert!(error.to_string().contains("must start with a space"));
     }
 
     #[test]
@@ -4439,6 +4430,22 @@ mod agent_tool_surface_tests {
         assert_eq!(move_path.as_deref(), Some("new.txt"));
         assert_eq!(hunks[0].context.as_deref(), Some("function"));
         assert!(hunks[0].end_of_file);
+    }
+
+    #[test]
+    fn accepts_codex_move_only_updates() {
+        let operations = parse_apply_patch(
+            "*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n*** End Patch",
+        )
+        .expect("Codex permits a move without content hunks");
+        let PatchOperation::Update {
+            move_path, hunks, ..
+        } = &operations[0]
+        else {
+            panic!("expected update operation");
+        };
+        assert_eq!(move_path.as_deref(), Some("new.txt"));
+        assert!(hunks.is_empty());
     }
 
     #[test]
