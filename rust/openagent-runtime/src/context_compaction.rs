@@ -100,22 +100,39 @@ pub fn build_summary_preamble(language: &str) -> &'static str {
 }
 
 pub fn estimate_tokens(messages: &[SerializableMessage], pending_text: &str) -> usize {
-    let (message_chars, image_count) =
-        messages
-            .iter()
-            .fold((0usize, 0usize), |(total_chars, total_images), message| {
-                let serialized_chars = serde_json::to_string(message)
-                    .map(|serialized| serialized.chars().count())
-                    .unwrap_or(0);
-                let (base64_chars, images) = message_image_payload(message);
+    let ((ascii_chars, non_ascii_chars), image_count) = messages.iter().fold(
+        ((0usize, 0usize), 0usize),
+        |((ascii, non_ascii), total_images), message| {
+            let (serialized_ascii, serialized_non_ascii) = serde_json::to_string(message)
+                .map(|serialized| {
+                    serialized
+                        .chars()
+                        .fold((0usize, 0usize), |(ascii, non_ascii), ch| {
+                            if ch.is_ascii() {
+                                (ascii + 1, non_ascii)
+                            } else {
+                                (ascii, non_ascii + 1)
+                            }
+                        })
+                })
+                .unwrap_or((0, 0));
+            let (base64_chars, images) = message_image_payload(message);
+            (
                 (
-                    total_chars.saturating_add(serialized_chars.saturating_sub(base64_chars)),
-                    total_images.saturating_add(images),
-                )
-            });
-    (message_chars.saturating_add(pending_text.chars().count()))
-        .div_ceil(4)
+                    ascii.saturating_add(serialized_ascii.saturating_sub(base64_chars)),
+                    non_ascii.saturating_add(serialized_non_ascii),
+                ),
+                total_images.saturating_add(images),
+            )
+        },
+    );
+    estimate_text_tokens_from_counts(ascii_chars, non_ascii_chars)
+        .saturating_add(estimate_text_tokens(pending_text))
         .saturating_add(image_count.saturating_mul(APPROXIMATE_IMAGE_TOKENS))
+}
+
+fn estimate_text_tokens_from_counts(ascii_chars: usize, non_ascii_chars: usize) -> usize {
+    ascii_chars.div_ceil(4).saturating_add(non_ascii_chars)
 }
 
 fn message_image_payload(message: &SerializableMessage) -> (usize, usize) {
@@ -165,7 +182,14 @@ fn image_payload(image: &Image) -> (usize, usize) {
 }
 
 pub fn estimate_text_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(4)
+    let (ascii_chars, non_ascii_chars) = text.chars().fold((0, 0), |(ascii, non_ascii), ch| {
+        if ch.is_ascii() {
+            (ascii + 1, non_ascii)
+        } else {
+            (ascii, non_ascii + 1)
+        }
+    });
+    estimate_text_tokens_from_counts(ascii_chars, non_ascii_chars)
 }
 
 /// Reserve the configured request budget for the stable system prompt,
@@ -177,7 +201,7 @@ pub fn summary_token_budget(
     threshold: usize,
 ) -> usize {
     let base = build_compacted_history(String::new(), recent_timeline.to_string());
-    let system_prompt_tokens = system_prompt.chars().count().div_ceil(4);
+    let system_prompt_tokens = estimate_text_tokens(system_prompt);
     threshold
         .saturating_sub(estimate_tokens(&base, pending_text).saturating_add(system_prompt_tokens))
 }
@@ -550,6 +574,14 @@ mod tests {
             assistant("answer"),
             user("next"),
         ];
+
+        assert!(estimate_tokens(&messages, "") >= 200_000);
+        assert!(plan_compaction(&messages, "", 200_000).is_some());
+    }
+
+    #[test]
+    fn non_ascii_text_is_not_underestimated_as_four_chars_per_token() {
+        let messages = vec![user(&"中".repeat(200_000)), assistant("好的"), user("继续")];
 
         assert!(estimate_tokens(&messages, "") >= 200_000);
         assert!(plan_compaction(&messages, "", 200_000).is_some());
