@@ -49,17 +49,27 @@ fn unique_backup_dir(data_dir: &Path) -> PathBuf {
 pub fn pending_persistence_transition() -> anyhow::Result<Option<PersistenceTransitionPlan>> {
     config::ensure_config_dir().context("Failed to prepare application data directory")?;
     let data_dir = config::config_dir();
-    let reset_config = !matches!(
-        config::inspect_config_compatibility(),
-        ConfigCompatibility::Missing | ConfigCompatibility::Current
-    );
-    let reset_conversations = !matches!(
-        inspect_conversation_schema(&data_dir),
+    let reset_config = match config::inspect_config_compatibility() {
+        ConfigCompatibility::Missing | ConfigCompatibility::Current => false,
+        // Configuration version 0 predates the explicit version marker. It is
+        // parsed and normalized in place by migrate_legacy_config, preserving
+        // every supported field and retaining the original bytes in a backup.
+        ConfigCompatibility::Legacy(0) => false,
+        ConfigCompatibility::Legacy(_)
+        | ConfigCompatibility::Future(_)
+        | ConfigCompatibility::Invalid => true,
+    };
+    let reset_conversations = match inspect_conversation_schema(&data_dir) {
         ConversationSchemaCompatibility::MissingOrEmpty
-            | ConversationSchemaCompatibility::Current
-            | ConversationSchemaCompatibility::Legacy(1)
-            | ConversationSchemaCompatibility::Legacy(2)
-    );
+        | ConversationSchemaCompatibility::Current => false,
+        // Versions 1 through 5 are all covered by the atomic migrations in
+        // ConversationMemory::try_new. They must not be treated as a request
+        // to back up and rebuild the conversation store.
+        ConversationSchemaCompatibility::Legacy(version) => !(1..=5).contains(&version),
+        ConversationSchemaCompatibility::Future(_) | ConversationSchemaCompatibility::Invalid => {
+            true
+        }
+    };
     if !reset_config && !reset_conversations {
         return Ok(None);
     }
@@ -218,6 +228,30 @@ mod tests {
     }
 
     #[test]
+    fn valid_schema_versions_three_through_five_are_left_for_automatic_migration() {
+        for version in 3..=5 {
+            with_data_root(|root| {
+                config::save_config(&Config::default()).unwrap();
+                let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
+                let conn = Connection::open(&memory.db_path).unwrap();
+                conn.execute_batch(
+                    "DROP TABLE chat_group_messages;
+                     DROP TABLE chat_group_members;
+                     DROP TABLE chat_groups;
+                     DROP TABLE new_conversation_suggestions;
+                     PRAGMA user_version = 3;",
+                )
+                .unwrap();
+                conn.pragma_update(None, "user_version", version).unwrap();
+                drop(conn);
+                drop(memory);
+
+                assert!(pending_persistence_transition().unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
     fn invalid_schema_v1_still_requires_a_safe_transition() {
         with_data_root(|root| {
             config::save_config(&Config::default()).unwrap();
@@ -236,21 +270,30 @@ mod tests {
     }
 
     #[test]
-    fn unversioned_config_is_backed_up_and_replaced() {
+    fn unversioned_config_is_migrated_without_a_destructive_transition() {
         with_data_root(|root| {
-            fs::write(root.join("config.toml"), "theme = \"dark\"\n").unwrap();
-            let plan = pending_persistence_transition().unwrap().unwrap();
-            assert!(plan.reset_config);
-            assert!(!plan.reset_conversations);
+            let mut legacy = Config::default();
+            legacy.context_compaction_prompt = "preserve this setting".to_string();
+            legacy.config_version = 1;
+            config::save_config(&legacy).unwrap();
+            let legacy_text = fs::read_to_string(root.join("config.toml"))
+                .unwrap()
+                .replace("config_version = 1", "config_version = 0");
+            fs::write(root.join("config.toml"), &legacy_text).unwrap();
 
-            let backup = apply_persistence_transition(&plan).unwrap();
-            assert_eq!(
-                fs::read_to_string(backup.join("config.toml")).unwrap(),
-                "theme = \"dark\"\n"
-            );
+            assert!(pending_persistence_transition().unwrap().is_none());
+            assert!(config::migrate_legacy_config().unwrap());
             assert!(fs::read_to_string(root.join("config.toml"))
                 .unwrap()
                 .contains("config_version = 1"));
+            assert_eq!(
+                fs::read_to_string(root.join("config.toml.pre-v1.bak")).unwrap(),
+                legacy_text
+            );
+            assert_eq!(
+                config::load_config().unwrap().context_compaction_prompt,
+                "preserve this setting"
+            );
             assert!(pending_persistence_transition().unwrap().is_none());
         });
     }

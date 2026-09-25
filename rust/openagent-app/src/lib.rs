@@ -220,6 +220,8 @@ fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstra
             plan.backup_dir.display()
         );
     }
+    config::migrate_legacy_config()
+        .context("Failed to migrate persisted OpenAgent configuration")?;
     // A malformed or forward-incompatible persisted configuration is user
     // data, not evidence that this is a first launch. Abort before exposing a
     // default snapshot that a settings surface could save over the original.

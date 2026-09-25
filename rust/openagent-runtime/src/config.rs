@@ -1204,6 +1204,68 @@ pub fn load_config() -> Result<Config> {
     }
 }
 
+/// Upgrade a legacy configuration in place without replacing any persisted
+/// values with defaults. The original bytes are retained beside the canonical
+/// file before the atomic replacement so an interrupted upgrade is recoverable.
+pub fn migrate_legacy_config() -> Result<bool> {
+    ensure_config_dir()?;
+    let path = config_path();
+    let backup = path.with_extension("toml.bak");
+    let source = if path.exists() {
+        path.clone()
+    } else if backup.exists() {
+        backup
+    } else {
+        return Ok(false);
+    };
+    let lock_path = config_dir().join("config.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .context("failed to open configuration migration lock")?;
+    lock.lock_exclusive()
+        .context("failed to lock configuration migration")?;
+    let result = (|| {
+        let content = std::fs::read_to_string(&source)
+            .with_context(|| format!("failed to read legacy configuration {}", source.display()))?;
+        let mut config: Config = toml::from_str(&content).with_context(|| {
+            format!("failed to parse legacy configuration {}", source.display())
+        })?;
+        if config.config_version == CURRENT_CONFIG_VERSION {
+            return Ok(false);
+        }
+        if config.config_version > CURRENT_CONFIG_VERSION {
+            anyhow::bail!(
+                "Configuration version {} is newer than supported version {}",
+                config.config_version,
+                CURRENT_CONFIG_VERSION
+            );
+        }
+
+        let legacy_backup =
+            path.with_file_name(format!("config.toml.pre-v{}.bak", CURRENT_CONFIG_VERSION));
+        if !legacy_backup.exists() {
+            atomic_write(&legacy_backup, content.as_bytes())?;
+        }
+        normalize_config(&mut config);
+        let migrated = toml::to_string_pretty(&config)?;
+        atomic_write(&path, migrated.as_bytes())?;
+        Ok(true)
+    })();
+    let unlock = lock.unlock();
+    match (result, unlock) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error).context("failed to unlock configuration migration"),
+        (Err(error), Err(unlock_error)) => Err(error.context(format!(
+            "failed to unlock configuration migration: {unlock_error}"
+        ))),
+    }
+}
+
 pub fn inspect_config_compatibility() -> ConfigCompatibility {
     let path = config_path();
     let backup = path.with_extension("toml.bak");
@@ -1239,9 +1301,9 @@ pub fn inspect_config_compatibility() -> ConfigCompatibility {
 fn load_config_from_path(path: &Path) -> Result<Config> {
     let content = std::fs::read_to_string(path)?;
     let mut config: Config = toml::from_str(&content)?;
-    if config.config_version != CURRENT_CONFIG_VERSION {
+    if config.config_version > CURRENT_CONFIG_VERSION {
         anyhow::bail!(
-            "Configuration version {} is incompatible with supported version {}",
+            "Configuration version {} is newer than supported version {}",
             config.config_version,
             CURRENT_CONFIG_VERSION
         );

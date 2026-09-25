@@ -617,6 +617,11 @@ state transition over reconciliation or reconstruction heuristics.
   it or surface writable defaults. An interactive host may create a fresh
   settings or conversation store only after explicit user consent and a durable
   backup of every affected file; non-interactive hosts must stop.
+- The unversioned configuration shape (`config_version = 0`) is inside the
+  supported window: normalize it atomically while retaining the original bytes
+  as `config.toml.pre-v1.bak`. The current conversation store migrates schema
+  versions 1 through 5 to version 6; compatibility inspection must keep that
+  window out of the destructive transition path.
 - Treat SQLite `user_version` as the schema authority. Upgrade only through an
   explicit version step, and reject databases newer than the running build.
 - Make every schema step atomic: schema changes, data backfills, and the version

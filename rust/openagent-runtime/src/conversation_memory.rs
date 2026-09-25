@@ -482,12 +482,12 @@ pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompati
             ConversationSchemaCompatibility::Invalid
         };
     }
-    if version == 1 || version == 2 {
-        let valid = if version == 1 {
-            validate_schema(&conn, false, false)
-        } else {
-            validate_schema(&conn, true, false)
-        };
+    if (1..CURRENT_SCHEMA_VERSION).contains(&version) {
+        // Every schema below the current version has an explicit migration in
+        // `ConversationMemory::try_new`. Keep the read-only inspector aligned
+        // with that support window so a compatible upgrade is never routed
+        // through the destructive transition path.
+        let valid = validate_schema(&conn, version >= 2, false);
         return if valid.is_ok() {
             ConversationSchemaCompatibility::Legacy(version)
         } else {
