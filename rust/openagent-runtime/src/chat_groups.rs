@@ -2,7 +2,7 @@
 //!
 //! Groups are a durable message log separate from conversation checkpoints.
 //! `chat_group_start` creates the group and records its first message;
-//! role conversations are created lazily for explicit mentions.
+//! role conversations are created lazily for explicit wake targets.
 
 use crate::cancellation::register_child_cancellation;
 use crate::checkpoint::{BranchMeta, ConversationMeta};
@@ -483,9 +483,39 @@ fn should_wake_member(
         && mentions.iter().any(|id| id == &member.id)
 }
 
+fn resolve_wake_targets(
+    requested: Vec<String>,
+    members: &[ChatGroupMember],
+) -> Result<Vec<String>, ToolCallError> {
+    let requested = requested
+        .into_iter()
+        .map(|target| target.trim().to_string())
+        .filter(|target| !target.is_empty())
+        .collect::<Vec<_>>();
+    if requested
+        .iter()
+        .any(|target| target.eq_ignore_ascii_case("all"))
+    {
+        return Ok(members.iter().map(|member| member.id.clone()).collect());
+    }
+
+    let mut targets = Vec::new();
+    for target in requested {
+        if !members.iter().any(|member| member.id == target) {
+            return Err(ToolCallError(
+                "mentions must reference members of this chat group or 'all'".into(),
+            ));
+        }
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
 fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &str) -> String {
     format!(
-        "[chat_group:{group_id} message:{message_id}] You were explicitly mentioned with @ in a chat group. This @ mention is a wake-up request: reply in the chat group. You MUST call chat_group_send_message with this group_id before finishing this turn; your final answer in this role conversation is not visible in the group automatically. You may call chat_group_read_messages first if context is needed, but do not finish until chat_group_send_message has successfully published the response.\n\nGroup message:\n{message_content}"
+        "[chat_group:{group_id} message:{message_id}] You were explicitly selected in the send tool's mentions parameter for a chat group message. This is a wake-up request: reply in the chat group. You MUST call chat_group_send_message with this group_id before finishing this turn; your final answer in this role conversation is not visible in the group automatically. You may call chat_group_read_messages first if context is needed, but do not finish until chat_group_send_message has successfully published the response.\n\nGroup message:\n{message_content}"
     )
 }
 
@@ -1141,10 +1171,10 @@ impl Tool for ChatGroupSendTool {
     type Output = ChatGroupMessage;
 
     fn description(&self) -> String {
-        "Record a message in a collaboration group. An explicit @role mention is a wake-up request: the matching role must read the group and publish its reply by calling chat_group_send_message. A role's final answer is not copied into the group automatically.".into()
+        "Record a message in a collaboration group. Agent messages wake only member ids in the mentions parameter; the special value 'all' wakes every other member. User-authored @role text remains a wake request. A role's final answer is not copied into the group automatically.".into()
     }
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake explicitly; @role names in content are resolved automatically."}},"required":["group_id","content"]})
+        serde_json::json!({"type":"object","additionalProperties":false,"properties":{"group_id":{"type":"string"},"content":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"},"description":"Member ids to wake in this order. Use the special value 'all' to wake every member. Agent message @role text is not resolved; user-authored @role text remains supported."}},"required":["group_id","content"]})
     }
     async fn call(
         &self,
@@ -1160,10 +1190,12 @@ impl Tool for ChatGroupSendTool {
         let memory = store(&self.conversation_memory).await?;
         let workspace = current_workspace(&self.workspace).await;
         require_group(&memory, &args.group_id, &workspace).await?;
-        // Validate every @mention before creating any role child conversation.
-        // A malformed later mention must not leave earlier children or a
-        // partially initialized group behind when this tool fails.
-        validate_content_mentions(&memory, &content).await?;
+        let user_message = sender_id.is_none();
+        if user_message {
+            // Preserve the composer contract: user-authored @role tokens are
+            // still wake requests and are validated before child creation.
+            validate_content_mentions(&memory, &content).await?;
+        }
         let mut members = sync_group_members(&memory, &args.group_id, &workspace).await?;
         if let Some(sender_id) = sender_id.as_deref() {
             if let Some(member) =
@@ -1177,50 +1209,37 @@ impl Tool for ChatGroupSendTool {
                 }
             }
         }
-        let mut mentions = Vec::new();
-        for mention in args.mentions {
-            if !mentions.contains(&mention) {
-                mentions.push(mention);
-            }
-        }
-        if mentions
-            .iter()
-            .any(|mention| !members.iter().any(|member| member.id == *mention))
-        {
-            return Err(ToolCallError(
-                "mentions must reference members of this chat group".into(),
-            ));
-        }
-        for name in openagent_protocol::extract_mentions(&content) {
-            if let Some(member) = members
-                .iter()
-                .find(|member| member.role_name.eq_ignore_ascii_case(&name))
-            {
-                if !mentions.contains(&member.id) {
-                    mentions.push(member.id.clone());
+        let mut mentions = resolve_wake_targets(args.mentions, &members)?;
+        if user_message {
+            for name in openagent_protocol::extract_mentions(&content) {
+                if let Some(member) = members
+                    .iter()
+                    .find(|member| member.role_name.eq_ignore_ascii_case(&name))
+                {
+                    if !mentions.contains(&member.id) {
+                        mentions.push(member.id.clone());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let title_hint = content.chars().take(32).collect::<String>();
-            let (conversation_id, branch_id, role_id, role_name) = create_group_role_conversation(
-                &memory,
-                &workspace,
-                &name,
-                &title_hint,
-                &self.runtime_handle,
-            )
-            .await?;
-            let member = ensure_group_member_with_role(
-                &memory,
-                &args.group_id,
-                &conversation_id,
-                &branch_id,
-                role_id,
-                role_name,
-            )
-            .await
-            .map(Some)?;
-            if let Some(member) = member {
+                let title_hint = content.chars().take(32).collect::<String>();
+                let (conversation_id, branch_id, role_id, role_name) =
+                    create_group_role_conversation(
+                        &memory,
+                        &workspace,
+                        &name,
+                        &title_hint,
+                        &self.runtime_handle,
+                    )
+                    .await?;
+                let member = ensure_group_member_with_role(
+                    &memory,
+                    &args.group_id,
+                    &conversation_id,
+                    &branch_id,
+                    role_id,
+                    role_name,
+                )
+                .await?;
                 if !mentions.contains(&member.id) {
                     mentions.push(member.id.clone());
                 }
@@ -1269,9 +1288,17 @@ impl Tool for ChatGroupSendTool {
             let Some(runtime) = runtime_handle.get() else {
                 return;
             };
-            for member in members.into_iter().filter(|member| {
-                should_wake_member(member, &mentions, sender_conversation_id.as_deref())
-            }) {
+            for member_id in mentions {
+                let Some(member) = members
+                    .iter()
+                    .find(|member| member.id == member_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if sender_conversation_id.as_deref() == Some(member.conversation_id.as_str()) {
+                    continue;
+                }
                 dispatch_chat_group_wake(
                     runtime.clone(),
                     ConversationMemory {
@@ -1408,9 +1435,31 @@ mod tests {
     }
 
     #[test]
+    fn wake_targets_use_explicit_order_and_support_all() {
+        let first = test_member("conversation-1", "member-1");
+        let second = ChatGroupMember {
+            id: "member-2".into(),
+            conversation_id: "conversation-2".into(),
+            role_name: "Second".into(),
+            ..first.clone()
+        };
+        let members = vec![first, second];
+        assert_eq!(
+            resolve_wake_targets(vec!["member-2".into(), "member-1".into()], &members)
+                .expect("explicit targets"),
+            vec!["member-2", "member-1"]
+        );
+        assert_eq!(
+            resolve_wake_targets(vec!["all".into()], &members).expect("all targets"),
+            vec!["member-1", "member-2"]
+        );
+        assert!(resolve_wake_targets(vec!["missing".into()], &members).is_err());
+    }
+
+    #[test]
     fn wake_prompt_requires_a_chat_group_reply() {
         let prompt = chat_group_wake_prompt("group-1", "message-1", "@Role please review this");
-        assert!(prompt.contains("@ mention is a wake-up request"));
+        assert!(prompt.contains("mentions parameter"));
         assert!(prompt.contains("reply in the chat group"));
         assert!(prompt.contains("chat_group_send_message"));
         assert!(prompt

@@ -725,7 +725,7 @@ impl Tool for ChatGroupStartTool {
     type Output = ChatGroupStartResult;
 
     fn description(&self) -> String {
-        "Create a collaboration group and send its first message. Role conversations are created lazily only for roles explicitly mentioned with @role in group messages.".into()
+        "Create a collaboration group and send its first message. The message is recorded only; later chat_group_send_message calls wake members through their explicit mentions parameter.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -734,7 +734,7 @@ impl Tool for ChatGroupStartTool {
             "additionalProperties": false,
             "properties": {
                 "title": {"type": "string"},
-                "roles": {"type": "array", "items": {"type": "string"}, "description": "Legacy hint; role conversations are created only from @role mentions in content."},
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Legacy hint retained for request compatibility; it does not wake roles."},
                 "content": {"type": "string"}
             },
             "required": ["title", "content"]
