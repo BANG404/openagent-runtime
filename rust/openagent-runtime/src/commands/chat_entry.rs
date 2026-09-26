@@ -155,11 +155,7 @@ async fn run_chat_input(
         },
         Some(user_msg_id),
         None,
-        if is_chat_group_wake {
-            Some(ToolChoice::Required)
-        } else {
-            None
-        },
+        None,
         run_profile,
     )
     .await?;

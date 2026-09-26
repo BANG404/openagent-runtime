@@ -117,10 +117,11 @@ touches the host application's transcript UI, read the host repository's
   without a branch receive one lazily on their first wake-up.
   A role that sends a group message is never included in that message's wake
   targets, even when it mentions itself. A woken role's final answer is visible
-  in the group only after it explicitly calls `chat_group_send_message`.
-  Wake-up turns force a tool-capable model request; queued wake-ups apply the
-  same requirement to their next model round so a role cannot finish with only
-  private assistant text.
+  in the group only after it explicitly calls `chat_group_send_message`; sending
+  a group reply is optional. Wake-up turns still expose the tool-capable model
+  request, and queued wake-ups retain that capability for their next model
+  round, but the model may finish with private assistant text when no group
+  reply is useful.
   Agent `@role` text remains ordinary group content and does not create
   children or wake roles. A successful `chat_group_send_message` call records
   the message and its explicit wake targets before dispatching the delayed role

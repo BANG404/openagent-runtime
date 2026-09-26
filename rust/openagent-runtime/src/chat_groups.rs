@@ -591,7 +591,7 @@ fn resolve_wake_targets(
 
 fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &str) -> String {
     format!(
-        "[chat_group:{group_id} message:{message_id}] You were explicitly selected in the send tool's mentions parameter for a chat group message. This is a wake-up request: reply in the chat group. You MUST call chat_group_send_message with this group_id before finishing this turn; your final answer in this role conversation is not visible in the group automatically. You may call chat_group_read_messages first if context is needed, but do not finish until chat_group_send_message has successfully published the response.\n\nGroup message:\n{message_content}"
+        "[chat_group:{group_id} message:{message_id}] You were explicitly selected in the send tool's mentions parameter for a chat group message. This is a wake-up request: consider replying in the chat group when useful. Your final answer in this role conversation is not visible in the group automatically; call chat_group_send_message with this group_id if you want to publish a group reply. You may call chat_group_read_messages first if context is needed.\n\nGroup message:\n{message_content}"
     )
 }
 
@@ -1621,13 +1621,13 @@ mod tests {
     }
 
     #[test]
-    fn wake_prompt_requires_a_chat_group_reply() {
+    fn wake_prompt_allows_an_optional_chat_group_reply() {
         let prompt = chat_group_wake_prompt("group-1", "message-1", "@Role please review this");
         assert!(prompt.contains("mentions parameter"));
-        assert!(prompt.contains("reply in the chat group"));
+        assert!(prompt.contains("consider replying in the chat group"));
         assert!(prompt.contains("chat_group_send_message"));
-        assert!(prompt
-            .contains("do not finish until chat_group_send_message has successfully published"));
+        assert!(prompt.contains("if you want to publish a group reply"));
+        assert!(!prompt.contains("MUST call"));
     }
 
     #[tokio::test]
