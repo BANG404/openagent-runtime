@@ -107,11 +107,12 @@ touches the host application's transcript UI, read the host repository's
   parameter; their message content is never parsed for wake targets. The
   special `all` value expands to every member, and target order is preserved
   for sequential wake-ups. User-authored group messages retain the composer
-  `@role` wake behavior. Group creation never creates role conversations;
-  members must be added through the member operation before Agent messages can
-  target them. Later mentions always continue that member branch with its
-  latest checkpoint as the parent. Legacy or manually added members without a
-  branch receive one lazily on their first wake-up.
+  `@role` wake behavior. `chat_group_start.roles` initializes saved roles as
+  pending group members, while the first group message remains non-waking;
+  manually created groups still require members to be added before Agent
+  messages can target them. Later mentions always continue that member branch
+  with its latest checkpoint as the parent. Legacy or manually added members
+  without a branch receive one lazily on their first wake-up.
   A role that sends a group message is never included in that message's wake
   targets, even when it mentions itself. A woken role's final answer is visible
   in the group only after it explicitly calls `chat_group_send_message`.

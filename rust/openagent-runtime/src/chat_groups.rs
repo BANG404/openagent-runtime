@@ -1,8 +1,8 @@
 //! Optional chat-group collaboration capability.
 //!
 //! Groups are a durable message log separate from conversation checkpoints.
-//! `chat_group_start` creates the group and records its first message;
-//! role conversations are created lazily for explicit wake targets.
+//! `chat_group_start` creates the group, initializes any requested role
+//! members, and records its first message; later sends wake explicit targets.
 
 use crate::cancellation::register_child_cancellation;
 use crate::checkpoint::{BranchMeta, ConversationMeta};
@@ -713,7 +713,7 @@ async fn ensure_group_member(
         .map_err(|error| ToolCallError(error.to_string()))
 }
 
-async fn ensure_group_member_with_role(
+pub(crate) async fn ensure_group_member_with_role(
     memory: &ConversationMemory,
     group_id: &str,
     conversation_id: &str,
@@ -800,7 +800,7 @@ async fn branch_parent_checkpoint(
         }))
 }
 
-async fn create_group_role_conversation(
+pub(crate) async fn create_group_role_conversation(
     memory: &ConversationMemory,
     workspace: &str,
     role_name: &str,
