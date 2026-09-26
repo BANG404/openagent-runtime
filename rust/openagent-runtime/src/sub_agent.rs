@@ -1,9 +1,8 @@
 use crate::cancellation::register_child_cancellation;
 use crate::chat_groups::{
-    create_group_role_conversation, ensure_group_member_with_role, store, ChatGroup,
-    ChatGroupCreateArgs, ChatGroupCreateTool, ChatGroupListMembersArgs, ChatGroupListMembersTool,
-    ChatGroupMember, ChatGroupMessage, ChatGroupReadTool, ChatGroupSendArgs, ChatGroupSendTool,
-    ChatSendMessageTool,
+    store, ChatGroup, ChatGroupCreateArgs, ChatGroupCreateTool, ChatGroupListMembersArgs,
+    ChatGroupListMembersTool, ChatGroupMember, ChatGroupMessage, ChatGroupReadTool,
+    ChatGroupSendArgs, ChatGroupSendTool, ChatSendMessageTool,
 };
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
@@ -726,7 +725,7 @@ impl Tool for ChatGroupStartTool {
     type Output = ChatGroupStartResult;
 
     fn description(&self) -> String {
-        "Create a collaboration group and send its first message. Any saved roles listed in roles are added as pending members; the first message is recorded only. Later chat_group_send_message calls wake members through their explicit mentions parameter.".into()
+        "Create a collaboration group and send its first message. Any saved roles listed in roles are stored as a wake roster; the first message is recorded only. A later chat_group_send_message call creates and wakes selected role conversations through its mentions parameter.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -735,7 +734,7 @@ impl Tool for ChatGroupStartTool {
             "additionalProperties": false,
             "properties": {
                 "title": {"type": "string"},
-                "roles": {"type": "array", "items": {"type": "string"}, "description": "Saved role names to add as pending group members. They are woken by a later chat_group_send_message mentions target, including 'all'."},
+                "roles": {"type": "array", "items": {"type": "string"}, "description": "Saved role names to keep in the group's wake roster. They are created and joined only when a later chat_group_send_message selects them, including with 'all'."},
                 "content": {"type": "string"}
             },
             "required": ["title", "content"]
@@ -795,33 +794,19 @@ impl Tool for ChatGroupStartTool {
             },
         )
         .await?;
-        let workspace = self.workspace.lock().await.clone().unwrap_or_default();
-        for role_name in role_names {
-            let (conversation_id, branch_id, role_id, resolved_role_name) =
-                create_group_role_conversation(
-                    &memory,
-                    &workspace,
-                    &role_name,
-                    &title,
-                    &self.runtime_handle,
-                )
-                .await?;
-            let member = ensure_group_member_with_role(
-                &memory,
-                &group.id,
-                &conversation_id,
-                &branch_id,
-                role_id,
-                resolved_role_name,
-            )
-            .await?;
-            if let Some(runtime) = self.runtime_handle.get() {
-                let _ = runtime
-                    .state()
-                    .events
-                    .emit("chat-group-member-changed", &member);
-            }
-        }
+        let role_roster = role_names
+            .iter()
+            .filter_map(|role_name| {
+                available_roles
+                    .iter()
+                    .find(|role| role.name.eq_ignore_ascii_case(role_name))
+                    .map(|role| (role.id.clone(), role.name.clone()))
+            })
+            .collect::<Vec<_>>();
+        memory
+            .replace_chat_group_roles(group.id.clone(), role_roster)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?;
         let message = match (ChatGroupSendTool {
             config: self.config.clone(),
             workspace: self.workspace.clone(),
@@ -1017,12 +1002,34 @@ mod tests {
             )
             .await
             .expect("group start");
-        assert_eq!(started.members.len(), 2);
+        assert!(started.members.iter().all(|member| !["Reviewer", "Planner"]
+            .iter()
+            .any(|name| member.role_name.eq_ignore_ascii_case(name))));
+        {
+            let guard = conversation_memory.lock().await;
+            let memory = guard.as_ref().expect("memory");
+            assert_eq!(
+                memory
+                    .list_chat_group_roles(started.group.id.clone())
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(memory
+                .list_chat_group_members(started.group.id.clone())
+                .await
+                .unwrap()
+                .iter()
+                .all(|member| !["Reviewer", "Planner"]
+                    .iter()
+                    .any(|name| member.role_name.eq_ignore_ascii_case(name))));
+        }
 
         let send = ChatGroupSendTool {
             config,
             workspace,
-            conversation_memory,
+            conversation_memory: conversation_memory.clone(),
             runtime_handle,
         };
         let message = send
@@ -1037,7 +1044,16 @@ mod tests {
             .await
             .expect("group send");
         assert_eq!(message.mentions.len(), 2);
-        assert_eq!(message.mentions[0], started.members[0].id);
-        assert_eq!(message.mentions[1], started.members[1].id);
+        let guard = conversation_memory.lock().await;
+        let memory = guard.as_ref().expect("memory");
+        let members = memory
+            .list_chat_group_members(message.group_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(message
+            .mentions
+            .iter()
+            .all(|mention| members.iter().any(|member| &member.id == mention)));
     }
 }

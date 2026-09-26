@@ -73,7 +73,7 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 6;
+const CURRENT_SCHEMA_VERSION: i64 = 7;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -380,6 +380,18 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
     )?;
     require_columns(
         conn,
+        "chat_group_roles",
+        &[
+            "id",
+            "group_id",
+            "role_id",
+            "role_name",
+            "position",
+            "created_at",
+        ],
+    )?;
+    require_columns(
+        conn,
         "chat_group_messages",
         &[
             "id",
@@ -395,6 +407,7 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
     for index in [
         "idx_chat_groups_workspace",
         "idx_chat_group_members_group",
+        "idx_chat_group_roles_group",
         "idx_chat_group_messages_group_seq",
     ] {
         require_schema_object(conn, "index", index)?;
@@ -412,7 +425,7 @@ fn contains_application_tables(conn: &Connection) -> Result<bool> {
                    'agent_memories', 'agent_roles', 'conversations', 'branches',
                    'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes',
                    'follow_up_suggestions', 'new_conversation_suggestions',
-                   'chat_groups', 'chat_group_members', 'chat_group_messages'
+                   'chat_groups', 'chat_group_members', 'chat_group_roles', 'chat_group_messages'
                )
          )",
         [],
@@ -911,7 +924,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=5).contains(&version) {
+        if (1..=6).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -979,6 +992,17 @@ impl ConversationMemory {
                  );
                  CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
                      ON chat_group_members(group_id, joined_at, id);
+                 CREATE TABLE IF NOT EXISTS chat_group_roles (
+                     id TEXT PRIMARY KEY,
+                     group_id TEXT NOT NULL,
+                     role_id TEXT NOT NULL,
+                     role_name TEXT NOT NULL,
+                     position INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(group_id, role_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_chat_group_roles_group
+                     ON chat_group_roles(group_id, position, id);
                  CREATE TABLE IF NOT EXISTS chat_group_messages (
                      id TEXT PRIMARY KEY,
                      group_id TEXT NOT NULL,
@@ -1113,6 +1137,17 @@ impl ConversationMemory {
              );
              CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
                  ON chat_group_members(group_id, joined_at, id);
+             CREATE TABLE IF NOT EXISTS chat_group_roles (
+                 id TEXT PRIMARY KEY,
+                 group_id TEXT NOT NULL,
+                 role_id TEXT NOT NULL,
+                 role_name TEXT NOT NULL,
+                 position INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 UNIQUE(group_id, role_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_group_roles_group
+                 ON chat_group_roles(group_id, position, id);
              CREATE TABLE IF NOT EXISTS chat_group_messages (
                  id TEXT PRIMARY KEY,
                  group_id TEXT NOT NULL,
@@ -4088,6 +4123,47 @@ mod tests {
         assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         validate_current_schema(&conn).unwrap();
         assert!(!migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_v6_migration_creates_chat_group_roles() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v6-chat-group-roles-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE chat_group_roles;
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&migrated.db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        require_columns(
+            &conn,
+            "chat_group_roles",
+            &[
+                "id",
+                "group_id",
+                "role_id",
+                "role_name",
+                "position",
+                "created_at",
+            ],
+        )
+        .unwrap();
+        require_schema_object(&conn, "index", "idx_chat_group_roles_group").unwrap();
+        assert!(migration_backup_path(&migrated.db_path, CURRENT_SCHEMA_VERSION).exists());
 
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();

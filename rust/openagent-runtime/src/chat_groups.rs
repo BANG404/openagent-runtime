@@ -1,8 +1,8 @@
 //! Optional chat-group collaboration capability.
 //!
 //! Groups are a durable message log separate from conversation checkpoints.
-//! `chat_group_start` creates the group, initializes any requested role
-//! members, and records its first message; later sends wake explicit targets.
+//! `chat_group_start` records the group and its requested role roster; later
+//! sends lazily create and wake only the explicit targets.
 
 use crate::cancellation::register_child_cancellation;
 use crate::checkpoint::{BranchMeta, ConversationMeta};
@@ -66,6 +66,13 @@ pub struct ChatGroupMember {
     pub role_id: Option<String>,
     pub role_name: String,
     pub joined_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatGroupRoleTarget {
+    pub role_id: String,
+    pub role_name: String,
+    pub position: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,6 +242,62 @@ impl ConversationMemory {
         .await?
     }
 
+    pub(crate) async fn replace_chat_group_roles(
+        &self,
+        group_id: String,
+        roles: Vec<(String, String)>,
+    ) -> anyhow::Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = rusqlite::Connection::open(db_path)?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM chat_group_roles WHERE group_id = ?1",
+                rusqlite::params![group_id],
+            )?;
+            let now = now_millis();
+            for (position, (role_id, role_name)) in roles.into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO chat_group_roles (id, group_id, role_id, role_name, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        uuid::Uuid::new_v4().to_string(),
+                        group_id,
+                        role_id,
+                        role_name,
+                        position as i64,
+                        now
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub(crate) async fn list_chat_group_roles(
+        &self,
+        group_id: String,
+    ) -> anyhow::Result<Vec<ChatGroupRoleTarget>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(db_path)?;
+            let mut stmt = conn.prepare(
+                "SELECT role_id, role_name, position FROM chat_group_roles WHERE group_id = ?1 ORDER BY position, id",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![group_id], |row| {
+                Ok(ChatGroupRoleTarget {
+                    role_id: row.get(0)?,
+                    role_name: row.get(1)?,
+                    position: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?
+    }
+
     pub async fn delete_chat_group(&self, group_id: String) -> anyhow::Result<()> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -246,6 +309,10 @@ impl ConversationMemory {
             )?;
             tx.execute(
                 "DELETE FROM chat_group_members WHERE group_id = ?1",
+                rusqlite::params![group_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_group_roles WHERE group_id = ?1",
                 rusqlite::params![group_id],
             )?;
             tx.execute(
@@ -501,13 +568,22 @@ fn resolve_wake_targets(
 
     let mut targets = Vec::new();
     for target in requested {
-        if !members.iter().any(|member| member.id == target) {
-            return Err(ToolCallError(
-                "mentions must reference members of this chat group or 'all'".into(),
-            ));
-        }
-        if !targets.contains(&target) {
-            targets.push(target);
+        let member_id = members
+            .iter()
+            .find(|member| {
+                member.id == target
+                    || member.role_id.as_deref() == Some(target.as_str())
+                    || member.role_name.eq_ignore_ascii_case(&target)
+            })
+            .map(|member| member.id.clone())
+            .ok_or_else(|| {
+                ToolCallError(
+                    "mentions must reference members of this chat group, a role id/name, or 'all'"
+                        .into(),
+                )
+            })?;
+        if !targets.contains(&member_id) {
+            targets.push(member_id);
         }
     }
     Ok(targets)
@@ -672,6 +748,65 @@ async fn sync_group_members(
     Ok(members)
 }
 
+async fn materialize_pending_group_roles(
+    memory: &ConversationMemory,
+    group_id: &str,
+    workspace: &str,
+    requested: &[String],
+    members: &mut Vec<ChatGroupMember>,
+    runtime_handle: &SharedRuntimeHandle,
+    title_hint: &str,
+) -> Result<(), ToolCallError> {
+    let roles = memory
+        .list_chat_group_roles(group_id.to_string())
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let wake_all = requested
+        .iter()
+        .any(|target| target.trim().eq_ignore_ascii_case("all"));
+    for role in roles {
+        if members.iter().any(|member| {
+            member.role_id.as_deref() == Some(role.role_id.as_str())
+                || member.role_name.eq_ignore_ascii_case(&role.role_name)
+        }) {
+            continue;
+        }
+        let requested_role = wake_all
+            || requested.iter().any(|target| {
+                let target = target.trim();
+                target == role.role_id || target.eq_ignore_ascii_case(&role.role_name)
+            });
+        if !requested_role {
+            continue;
+        }
+        let (conversation_id, branch_id, role_id, role_name) = create_group_role_conversation(
+            memory,
+            workspace,
+            &role.role_name,
+            title_hint,
+            runtime_handle,
+        )
+        .await?;
+        let member = ensure_group_member_with_role(
+            memory,
+            group_id,
+            &conversation_id,
+            &branch_id,
+            role_id,
+            role_name,
+        )
+        .await?;
+        if let Some(runtime) = runtime_handle.get() {
+            let _ = runtime
+                .state()
+                .events
+                .emit("chat-group-member-changed", &member);
+        }
+        members.push(member);
+    }
+    Ok(())
+}
+
 async fn ensure_group_member(
     memory: &ConversationMemory,
     group_id: &str,
@@ -713,7 +848,7 @@ async fn ensure_group_member(
         .map_err(|error| ToolCallError(error.to_string()))
 }
 
-pub(crate) async fn ensure_group_member_with_role(
+async fn ensure_group_member_with_role(
     memory: &ConversationMemory,
     group_id: &str,
     conversation_id: &str,
@@ -800,7 +935,7 @@ async fn branch_parent_checkpoint(
         }))
 }
 
-pub(crate) async fn create_group_role_conversation(
+async fn create_group_role_conversation(
     memory: &ConversationMemory,
     workspace: &str,
     role_name: &str,
@@ -1209,6 +1344,23 @@ impl Tool for ChatGroupSendTool {
                 }
             }
         }
+        let requested_mentions = if user_message {
+            let mut requested = args.mentions.clone();
+            requested.extend(openagent_protocol::extract_mentions(&content));
+            requested
+        } else {
+            args.mentions.clone()
+        };
+        materialize_pending_group_roles(
+            &memory,
+            &args.group_id,
+            &workspace,
+            &requested_mentions,
+            &mut members,
+            &self.runtime_handle,
+            &content.chars().take(32).collect::<String>(),
+        )
+        .await?;
         let mut mentions = resolve_wake_targets(args.mentions, &members)?;
         if user_message {
             for name in openagent_protocol::extract_mentions(&content) {
@@ -1456,6 +1608,14 @@ mod tests {
         assert_eq!(
             resolve_wake_targets(vec!["all".into()], &members).expect("all targets"),
             vec!["member-1", "member-2"]
+        );
+        assert_eq!(
+            resolve_wake_targets(vec!["Role".into()], &members).expect("role name target"),
+            vec!["member-1"]
+        );
+        assert_eq!(
+            resolve_wake_targets(vec!["role".into()], &members).expect("role id target"),
+            vec!["member-1"]
         );
         assert!(resolve_wake_targets(vec!["missing".into()], &members).is_err());
     }
