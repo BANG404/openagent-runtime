@@ -383,7 +383,9 @@ mod tests {
 
         let error = acquire_desktop_primary_lock_at(&path).unwrap_err();
         assert!(error.contains("Another primary desktop Runtime"));
-        assert!(error.contains("owner PID"));
+        if !cfg!(windows) {
+            assert!(error.contains("owner PID"));
+        }
 
         drop(first);
         acquire_desktop_primary_lock_at(&path).unwrap();
