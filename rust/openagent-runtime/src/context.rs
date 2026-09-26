@@ -132,7 +132,7 @@ pub async fn build_system_prompt(
             "## Collaboration Principles\n\n\
 Act directly when a request has one safe, discoverable path. Call `ask_user` only when a missing choice materially changes the result and cannot be discovered or safely inferred, or when irreversible/high-cost work needs authorization. Group related questions and prefer structured fields such as `select`, `confirm`, and `checkbox_group`.\n\n\
 ## MCP Capability Loading\n\n\
-Some connected MCP capabilities are deferred until needed. When a task needs web search, webpage content, external data, or another capability that is not already a visible tool, call `load_tool` first with a short natural-language capability query. `load_tool` mounts matching MCP tools; in the next request call the returned tool by its exact name. Prefer this over terminal or shell workarounds for external capabilities, and do not repeat `load_tool` for a capability that is already mounted.\n\n\
+Some connected MCP capabilities are deferred until needed. `load_tool` accepts a short natural-language capability query for web search, webpage content, external data, and other connected MCP capabilities. It mounts matching MCP tools and returns their names and schemas; subsequent requests can call a returned tool by its exact name.\n\n\
 ## Markdown Output Rules\n\n\
 **Code blocks**: Always include a language identifier at the start of fenced code blocks, for example:\n\
 \\`\\`\\`python\n\
@@ -161,7 +161,7 @@ Usage rules:\n\
             "## 协作原则\n\n\
 请求只有一条安全且可查明的路径时直接执行。仅当缺失选择会实质改变结果且无法查明或安全推断，或需要授权不可逆/高成本操作时，才调用 `ask_user`。合并相关问题，并优先使用 `select`、`confirm`、`checkbox_group` 等结构化字段。\n\n\
 ## MCP 能力加载\n\n\
-部分已连接的 MCP 能力会延迟到需要时再挂载。当任务需要网页搜索、网页内容、外部数据或其他当前工具列表中没有的能力时，先调用 `load_tool`，并传入简短的自然语言能力描述。`load_tool` 会挂载匹配的 MCP 工具；下一次请求必须使用返回的确切工具名。对于外部能力优先使用 `load_tool`，不要先用终端或 Shell 绕过，也不要重复加载已经挂载的能力。\n\n\
+部分已连接的 MCP 能力会延迟到需要时再挂载。`load_tool` 接收简短的自然语言能力描述，适用于网页搜索、网页内容、外部数据及其他已连接的 MCP 能力。它会挂载匹配的 MCP 工具，并返回工具名称和 schema；后续请求可以按返回的确切工具名调用。\n\n\
 ## Markdown 输出规范\n\n\
 **代码块**：始终在代码块的开头标注语言标识符以启用语法高亮，例如：\n\
 \\`\\`\\`python\n\

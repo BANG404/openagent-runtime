@@ -840,7 +840,7 @@ fn build_tool_load_tool(
 ) -> DynamicTool {
     DynamicTool::new(
         TOOL_LOAD_NAME,
-        "MCP capability loader. Use this before terminal or shell workarounds whenever the task needs web search, webpage content, external data, or another capability that is not already a visible tool. Describe the needed capability in natural language. Matching MCP server tools are mounted into the active tool set; after this returns, call a mounted tool directly by the exact name in the result. Do not repeat load_tool for a capability already mounted.",
+        "MCP capability loader. Describe the web search, webpage content, external data, or other connected MCP capability you need in natural language. Matching MCP server tools are mounted into the active tool set, and the result contains their exact names and schemas for direct use in subsequent requests.",
         load_schema(),
         move |_context, arguments| {
             let catalog = catalog.clone();
@@ -987,7 +987,7 @@ fn build_tool_load_tool(
                                 .map(str::to_string)
                         }).collect::<Vec<_>>(),
                         "threshold": MIN_TOOL_LOAD_SCORE,
-                        "next_action": "Call one of mounted_tools directly by its exact name in the next agent request. Do not call load_tool again unless you need a different capability."
+                        "next_action": "Call one of mounted_tools directly by its exact name in the next agent request."
                     })
                     .to_string(),
                 ))
