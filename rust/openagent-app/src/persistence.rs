@@ -62,10 +62,10 @@ pub fn pending_persistence_transition() -> anyhow::Result<Option<PersistenceTran
     let reset_conversations = match inspect_conversation_schema(&data_dir) {
         ConversationSchemaCompatibility::MissingOrEmpty
         | ConversationSchemaCompatibility::Current => false,
-        // Versions 1 through 5 are all covered by the atomic migrations in
+        // Versions 1 through 6 are all covered by the atomic migrations in
         // ConversationMemory::try_new. They must not be treated as a request
         // to back up and rebuild the conversation store.
-        ConversationSchemaCompatibility::Legacy(version) => !(1..=5).contains(&version),
+        ConversationSchemaCompatibility::Legacy(version) => !(1..=6).contains(&version),
         ConversationSchemaCompatibility::Future(_) | ConversationSchemaCompatibility::Invalid => {
             true
         }
@@ -228,8 +228,8 @@ mod tests {
     }
 
     #[test]
-    fn valid_schema_versions_three_through_five_are_left_for_automatic_migration() {
-        for version in 3..=5 {
+    fn valid_schema_versions_three_through_six_are_left_for_automatic_migration() {
+        for version in 3..=6 {
             with_data_root(|root| {
                 config::save_config(&Config::default()).unwrap();
                 let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
