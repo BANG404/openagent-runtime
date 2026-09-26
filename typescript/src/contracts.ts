@@ -425,7 +425,7 @@ export interface DesktopProductCommandMap {
   get_workspace_launch_context: { request: Record<string, never>; response: unknown };
   get_settings: { request: Record<string, never>; response: unknown };
   save_settings: {
-    request: { config: unknown; baseConfig?: unknown | null };
+    request: { config: unknown; baseConfig?: unknown };
     response: unknown;
   };
   set_default_chat_model: { request: { binding: unknown }; response: unknown };

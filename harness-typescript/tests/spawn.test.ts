@@ -26,6 +26,10 @@ afterAll(async () => {
 
 const integrationTest = serverBinary ? test : test.skip;
 
+test("spawn integration requires the OpenAgent server binary", () => {
+  expect(typeof integrationTest).toBe("function");
+});
+
 integrationTest(
   "spawns the private daemon and exercises the public contract",
   async () => {

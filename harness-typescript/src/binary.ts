@@ -86,7 +86,8 @@ export async function installOpenAgentBinary(
   const manifest = validateManifest(await manifestResponse.json());
   const target = options.target ?? currentOpenAgentBinaryTarget();
   const artifact = manifest.artifacts[target];
-  if (!artifact || basename(artifact.file) !== artifact.file) {
+  const artifactFile = artifact?.file;
+  if (!artifactFile || basename(artifactFile) !== artifactFile) {
     throw new Error(`OpenAgent server manifest has no safe artifact for ${target}`);
   }
 

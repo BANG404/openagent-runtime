@@ -45,7 +45,7 @@ export type HarnessRunStatus =
 
 export interface HarnessMessage {
   id: string;
-  role: "user" | "assistant" | string;
+  role: string;
   text: string;
   status: "completed" | "aborted";
   timestamp: number;
@@ -53,7 +53,7 @@ export interface HarnessMessage {
 
 export interface HarnessInterrupt {
   id: string;
-  kind: "ask_user" | "tool_approval" | "render_mermaid" | string;
+  kind: string;
   tool_name: string;
   arguments: unknown;
   fields: unknown[];

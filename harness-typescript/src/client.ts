@@ -115,10 +115,10 @@ export class OpenAgentHarnessClient {
       while (true) {
         const { value, done } = await reader.read();
         buffer += decoder.decode(value, { stream: !done });
-        buffer = buffer.replace(/\r\n/g, "\n");
+        buffer = buffer.replaceAll("\r\n", "\n");
         let boundary: number;
         while ((boundary = buffer.indexOf("\n\n")) >= 0) {
-          const block = buffer.slice(0, boundary).replace(/\r/g, "");
+          const block = buffer.slice(0, boundary).replaceAll("\r", "");
           buffer = buffer.slice(boundary + 2);
           const data = block
             .split("\n")
