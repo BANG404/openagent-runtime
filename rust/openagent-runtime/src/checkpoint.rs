@@ -95,6 +95,10 @@ pub struct TaskTokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    /// Input-context size from the most recent provider request in this task.
+    /// The aggregate fields above are retained for cache and cost summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
     pub cached_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub tool_use_prompt_tokens: u64,
@@ -117,12 +121,36 @@ impl From<rig::completion::Usage> for TaskTokenUsage {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
+            context_tokens: Some(input_context_tokens(usage)),
             cached_input_tokens: usage.cached_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
             reasoning_tokens: usage.reasoning_tokens,
         }
     }
+}
+
+impl TaskTokenUsage {
+    /// Attach the last provider request's input size to an aggregate usage row.
+    pub fn with_context_usage(mut aggregate: Self, context_usage: rig::completion::Usage) -> Self {
+        aggregate.context_tokens = Some(input_context_tokens(context_usage));
+        aggregate
+    }
+}
+
+/// Normalize provider input counters into the full context size. Providers may
+/// include cached tokens in `input_tokens`, in `total_tokens`, or in separate
+/// cache fields, so use the largest non-duplicating representation.
+fn input_context_tokens(usage: rig::completion::Usage) -> u64 {
+    let reported_input = usage.total_tokens.saturating_sub(usage.output_tokens);
+    let separately_reported_input = usage
+        .input_tokens
+        .saturating_add(usage.cached_input_tokens)
+        .saturating_add(usage.cache_creation_input_tokens);
+    usage
+        .input_tokens
+        .max(reported_input)
+        .max(separately_reported_input)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

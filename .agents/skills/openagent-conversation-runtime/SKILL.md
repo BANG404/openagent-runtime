@@ -108,6 +108,15 @@ state transition over reconciliation or reconstruction heuristics.
   conversation ID, turn ordinal, and token counters so live product surfaces can
   update during tool-follow-up streaming without exposing task-trace payloads;
   persisted task usage remains the restore and event-loss fallback.
+- Keep the token counters' two meanings separate. Aggregate `input_tokens`,
+  `output_tokens`, `total_tokens`, and cache counters sum every provider request
+  in one logical Agent turn for cache and cost summaries. `context_tokens` is the
+  input size of the latest provider request, including its cached input, and is
+  the value used by the context-window indicator. This matches Codex's
+  `last_token_usage` contract: tool-follow-up requests replace the displayed
+  context size instead of being added to the prior request's context size. Older
+  persisted usage without `context_tokens` remains readable through the frontend
+  fallback calculation.
 - During startup restoration, scan only conversations owned by the starting
   workspace and atomically recover a run whose latest checkpoint is a linear
   `before_completion` tail descending from the selected branch head. This

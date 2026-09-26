@@ -725,6 +725,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         interrupt,
         _stream_items,
         _usage,
+        context_usage,
     ) = crate::tools::ACTIVE_CONV_ID
         .scope(
             conv_id.clone(),
@@ -789,6 +790,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         &interrupt,
         &stream_error,
         _usage,
+        context_usage,
     )
     .await;
 

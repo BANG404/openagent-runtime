@@ -127,6 +127,7 @@ pub(super) async fn persist_chat_request_result(
     interrupt: &Option<ChatInterrupt>,
     error: &Option<String>,
     usage: rig::completion::Usage,
+    context_usage: rig::completion::Usage,
 ) {
     let status = if was_cancelled {
         "cancelled"
@@ -137,9 +138,12 @@ pub(super) async fn persist_chat_request_result(
     } else {
         "completed"
     };
-    let usage = usage
-        .has_values()
-        .then(|| crate::checkpoint::TaskTokenUsage::from(usage));
+    let usage = usage.has_values().then(|| {
+        crate::checkpoint::TaskTokenUsage::with_context_usage(
+            crate::checkpoint::TaskTokenUsage::from(usage),
+            context_usage,
+        )
+    });
     let trace_store = state
         .conversation_memory
         .lock()
@@ -1025,6 +1029,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             &interrupt,
             &stream_error,
             attempt_result.7,
+            attempt_result.8,
         )
         .await;
         final_prompt_message = Some(prompt_message);

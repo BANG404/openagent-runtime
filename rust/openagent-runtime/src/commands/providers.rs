@@ -699,6 +699,7 @@ macro_rules! stream_chat_agent_tracked {
             let mut stream_error: Option<String> = None;
             let mut interrupt: Option<ChatInterrupt> = None;
             let mut usage = rig::completion::Usage::default();
+            let mut last_usage = rig::completion::Usage::default();
             let mut in_tagged_thinking = false;
             let mut temporary_terminal_poll = false;
             let mut stream_items: Vec<serde_json::Value> = Vec::new();
@@ -1249,6 +1250,9 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     MultiTurnStreamItem::CompletionCall(call) => {
+                        if call.usage.has_values() {
+                            last_usage = call.usage;
+                        }
                         usage += call.usage;
                     }
 
@@ -1258,7 +1262,7 @@ macro_rules! stream_chat_agent_tracked {
             break;
             }
 
-            Ok::<(String, bool, bool, Option<Vec<Message>>, Option<String>, Option<ChatInterrupt>, Vec<serde_json::Value>, rig::completion::Usage), String>((
+            Ok::<(String, bool, bool, Option<Vec<Message>>, Option<String>, Option<ChatInterrupt>, Vec<serde_json::Value>, rig::completion::Usage, rig::completion::Usage), String>((
                 full_response,
                 was_cancelled,
                 was_runtime_compacted,
@@ -1267,6 +1271,7 @@ macro_rules! stream_chat_agent_tracked {
                 interrupt,
                 stream_items,
                 usage,
+                last_usage,
             ))
         })
         .await
