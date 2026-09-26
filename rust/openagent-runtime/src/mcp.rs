@@ -930,8 +930,9 @@ fn build_tool_load_tool(
                     .collect::<HashSet<_>>();
                 let mut mounted = state.mounted.lock().await;
                 let mut loaded_servers = Vec::new();
+                let mut loaded_tool_count = 0usize;
                 for (server_id, score) in servers.into_iter().take(limit) {
-                    let mut loaded_tools = Vec::new();
+                    let mut server_tool_count = 0usize;
                     for tool in catalog.tools.iter().filter(|tool| tool.server_id == server_id) {
                         let key = format!("{}\0{}", tool.server_id, tool.definition.name);
                         let source_name = tool.definition.name.clone();
@@ -961,33 +962,20 @@ fn build_tool_load_tool(
                                 }
                             }
                         }
-                        loaded_tools.push(serde_json::json!({
-                            "name": mounted_name,
-                            "source_name": source_name,
-                            "description": tool.definition.description,
-                            "parameters": tool.definition.parameters,
-                        }));
+                        server_tool_count += 1;
                     }
                     loaded_servers.push(serde_json::json!({
                         "server_id": server_id,
                         "score": score,
-                        "tools": loaded_tools,
+                        "tool_count": server_tool_count,
                     }));
+                    loaded_tool_count += server_tool_count;
                 }
                 Ok(ToolOutput::text(
                     serde_json::json!({
-                        "query": query,
                         "servers": loaded_servers,
-                        "loaded": loaded_servers.len(),
-                        "loaded_servers": loaded_servers.len(),
-                        "mounted_tools": loaded_servers.iter().flat_map(|server| {
-                            server.get("tools").and_then(serde_json::Value::as_array)
-                                .into_iter().flatten()
-                                .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
-                                .map(str::to_string)
-                        }).collect::<Vec<_>>(),
-                        "threshold": MIN_TOOL_LOAD_SCORE,
-                        "next_action": "Call one of mounted_tools directly by its exact name in the next agent request."
+                        "loaded_server_count": loaded_servers.len(),
+                        "loaded_tool_count": loaded_tool_count,
                     })
                     .to_string(),
                 ))
@@ -1350,7 +1338,13 @@ mod tests {
         assert!(loaded.is_success());
         let loaded_payload: serde_json::Value =
             serde_json::from_str(&loaded.output().render()).expect("load result JSON");
-        assert_eq!(loaded_payload["loaded"], 1);
+        assert_eq!(loaded_payload["loaded_server_count"], 1);
+        assert_eq!(loaded_payload["loaded_tool_count"], 2);
+        assert_eq!(loaded_payload["servers"][0]["server_id"], "test-server");
+        assert_eq!(loaded_payload["servers"][0]["tool_count"], 2);
+        assert!(loaded_payload.get("query").is_none());
+        assert!(loaded_payload.get("mounted_tools").is_none());
+        assert!(loaded_payload["servers"][0].get("tools").is_none());
         let definitions = composed
             .get_tool_defs(None)
             .await
