@@ -63,16 +63,13 @@ which the runtime removes before dispatch and enforces around the tool future.
 Background-start tools such as `create_goal_graph` omit this argument because
 their detached work has a separate lifecycle.
 
-MCP and plugin-owned tools are deferred from the initial Rig tool definition
-set. Each role-scoped turn builds a catalog containing the tool definition,
-source category (`mcp` or `plugin`), server id, searchable metadata, and an
-optional fastembed vector. The direct `tool_search` tool accepts a natural
-language query plus category/server filters and a result limit; semantic
-similarity is used when the bundled embedding model is ready, with lexical
-matching as the fallback. Only selected results are dynamically registered on
-the current turn's tool server, so an unselected integration tool is neither
-model-visible nor dispatchable. Role MCP allowlists are applied while building
-the catalog, and plugin-owned sources remain available to every role.
+Every enabled MCP and plugin-owned tool is mounted directly into the role-scoped
+Rig tool definition set. The provider receives the complete definition and
+invokes the mounted name directly; there is no `tool_search` or `tool_call`
+forwarding route. Role MCP allowlists and per-server disabled-tool settings are
+applied while mounting, while plugin-owned sources remain available to every
+role. When two sources expose the same name, the later mount receives a stable
+server-qualified alias so both tools remain available.
 Terminal tools retain their process-oriented lifecycle. `terminal_read` waits
 for its model-selected duration while a background process is running (up to
 600 seconds), returns early when the process exits, and accumulates output from
