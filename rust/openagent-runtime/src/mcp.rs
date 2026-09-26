@@ -668,6 +668,53 @@ struct ToolCallArgs {
     server_id: Option<String>,
 }
 
+#[derive(Default)]
+struct ToolCallDiagnostics {
+    attempts: usize,
+    validation_errors: usize,
+    duplicate_invalid_calls: HashMap<String, usize>,
+}
+
+impl ToolCallDiagnostics {
+    async fn record_validation_error(
+        diagnostics: &Mutex<Self>,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        error: &str,
+    ) -> (usize, usize, bool, String) {
+        let payload = serde_json::to_vec(arguments).unwrap_or_default();
+        let payload_hash = format!("sha256:{:x}", Sha256::digest(payload));
+        let mut state = diagnostics.lock().await;
+        state.attempts = state.attempts.saturating_add(1);
+        state.validation_errors = state.validation_errors.saturating_add(1);
+        let key = format!("{tool_name}:{payload_hash}");
+        let duplicate_count = *state
+            .duplicate_invalid_calls
+            .entry(key)
+            .and_modify(|count| *count = count.saturating_add(1))
+            .or_insert(1);
+        let retryable = duplicate_count == 1;
+        tracing::warn!(
+            target: "openagent::mcp",
+            event = "mcp_tool_schema_validation_error",
+            tool = tool_name,
+            attempt = state.attempts,
+            validation_error_count = state.validation_errors,
+            duplicate_invalid_count = duplicate_count,
+            retryable,
+            argument_hash = %payload_hash,
+            error,
+            "MCP tool call rejected by schema"
+        );
+        (
+            state.attempts,
+            state.validation_errors,
+            retryable,
+            payload_hash,
+        )
+    }
+}
+
 fn tool_search_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -850,7 +897,7 @@ fn build_tool_search_tool(
 ) -> DynamicTool {
     DynamicTool::new(
         TOOL_SEARCH_NAME,
-        "Search deferred MCP servers by capability, server id, and semantic similarity. A match returns the complete available tool set for each MCP server, including every tool's input schema; call tool_call with an exact server_id, name, and schema-valid arguments to execute one. Plugin-owned tools are already listed as direct tools.",
+        "Search deferred MCP servers by capability, server id, and semantic similarity. A match returns the complete available tool set for each MCP server, including every tool's input schema; call tool_call with an exact server_id, name, and schema-valid arguments to execute one. Plugin-owned tools are already listed as direct tools. JSON types are strict: arrays must use [] (for example formats:[\"markdown\"] or sources:[\"news\"]), integers must be unquoted (for example limit:3), and never wrap an array item as {item: ...}.",
         tool_search_schema(),
         move |_context, arguments| {
             let catalog = catalog.clone();
@@ -964,7 +1011,7 @@ fn build_tool_search_tool(
                         "query": query,
                         "servers": loaded,
                         "loaded": loaded_count,
-                        "next": format!("Call {TOOL_CALL_NAME} with the selected server_id, name, and arguments."),
+                        "next": format!("Call {TOOL_CALL_NAME} with the selected server_id, name, and arguments. Copy the returned parameters schema exactly; use JSON arrays and numbers with their declared types."),
                     })
                     .to_string(),
                 ))
@@ -974,14 +1021,33 @@ fn build_tool_search_tool(
 }
 
 fn build_tool_call_tool(catalog: DeferredToolCatalog) -> DynamicTool {
+    let diagnostics = Arc::new(Mutex::new(ToolCallDiagnostics::default()));
     DynamicTool::new(
         TOOL_CALL_NAME,
-        "Execute one MCP tool returned by tool_search. Pass the exact tool name and arguments that satisfy the returned parameters schema; the result or the complete validation/upstream error is returned to you.",
+        "Execute one MCP tool returned by tool_search. Pass the exact tool name and arguments that satisfy the returned parameters schema. Types are strict: arrays use [] and integers are unquoted. On a schema error, correct the named field and retry once; never repeat the same invalid JSON payload.",
         tool_call_schema(),
         move |context, mut arguments| {
             let catalog = catalog.clone();
+            let diagnostics = diagnostics.clone();
             Box::pin(async move {
-                validate_tool_arguments(&tool_call_schema(), &arguments)?;
+                if let Err(error) = validate_tool_arguments(&tool_call_schema(), &arguments) {
+                    let error_text = error.to_string();
+                    let (_, _, retryable, _) = ToolCallDiagnostics::record_validation_error(
+                        &diagnostics,
+                        TOOL_CALL_NAME,
+                        &arguments,
+                        &error_text,
+                    )
+                    .await;
+                    let retry_hint = if retryable {
+                        "Correct the named field and retry once."
+                    } else {
+                        "This exact invalid payload was already rejected; do not repeat it."
+                    };
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "SCHEMA_VALIDATION_ERROR: {error_text}. {retry_hint}"
+                    )));
+                }
                 let timeout = take_execution_timeout(&mut arguments)?;
                 let args: ToolCallArgs = serde_json::from_value(arguments).map_err(|error| {
                     ToolExecutionError::invalid_args(format!(
@@ -1025,13 +1091,25 @@ fn build_tool_call_tool(catalog: DeferredToolCatalog) -> DynamicTool {
                     }
                     _ => unreachable!("server_id filtered duplicate MCP tools"),
                 };
-                validate_tool_arguments(&tool.definition.parameters, &args.arguments).map_err(|error| {
-                    ToolExecutionError::invalid_args(format!(
-                        "invalid arguments for MCP tool '{}': {}",
-                        tool.definition.name,
-                        error.message()
-                    ))
-                })?;
+                if let Err(error) = validate_tool_arguments(&tool.definition.parameters, &args.arguments) {
+                    let error_text = error.to_string();
+                    let (_, _, retryable, _) = ToolCallDiagnostics::record_validation_error(
+                        &diagnostics,
+                        tool.definition.name.as_str(),
+                        &args.arguments,
+                        &error_text,
+                    )
+                    .await;
+                    let retry_hint = if retryable {
+                        "Correct the named field according to the returned parameters schema and retry once."
+                    } else {
+                        "This exact invalid payload was already rejected; do not repeat it."
+                    };
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "SCHEMA_VALIDATION_ERROR for '{}': {error_text}. {retry_hint}",
+                        tool.definition.name
+                    )));
+                }
                 let serialized = serde_json::to_string(&args.arguments).map_err(|error| {
                     ToolExecutionError::invalid_args(format!(
                         "failed to serialize arguments for MCP tool '{}': {error}",
@@ -1664,6 +1742,21 @@ mod tests {
         assert!(invalid
             .error()
             .is_some_and(|error| error.to_string().contains("arguments.text")));
+        assert_eq!(*calls.lock().await, 0);
+
+        let repeated = composed
+            .execute(
+                TOOL_CALL_NAME,
+                r#"{"name":"requires_text","arguments":{"text":3}}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+        assert!(repeated.is_error());
+        assert!(repeated.error().is_some_and(|error| {
+            error
+                .to_string()
+                .contains("exact invalid payload was already rejected")
+        }));
         assert_eq!(*calls.lock().await, 0);
 
         let valid = composed
