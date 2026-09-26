@@ -438,12 +438,12 @@ pub fn format_skills_for_prompt(skills: &[SkillMetadata], language: &str) -> Str
 
     if is_en {
         format!(
-            "## Available Skills\n\nSkills with a category are disclosed compactly by category and name. Call `get_skill_descriptions` with the category and one or more skill names to retrieve their descriptions, scopes, and SKILL.md paths. Uncategorized skills retain their full discovery metadata; use `exec_command` only when you need to inspect a selected skill's complete instructions.{proactive_discovery}\n\n{}",
+            "## Available Skills\n\nSkills with a category are disclosed compactly by category and name. Call `get_skill_descriptions` with the category and one or more skill names to retrieve their descriptions, scopes, and SKILL.md paths. Uncategorized skills retain their full discovery metadata. A selected skill's complete instructions are available at its SKILL.md path and can be inspected with `exec_command` when needed.{proactive_discovery}\n\n{}",
             sections.join("\n\n")
         )
     } else {
         format!(
-            "## 可用 Skills\n\n已分组技能仅按分组和名称展示。需要详细了解时，调用 `get_skill_descriptions`，传入分组和一个或多个技能名称，即可获取描述、作用域与 SKILL.md 路径。未分组技能保留完整发现信息；只有选定技能并需要完整指令时才使用 `exec_command`。{proactive_discovery}\n\n{}",
+            "## 可用 Skills\n\n已分组技能仅按分组和名称展示。需要详细了解时，调用 `get_skill_descriptions`，传入分组和一个或多个技能名称，即可获取描述、作用域与 SKILL.md 路径。未分组技能保留完整发现信息。选定技能的完整指令位于其 SKILL.md 路径，需要时可使用 `exec_command` 查看。{proactive_discovery}\n\n{}",
             sections.join("\n\n")
         )
     }
