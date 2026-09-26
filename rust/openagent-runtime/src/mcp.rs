@@ -33,7 +33,7 @@ use tokio::sync::{oneshot, Mutex};
 const EXECUTION_TIMEOUT_PARAMETER: &str = "execution_timeout_secs";
 const DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 60;
 const MAX_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 600;
-const TOOL_LOAD_NAME: &str = "load";
+const TOOL_LOAD_NAME: &str = "load_tool";
 const DEFAULT_TOOL_LOAD_LIMIT: usize = 8;
 const MAX_TOOL_LOAD_LIMIT: usize = 20;
 const MIN_TOOL_LOAD_SCORE: f32 = 0.35;
@@ -710,7 +710,7 @@ fn load_schema() -> serde_json::Value {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Natural-language description, tool name, or capability to load."
+                "description": "Describe the capability you need, not the final answer. Examples: `search today's technology news`, `read this webpage`, `query GitHub issues`, or `send a Slack message`."
             },
             "server_id": {
                 "type": "string",
@@ -840,7 +840,7 @@ fn build_tool_load_tool(
 ) -> DynamicTool {
     DynamicTool::new(
         TOOL_LOAD_NAME,
-        "Find MCP capabilities and mount matching server tools into the active tool set. After this returns, call the mounted tools directly by their returned names.",
+        "MCP capability loader. Use this before terminal or shell workarounds whenever the task needs web search, webpage content, external data, or another capability that is not already a visible tool. Describe the needed capability in natural language. Matching MCP server tools are mounted into the active tool set; after this returns, call a mounted tool directly by the exact name in the result. Do not repeat load for a capability already mounted.",
         load_schema(),
         move |_context, arguments| {
             let catalog = catalog.clone();
@@ -859,7 +859,7 @@ fn build_tool_load_tool(
                     .map(str::to_string);
                 if query.is_empty() && server_id.is_none() {
                     return Err(ToolExecutionError::invalid_args(
-                        "load requires query or server_id".to_string(),
+                        "load_tool requires query or server_id".to_string(),
                     ));
                 }
                 let limit = args.limit.unwrap_or(DEFAULT_TOOL_LOAD_LIMIT);
@@ -979,8 +979,15 @@ fn build_tool_load_tool(
                         "query": query,
                         "servers": loaded_servers,
                         "loaded": loaded_servers.len(),
+                        "loaded_servers": loaded_servers.len(),
+                        "mounted_tools": loaded_servers.iter().flat_map(|server| {
+                            server.get("tools").and_then(serde_json::Value::as_array)
+                                .into_iter().flatten()
+                                .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+                                .map(str::to_string)
+                        }).collect::<Vec<_>>(),
                         "threshold": MIN_TOOL_LOAD_SCORE,
-                        "message": "Matching MCP tools are now mounted. Invoke them directly by name in the next agent request."
+                        "next_action": "Call one of mounted_tools directly by its exact name in the next agent request. Do not call load again unless you need a different capability."
                     })
                     .to_string(),
                 ))
@@ -990,7 +997,7 @@ fn build_tool_load_tool(
 }
 
 /// Build a turn-scoped tool registry. Ordinary MCP tools stay in a deferred
-/// catalog until `load` selects a matching server; plugin-owned tools remain
+/// catalog until `load_tool` selects a matching server; plugin-owned tools remain
 /// directly available. Loaded MCP tools are added to this same registry.
 pub async fn compose_tool_server(
     base: ToolServerHandle,
@@ -1318,7 +1325,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in", "load"]
+            vec!["built_in", "load_tool"]
         );
 
         let composed = compose_tool_server(base, &[connection]).await;
@@ -1331,7 +1338,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in", "load"]
+            vec!["built_in", "load_tool"]
         );
         let loaded = composed
             .execute(
@@ -1400,7 +1407,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["plugin_tool", "load"]
+            vec!["plugin_tool", "load_tool"]
         );
         let plugin = role_tools
             .execute("plugin_tool", "{}", &mut ToolContext::new())
@@ -1465,21 +1472,21 @@ mod tests {
         // No active role keeps plugin-owned tools mounted and ordinary MCP tools deferred.
         assert_eq!(
             composed_names(None).await,
-            vec!["built_in", "cua_tool", "plugin_tool", "load"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load_tool"]
         );
         // An empty association list means the role has no MCP servers of its
         // own; built-ins and plugin-owned capabilities stay.
         assert_eq!(
             composed_names(Some(&[])).await,
-            vec!["built_in", "cua_tool", "plugin_tool", "load"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load_tool"]
         );
         assert_eq!(
             composed_names(Some(&["user-server".to_string()])).await,
-            vec!["built_in", "cua_tool", "plugin_tool", "load"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load_tool"]
         );
         assert_eq!(
             composed_names(Some(&["unrelated-server".to_string()])).await,
-            vec!["built_in", "cua_tool", "plugin_tool", "load"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load_tool"]
         );
     }
 

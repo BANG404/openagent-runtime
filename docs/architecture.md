@@ -65,7 +65,7 @@ their detached work has a separate lifecycle.
 
 Plugin-owned tools are mounted directly into the role-scoped Rig tool definition
 set. Ordinary MCP tools remain in a deferred candidate catalog and the initial
-provider request receives only the built-ins plus `load`. `load` searches the
+provider request receives only the built-ins plus `load_tool`. `load_tool` searches the
 catalog by lexical and optional embedding similarity, returns the selected
 server/tool definitions, and adds those tools to the same ToolServer. The next
 provider request therefore receives the loaded tools as ordinary direct tools;
