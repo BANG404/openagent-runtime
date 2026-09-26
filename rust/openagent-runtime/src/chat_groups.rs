@@ -591,7 +591,7 @@ fn resolve_wake_targets(
 
 fn chat_group_wake_prompt(group_id: &str, message_id: &str, message_content: &str) -> String {
     format!(
-        "[chat_group:{group_id} message:{message_id}] You were explicitly selected in the send tool's mentions parameter for a chat group message. This is a wake-up request: consider replying in the chat group when useful. Your final answer in this role conversation is not visible in the group automatically; call chat_group_send_message with this group_id if you want to publish a group reply. You may call chat_group_read_messages first if context is needed.\n\nGroup message:\n{message_content}"
+        "[chat_group:{group_id} message:{message_id}] You were explicitly selected in a chat group message. Treat this as a request to decide whether you have a substantive reply for the group. Read the latest group messages with chat_group_read_messages before responding when context is needed.\n\nIf you have a new, relevant point or the message asks you a direct question, publish one concise, self-contained reply with chat_group_send_message using this group_id before finishing. The final answer in this private role conversation is not visible in the group. Keep the public reply focused on the role's contribution (normally no more than 600 Chinese characters or 350 words), and address the message rather than narrating your tool use or private reasoning.\n\nIf the message is stale, duplicated, only a procedural status update, or you cannot add a relevant point, do not send a group message. Finish this private turn with a short skip reason. Never publish messages about waiting, going silent, having already replied, sequence numbers, wake-up mechanics, or what you plan to do next. Do not create another group or wake additional roles unless the group message explicitly asks for that.\n\nGroup message:\n{message_content}"
     )
 }
 
@@ -1621,13 +1621,15 @@ mod tests {
     }
 
     #[test]
-    fn wake_prompt_allows_an_optional_chat_group_reply() {
+    fn wake_prompt_requires_a_concise_reply_or_explicit_skip() {
         let prompt = chat_group_wake_prompt("group-1", "message-1", "@Role please review this");
-        assert!(prompt.contains("mentions parameter"));
-        assert!(prompt.contains("consider replying in the chat group"));
+        assert!(prompt.contains("explicitly selected"));
+        assert!(prompt.contains("substantive reply"));
+        assert!(prompt.contains("publish one concise, self-contained reply"));
         assert!(prompt.contains("chat_group_send_message"));
-        assert!(prompt.contains("if you want to publish a group reply"));
-        assert!(!prompt.contains("MUST call"));
+        assert!(prompt.contains("short skip reason"));
+        assert!(prompt.contains("Never publish messages about waiting"));
+        assert!(!prompt.contains("consider replying in the chat group"));
     }
 
     #[tokio::test]
