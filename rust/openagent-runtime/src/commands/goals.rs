@@ -193,7 +193,6 @@ pub(super) async fn run_goal_loop(
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
                 assistant_msg_id: Some(assistant_msg_id),
-                persist_assistant: !first,
             },
             Some(user_msg_id),
             Some(FlowState::Goal(goal.clone())),
@@ -336,7 +335,6 @@ pub(super) async fn run_graph_loop(
             BackendChatMessagePersistence {
                 user_msg: display_user_msg,
                 assistant_msg_id: Some(assistant_msg_id),
-                persist_assistant: !first,
             },
             Some(user_msg_id),
             Some(FlowState::Graph(graph.clone())),
@@ -806,7 +804,6 @@ The checkpoint Goal starts with this node objective and an empty To-Do list. Cal
             BackendChatMessagePersistence {
                 user_msg: (iteration == 1).then_some(hidden_user_msg),
                 assistant_msg_id: Some(assistant_msg_id),
-                persist_assistant: true,
             },
             Some(user_msg_id),
             Some(FlowState::Goal(goal.clone())),

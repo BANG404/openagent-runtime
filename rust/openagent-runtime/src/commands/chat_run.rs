@@ -1612,7 +1612,6 @@ pub async fn run_background_chat_hook(
         BackendChatMessagePersistence {
             user_msg: Some(user_msg),
             assistant_msg_id: Some(assistant_msg_id),
-            persist_assistant: true,
         },
         Some(user_msg_id),
         None,

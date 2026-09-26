@@ -625,7 +625,6 @@ impl Tool for DispatchRoleTool {
                 BackendChatMessagePersistence {
                     user_msg: Some(user_message),
                     assistant_msg_id: Some(asst_msg_id),
-                    persist_assistant: true,
                 },
                 Some(task_msg_id),
                 None,

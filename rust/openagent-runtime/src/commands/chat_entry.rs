@@ -151,7 +151,6 @@ async fn run_chat_input(
             assistant_msg_id: Some(
                 assistant_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             ),
-            persist_assistant: true,
         },
         Some(user_msg_id),
         None,
@@ -265,7 +264,6 @@ pub async fn create_context_compaction_diagnostic(
             BackendChatMessagePersistence {
                 user_msg: Some(user_msg),
                 assistant_msg_id: Some(uuid::Uuid::new_v4().to_string()),
-                persist_assistant: true,
             },
             Some(user_msg_id),
             None,

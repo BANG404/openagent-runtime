@@ -1450,7 +1450,6 @@ mod run_guard_tests {
 pub(crate) struct BackendChatMessagePersistence {
     pub(crate) user_msg: Option<ChatMessageRecord>,
     pub(crate) assistant_msg_id: Option<String>,
-    pub(crate) persist_assistant: bool,
 }
 
 pub(crate) struct ChatRunProfile {
