@@ -63,7 +63,7 @@ function chatHandlers(overrides = {}) {
 
 describe("Tauri Runtime asset URLs", () => {
   test("maps only supervised media assets to the private scheme", () => {
-    expect(runtimeAssetUrl("http://openagent.runtime/api/media-assets/token")).toBe(
+    expect(runtimeAssetUrl("https://openagent.runtime/api/media-assets/token")).toBe(
       "openagent-runtime://localhost/api/media-assets/token",
     );
     expect(() => runtimeAssetUrl("/api/desktop/bootstrap")).toThrow();

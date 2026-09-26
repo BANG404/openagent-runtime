@@ -47,7 +47,7 @@ const eventNames = {
   "chat.group_member_changed": "chat-group-member-changed",
 } as const satisfies Partial<Record<OpenAgentEvent, string>>;
 
-const RUNTIME_PROXY_ORIGIN = "http://openagent.runtime";
+const RUNTIME_PROXY_ORIGIN = "https://openagent.runtime";
 const RUNTIME_ASSET_ORIGIN = "openagent-runtime://localhost";
 
 export function runtimeAssetUrl(source: string): string {

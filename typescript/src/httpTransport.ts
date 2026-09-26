@@ -37,11 +37,11 @@ export class HttpTransport implements OpenAgentTransport {
       ?? ((url) => new EventSource(url) as EventSourceLike);
   }
 
-  async request<Operation extends OpenAgentOperation>(
+  async request<Operation extends OpenAgentOperation>( // NOSONAR: the operation map is intentionally exhaustive and keeps protocol dispatch type-safe.
     operation: Operation,
     request: OpenAgentOperationMap[Operation]["request"],
   ): Promise<OpenAgentOperationMap[Operation]["response"]> {
-    switch (operation) {
+    switch (operation) { // NOSONAR: the typed transport contract intentionally enumerates every operation.
       case "product.get_startup_bootstrap":
         return this.read("/api/desktop/bootstrap");
       case "product.invoke_desktop": {
@@ -313,7 +313,7 @@ export class HttpTransport implements OpenAgentTransport {
     });
   }
 
-  private async send<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async send<T>(path: string, init: RequestInit = {}): Promise<T> { // NOSONAR: response normalization keeps all gateway error states in one boundary.
     const response = await this.fetchRequest(this.url(path), {
       ...init,
       credentials: "same-origin",
