@@ -162,6 +162,7 @@ pub(crate) struct ChatLifecycleHook {
     process_sandbox: Option<SharedProcessSandbox>,
     context_compaction_threshold: Arc<AtomicUsize>,
     active_tools: Option<Arc<Vec<String>>>,
+    tool_server_handle: Option<rig::tool::server::ToolServerHandle>,
     /// Development-only diagnostic: compact exactly once when the agent is
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
@@ -1231,6 +1232,7 @@ impl ChatLifecycleHook {
             process_sandbox,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
             active_tools: None,
+            tool_server_handle: None,
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
                 force_compaction_after_tool_result,
             )),
@@ -1249,6 +1251,14 @@ impl ChatLifecycleHook {
 
     pub(crate) fn with_active_tools(mut self, active_tools: Vec<String>) -> Self {
         self.active_tools = Some(Arc::new(active_tools));
+        self
+    }
+
+    pub(crate) fn with_tool_server_handle(
+        mut self,
+        tool_server_handle: rig::tool::server::ToolServerHandle,
+    ) -> Self {
+        self.tool_server_handle = Some(tool_server_handle);
         self
     }
 
@@ -1858,8 +1868,32 @@ impl AgentHook for ChatLifecycleHook {
         // A poll continuation round advertises the ordinary active surface: the
         // continuation requirement lives in the polling tool's instruction, not
         // in narrowing what the model may call.
-        if let Some(active_tools) = self.active_tools.as_deref() {
-            request_patch = request_patch.active_tools(active_tools.iter().cloned());
+        let active_tools = if let Some(tool_server) = &self.tool_server_handle {
+            let mut names = self
+                .active_tools
+                .as_deref()
+                .map(|tools| tools.to_vec())
+                .unwrap_or_default();
+            let allow_view_image = names.iter().any(|name| name == "view_image");
+            let allow_create_goal = names.iter().any(|name| name == "create_goal");
+            if let Ok(definitions) = tool_server.get_tool_defs(None).await {
+                for definition in definitions {
+                    if (definition.name == "view_image" && !allow_view_image)
+                        || (definition.name == "create_goal" && !allow_create_goal)
+                    {
+                        continue;
+                    }
+                    if !names.contains(&definition.name) {
+                        names.push(definition.name);
+                    }
+                }
+            }
+            Some(names)
+        } else {
+            self.active_tools.as_deref().map(|tools| tools.to_vec())
+        };
+        if let Some(active_tools) = active_tools {
+            request_patch = request_patch.active_tools(active_tools);
             has_request_patch = true;
         }
         if has_request_patch {

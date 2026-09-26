@@ -801,7 +801,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         tracing::Span::current().record("gen_ai.tools", active_tool_names.join(",").as_str());
         let available_tools =
             serde_json::to_string_pretty(&active_tool_defs).unwrap_or_else(|_| "[]".to_string());
-        chat_lifecycle_hook = chat_lifecycle_hook.with_active_tools(active_tool_names);
+        chat_lifecycle_hook = chat_lifecycle_hook
+            .with_active_tools(active_tool_names)
+            .with_tool_server_handle(tool_server_handle.clone());
         let restoring_checkpoint = retry_request.is_some();
         let request_restored_from_compaction =
             !restoring_checkpoint && initial_compacted_prompt.is_some();

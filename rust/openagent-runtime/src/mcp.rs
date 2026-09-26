@@ -18,7 +18,7 @@ use crate::tools::{
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
-use rig::tool::{DynamicTool, ToolExecutionError};
+use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rmcp::model::ClientInfo;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -33,6 +33,10 @@ use tokio::sync::{oneshot, Mutex};
 const EXECUTION_TIMEOUT_PARAMETER: &str = "execution_timeout_secs";
 const DEFAULT_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 60;
 const MAX_TOOL_EXECUTION_TIMEOUT_SECS: u64 = 600;
+const TOOL_LOAD_NAME: &str = "load";
+const DEFAULT_TOOL_LOAD_LIMIT: usize = 8;
+const MAX_TOOL_LOAD_LIMIT: usize = 20;
+const MIN_TOOL_LOAD_SCORE: f32 = 0.35;
 
 #[derive(serde::Serialize)]
 pub struct McpProbeResult {
@@ -643,6 +647,38 @@ fn validate_tool_arguments(
     validate_schema_value(schema, arguments, "arguments").map_err(ToolExecutionError::invalid_args)
 }
 
+#[derive(Clone)]
+struct DeferredTool {
+    definition: rig::completion::ToolDefinition,
+    source: ToolServerHandle,
+    server_id: String,
+    search_text: String,
+    embedding: Option<Vec<f32>>,
+}
+
+#[derive(Clone, Default)]
+struct DeferredToolCatalog {
+    tools: Arc<Vec<DeferredTool>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ToolLoadArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    semantic: Option<bool>,
+}
+
+#[derive(Clone)]
+struct ToolLoadState {
+    server: Arc<Mutex<Option<ToolServerHandle>>>,
+    mounted: Arc<Mutex<HashSet<String>>>,
+}
+
 fn disambiguated_tool_name(name: &str, server_id: &str, exposed: &HashSet<String>) -> String {
     if !exposed.contains(name) {
         return name.to_string();
@@ -667,11 +703,295 @@ fn disambiguated_tool_name(name: &str, server_id: &str, exposed: &HashSet<String
         .unwrap_or_else(|| format!("{base}_{}", exposed.len()))
 }
 
-/// Build a turn-scoped tool registry from the current built-ins and live MCP
-/// sources. Every enabled tool is mounted directly into the registry so the
-/// provider receives its complete definition and invokes it by name. Role
-/// allowlists, per-tool disablement, and plugin ownership are applied while
-/// mounting; there is no second tool-search or tool-forwarding route.
+fn load_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Natural-language description, tool name, or capability to load."
+            },
+            "server_id": {
+                "type": "string",
+                "description": "Optional exact MCP server id filter."
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_TOOL_LOAD_LIMIT,
+                "default": DEFAULT_TOOL_LOAD_LIMIT,
+                "description": "Maximum number of matching MCP servers to mount."
+            },
+            "semantic": {
+                "type": "boolean",
+                "description": "Use the bundled embedding model when available (default true)."
+            }
+        }
+    })
+}
+
+fn search_text(definition: &rig::completion::ToolDefinition, server_id: &str) -> String {
+    format!(
+        "{} {} {} {}",
+        server_id,
+        definition.name,
+        definition.name.replace('_', " "),
+        definition.description,
+    )
+    .to_lowercase()
+}
+
+fn lexical_score(query: &str, text: &str) -> f32 {
+    let terms = query
+        .split_whitespace()
+        .filter(|term| !term.is_empty())
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        return 0.0;
+    }
+    terms
+        .iter()
+        .filter(|term| text.contains(&term.to_lowercase()))
+        .count() as f32
+        / terms.len() as f32
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
+    if left.len() != right.len() || left.is_empty() {
+        return 0.0;
+    }
+    let (mut dot, mut left_norm, mut right_norm) = (0.0, 0.0, 0.0);
+    for (&a, &b) in left.iter().zip(right) {
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        0.0
+    } else {
+        (dot / (left_norm.sqrt() * right_norm.sqrt())).max(0.0)
+    }
+}
+
+async fn embed_text(embedding_model: &EmbeddingModel, text: &str) -> Option<Vec<f32>> {
+    let model = embedding_model.lock().await.clone()?;
+    let text = text.to_string();
+    tokio::task::spawn_blocking(move || {
+        model
+            .embed(vec![text.as_str()], None)
+            .ok()
+            .and_then(|mut embeddings| embeddings.pop())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn build_deferred_catalog(
+    connections: &[McpConnectionHandle],
+    allowed_server_ids: Option<&[String]>,
+    embedding_model: &EmbeddingModel,
+) -> DeferredToolCatalog {
+    let mut tools = Vec::new();
+    for connection in connections {
+        let is_plugin_owned =
+            connection.plugin_owned || connection.server_id.starts_with("plugin:");
+        if is_plugin_owned
+            || allowed_server_ids.is_some_and(|ids| !ids.contains(&connection.server_id))
+        {
+            continue;
+        }
+        let definitions = connection
+            .tool_source
+            .tool_server
+            .get_tool_defs(None)
+            .await
+            .unwrap_or_default();
+        for definition in definitions {
+            if definition.name == TOOL_LOAD_NAME
+                || connection
+                    .tool_source
+                    .disabled_tools
+                    .contains(&definition.name)
+            {
+                continue;
+            }
+            let search_text = search_text(&definition, &connection.server_id);
+            let embedding = embed_text(embedding_model, &search_text).await;
+            tools.push(DeferredTool {
+                definition,
+                source: connection.tool_source.tool_server.clone(),
+                server_id: connection.server_id.clone(),
+                search_text,
+                embedding,
+            });
+        }
+    }
+    DeferredToolCatalog {
+        tools: Arc::new(tools),
+    }
+}
+
+fn build_tool_load_tool(
+    catalog: DeferredToolCatalog,
+    embedding_model: EmbeddingModel,
+    state: ToolLoadState,
+) -> DynamicTool {
+    DynamicTool::new(
+        TOOL_LOAD_NAME,
+        "Find MCP capabilities and mount matching server tools into the active tool set. After this returns, call the mounted tools directly by their returned names.",
+        load_schema(),
+        move |_context, arguments| {
+            let catalog = catalog.clone();
+            let embedding_model = embedding_model.clone();
+            let state = state.clone();
+            Box::pin(async move {
+                let args: ToolLoadArgs = serde_json::from_value(arguments).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!("invalid load arguments: {error}"))
+                })?;
+                let query = args.query.unwrap_or_default().trim().to_string();
+                let server_id = args
+                    .server_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                if query.is_empty() && server_id.is_none() {
+                    return Err(ToolExecutionError::invalid_args(
+                        "load requires query or server_id".to_string(),
+                    ));
+                }
+                let limit = args.limit.unwrap_or(DEFAULT_TOOL_LOAD_LIMIT);
+                if !(1..=MAX_TOOL_LOAD_LIMIT).contains(&limit) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "limit must be between 1 and {MAX_TOOL_LOAD_LIMIT}"
+                    )));
+                }
+                let query_lower = query.to_lowercase();
+                let query_embedding = if !query.is_empty() && args.semantic.unwrap_or(true) {
+                    embed_text(&embedding_model, &query).await
+                } else {
+                    None
+                };
+                let mut matches = catalog
+                    .tools
+                    .iter()
+                    .filter(|tool| server_id.as_deref().is_none_or(|id| id == tool.server_id))
+                    .map(|tool| {
+                        let score = if query.is_empty() {
+                            1.0
+                        } else {
+                            let lexical = lexical_score(&query_lower, &tool.search_text);
+                            let semantic = query_embedding
+                                .as_deref()
+                                .zip(tool.embedding.as_deref())
+                                .map_or(0.0, |(left, right)| cosine_similarity(left, right));
+                            (0.4 * lexical + 0.6 * semantic).max(lexical)
+                        };
+                        (score, tool)
+                    })
+                    .filter(|(score, _)| server_id.is_some() || *score >= MIN_TOOL_LOAD_SCORE)
+                    .collect::<Vec<_>>();
+                matches.sort_by(|(left_score, left), (right_score, right)| {
+                    right_score
+                        .partial_cmp(left_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.server_id.cmp(&right.server_id))
+                        .then_with(|| left.definition.name.cmp(&right.definition.name))
+                });
+                let mut servers = HashMap::<String, f32>::new();
+                for (score, tool) in matches {
+                    servers
+                        .entry(tool.server_id.clone())
+                        .and_modify(|current| *current = current.max(score))
+                        .or_insert(score);
+                }
+                let mut servers = servers.into_iter().collect::<Vec<_>>();
+                servers.sort_by(|(left_id, left_score), (right_id, right_score)| {
+                    right_score
+                        .partial_cmp(left_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left_id.cmp(right_id))
+                });
+
+                let Some(server) = state.server.lock().await.clone() else {
+                    return Err(ToolExecutionError::new(
+                        rig::tool::ToolErrorKind::Other,
+                        "load tool server is not ready".to_string(),
+                    ));
+                };
+                let mut exposed = server
+                    .get_tool_defs(None)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|definition| definition.name)
+                    .collect::<HashSet<_>>();
+                let mut mounted = state.mounted.lock().await;
+                let mut loaded_servers = Vec::new();
+                for (server_id, score) in servers.into_iter().take(limit) {
+                    let mut loaded_tools = Vec::new();
+                    for tool in catalog.tools.iter().filter(|tool| tool.server_id == server_id) {
+                        let key = format!("{}\0{}", tool.server_id, tool.definition.name);
+                        let source_name = tool.definition.name.clone();
+                        let mounted_name = disambiguated_tool_name(&source_name, &server_id, &exposed);
+                        if !mounted.contains(&key) {
+                            let mut definition = tool.definition.clone();
+                            definition.name = mounted_name.clone();
+                            if mounted_name != source_name {
+                                definition.description = format!(
+                                    "MCP server `{server_id}` tool `{source_name}`. {}",
+                                    definition.description
+                                );
+                            }
+                            match proxy_tool_with_source_name(
+                                definition,
+                                tool.source.clone(),
+                                Some(source_name.clone()),
+                                true,
+                            ) {
+                                Ok(dynamic_tool) => {
+                                    server.add_dynamic_tool(dynamic_tool).await;
+                                    mounted.insert(key.clone());
+                                    exposed.insert(mounted_name.clone());
+                                }
+                                Err(error) => {
+                                    tracing::warn!(error, "skipping invalid loaded MCP tool")
+                                }
+                            }
+                        }
+                        loaded_tools.push(serde_json::json!({
+                            "name": mounted_name,
+                            "source_name": source_name,
+                            "description": tool.definition.description,
+                            "parameters": tool.definition.parameters,
+                        }));
+                    }
+                    loaded_servers.push(serde_json::json!({
+                        "server_id": server_id,
+                        "score": score,
+                        "tools": loaded_tools,
+                    }));
+                }
+                Ok(ToolOutput::text(
+                    serde_json::json!({
+                        "query": query,
+                        "servers": loaded_servers,
+                        "loaded": loaded_servers.len(),
+                        "threshold": MIN_TOOL_LOAD_SCORE,
+                        "message": "Matching MCP tools are now mounted. Invoke them directly by name in the next agent request."
+                    })
+                    .to_string(),
+                ))
+            })
+        },
+    )
+}
+
+/// Build a turn-scoped tool registry. Ordinary MCP tools stay in a deferred
+/// catalog until `load` selects a matching server; plugin-owned tools remain
+/// directly available. Loaded MCP tools are added to this same registry.
 pub async fn compose_tool_server(
     base: ToolServerHandle,
     connections: &[McpConnectionHandle],
@@ -698,8 +1018,13 @@ pub async fn compose_tool_server_for_role_with_embedding(
     base: ToolServerHandle,
     connections: &[McpConnectionHandle],
     allowed_server_ids: Option<&[String]>,
-    _embedding_model: EmbeddingModel,
+    embedding_model: EmbeddingModel,
 ) -> ToolServerHandle {
+    let catalog = build_deferred_catalog(connections, allowed_server_ids, &embedding_model).await;
+    let load_state = ToolLoadState {
+        server: Arc::new(Mutex::new(None)),
+        mounted: Arc::new(Mutex::new(HashSet::new())),
+    };
     let mut composed = ToolServer::new();
     for definition in base.get_tool_defs(None).await.unwrap_or_default() {
         match proxy_tool(definition, base.clone()) {
@@ -708,6 +1033,7 @@ pub async fn compose_tool_server_for_role_with_embedding(
         }
     }
     let composed = composed.run();
+    *load_state.server.lock().await = Some(composed.clone());
     let mut exposed = composed
         .get_tool_defs(None)
         .await
@@ -718,9 +1044,7 @@ pub async fn compose_tool_server_for_role_with_embedding(
     for connection in connections {
         let is_plugin_owned =
             connection.plugin_owned || connection.server_id.starts_with("plugin:");
-        if !is_plugin_owned
-            && allowed_server_ids.is_some_and(|ids| !ids.contains(&connection.server_id))
-        {
+        if !is_plugin_owned {
             continue;
         }
         let definitions = connection
@@ -729,42 +1053,25 @@ pub async fn compose_tool_server_for_role_with_embedding(
             .get_tool_defs(None)
             .await
             .unwrap_or_default();
-        for mut definition in definitions {
-            if connection
-                .tool_source
-                .disabled_tools
-                .contains(&definition.name)
+        for definition in definitions {
+            if definition.name == TOOL_LOAD_NAME
+                || connection
+                    .tool_source
+                    .disabled_tools
+                    .contains(&definition.name)
+                || !exposed.insert(definition.name.clone())
             {
                 continue;
             }
-            let source_name = definition.name.clone();
-            let mounted_name =
-                disambiguated_tool_name(&source_name, &connection.server_id, &exposed);
-            if mounted_name != source_name {
-                tracing::warn!(
-                    tool = %source_name,
-                    mounted_as = %mounted_name,
-                    server = %connection.server_id,
-                    "mounting duplicate MCP tool under a server-qualified name"
-                );
-                definition.name = mounted_name.clone();
-                definition.description = format!(
-                    "MCP server `{}` tool `{}`. {}",
-                    connection.server_id, source_name, definition.description
-                );
-            }
-            exposed.insert(mounted_name);
-            match proxy_tool_with_source_name(
-                definition,
-                connection.tool_source.tool_server.clone(),
-                Some(source_name),
-                true,
-            ) {
+            match proxy_tool(definition, connection.tool_source.tool_server.clone()) {
                 Ok(tool) => composed.add_dynamic_tool(tool).await,
-                Err(error) => tracing::warn!(error, "skipping invalid MCP tool definition"),
+                Err(error) => tracing::warn!(error, "skipping invalid plugin tool definition"),
             }
         }
     }
+    composed
+        .add_dynamic_tool(build_tool_load_tool(catalog, embedding_model, load_state))
+        .await;
     composed
 }
 
@@ -832,6 +1139,7 @@ mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
         discovery_fingerprint, McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER,
+        TOOL_LOAD_NAME,
     };
     use crate::config::Config;
     use crate::state::SharedRuntimeHandle;
@@ -1010,7 +1318,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in"]
+            vec!["built_in", "load"]
         );
 
         let composed = compose_tool_server(base, &[connection]).await;
@@ -1023,8 +1331,32 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["built_in", "allowed_tool", "other_tool"]
+            vec!["built_in", "load"]
         );
+        let loaded = composed
+            .execute(
+                TOOL_LOAD_NAME,
+                r#"{"query":"allowed"}"#,
+                &mut ToolContext::new(),
+            )
+            .await;
+        assert!(loaded.is_success());
+        let loaded_payload: serde_json::Value =
+            serde_json::from_str(&loaded.output().render()).expect("load result JSON");
+        assert_eq!(loaded_payload["loaded"], 1);
+        let definitions = composed
+            .get_tool_defs(None)
+            .await
+            .expect("loaded definitions");
+        assert!(definitions
+            .iter()
+            .any(|definition| definition.name == "allowed_tool"));
+        assert!(definitions
+            .iter()
+            .any(|definition| definition.name == "other_tool"));
+        assert!(!definitions
+            .iter()
+            .any(|definition| definition.name == "blocked_tool"));
         let allowed = composed
             .execute("allowed_tool", "{}", &mut ToolContext::new())
             .await;
@@ -1068,7 +1400,7 @@ mod tests {
                 .iter()
                 .map(|definition| definition.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["plugin_tool"]
+            vec!["plugin_tool", "load"]
         );
         let plugin = role_tools
             .execute("plugin_tool", "{}", &mut ToolContext::new())
@@ -1130,24 +1462,24 @@ mod tests {
                 .collect()
         }
 
-        // No active role keeps all enabled MCP and plugin-owned tools mounted.
+        // No active role keeps plugin-owned tools mounted and ordinary MCP tools deferred.
         assert_eq!(
             composed_names(None).await,
-            vec!["built_in", "user_tool", "cua_tool", "plugin_tool"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load"]
         );
         // An empty association list means the role has no MCP servers of its
         // own; built-ins and plugin-owned capabilities stay.
         assert_eq!(
             composed_names(Some(&[])).await,
-            vec!["built_in", "cua_tool", "plugin_tool"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load"]
         );
         assert_eq!(
             composed_names(Some(&["user-server".to_string()])).await,
-            vec!["built_in", "user_tool", "cua_tool", "plugin_tool"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load"]
         );
         assert_eq!(
             composed_names(Some(&["unrelated-server".to_string()])).await,
-            vec!["built_in", "cua_tool", "plugin_tool"]
+            vec!["built_in", "cua_tool", "plugin_tool", "load"]
         );
     }
 

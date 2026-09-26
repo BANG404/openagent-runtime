@@ -430,7 +430,7 @@ pub struct FlashAgentsConfig {
     /// Assigns and persists compact discovery categories for skills that do not declare one.
     #[serde(default)]
     pub skill_category: FlashAgentConfig,
-    /// Classifies MCP servers for compact capability discovery in the system prompt.
+    /// Classifies MCP servers for the deferred `load` capability catalog.
     #[serde(default)]
     pub mcp_server_category: FlashAgentConfig,
     /// Generates actionable follow-up suggestions after completed turns and title updates.
