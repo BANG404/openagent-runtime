@@ -41,6 +41,7 @@ export interface AgentPluginSummary {
   id: string;
   name: string;
   builtin: boolean;
+  enabled: boolean;
   version: string | null;
   description: string | null;
   path: string;
