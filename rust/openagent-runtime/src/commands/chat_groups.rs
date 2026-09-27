@@ -14,7 +14,11 @@ pub async fn list_chat_groups(
     state: &AppState,
     workspace: Option<String>,
 ) -> Result<Vec<ChatGroup>, String> {
-    if !state.config.lock().await.chat_groups_enabled {
+    let plugin_enabled = {
+        let config = state.config.lock().await;
+        crate::config::agent_plugin_enabled(&config, "chat-groups")
+    };
+    if !plugin_enabled {
         return Err("Chat groups are disabled in settings".into());
     }
     let current_workspace = state
