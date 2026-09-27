@@ -426,6 +426,7 @@ impl<'de> Deserialize<'de> for CheckpointData {
         // invariant as newly persisted snapshots.
         normalize_context_compaction_boundaries(&mut messages);
         normalize_loaded_checkpoint_provider_metadata(&mut messages);
+        normalize_builtin_plugin_messages(&mut messages);
         ensure_unique_checkpoint_message_ids(&mut messages);
         Ok(Self {
             messages,
@@ -500,7 +501,7 @@ pub enum CheckpointMessageStatus {
 
 impl CheckpointMessage {
     pub fn from_chat_record(record: &ChatMessageRecord) -> Self {
-        Self {
+        let mut message = Self {
             id: record.id.clone(),
             role: record.role.clone(),
             content: vec![SerializableContent::Text {
@@ -519,7 +520,9 @@ impl CheckpointMessage {
             plugin_user_visible: true,
             plugin_model_visible: true,
             metadata: None,
-        }
+        };
+        message.apply_builtin_plugin_policy();
+        message
     }
 }
 
@@ -539,7 +542,7 @@ impl CheckpointMessage {
             _ => None,
         });
         content.retain(|item| !matches!(item, SerializableContent::ProviderMetadata { .. }));
-        Self {
+        let mut checkpoint = Self {
             id: uuid::Uuid::new_v4().to_string(),
             role: role.to_string(),
             content,
@@ -553,6 +556,24 @@ impl CheckpointMessage {
             plugin_user_visible: true,
             plugin_model_visible: true,
             metadata,
+        };
+        checkpoint.apply_builtin_plugin_policy();
+        checkpoint
+    }
+
+    pub(crate) fn apply_builtin_plugin_policy(&mut self) {
+        for tag in &self.tags {
+            let raw_tag = tag.as_str();
+            let Some(owner) = crate::agent_plugins::builtin_message_owner(raw_tag) else {
+                continue;
+            };
+            let namespaced = format!("plugin:{owner}:{raw_tag}");
+            if !self.plugin_tags.contains(&namespaced) {
+                self.plugin_tags.push(namespaced);
+            }
+            let visibility = tag.visibility();
+            self.plugin_user_visible &= visibility.user_visible;
+            self.plugin_model_visible &= visibility.model_visible;
         }
     }
 
@@ -568,6 +589,7 @@ impl CheckpointMessage {
                 self.tags.push(tag);
             }
         }
+        self.apply_builtin_plugin_policy();
     }
 }
 
@@ -2118,6 +2140,14 @@ fn normalize_loaded_checkpoint_provider_metadata(messages: &mut [CheckpointMessa
     }
 }
 
+/// Backfill the unified plugin audience fields for checkpoints written before
+/// builtin messages were materialized as namespaced plugin tags.
+fn normalize_builtin_plugin_messages(messages: &mut [CheckpointMessage]) {
+    for message in messages {
+        message.apply_builtin_plugin_policy();
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_message_tests {
     use super::*;
@@ -2129,6 +2159,31 @@ mod checkpoint_message_tests {
         assert!(!AgentMessageTag::GoalContinuation.visibility().user_visible);
         assert!(AgentMessageTag::GoalContinuation.visibility().model_visible);
         assert!(!AgentMessageTag::TerminalPoll.visibility().user_visible);
+    }
+
+    #[test]
+    fn builtin_tags_materialize_the_unified_plugin_audience() {
+        let checkpoint = CheckpointMessage::from_provider(SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "continue".into(),
+            }],
+            tag: Some(AgentMessageTag::GoalContinuation),
+        });
+        assert_eq!(
+            checkpoint.plugin_tags,
+            vec!["plugin:goal:goal_continuation".to_string()]
+        );
+        assert!(!checkpoint.plugin_user_visible);
+        assert!(checkpoint.plugin_model_visible);
+
+        let mut legacy = checkpoint.clone();
+        legacy.plugin_tags.clear();
+        legacy.plugin_user_visible = true;
+        legacy.plugin_model_visible = true;
+        normalize_builtin_plugin_messages(std::slice::from_mut(&mut legacy));
+        assert_eq!(legacy.plugin_tags, checkpoint.plugin_tags);
+        assert_eq!(legacy.plugin_user_visible, checkpoint.plugin_user_visible);
+        assert_eq!(legacy.plugin_model_visible, checkpoint.plugin_model_visible);
     }
 
     #[test]

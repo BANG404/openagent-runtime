@@ -435,6 +435,7 @@ impl PromptCheckpointWriter {
                 if !message.tags.contains(&tag) {
                     message.tags.push(tag);
                 }
+                message.apply_builtin_plugin_policy();
             }
             snapshot.clone()
         };

@@ -233,6 +233,16 @@ pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
         .map(|policy| (policy.user_visible, policy.model_visible))
 }
 
+/// Return the builtin plugin that owns a checkpoint tag. Keeping ownership in
+/// the registry lets checkpoint persistence use the same namespace as
+/// portable plugin messages instead of maintaining a second audience table.
+pub fn builtin_message_owner(tag: &str) -> Option<&'static str> {
+    builtin_plugin_registry()
+        .iter()
+        .find(|plugin| plugin.message_policies.iter().any(|policy| policy.tag == tag))
+        .map(|plugin| plugin.id)
+}
+
 /// Resolve a portable plugin's audience policy through the validated manifest.
 /// Callers pass the namespaced tag returned by `AgentPluginSummary`; raw or
 /// cross-plugin tags are rejected before a package is loaded.
