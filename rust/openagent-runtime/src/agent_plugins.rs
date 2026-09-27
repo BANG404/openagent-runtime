@@ -995,6 +995,18 @@ fn version_is_newer(current: &str, latest: &str) -> bool {
     latest_parts > current_parts
 }
 
+fn shell_quote_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 pub async fn check_plugin_updates(
     packages_root: PathBuf,
     data_root: PathBuf,
@@ -1097,6 +1109,7 @@ pub fn automation_hooks_from_installed_plugins(
         .into_iter()
         .flat_map(|plugin| {
             let plugin_name = plugin.summary.name;
+            let plugin_root = PathBuf::from(plugin.summary.path);
             plugin
                 .summary
                 .automation_hooks
@@ -1114,7 +1127,7 @@ pub fn automation_hooks_from_installed_plugins(
                         matcher: hook.matcher,
                         timeout_secs: hook.timeout_secs,
                         action: AutomationHookAction::Command {
-                            command: hook.command,
+                            command: shell_quote_path(&plugin_root.join(&hook.command)),
                         },
                     })
                 })
