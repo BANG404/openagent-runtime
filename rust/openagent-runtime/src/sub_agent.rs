@@ -745,7 +745,11 @@ impl Tool for ChatGroupStartTool {
         _context: &mut rig::tool::ToolContext,
         args: ChatGroupStartArgs,
     ) -> Result<ChatGroupStartResult, ToolCallError> {
-        if !self.config.lock().await.chat_groups_enabled {
+        let plugin_enabled = {
+            let config_guard = self.config.lock().await;
+            crate::config::agent_plugin_enabled(&config_guard, "chat-groups")
+        };
+        if !plugin_enabled {
             return Err(ToolCallError("Chat groups are disabled in settings".into()));
         }
         let title = args.title.trim().to_string();

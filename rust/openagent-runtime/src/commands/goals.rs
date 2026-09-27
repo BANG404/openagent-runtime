@@ -68,6 +68,13 @@ pub(super) async fn start_goal_or_graph_loop(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
 ) -> Result<(), String> {
+    let plugin_enabled = {
+        let config = state.config.lock().await;
+        crate::config::agent_plugin_enabled(&config, kind.as_str())
+    };
+    if !plugin_enabled {
+        return Err(format!("{kind} plugin is disabled"));
+    }
     let initial_flow = if kind == "graph" {
         FlowState::Graph(GraphState::new(objective.clone()))
     } else {

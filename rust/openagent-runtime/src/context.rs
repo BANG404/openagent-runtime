@@ -268,8 +268,12 @@ print('hello')\n\
         parts.push(branch_info);
     }
 
-    let mut loaded_skills =
-        skills::load_all_skills_with_plugins(workspace_path, plugin_roots).await;
+    let mut loaded_skills = skills::load_all_skills_with_plugins(
+        workspace_path,
+        plugin_roots,
+        Some(&config.agent_plugins_enabled),
+    )
+    .await;
     skills::retain_role_skills(
         &mut loaded_skills,
         active_role.map(|role| role.skill_ids.as_slice()),

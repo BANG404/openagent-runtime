@@ -123,6 +123,7 @@ pub async fn save_settings(
         state.model_backends.clone(),
     );
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::agent_plugins::refresh_plugin_automation_hooks(state).await?;
     Ok(saved)
 }
 

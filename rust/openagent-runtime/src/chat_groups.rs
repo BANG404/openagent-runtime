@@ -97,7 +97,11 @@ fn ensure_enabled(
     config: &Arc<Mutex<Config>>,
 ) -> impl std::future::Future<Output = Result<(), ToolCallError>> + '_ {
     async move {
-        if config.lock().await.chat_groups_enabled {
+        let plugin_enabled = {
+            let config_guard = config.lock().await;
+            crate::config::agent_plugin_enabled(&config_guard, "chat-groups")
+        };
+        if plugin_enabled {
             Ok(())
         } else {
             Err(ToolCallError("Chat groups are disabled in settings".into()))

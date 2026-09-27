@@ -193,12 +193,19 @@ pub fn retain_role_skills(skills: &mut Vec<SkillMetadata>, role_skill_ids: Optio
 pub async fn load_all_skills_with_plugins(
     workspace: Option<&str>,
     plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
+    enabled_plugins: Option<&BTreeMap<String, bool>>,
 ) -> Vec<SkillMetadata> {
     let mut skills = load_all_skills(workspace).await;
     if let Some(roots) = plugin_roots {
         for plugin in
             crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
         {
+            if !enabled_plugins
+                .and_then(|enabled| enabled.get(&plugin.summary.id).copied())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             skills.extend(plugin.skills);
         }
         skills.sort_by(|left, right| left.name.cmp(&right.name));

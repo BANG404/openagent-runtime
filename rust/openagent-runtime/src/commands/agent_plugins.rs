@@ -8,11 +8,19 @@ fn roots(state: &AppState) -> Result<agent_plugins::AgentPluginRoots, String> {
         .ok_or_else(|| "Agent Plugin support is not configured for this Runtime".to_string())
 }
 
-async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
+pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
     let roots = roots(state)?;
-    let hooks =
-        agent_plugins::automation_hooks_from_installed_plugins(&roots.packages, &roots.data);
     let mut config = state.config.lock().await;
+    let enabled_plugins = config.agent_plugins_enabled.clone();
+    let mut hooks =
+        agent_plugins::automation_hooks_from_installed_plugins(&roots.packages, &roots.data);
+    hooks.retain(|hook| {
+        hook.id
+            .split(':')
+            .nth(1)
+            .and_then(|id| enabled_plugins.get(id).copied())
+            .unwrap_or(true)
+    });
     config
         .automation_hooks
         .retain(|hook| !hook.id.starts_with("plugin:"));
@@ -22,17 +30,34 @@ async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String>
 
 pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSummary>, String> {
     let roots = roots(state)?;
-    let installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
+    let config = state.config.lock().await.clone();
+    let mut builtins = agent_plugins::builtin_agent_plugins();
+    for plugin in &mut builtins {
+        plugin.enabled = crate::config::agent_plugin_enabled(&config, &plugin.id);
+    }
+    let mut installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
         .await
         .into_iter()
-        .map(|plugin| plugin.summary);
-    let mut builtins = agent_plugins::builtin_agent_plugins();
-    let chat_groups = builtins.remove(0);
-    let cua_driver = builtins.pop().expect("Cua Driver builtin is registered");
-    let mut plugins = vec![chat_groups];
-    plugins.extend(installed.collect::<Vec<_>>());
-    plugins.extend(builtins);
-    plugins.push(cua_driver);
+        .map(|plugin| {
+            let mut summary = plugin.summary;
+            summary.enabled = config
+                .agent_plugins_enabled
+                .get(&summary.id)
+                .copied()
+                .unwrap_or(true);
+            summary
+        })
+        .collect::<Vec<_>>();
+    installed.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut plugins = Vec::with_capacity(builtins.len() + installed.len());
+    for id in ["chat-groups", "goal", "graph", "cua-driver"] {
+        if let Some(index) = builtins.iter().position(|plugin| plugin.id == id) {
+            plugins.push(builtins.remove(index));
+        }
+        if id == "chat-groups" {
+            plugins.append(&mut installed);
+        }
+    }
     Ok(plugins)
 }
 
@@ -49,6 +74,15 @@ pub async fn install_agent_plugin(
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
     let summary = agent_plugins::install_plugin(source.into(), roots.packages, roots.data).await?;
+    let plugin_id = summary.id.clone();
+    super::settings::update_config(state, move |config| {
+        config
+            .agent_plugins_enabled
+            .entry(plugin_id)
+            .or_insert(true);
+        Ok(())
+    })
+    .await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)
@@ -56,7 +90,13 @@ pub async fn install_agent_plugin(
 
 pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), String> {
     let roots = roots(state)?;
+    let removed_id = id.clone();
     agent_plugins::uninstall_plugin(id, roots.packages).await?;
+    super::settings::update_config(state, move |config| {
+        config.agent_plugins_enabled.remove(&removed_id);
+        Ok(())
+    })
+    .await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await
 }

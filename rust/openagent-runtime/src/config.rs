@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -651,6 +652,10 @@ pub struct Config {
     /// Enables the optional persisted chat-group collaboration tools and UI.
     #[serde(default = "default_enabled")]
     pub chat_groups_enabled: bool,
+    /// Per-plugin lifecycle switches. Missing entries are enabled by default
+    /// so existing configurations retain their behavior after normalization.
+    #[serde(default)]
+    pub agent_plugins_enabled: BTreeMap<String, bool>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -707,6 +712,25 @@ pub struct Config {
     pub remote_gateway: RemoteGatewayConfig,
     #[serde(default)]
     pub channels: ChannelConfig,
+}
+
+/// Resolve the lifecycle switch for any product or portable plugin. Product
+/// settings remain compatible with older config shapes while the shared map
+/// provides one lookup contract to Runtime component loaders.
+pub fn agent_plugin_enabled(config: &Config, plugin_id: &str) -> bool {
+    if let Some(enabled) = config.agent_plugins_enabled.get(plugin_id) {
+        return *enabled;
+    }
+    match plugin_id {
+        "chat-groups" => config.chat_groups_enabled,
+        "cua-driver" => config
+            .mcp
+            .servers
+            .iter()
+            .find(|server| server.id == "cua-driver")
+            .is_some_and(|server| server.enabled),
+        _ => true,
+    }
 }
 
 fn default_theme() -> String {
@@ -870,6 +894,15 @@ pub fn normalize_config(config: &mut Config) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
+    config.agent_plugins_enabled.retain(|id, _| {
+        let bytes = id.as_bytes();
+        (1..=64).contains(&bytes.len())
+            && bytes.iter().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+            })
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    });
     for hook in &mut config.automation_hooks {
         hook.id = hook.id.trim().to_string();
         hook.name = hook.name.trim().to_string();
@@ -1093,6 +1126,7 @@ impl Default for Config {
             permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
             chat_groups_enabled: true,
+            agent_plugins_enabled: BTreeMap::new(),
             theme: "system".to_string(),
             language: "zh".to_string(),
             removed_web_search: None,
@@ -1388,13 +1422,13 @@ pub fn ensure_global_memory() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_credentials_configured, agent_for_binding, atomic_write, configured_agent_max_turns,
-        context_compaction_threshold_for_binding, default_config_dir, migrate_legacy_config_dir,
-        normalize_config, normalize_openai_base_url, openai_request_url, provider_default_base_url,
-        provider_display_name, provider_requires_api_key, AgentConfig, ApprovalMode,
-        AutomationHookAction, AutomationHookEvent, Config, DefaultModelBinding, McpServerConfig,
-        McpTransport, OpenAiApiMode, ProviderConfig, ReasoningEffort, CURRENT_CONFIG_VERSION,
-        SUPPORTED_PROVIDER_TYPES,
+        agent_credentials_configured, agent_for_binding, agent_plugin_enabled, atomic_write,
+        configured_agent_max_turns, context_compaction_threshold_for_binding, default_config_dir,
+        migrate_legacy_config_dir, normalize_config, normalize_openai_base_url, openai_request_url,
+        provider_default_base_url, provider_display_name, provider_requires_api_key, AgentConfig,
+        ApprovalMode, AutomationHookAction, AutomationHookEvent, Config, DefaultModelBinding,
+        McpServerConfig, McpTransport, OpenAiApiMode, ProviderConfig, ReasoningEffort,
+        CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
@@ -1808,6 +1842,38 @@ network = "restricted"
         assert_eq!(invalid.message_layout, "single");
         assert_eq!(invalid.message_double_column_min_width, 960);
         assert_eq!(invalid.book_mode_font_size, 24);
+    }
+
+    #[test]
+    fn plugin_enablement_defaults_to_enabled_and_drops_invalid_ids() {
+        let missing: Config = toml::from_str("").expect("empty config should use defaults");
+        assert!(missing.agent_plugins_enabled.is_empty());
+
+        let mut config = Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("demo-plugin".into(), false);
+        config
+            .agent_plugins_enabled
+            .insert("Bad Plugin".into(), false);
+        config
+            .agent_plugins_enabled
+            .insert("../escape".into(), false);
+        normalize_config(&mut config);
+
+        assert_eq!(
+            config.agent_plugins_enabled.get("demo-plugin"),
+            Some(&false)
+        );
+        assert!(!config.agent_plugins_enabled.contains_key("Bad Plugin"));
+        assert!(!config.agent_plugins_enabled.contains_key("../escape"));
+
+        assert!(!agent_plugin_enabled(&config, "demo-plugin"));
+        assert!(agent_plugin_enabled(&config, "goal"));
+        config
+            .agent_plugins_enabled
+            .insert("chat-groups".into(), false);
+        assert!(!agent_plugin_enabled(&config, "chat-groups"));
     }
 
     #[test]

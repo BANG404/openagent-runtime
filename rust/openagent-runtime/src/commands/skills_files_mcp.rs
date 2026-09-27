@@ -2,9 +2,11 @@ use super::*;
 
 pub async fn list_skills(state: &AppState) -> Result<Vec<SkillMetadata>, String> {
     let workspace = state.current_workspace.lock().await.clone();
+    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
     Ok(skills::load_all_skills_with_plugins(
         workspace.as_deref(),
         state.agent_plugin_roots.as_ref(),
+        Some(&enabled_plugins),
     )
     .await)
 }
@@ -363,10 +365,29 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
     let mut servers = config.mcp.servers.clone();
+    servers.retain(|server| {
+        !server.plugin_owned
+            || server
+                .id
+                .strip_prefix("plugin:")
+                .and_then(|id| id.split(':').next())
+                .is_none_or(|id| crate::config::agent_plugin_enabled(config, id))
+    });
+    if !crate::config::agent_plugin_enabled(config, "cua-driver") {
+        servers.retain(|server| server.id != "cua-driver");
+    }
     if let Some(roots) = &state.agent_plugin_roots {
         for plugin in
             crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
         {
+            if !config
+                .agent_plugins_enabled
+                .get(&plugin.summary.id)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
             servers.extend(plugin.mcp_servers);
         }
     }
