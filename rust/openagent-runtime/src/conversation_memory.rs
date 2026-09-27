@@ -2326,6 +2326,7 @@ impl ConversationMemory {
     pub(crate) async fn recover_orphaned_startup_conversations(
         &self,
         workspace: String,
+        active_conversations: &[String],
     ) -> Result<Vec<String>> {
         let db_path = self.db_path.clone();
         let candidates = tokio::task::spawn_blocking(move || {
@@ -2349,6 +2350,13 @@ impl ConversationMemory {
         .await??;
         let mut recovered = Vec::new();
         for conv_id in candidates {
+            // A repeated bootstrap can run while this Runtime still owns an
+            // active chat task. Its durable tail looks orphaned, but recovering
+            // it here would create a sibling cancellation checkpoint while the
+            // live task continues writing from the same parent.
+            if active_conversations.iter().any(|active| active == &conv_id) {
+                continue;
+            }
             if self
                 .recover_orphaned_startup_conversation(conv_id.clone())
                 .await?
@@ -3618,8 +3626,27 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(
+            memory
+                .recover_orphaned_startup_conversations("workspace".into(), &["conv".into()])
+                .await
+                .unwrap(),
+            Vec::<String>::new(),
+            "an active Runtime conversation must not be recovered"
+        );
+        assert_eq!(
+            memory
+                .get_latest_checkpoint("conv".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .phase,
+            Some(CheckpointPhase::BeforeCompletion)
+        );
+
         let recovered = memory
-            .recover_orphaned_startup_conversations("workspace".into())
+            .recover_orphaned_startup_conversations("workspace".into(), &[])
             .await
             .unwrap();
         assert_eq!(recovered, vec!["conv"]);
@@ -3672,7 +3699,7 @@ mod tests {
         assert_eq!(renderable[0].meta.parent_checkpoint_id, None);
         assert_eq!(
             memory
-                .recover_orphaned_startup_conversations("workspace".into())
+                .recover_orphaned_startup_conversations("workspace".into(), &[])
                 .await
                 .unwrap(),
             Vec::<String>::new(),
@@ -3808,7 +3835,7 @@ mod tests {
 
         assert_eq!(
             memory
-                .recover_orphaned_startup_conversations("workspace".into())
+                .recover_orphaned_startup_conversations("workspace".into(), &[])
                 .await
                 .unwrap(),
             vec!["conv"]
@@ -3887,7 +3914,7 @@ mod tests {
 
         assert_eq!(
             memory
-                .recover_orphaned_startup_conversations("workspace".into())
+                .recover_orphaned_startup_conversations("workspace".into(), &[])
                 .await
                 .unwrap(),
             Vec::<String>::new()

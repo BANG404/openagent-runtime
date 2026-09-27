@@ -360,10 +360,11 @@ pub async fn get_startup_bootstrap(
     }
 
     let workspace_task = tokio::spawn(workspace_context_for_path(workspace_value.clone()));
+    let active_conversations = state.conversation_run_locks.active_conversations().await;
     let memory = state.conversation_memory.lock().await;
     if let Some(memory) = memory.as_ref() {
         let recovered = memory
-            .recover_orphaned_startup_conversations(workspace_path.clone())
+            .recover_orphaned_startup_conversations(workspace_path.clone(), &active_conversations)
             .await
             .map_err(|error| error.to_string())?;
         if !recovered.is_empty() {

@@ -123,8 +123,11 @@ state transition over reconciliation or reconstruction heuristics.
   includes first runs with one unheaded branch and later turns that extend the
   current durable tip. Persist the latest complete snapshot through the normal
   cancelled terminal representation and advance the selected branch and
-  conversation tips in the same transaction. Do not scan other workspaces,
-  guess between matching branches, or rewrite a completed turn.
+  conversation tips in the same transaction. Exclude conversations whose
+  Runtime run lock is currently held: repeated bootstrap can happen while a
+  live task is still writing checkpoints, and recovering that task would create
+  a sibling cancellation checkpoint from the same parent. Do not scan other
+  workspaces, guess between matching branches, or rewrite a completed turn.
 - Preserve complete OpenAgent tool error text as the model-visible tool result
   and in checkpoint snapshots. Do not replace it with kind-level feedback;
   callers rely on the original diagnostic to understand and recover from the
