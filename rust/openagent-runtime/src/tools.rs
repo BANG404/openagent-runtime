@@ -31,6 +31,23 @@ use walkdir::WalkDir;
 /// call so that path resolution always reflects the latest user selection.
 pub type WorkspaceArc = Arc<Mutex<Option<String>>>;
 
+pub(crate) async fn ensure_builtin_tool_enabled(
+    runtime_handle: &SharedRuntimeHandle,
+    tool: &str,
+) -> Result<(), ToolCallError> {
+    let runtime = runtime_handle
+        .get()
+        .ok_or_else(|| ToolCallError("Runtime handle not initialized".to_string()))?;
+    let config = runtime.state().config.lock().await;
+    if crate::agent_plugins::builtin_tool_enabled(&config, tool) {
+        Ok(())
+    } else {
+        Err(ToolCallError(format!(
+            "The Agent Plugin owning '{tool}' is disabled in settings"
+        )))
+    }
+}
+
 /// Close JSON Schema object definitions before they are sent to a model
 /// provider. Schemars intentionally leaves objects open unless a Rust type
 /// opts into `deny_unknown_fields`; tool calls should never silently accept
@@ -184,6 +201,7 @@ impl Tool for CreateGoalTool {
         _context: &mut rig::tool::ToolContext,
         args: CreateGoalArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         let objective = args.objective.trim().to_string();
         if objective.is_empty() {
             return Err(ToolCallError("objective must not be empty".to_string()));
@@ -329,6 +347,7 @@ impl Tool for UpdateGoalTool {
         _context: &mut rig::tool::ToolContext,
         args: UpdateGoalArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         if args.todos.is_empty()
             && args.remove_todos.is_empty()
             && args.status.is_none()
@@ -534,6 +553,7 @@ impl Tool for UpdateGoalGraphTool {
         _context: &mut rig::tool::ToolContext,
         args: UpdateGoalGraphArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         if args.add_nodes.is_empty()
             && args.update_nodes.is_empty()
             && args.remove_node_ids.is_empty()
@@ -778,6 +798,7 @@ impl Tool for CreateGoalGraphTool {
         _context: &mut rig::tool::ToolContext,
         args: CreateGoalGraphArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         let conv_id = ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
@@ -981,6 +1002,7 @@ impl Tool for CancelGoalGraphTool {
         _context: &mut rig::tool::ToolContext,
         args: GraphRunArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         let conv_id = ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
@@ -1048,6 +1070,7 @@ impl Tool for DeleteGoalGraphTool {
         _context: &mut rig::tool::ToolContext,
         args: GraphRunArgs,
     ) -> Result<String, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         let conv_id = ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("No active conversation".to_string()))?;
@@ -1175,6 +1198,7 @@ impl Tool for GraphReadTool {
         _context: &mut rig::tool::ToolContext,
         args: GraphReadArgs,
     ) -> Result<GraphReadOutput, ToolCallError> {
+        ensure_builtin_tool_enabled(&self.runtime_handle, Self::NAME).await?;
         let app = self
             .runtime_handle
             .get()

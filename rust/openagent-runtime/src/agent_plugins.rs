@@ -135,6 +135,7 @@ pub struct BuiltinAgentPluginRegistration {
     pub description: &'static str,
     pub capabilities: &'static [&'static str],
     pub commands: &'static [&'static str],
+    pub tools: &'static [&'static str],
     pub message_policies: &'static [BuiltinMessagePolicy],
     pub mcp_server: Option<&'static str>,
     pub runtime: BuiltinPluginRuntime,
@@ -188,6 +189,15 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Mention-aware group conversations.",
             capabilities: &["chat-groups"],
             commands: &[],
+            tools: &[
+                "chat_group_start",
+                "chat_group_create",
+                "chat_group_add_member",
+                "chat_group_list_members",
+                "chat_group_send_message",
+                "chat_group_read_messages",
+                "chat_send_message",
+            ],
             message_policies: CHAT_GROUP_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::ChatGroups,
@@ -198,6 +208,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Persistent goal execution through checkpoints.",
             capabilities: &["command", "checkpoint"],
             commands: &["/goal"],
+            tools: &["create_goal", "update_goal"],
             message_policies: GOAL_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Goal,
@@ -208,6 +219,13 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Dependency graph execution through checkpoints.",
             capabilities: &["command", "checkpoint"],
             commands: &["/graph"],
+            tools: &[
+                "update_goal_graph",
+                "create_goal_graph",
+                "cancel_goal_graph",
+                "delete_goal_graph",
+                "graph_read",
+            ],
             message_policies: GRAPH_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Graph,
@@ -218,6 +236,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Desktop control through the Cua Driver MCP server.",
             capabilities: &["mcp", "desktop-control"],
             commands: &[],
+            tools: &[],
             message_policies: &[],
             mcp_server: Some("cua-driver"),
             runtime: BuiltinPluginRuntime::CuaDriver,
@@ -237,6 +256,17 @@ pub fn builtin_plugin_for_command(
     builtin_plugin_registry()
         .iter()
         .find(|plugin| plugin.commands.iter().any(|name| *name == command))
+}
+
+pub fn builtin_plugin_for_tool(tool: &str) -> Option<&'static BuiltinAgentPluginRegistration> {
+    builtin_plugin_registry()
+        .iter()
+        .find(|plugin| plugin.tools.iter().any(|name| *name == tool))
+}
+
+pub fn builtin_tool_enabled(config: &crate::config::Config, tool: &str) -> bool {
+    builtin_plugin_for_tool(tool)
+        .is_none_or(|plugin| crate::config::agent_plugin_enabled(config, plugin.id))
 }
 
 pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
@@ -1985,6 +2015,21 @@ mod tests {
             builtin_plugin_for_command("/graph").map(|plugin| plugin.id),
             Some("graph")
         );
+        assert_eq!(
+            builtin_plugin_for_tool("create_goal").map(|plugin| plugin.id),
+            Some("goal")
+        );
+        assert_eq!(
+            builtin_plugin_for_tool("chat_group_send_message").map(|plugin| plugin.id),
+            Some("chat-groups")
+        );
+        let mut config = crate::config::Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("goal".to_string(), false);
+        assert!(!builtin_tool_enabled(&config, "create_goal"));
+        assert!(builtin_tool_enabled(&config, "chat_group_send_message"));
+        assert!(builtin_tool_enabled(&config, "exec_command"));
         assert!(builtin_plugin("missing").is_none());
         assert_eq!(
             builtin_message_policy("goal_continuation"),

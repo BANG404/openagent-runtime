@@ -793,6 +793,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .iter()
             .filter(|tool| {
                 tool_available_for_run(run_kind, &tool.name, attempt_agent.supports_vision)
+                    && crate::agent_plugins::builtin_tool_enabled(&config, &tool.name)
             })
             .collect::<Vec<_>>();
         let active_tool_names = active_tool_defs

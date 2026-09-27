@@ -681,7 +681,10 @@ pub(super) async fn resume_interrupted_chat_impl(
     let tool_defs = tool_server_handle
         .get_tool_defs(None)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|tool| crate::agent_plugins::builtin_tool_enabled(&config, &tool.name))
+        .collect::<Vec<_>>();
     let available_tools = serde_json::to_string_pretty(&tool_defs).unwrap_or_else(|_| "[]".into());
     {
         let span = tracing::Span::current();
