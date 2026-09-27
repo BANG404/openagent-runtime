@@ -225,6 +225,20 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
     ]
 }
 
+pub fn builtin_plugin(id: &str) -> Option<&'static BuiltinAgentPluginRegistration> {
+    builtin_plugin_registry()
+        .iter()
+        .find(|plugin| plugin.id == id)
+}
+
+pub fn builtin_plugin_for_command(
+    command: &str,
+) -> Option<&'static BuiltinAgentPluginRegistration> {
+    builtin_plugin_registry()
+        .iter()
+        .find(|plugin| plugin.commands.iter().any(|name| *name == command))
+}
+
 pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
     builtin_plugin_registry()
         .iter()
@@ -1963,6 +1977,15 @@ mod tests {
             .iter()
             .any(|policy| policy.tag == "graph_node_continuation" && !policy.user_visible));
         assert_eq!(plugins[3].mcp_servers[0].name, "cua-driver");
+        assert_eq!(
+            builtin_plugin_for_command("/goal").map(|plugin| plugin.id),
+            Some("goal")
+        );
+        assert_eq!(
+            builtin_plugin_for_command("/graph").map(|plugin| plugin.id),
+            Some("graph")
+        );
+        assert!(builtin_plugin("missing").is_none());
         assert_eq!(
             builtin_message_policy("goal_continuation"),
             Some((false, true))

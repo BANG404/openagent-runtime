@@ -68,9 +68,18 @@ pub(super) async fn start_goal_or_graph_loop(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
 ) -> Result<(), String> {
+    let Some(plugin) = crate::agent_plugins::builtin_plugin(&kind).filter(|plugin| {
+        matches!(
+            plugin.runtime,
+            crate::agent_plugins::BuiltinPluginRuntime::Goal
+                | crate::agent_plugins::BuiltinPluginRuntime::Graph
+        )
+    }) else {
+        return Err(format!("Unknown builtin flow plugin: {kind}"));
+    };
     let plugin_enabled = {
         let config = state.config.lock().await;
-        crate::config::agent_plugin_enabled(&config, kind.as_str())
+        crate::config::agent_plugin_enabled(&config, plugin.id)
     };
     if !plugin_enabled {
         return Err(format!("{kind} plugin is disabled"));
@@ -82,7 +91,7 @@ pub(super) async fn start_goal_or_graph_loop(
     };
     emit_goal_run_updated(state, &conv_id, &kind, initial_flow);
 
-    if kind == "graph" {
+    if plugin.runtime == crate::agent_plugins::BuiltinPluginRuntime::Graph {
         run_graph_loop(
             app,
             state,
