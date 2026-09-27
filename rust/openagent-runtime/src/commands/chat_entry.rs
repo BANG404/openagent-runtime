@@ -137,6 +137,15 @@ pub fn agent_commands() -> Vec<CommandSpec> {
     command_specs()
 }
 
+fn retain_enabled_plugin_commands(commands: &mut Vec<CommandSpec>, config: &Config) {
+    commands.retain(|command| {
+        command
+            .plugin_id
+            .as_deref()
+            .is_none_or(|plugin_id| crate::config::agent_plugin_enabled(config, plugin_id))
+    });
+}
+
 struct ResolvedPluginCommand {
     plugin_id: String,
     name: String,
@@ -195,11 +204,13 @@ async fn resolve_plugin_command(
 /// Resolve the command catalog against the currently installed and enabled
 /// portable plugins. Builtin commands remain sourced from the protocol crate.
 pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
+    let config = state.config.lock().await.clone();
     let mut commands = command_specs();
+    retain_enabled_plugin_commands(&mut commands, &config);
     let Some(roots) = state.agent_plugin_roots.as_ref() else {
         return commands;
     };
-    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let enabled_plugins = config.agent_plugins_enabled.clone();
     commands.extend(
         crate::agent_plugins::installed_plugin_command_specs(
             &roots.packages,
@@ -209,6 +220,26 @@ pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
         .await,
     );
     commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hides_disabled_builtin_plugin_commands() {
+        let mut config = Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("goal".to_string(), false);
+        config
+            .agent_plugins_enabled
+            .insert("graph".to_string(), true);
+        let mut commands = command_specs();
+        retain_enabled_plugin_commands(&mut commands, &config);
+        assert!(!commands.iter().any(|command| command.name == "goal"));
+        assert!(commands.iter().any(|command| command.name == "graph"));
+    }
 }
 
 /// Side-effect-free parser endpoint for adapter contract tests.

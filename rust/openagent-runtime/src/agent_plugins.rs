@@ -62,6 +62,9 @@ pub struct AgentPluginSidebarViewSummary {
     pub title: String,
     pub entry: String,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -378,6 +381,16 @@ fn component_path(value: &str) -> bool {
             .all(|component| !matches!(component, std::path::Component::ParentDir))
 }
 
+fn contained_file(root: &Path, path: &Path) -> bool {
+    contained_existing(root, path)
+        .ok()
+        .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|metadata| metadata.is_file()))
+}
+
+fn sidebar_capability(value: &str) -> bool {
+    matches!(value, "workspace" | "conversation" | "branch" | "files" | "locale" | "theme")
+}
+
 fn is_message_tag(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=64).contains(&bytes.len())
@@ -554,9 +567,30 @@ fn parse_openagent_extensions(
                 .get("scope")
                 .and_then(Value::as_str)
                 .unwrap_or("global");
-            if !is_plugin_name(id) || title.trim().is_empty() || !component_path(path) {
+            let icon = entry.get("icon").and_then(Value::as_str);
+            let capabilities = match string_array(entry.get("capabilities"), "sidebar capabilities")
+            {
+                Ok(values) => values,
+                Err(error) => {
+                    warnings.push(format!("Skipped sidebar view '{id}': {error}"));
+                    continue;
+                }
+            };
+            let unknown = entry.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "id" | "title" | "entry" | "scope" | "icon" | "capabilities"
+                )
+            });
+            if unknown
+                || !is_plugin_name(id)
+                || title.trim().is_empty()
+                || icon.is_some_and(|value| value.trim().is_empty())
+                || !component_path(path)
+                || capabilities.iter().any(|value| !sidebar_capability(value))
+            {
                 warnings.push(format!(
-                    "Skipped sidebar view {index}: invalid id, title, or entry"
+                    "Skipped sidebar view {index}: invalid id, title, entry, icon, or capability"
                 ));
                 continue;
             }
@@ -571,6 +605,8 @@ fn parse_openagent_extensions(
                 title: title.to_string(),
                 entry: path.to_string(),
                 scope: scope.to_string(),
+                icon: icon.map(str::to_string),
+                capabilities,
             });
         }
     }
@@ -1204,6 +1240,36 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     let mut warnings = manifest.warnings;
     let skills = discover_skills(&root, &manifest.name, &mut warnings);
     let mcp_servers = parse_mcp_servers(&root, data_root, &manifest.name, &mut warnings);
+    let sidebar_views = manifest
+        .sidebar_views
+        .into_iter()
+        .filter_map(|view| {
+            if contained_file(&root, &root.join(&view.entry)) {
+                Some(view)
+            } else {
+                warnings.push(format!(
+                    "Skipped plugin sidebar '{}': entry is missing or outside the plugin root",
+                    view.id
+                ));
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let automation_hooks = manifest
+        .automation_hooks
+        .into_iter()
+        .filter_map(|hook| {
+            if contained_file(&root, &root.join(&hook.command)) {
+                Some(hook)
+            } else {
+                warnings.push(format!(
+                    "Skipped automation hook '{}': command is missing or outside the plugin root",
+                    hook.id
+                ));
+                None
+            }
+        })
+        .collect::<Vec<_>>();
     let commands = manifest
         .commands
         .into_iter()
@@ -1261,8 +1327,8 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
                 .to_string(),
             })
             .collect(),
-        sidebar_views: manifest.sidebar_views,
-        automation_hooks: manifest.automation_hooks,
+        sidebar_views,
+        automation_hooks,
         warnings,
         error: None,
     };
@@ -1581,6 +1647,10 @@ pub fn automation_hooks_from_installed_plugins(
                 .automation_hooks
                 .into_iter()
                 .filter_map(move |hook| {
+                    let executable = contained_existing(&plugin_root, &plugin_root.join(&hook.command)).ok()?;
+                    if !std::fs::metadata(&executable).ok()?.is_file() {
+                        return None;
+                    }
                     let event = serde_json::from_value::<AutomationHookEvent>(Value::String(
                         hook.event.clone(),
                     ))
@@ -1593,7 +1663,7 @@ pub fn automation_hooks_from_installed_plugins(
                         matcher: hook.matcher,
                         timeout_secs: hook.timeout_secs,
                         action: AutomationHookAction::Command {
-                            command: shell_quote_path(&plugin_root.join(&hook.command)),
+                            command: shell_quote_path(&executable),
                         },
                     })
                 })
@@ -1771,7 +1841,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","version":"1.0.0","repository":"https://github.com/example/portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"message_policies":[{{"tag":"notice","user_visible":true,"model_visible":false}}],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","version":"1.0.0","repository":"https://github.com/example/portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"message_policies":[{{"tag":"notice","user_visible":true,"model_visible":false}}],"sidebar":[{{"id":"dashboard","title":"Dashboard","icon":"panel","entry":"ui/dashboard.html","scope":"conversation","capabilities":["conversation","branch","files","theme"]}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
             ),
         );
         write(
@@ -1782,6 +1852,8 @@ mod tests {
             &root.join("skills/bad/SKILL.md"),
             "---\nname: mismatch\ndescription: Invalid.\n---\n",
         );
+        write(&root.join("ui/dashboard.html"), "<main>Dashboard</main>");
+        write(&root.join("hooks/after-tool.cmd"), "@echo off\necho hook\n");
         write(
             &root.join("mcp.json"),
             &format!(
@@ -1811,6 +1883,11 @@ mod tests {
             loaded.summary.sidebar_views[0].id,
             "plugin:portable-plugin:dashboard"
         );
+        assert_eq!(loaded.summary.sidebar_views[0].icon.as_deref(), Some("panel"));
+        assert_eq!(
+            loaded.summary.sidebar_views[0].capabilities,
+            vec!["conversation", "branch", "files", "theme"]
+        );
         assert_eq!(loaded.summary.automation_hooks.len(), 1);
         assert_eq!(loaded.summary.automation_hooks[0].event, "after_tool");
         assert!(loaded
@@ -1831,6 +1908,32 @@ mod tests {
         assert!(!component_path(r"ui\..\index.html"));
         assert!(!component_path("C:/outside.html"));
         assert!(!component_path("/outside.html"));
+    }
+
+    #[test]
+    fn skips_missing_sidebar_and_automation_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","extensions":{{"openagent":{{"sidebar":[{{"id":"panel","title":"Panel","entry":"ui/missing.html"}}],"automation":[{{"id":"hook","event":"after_tool","command":"hooks/missing.cmd"}}]}}}}}}"#
+            ),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert!(loaded.summary.sidebar_views.is_empty());
+        assert!(loaded.summary.automation_hooks.is_empty());
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sidebar")));
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("automation hook")));
     }
 
     #[test]

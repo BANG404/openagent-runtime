@@ -107,5 +107,23 @@ pub async fn read_agent_plugin_asset(
     entry: String,
 ) -> Result<agent_plugins::AgentPluginAsset, String> {
     let roots = roots(state)?;
+    let config = state.config.lock().await.clone();
+    if !crate::config::agent_plugin_enabled(&config, &plugin_id) {
+        return Err("Agent Plugin is disabled".to_string());
+    }
+    let declared = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
+        .await
+        .into_iter()
+        .find(|plugin| plugin.summary.id == plugin_id)
+        .ok_or_else(|| "Agent Plugin is not installed".to_string())?;
+    if declared.summary.error.is_some()
+        || !declared
+            .summary
+            .sidebar_views
+            .iter()
+            .any(|view| view.entry == entry)
+    {
+        return Err("Plugin asset is not a declared sidebar entry".to_string());
+    }
     agent_plugins::read_plugin_asset(roots.packages, plugin_id, entry).await
 }
