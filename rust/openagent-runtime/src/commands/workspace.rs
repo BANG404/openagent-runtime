@@ -329,6 +329,14 @@ pub async fn get_startup_bootstrap(
 ) -> Result<StartupBootstrap, String> {
     let state = runtime.state();
     let started_at = std::time::Instant::now();
+    let log_stage = |stage: &'static str| {
+        tracing::info!(
+            target: "openagent::startup",
+            stage,
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            "startup bootstrap stage finished"
+        );
+    };
     let launch_context = get_workspace_launch_context();
     let mut config = state.config.lock().await.clone();
     let workspace_path = launch_context
@@ -375,6 +383,7 @@ pub async fn get_startup_bootstrap(
             );
         }
     }
+    log_stage("orphan_recovery");
     let (
         mut conversations,
         conversation_next_cursor,
@@ -402,6 +411,7 @@ pub async fn get_startup_bootstrap(
         }
         None => (Vec::new(), None, None, Vec::new()),
     };
+    log_stage("conversation_page");
     let mut active_meta = None;
     if let Some(memory) = memory.as_ref() {
         for candidate in startup_conversation_candidates_for_launch(
@@ -475,6 +485,7 @@ pub async fn get_startup_bootstrap(
         },
         _ => None,
     };
+    log_stage("active_conversation");
     let recovered_workspaces = match memory.as_ref() {
         Some(memory) => memory
             .get_existing_conversation_workspaces()
@@ -482,6 +493,7 @@ pub async fn get_startup_bootstrap(
             .map_err(|error| error.to_string())?,
         None => Vec::new(),
     };
+    log_stage("workspace_recovery");
     drop(memory);
     let recent_workspaces_changed = retain_available_workspaces(&mut config.recent_workspaces);
     if append_recoverable_workspaces(&mut config.recent_workspaces, recovered_workspaces)
