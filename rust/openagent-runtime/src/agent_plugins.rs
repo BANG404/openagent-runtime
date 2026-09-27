@@ -199,6 +199,25 @@ pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
         .map(|policy| (policy.user_visible, policy.model_visible))
 }
 
+/// Resolve a portable plugin's audience policy through the validated manifest.
+/// Callers pass the namespaced tag returned by `AgentPluginSummary`; raw or
+/// cross-plugin tags are rejected before a package is loaded.
+pub fn installed_plugin_message_policy(
+    packages_root: &Path,
+    data_root: &Path,
+    plugin_id: &str,
+    namespaced_tag: &str,
+) -> Option<AgentPluginMessagePolicy> {
+    if !is_plugin_name(plugin_id) || !namespaced_tag.starts_with(&format!("plugin:{plugin_id}:")) {
+        return None;
+    }
+    load_one(&packages_root.join(plugin_id), data_root)
+        .summary
+        .message_policies
+        .into_iter()
+        .find(|policy| policy.tag == namespaced_tag)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginUpdateSummary {
     pub id: String,
@@ -1660,6 +1679,34 @@ mod tests {
             }]
         );
         assert_eq!(loaded.summary.warnings.len(), 3);
+    }
+
+    #[test]
+    fn resolves_only_namespaced_installed_plugin_policies() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("portable-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","extensions":{{"openagent":{{"message_policies":[{{"tag":"notice","user_visible":true,"model_visible":false}}]}}}}}}"#
+            ),
+        );
+        assert!(installed_plugin_message_policy(
+            &packages,
+            &data,
+            "portable-plugin",
+            "plugin:portable-plugin:notice"
+        )
+        .is_some());
+        assert!(installed_plugin_message_policy(
+            &packages,
+            &data,
+            "portable-plugin",
+            "plugin:other:notice"
+        )
+        .is_none());
     }
 
     #[test]
