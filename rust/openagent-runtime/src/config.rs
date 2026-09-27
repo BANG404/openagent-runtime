@@ -903,6 +903,9 @@ pub fn normalize_config(config: &mut Config) {
             && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
             && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
     });
+    if let Some(enabled) = config.agent_plugins_enabled.get("chat-groups") {
+        config.chat_groups_enabled = *enabled;
+    }
     for hook in &mut config.automation_hooks {
         hook.id = hook.id.trim().to_string();
         hook.name = hook.name.trim().to_string();
@@ -1873,7 +1876,10 @@ network = "restricted"
         config
             .agent_plugins_enabled
             .insert("chat-groups".into(), false);
+        config.chat_groups_enabled = true;
+        normalize_config(&mut config);
         assert!(!agent_plugin_enabled(&config, "chat-groups"));
+        assert!(!config.chat_groups_enabled);
     }
 
     #[test]
