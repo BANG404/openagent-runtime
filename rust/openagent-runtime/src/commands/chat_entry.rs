@@ -102,16 +102,28 @@ pub(super) async fn submit_agent_input_impl(
                     .map(|changed| SubmissionOutcome::ImmediateCommand { command, changed })
             }
             AgentCommand::Goal | AgentCommand::Graph => {
-                let kind = match command {
-                    AgentCommand::Goal => "goal",
-                    AgentCommand::Graph => "graph",
+                let command_name = match command {
+                    AgentCommand::Goal => "/goal",
+                    AgentCommand::Graph => "/graph",
                     AgentCommand::Compact => unreachable!(),
                 };
+                let kind = crate::agent_plugins::builtin_plugin_for_command(command_name)
+                    .filter(|plugin| {
+                        matches!(
+                            plugin.runtime,
+                            crate::agent_plugins::BuiltinPluginRuntime::Goal
+                                | crate::agent_plugins::BuiltinPluginRuntime::Graph
+                        )
+                    })
+                    .map(|plugin| plugin.id.to_string())
+                    .ok_or_else(|| {
+                        format!("No builtin plugin owns the command {command_name}")
+                    })?;
                 start_goal_or_graph_loop(
                     runtime,
                     state,
                     conv_id,
-                    kind.to_string(),
+                    kind,
                     argument,
                     Some(original_text),
                     parent_checkpoint_id,
