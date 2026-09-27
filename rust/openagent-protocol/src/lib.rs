@@ -33,6 +33,12 @@ pub struct CommandSpec {
     pub description_key: String,
     #[serde(default)]
     pub plugin_id: Option<String>,
+    /// Literal labels supplied by portable plugins. Builtin commands keep
+    /// using localized translation keys for compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +388,8 @@ fn runtime_spec(
             "goal" | "graph" => Some(name.to_string()),
             _ => None,
         },
+        label: None,
+        description: None,
     }
 }
 
@@ -393,6 +401,8 @@ fn client_spec(name: &str, label_key: &str, description_key: &str) -> CommandSpe
         label_key: label_key.to_string(),
         description_key: description_key.to_string(),
         plugin_id: None,
+        label: None,
+        description: None,
     }
 }
 

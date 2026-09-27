@@ -2223,7 +2223,7 @@ async fn agent_commands(
     headers: HeaderMap,
 ) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    Ok(Json(openagent_protocol::command_specs()))
+    Ok(Json(super::agent_commands_for_state(state.runtime.state()).await))
 }
 
 async fn remote_preferences(

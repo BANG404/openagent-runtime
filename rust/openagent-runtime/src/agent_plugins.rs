@@ -3,6 +3,7 @@ use crate::config::{
 };
 use crate::skills::SkillMetadata;
 use http::{HeaderName, HeaderValue};
+use openagent_protocol::{CommandArgument, CommandOwner, CommandSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -70,6 +71,36 @@ pub struct AgentPluginAutomationHookSummary {
     pub matcher: String,
     pub timeout_secs: u64,
     pub command: String,
+}
+
+/// A portable plugin command exposed through the shared slash-command catalog.
+/// The executable path and timeout are retained only inside the Runtime
+/// loader; frontend descriptors never receive package filesystem details.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginCommandSummary {
+    pub id: String,
+    pub name: String,
+    pub argument: String,
+    pub label: String,
+    pub description: String,
+    #[serde(skip_serializing)]
+    pub command: String,
+    #[serde(skip_serializing)]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentPluginCommand {
+    pub summary: AgentPluginCommandSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledPluginCommand {
+    pub plugin_id: String,
+    pub name: String,
+    pub argument: String,
+    pub command: String,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -246,6 +277,7 @@ pub struct AgentPluginSummary {
     pub repository: Option<String>,
     pub capabilities: Vec<String>,
     pub commands: Vec<String>,
+    pub command_specs: Vec<AgentPluginCommandSummary>,
     pub message_policies: Vec<AgentPluginMessagePolicy>,
     pub skills: Vec<AgentPluginSkillSummary>,
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
@@ -258,6 +290,7 @@ pub struct AgentPluginSummary {
 #[derive(Debug, Clone)]
 pub struct LoadedAgentPlugin {
     pub summary: AgentPluginSummary,
+    pub commands: Vec<AgentPluginCommand>,
     pub skills: Vec<SkillMetadata>,
     pub mcp_servers: Vec<McpServerConfig>,
 }
@@ -270,6 +303,7 @@ struct Manifest {
     repository: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
+    commands: Vec<AgentPluginCommandSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
@@ -293,6 +327,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             repository: None,
             capabilities: Vec::new(),
             commands: Vec::new(),
+            command_specs: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
@@ -301,6 +336,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             warnings: Vec::new(),
             error: Some(error.into()),
         },
+        commands: Vec::new(),
         skills: Vec::new(),
         mcp_servers: Vec::new(),
     }
@@ -361,22 +397,23 @@ fn parse_openagent_extensions(
     warnings: &mut Vec<String>,
 ) -> (
     Vec<String>,
+    Vec<AgentPluginCommandSummary>,
     Vec<AgentPluginMessagePolicy>,
     Vec<AgentPluginSidebarViewSummary>,
     Vec<AgentPluginAutomationHookSummary>,
 ) {
     let Some(extensions) = object.get("extensions") else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(extensions) = extensions.as_object() else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(openagent) = extensions.get("openagent") else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(openagent) = openagent.as_object() else {
         warnings.push("Ignored non-object extensions.openagent".to_string());
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -386,6 +423,65 @@ fn parse_openagent_extensions(
             Vec::new()
         }
     };
+    let mut commands = Vec::new();
+    if let Some(value) = openagent.get("commands") {
+        let entries = match value.as_array() {
+            Some(entries) => entries.as_slice(),
+            None => {
+                warnings.push("Disabled plugin commands: 'commands' must be an array".to_string());
+                &[]
+            }
+        };
+        for (index, value) in entries.iter().enumerate() {
+            let Some(entry) = value.as_object() else {
+                warnings.push(format!("Skipped plugin command {index}: entry must be an object"));
+                continue;
+            };
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+            let label = entry.get("label").and_then(Value::as_str).unwrap_or_default();
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let argument = entry
+                .get("argument")
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            let command = entry.get("command").and_then(Value::as_str).unwrap_or_default();
+            let timeout_secs = entry
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30);
+            let unknown = entry.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "id" | "label" | "description" | "argument" | "command" | "timeout_secs"
+                )
+            });
+            if unknown
+                || !is_plugin_name(id)
+                || label.trim().is_empty()
+                || description.trim().is_empty()
+                || !matches!(argument, "none" | "required_text")
+                || !component_path(command)
+                || !(1..=300).contains(&timeout_secs)
+            {
+                warnings.push(format!(
+                    "Skipped plugin command {index}: invalid id, argument, command, or timeout"
+                ));
+                continue;
+            }
+            commands.push(AgentPluginCommandSummary {
+                id: format!("plugin:{plugin_name}:{id}"),
+                name: format!("{plugin_name}:{id}"),
+                argument: argument.to_string(),
+                label: label.to_string(),
+                description: description.to_string(),
+                command: command.to_string(),
+                timeout_secs,
+            });
+        }
+    }
     let mut message_policies = Vec::new();
     if let Some(value) = openagent.get("message_policies") {
         let entries = match value.as_array() {
@@ -551,6 +647,7 @@ fn parse_openagent_extensions(
     }
     (
         capabilities,
+        commands,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -634,7 +731,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     }
 
     let mut extension_warnings = Vec::new();
-    let (capabilities, message_policies, sidebar_views, automation_hooks) =
+    let (capabilities, commands, message_policies, sidebar_views, automation_hooks) =
         parse_openagent_extensions(object, &name, &mut extension_warnings);
     warnings.extend(extension_warnings);
     Ok(Manifest {
@@ -644,6 +741,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         repository: string_field(object, "repository")?,
         warnings,
         capabilities,
+        commands,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -1106,6 +1204,24 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     let mut warnings = manifest.warnings;
     let skills = discover_skills(&root, &manifest.name, &mut warnings);
     let mcp_servers = parse_mcp_servers(&root, data_root, &manifest.name, &mut warnings);
+    let commands = manifest
+        .commands
+        .into_iter()
+        .filter_map(|summary| {
+            let path = root.join(&summary.command);
+            let valid = contained_existing(&root, &path)
+                .ok()
+                .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|meta| meta.is_file()));
+            if !valid {
+                warnings.push(format!(
+                    "Skipped plugin command '{}': executable is missing or outside the plugin root",
+                    summary.name
+                ));
+                return None;
+            }
+            Some(AgentPluginCommand { summary })
+        })
+        .collect::<Vec<_>>();
     let summary = AgentPluginSummary {
         id: manifest.name.clone(),
         name: manifest.name.clone(),
@@ -1116,7 +1232,11 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         path: root.to_string_lossy().into_owned(),
         repository: manifest.repository,
         capabilities: manifest.capabilities,
-        commands: Vec::new(),
+        commands: commands
+            .iter()
+            .map(|command| format!("/{}", command.summary.name))
+            .collect(),
+        command_specs: commands.iter().map(|command| command.summary.clone()).collect(),
         message_policies: manifest.message_policies,
         skills: skills
             .iter()
@@ -1148,6 +1268,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     };
     LoadedAgentPlugin {
         summary,
+        commands,
         skills,
         mcp_servers,
     }
@@ -1176,6 +1297,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                 .iter()
                 .map(|value| (*value).to_string())
                 .collect(),
+            command_specs: Vec::new(),
             message_policies: plugin
                 .message_policies
                 .iter()
@@ -1226,6 +1348,79 @@ pub async fn load_installed_plugins(
     tokio::task::spawn_blocking(move || load_all_blocking(&packages_root, &data_root))
         .await
         .unwrap_or_default()
+}
+
+/// Build the Runtime command projection for enabled portable plugins. The
+/// returned catalog intentionally contains only display and routing metadata;
+/// executable paths remain inside `LoadedAgentPlugin` for the submit path.
+pub async fn installed_plugin_command_specs(
+    packages_root: &Path,
+    data_root: &Path,
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+) -> Vec<CommandSpec> {
+    load_installed_plugins(packages_root, data_root)
+        .await
+        .into_iter()
+        .filter(|plugin| {
+            enabled_plugins
+                .get(&plugin.summary.id)
+                .copied()
+                .unwrap_or(true)
+                && plugin.summary.error.is_none()
+        })
+        .flat_map(|plugin| {
+            let plugin_id = plugin.summary.id.clone();
+            plugin.summary.command_specs.into_iter().map(move |command| CommandSpec {
+                name: command.name,
+                owner: CommandOwner::Runtime,
+                argument: match command.argument.as_str() {
+                    "required_text" => CommandArgument::RequiredText,
+                    _ => CommandArgument::None,
+                },
+                label_key: String::new(),
+                description_key: String::new(),
+                plugin_id: Some(plugin_id.clone()),
+                label: Some(command.label),
+                description: Some(command.description),
+            })
+        })
+        .collect()
+}
+
+/// Resolve one user-facing namespaced command to a contained executable.
+/// Symlinks are canonicalized again at dispatch time so an installed package
+/// cannot redirect command execution outside its package root.
+pub async fn resolve_installed_plugin_command(
+    packages_root: &Path,
+    data_root: &Path,
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    name: &str,
+) -> Option<InstalledPluginCommand> {
+    let plugins = load_installed_plugins(packages_root, data_root).await;
+    let plugin = plugins.into_iter().find(|plugin| {
+        enabled_plugins
+            .get(&plugin.summary.id)
+            .copied()
+            .unwrap_or(true)
+            && plugin.summary.error.is_none()
+            && plugin.commands.iter().any(|command| command.summary.name == name)
+    })?;
+    let command = plugin
+        .commands
+        .into_iter()
+        .find(|command| command.summary.name == name)?;
+    let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
+    let executable = std::fs::canonicalize(root.join(&command.summary.command)).ok()?;
+    if !executable.starts_with(&root) || !std::fs::metadata(&executable).ok()?.is_file() {
+        return None;
+    }
+    Some(InstalledPluginCommand {
+        plugin_id: plugin.summary.id,
+        name: command.summary.name,
+        argument: command.summary.argument,
+        command: shell_quote_path(&executable),
+        timeout_secs: command.summary.timeout_secs,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1683,6 +1878,69 @@ mod tests {
             }]
         );
         assert_eq!(loaded.summary.warnings.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn loads_and_filters_portable_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("command-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"command-plugin","extensions":{{"openagent":{{"commands":[{{"id":"summarize","label":"Summarize","description":"Summarize the conversation","argument":"required_text","command":"bin/run.cmd","timeout_secs":12}}]}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/run.cmd"), "@echo off\necho prompt\n");
+
+        let loaded = load_one(&root, &data);
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(loaded.summary.commands, vec!["/command-plugin:summarize"]);
+        assert_eq!(loaded.summary.command_specs.len(), 1);
+        assert_eq!(loaded.summary.command_specs[0].id, "plugin:command-plugin:summarize");
+        assert_eq!(loaded.summary.command_specs[0].argument, "required_text");
+
+        let enabled = std::collections::BTreeMap::from([("command-plugin".to_string(), true)]);
+        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "command-plugin:summarize");
+        assert_eq!(specs[0].plugin_id.as_deref(), Some("command-plugin"));
+        assert_eq!(specs[0].label.as_deref(), Some("Summarize"));
+
+        let disabled = std::collections::BTreeMap::from([("command-plugin".to_string(), false)]);
+        assert!(installed_plugin_command_specs(&packages, &data, &disabled)
+            .await
+            .is_empty());
+
+        let resolved = resolve_installed_plugin_command(
+            &packages,
+            &data,
+            &enabled,
+            "command-plugin:summarize",
+        )
+        .await
+        .expect("valid command should resolve");
+        assert_eq!(resolved.plugin_id, "command-plugin");
+        assert_eq!(resolved.timeout_secs, 12);
+        assert!(resolved.command.contains("run.cmd"));
+    }
+
+    #[test]
+    fn rejects_invalid_portable_command_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("command-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"command-plugin","extensions":{{"openagent":{{"commands":[{{"id":"bad-path","command":"../outside","argument":"none"}},{{"id":"bad-argument","command":"bin/run","argument":"optional"}},{{"id":"bad-timeout","command":"bin/run","timeout_secs":0}},{{"id":"unknown-field","command":"bin/run","extra":true}}]}}}}}}"#
+            ),
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert!(loaded.summary.command_specs.is_empty());
+        assert_eq!(loaded.summary.warnings.len(), 4);
     }
 
     #[test]

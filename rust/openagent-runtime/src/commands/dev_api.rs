@@ -317,7 +317,7 @@ async fn agent_commands(
     headers: HeaderMap,
 ) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, ApiError> {
     authorize(&headers, &state)?;
-    Ok(Json(openagent_protocol::command_specs()))
+    Ok(Json(super::agent_commands_for_state(state.runtime.state()).await))
 }
 
 async fn resolve_input_contract(

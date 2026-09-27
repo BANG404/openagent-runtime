@@ -39,6 +39,8 @@ export interface AgentCommandSpec {
   label_key: string;
   description_key: string;
   plugin_id: string | null;
+  label?: string | null;
+  description?: string | null;
 }
 
 export interface SubmitAgentInputRequest {

@@ -22,6 +22,59 @@ pub(super) async fn submit_agent_input_impl(
     } = request;
     let resolved = resolve_input(&text).map_err(|error| error.to_string())?;
 
+    // Portable plugin commands are intentionally resolved after the shared
+    // protocol parser: unknown slash tokens remain ordinary chat unless an
+    // enabled installed plugin owns the namespaced command.
+    if matches!(&resolved, ResolvedInput::Chat { .. }) {
+        if let Some(plugin_command) = resolve_plugin_command(state, &text).await? {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "conversation_id": &conv_id,
+                "plugin_id": &plugin_command.plugin_id,
+                "command": &plugin_command.name,
+                "argument": &plugin_command.argument_text,
+                "input": &text,
+            }))
+            .map_err(|error| error.to_string())?;
+            let output = crate::terminal::run_automation_command(
+                &state.config,
+                &state.current_workspace,
+                state.process_sandbox.as_ref(),
+                &plugin_command.command,
+                &payload,
+                plugin_command.timeout_secs,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            if output.exit_code != Some(0) {
+                let detail = if output.stderr.trim().is_empty() {
+                    "plugin command failed".to_string()
+                } else {
+                    output.stderr.trim().to_string()
+                };
+                return Err(detail);
+            }
+            let expanded = output.stdout.trim().to_string();
+            if expanded.is_empty() {
+                return Err("plugin command returned an empty prompt".to_string());
+            }
+            return run_chat_input(
+                runtime,
+                state,
+                conv_id,
+                expanded,
+                parent_checkpoint_id,
+                branch_id,
+                attachment_paths,
+                contexts,
+                model_binding,
+                user_message_id,
+                assistant_message_id,
+            )
+            .await
+            .map(|_| SubmissionOutcome::RunCompleted);
+        }
+    }
+
     match resolved {
         ResolvedInput::Chat { text } => run_chat_input(
             runtime,
@@ -82,6 +135,80 @@ pub(super) async fn submit_agent_input_impl(
 /// Exposes the canonical command catalog to UI and SDK adapters.
 pub fn agent_commands() -> Vec<CommandSpec> {
     command_specs()
+}
+
+struct ResolvedPluginCommand {
+    plugin_id: String,
+    name: String,
+    command: String,
+    timeout_secs: u64,
+    argument_text: String,
+}
+
+async fn resolve_plugin_command(
+    state: &AppState,
+    input: &str,
+) -> Result<Option<ResolvedPluginCommand>, String> {
+    let Some(without_slash) = input.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let token_end = without_slash
+        .find(char::is_whitespace)
+        .unwrap_or(without_slash.len());
+    let name = without_slash[..token_end].to_ascii_lowercase();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let argument_text = without_slash[token_end..].trim().to_string();
+    let Some(roots) = state.agent_plugin_roots.as_ref() else {
+        return Ok(None);
+    };
+    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let Some(command) = crate::agent_plugins::resolve_installed_plugin_command(
+        &roots.packages,
+        &roots.data,
+        &enabled_plugins,
+        &name,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    match command.argument.as_str() {
+        "required_text" if argument_text.is_empty() => {
+            return Err(format!("/{name} requires a text argument"));
+        }
+        "none" if !argument_text.is_empty() => {
+            return Err(format!("/{name} does not accept an argument"));
+        }
+        _ => {}
+    }
+    Ok(Some(ResolvedPluginCommand {
+        plugin_id: command.plugin_id,
+        name: command.name,
+        command: command.command,
+        timeout_secs: command.timeout_secs,
+        argument_text,
+    }))
+}
+
+/// Resolve the command catalog against the currently installed and enabled
+/// portable plugins. Builtin commands remain sourced from the protocol crate.
+pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
+    let mut commands = command_specs();
+    let Some(roots) = state.agent_plugin_roots.as_ref() else {
+        return commands;
+    };
+    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    commands.extend(
+        crate::agent_plugins::installed_plugin_command_specs(
+            &roots.packages,
+            &roots.data,
+            &enabled_plugins,
+        )
+        .await,
+    );
+    commands
 }
 
 /// Side-effect-free parser endpoint for adapter contract tests.
