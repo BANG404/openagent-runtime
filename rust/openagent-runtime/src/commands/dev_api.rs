@@ -516,8 +516,11 @@ fn build_context_compaction_seed(threshold_tokens: usize, pending_text: &str) ->
         timestamp: now,
         first_token_at: None,
         completed_at: Some(now),
-        tags: Vec::new(),
-        metadata: None,
+            tags: Vec::new(),
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
+            metadata: None,
     };
     let mut seed = CheckpointData {
         // plan_compaction requires at least three historical provider messages.
@@ -1313,6 +1316,9 @@ mod tests {
             first_token_at: None,
             completed_at: None,
             tags: vec![AgentMessageTag::ContextCompaction],
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata: None,
         };
         let snapshot = CheckpointData {
@@ -1349,6 +1355,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
             file_change_ids: Vec::new(),
@@ -1385,6 +1394,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
             file_change_ids: Vec::new(),

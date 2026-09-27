@@ -752,7 +752,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         cancel_flag.clone(),
         state.current_workspace.clone(),
         state.process_sandbox.clone(),
-    );
+    )
+    .with_plugin_roots(state.agent_plugin_roots.clone());
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
     // Queue: positional match between tool-call and tool-result events.
@@ -1557,6 +1558,7 @@ pub async fn run_background_chat_hook(
         system_prompt: None,
         tools: None,
         tags: Vec::new(),
+        plugin_tags: Vec::new(),
     };
     {
         let mem = state.conversation_memory.lock().await;

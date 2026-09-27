@@ -85,6 +85,10 @@ pub struct ChatMessageRecord {
     pub tools: Option<String>,
     #[serde(default)]
     pub tags: Vec<AgentMessageTag>,
+    /// Namespaced tags emitted by installed plugins. Builtin tags remain in
+    /// `tags` for checkpoint compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_tags: Vec<String>,
 }
 
 /// A locally persisted, read-only record of a background model task. These are
@@ -356,6 +360,9 @@ pub fn finalize_cancelled_checkpoint(data: &mut CheckpointData, completed_at: i6
         first_token_at: None,
         completed_at: Some(completed_at),
         tags: Vec::new(),
+        plugin_tags: Vec::new(),
+        plugin_user_visible: true,
+        plugin_model_visible: true,
         metadata: None,
     });
 }
@@ -451,11 +458,25 @@ pub struct CheckpointMessage {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub tags: Vec<AgentMessageTag>,
+    /// Namespaced plugin tags carried by this durable message. The Runtime
+    /// validates their audience policy before appending them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_tags: Vec<String>,
+    /// Audience projection for `plugin_tags`. These fields are persisted so a
+    /// checkpoint can be rendered and replayed without reloading plugin code.
+    #[serde(default = "default_plugin_visible")]
+    pub plugin_user_visible: bool,
+    #[serde(default = "default_plugin_visible")]
+    pub plugin_model_visible: bool,
     /// Provider-only metadata attached to the user message that started the
     /// turn. It is restored into a hidden provider text block and never
     /// rendered as user-authored transcript content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ProviderMessageMetadata>,
+}
+
+fn default_plugin_visible() -> bool {
+    true
 }
 
 /// Stable environment facts captured when a user submits a message.
@@ -494,6 +515,9 @@ impl CheckpointMessage {
             first_token_at: record.first_token_at,
             completed_at: record.completed_at,
             tags: record.tags.clone(),
+            plugin_tags: record.plugin_tags.clone(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata: None,
         }
     }
@@ -525,6 +549,9 @@ impl CheckpointMessage {
             first_token_at: None,
             completed_at: None,
             tags: tag.into_iter().collect(),
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata,
         }
     }
@@ -1378,6 +1405,8 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
                     .tags
                     .iter()
                     .all(|tag| tag.visibility().model_visible)
+                && (!message.plugin_tags.is_empty() && message.plugin_model_visible
+                    || message.plugin_tags.is_empty())
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();
@@ -2253,6 +2282,7 @@ mod checkpoint_message_tests {
             system_prompt: None,
             tools: None,
             tags: Vec::new(),
+            plugin_tags: Vec::new(),
         });
         let protocol = CheckpointMessage::from_provider(SerializableMessage::User {
             content: vec![SerializableContent::Text {
@@ -2293,6 +2323,9 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             },
             CheckpointMessage {
@@ -2305,6 +2338,9 @@ mod checkpoint_message_tests {
                 first_token_at: Some(120),
                 completed_at: Some(150),
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             },
         ];
@@ -2442,6 +2478,44 @@ mod checkpoint_message_tests {
     }
 
     #[test]
+    fn plugin_message_audience_is_persisted_and_projected() {
+        let message = CheckpointMessage {
+            id: "plugin-message".into(),
+            role: "assistant".into(),
+            content: vec![SerializableContent::Text {
+                text: "approval required".into(),
+            }],
+            items: None,
+            status: CheckpointMessageStatus::Completed,
+            timestamp: 1,
+            first_token_at: None,
+            completed_at: Some(1),
+            tags: Vec::new(),
+            plugin_tags: vec!["plugin:demo:approval".into()],
+            plugin_user_visible: true,
+            plugin_model_visible: false,
+            metadata: None,
+        };
+        let encoded = serde_json::to_value(CheckpointData {
+            messages: vec![message.clone()],
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        })
+        .unwrap();
+        let restored: CheckpointData = serde_json::from_value(encoded).unwrap();
+        assert_eq!(restored.messages[0].plugin_tags, message.plugin_tags);
+        assert!(checkpoint_agent_messages(&restored.messages).is_empty());
+
+        let mut model_message = message;
+        model_message.plugin_model_visible = true;
+        assert!(matches!(
+            checkpoint_agent_messages(&[model_message])[0],
+            SerializableMessage::Assistant { .. }
+        ));
+    }
+
+    #[test]
     fn checkpoint_round_trip_preserves_branch_local_goal_state() {
         let checkpoint = CheckpointData {
             messages: Vec::new(),
@@ -2535,6 +2609,9 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata: None,
         }];
 
@@ -2718,6 +2795,9 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata: None,
         };
         let mut messages = vec![original.clone()];
@@ -2790,6 +2870,9 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             },
             CheckpointMessage {
@@ -2804,6 +2887,9 @@ mod checkpoint_message_tests {
                 first_token_at: None,
                 completed_at: Some(3),
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             },
         ];
@@ -2838,6 +2924,9 @@ mod checkpoint_message_tests {
             first_token_at: None,
             completed_at: None,
             tags: Vec::new(),
+            plugin_tags: Vec::new(),
+            plugin_user_visible: true,
+            plugin_model_visible: true,
             metadata: None,
         };
 

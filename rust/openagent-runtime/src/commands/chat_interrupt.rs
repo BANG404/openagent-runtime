@@ -676,7 +676,8 @@ pub(super) async fn resume_interrupted_chat_impl(
         cancel_flag.clone(),
         state.current_workspace.clone(),
         state.process_sandbox.clone(),
-    );
+    )
+    .with_plugin_roots(state.agent_plugin_roots.clone());
     let tool_defs = tool_server_handle
         .get_tool_defs(None)
         .await

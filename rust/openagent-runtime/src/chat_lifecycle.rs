@@ -160,6 +160,7 @@ pub(crate) struct ChatLifecycleHook {
     turn_control: Arc<ChatCancellation>,
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
+    plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
     context_compaction_threshold: Arc<AtomicUsize>,
     active_tools: Option<Arc<Vec<String>>>,
     tool_server_handle: Option<rig::tool::server::ToolServerHandle>,
@@ -594,6 +595,9 @@ impl PromptCheckpointWriter {
                 first_token_at: None,
                 completed_at: Some(timestamp),
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             });
         }
@@ -1010,6 +1014,53 @@ impl PromptCheckpointWriter {
         );
     }
 
+    /// Persist a policy-validated plugin lifecycle message in the canonical
+    /// checkpoint stream. Plugin messages never use the builtin enum tag.
+    pub(crate) async fn append_plugin_message(
+        &self,
+        text: String,
+        tag: String,
+        user_visible: bool,
+        model_visible: bool,
+    ) {
+        if !user_visible && !model_visible {
+            return;
+        }
+        let _update = self.snapshot_update_lock.lock().await;
+        let timestamp = Self::now_ms();
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .entry(self.conv_id.clone())
+                .or_insert_with(|| CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: None,
+                    flow: None,
+                });
+            snapshot.messages.push(CheckpointMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: vec![SerializableContent::Text { text }],
+                items: None,
+                status: CheckpointMessageStatus::Completed,
+                timestamp,
+                first_token_at: None,
+                completed_at: Some(timestamp),
+                tags: Vec::new(),
+                plugin_tags: vec![tag],
+                plugin_user_visible: user_visible,
+                plugin_model_visible: model_visible,
+                metadata: None,
+            });
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
     /// Persist the canonical application snapshot for every terminal phase.
     /// Stream completion, cancellation, failure, and interruption all use this
     /// path; provider-returned histories are never merged into the snapshot.
@@ -1054,6 +1105,9 @@ impl PromptCheckpointWriter {
                     first_token_at: None,
                     completed_at: None,
                     tags: Vec::new(),
+                    plugin_tags: Vec::new(),
+                    plugin_user_visible: true,
+                    plugin_model_visible: true,
                     metadata: None,
                 });
             }
@@ -1230,6 +1284,7 @@ impl ChatLifecycleHook {
             turn_control,
             workspace,
             process_sandbox,
+            plugin_roots: None,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
             active_tools: None,
             tool_server_handle: None,
@@ -1247,6 +1302,14 @@ impl ChatLifecycleHook {
             session_started_hook_fired: Arc::new(AtomicBool::new(false)),
             prompt_submit_hook_fired: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn with_plugin_roots(
+        mut self,
+        plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
+    ) -> Self {
+        self.plugin_roots = plugin_roots;
+        self
     }
 
     pub(crate) fn with_active_tools(mut self, active_tools: Vec<String>) -> Self {
@@ -1364,10 +1427,7 @@ impl ChatLifecycleHook {
         run_id: &str,
         turn: usize,
     ) -> Vec<String> {
-        crate::automation_hooks::run_automation_hooks(
-            self.config.clone(),
-            self.workspace.clone(),
-            self.process_sandbox.clone(),
+        self.run_automation_invocation(
             event,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1380,6 +1440,41 @@ impl ChatLifecycleHook {
             },
         )
         .await
+    }
+
+    async fn run_automation_invocation<'a>(
+        &self,
+        event: AutomationHookEvent,
+        invocation: crate::automation_hooks::AutomationHookInvocation<'a>,
+    ) -> Vec<String> {
+        let messages = crate::automation_hooks::run_automation_hook_messages(
+            self.config.clone(),
+            self.workspace.clone(),
+            self.process_sandbox.clone(),
+            event,
+            invocation,
+            self.plugin_roots.as_ref(),
+        )
+        .await;
+        let mut model_context = Vec::new();
+        for message in messages {
+            if let Some(tag) = message.tag.clone() {
+                if let Some(writer) = self.checkpoint_writer.as_ref() {
+                    writer
+                        .append_plugin_message(
+                            message.text.clone(),
+                            tag,
+                            message.user_visible,
+                            message.model_visible,
+                        )
+                        .await;
+                }
+            }
+            if message.model_visible {
+                model_context.push(message.text);
+            }
+        }
+        model_context
     }
 }
 
@@ -1459,10 +1554,7 @@ impl AgentHook for ChatLifecycleHook {
         }
 
         let run_id = ctx.run_id().to_string();
-        let messages = crate::automation_hooks::run_automation_hooks(
-            self.config.clone(),
-            self.workspace.clone(),
-            self.process_sandbox.clone(),
+        let messages = self.run_automation_invocation(
             AutomationHookEvent::AfterModel,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1518,10 +1610,7 @@ impl AgentHook for ChatLifecycleHook {
     ) -> ToolCallAction {
         self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
-        let messages = crate::automation_hooks::run_automation_hooks(
-            self.config.clone(),
-            self.workspace.clone(),
-            self.process_sandbox.clone(),
+        let messages = self.run_automation_invocation(
             AutomationHookEvent::BeforeTool,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1540,10 +1629,7 @@ impl AgentHook for ChatLifecycleHook {
                 .await
                 .insert(event.internal_call_id.to_string(), messages);
         }
-        let permission_context = crate::automation_hooks::run_automation_hooks(
-            self.config.clone(),
-            self.workspace.clone(),
-            self.process_sandbox.clone(),
+        let permission_context = self.run_automation_invocation(
             AutomationHookEvent::PermissionRequest,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1668,10 +1754,7 @@ impl AgentHook for ChatLifecycleHook {
             .unwrap_or_default();
         let run_id = ctx.run_id().to_string();
         messages.extend(
-            crate::automation_hooks::run_automation_hooks(
-                self.config.clone(),
-                self.workspace.clone(),
-                self.process_sandbox.clone(),
+            self.run_automation_invocation(
                 AutomationHookEvent::AfterTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
@@ -1835,10 +1918,7 @@ impl AgentHook for ChatLifecycleHook {
         let mut automation_context = std::mem::take(&mut *self.pending_model_context.lock().await);
         automation_context.extend(lifecycle_context);
         automation_context.extend(
-            crate::automation_hooks::run_automation_hooks(
-                self.config.clone(),
-                self.workspace.clone(),
-                self.process_sandbox.clone(),
+            self.run_automation_invocation(
                 AutomationHookEvent::BeforeModel,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
@@ -2523,6 +2603,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
         );
@@ -2859,6 +2942,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
         );
@@ -2943,6 +3029,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
         );
@@ -3018,6 +3107,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
         );
@@ -3082,6 +3174,9 @@ mod tests {
                 first_token_at: None,
                 completed_at: None,
                 tags: Vec::new(),
+                plugin_tags: Vec::new(),
+                plugin_user_visible: true,
+                plugin_model_visible: true,
                 metadata: None,
             }],
         );

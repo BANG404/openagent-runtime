@@ -145,6 +145,9 @@ export interface CheckpointMessage {
   first_token_at: number | null;
   completed_at: number | null;
   tags: AgentMessageTag[];
+  plugin_tags?: string[];
+  plugin_user_visible?: boolean;
+  plugin_model_visible?: boolean;
   system_prompt: string | null;
   tools: string | null;
 }

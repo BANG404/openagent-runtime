@@ -122,6 +122,7 @@ async fn run_chat_input(
         } else {
             Vec::new()
         },
+        plugin_tags: Vec::new(),
     };
     let is_chat_group_wake = text.starts_with("[chat_group:");
 
@@ -245,6 +246,7 @@ pub async fn create_context_compaction_diagnostic(
         system_prompt: None,
         tools: None,
         tags: Vec::new(),
+        plugin_tags: Vec::new(),
     };
     let runtime_for_task = runtime;
     let conv_id_for_task = conv_id.clone();

@@ -1,4 +1,5 @@
 use crate::config::{AutomationHookAction, AutomationHookConfig, AutomationHookEvent, Config};
+use crate::agent_plugins::AgentPluginRoots;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::tools::WorkspaceArc;
 use futures::future::join_all;
@@ -8,6 +9,23 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const MAX_AGENT_CONTEXT_BYTES: usize = 16 * 1024;
+
+/// A lifecycle message returned by a hook. Plugin tagged messages carry the
+/// policy-resolved audience chosen by the Runtime and are safe to persist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutomationHookMessage {
+    pub text: String,
+    pub tag: Option<String>,
+    pub user_visible: bool,
+    pub model_visible: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct StructuredHookOutput {
+    message: String,
+    #[serde(default)]
+    tag: Option<String>,
+}
 
 #[derive(Serialize)]
 pub(crate) struct AutomationHookInvocation<'a> {
@@ -78,16 +96,17 @@ async fn execute_hook(
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
-) -> Option<String> {
-    let context = match hook.action {
-        AutomationHookAction::AgentMessage { message } => message,
+    plugin_roots: Option<&AgentPluginRoots>,
+) -> Option<AutomationHookMessage> {
+    let context = match &hook.action {
+        AutomationHookAction::AgentMessage { message } => message.clone(),
         AutomationHookAction::Command { command } => {
             let started = std::time::Instant::now();
             let result = crate::terminal::run_automation_command(
                 &config,
                 &workspace,
                 process_sandbox.as_ref(),
-                &command,
+                command,
                 payload.as_slice(),
                 hook.timeout_secs,
             )
@@ -125,23 +144,84 @@ async fn execute_hook(
         }
     };
     let context = context.trim();
-    (!context.is_empty()).then(|| {
-        let label = if hook.name.is_empty() {
-            hook.id
-        } else {
-            hook.name
+    if context.is_empty() {
+        return None;
+    }
+    let structured = serde_json::from_str::<StructuredHookOutput>(context).ok();
+    let (text, tag, user_visible, model_visible) = if let Some(output) = structured {
+        let text = output.message.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let Some(raw_tag) = output.tag.filter(|tag| !tag.trim().is_empty()) else {
+            return Some(AutomationHookMessage {
+                text: format_hook_context(&hook, text),
+                tag: None,
+                user_visible: false,
+                model_visible: true,
+            });
         };
-        truncate_context(format!("[Automation hook: {label}]\n{context}"))
+        let Some(plugin_id) = hook.id.strip_prefix("plugin:").and_then(|id| id.split(':').next())
+        else {
+            tracing::warn!(hook_id = hook.id, "untrusted hook cannot emit a plugin message tag");
+            return None;
+        };
+        let namespaced_tag = if raw_tag.starts_with("plugin:") {
+            raw_tag.to_string()
+        } else {
+            format!("plugin:{plugin_id}:{}", raw_tag.trim())
+        };
+        let Some(roots) = plugin_roots else {
+            tracing::warn!(hook_id = hook.id, "plugin message tag rejected without plugin roots");
+            return None;
+        };
+        let Some(policy) = crate::agent_plugins::installed_plugin_message_policy(
+            &roots.packages,
+            &roots.data,
+            plugin_id,
+            &namespaced_tag,
+        ) else {
+            tracing::warn!(hook_id = hook.id, tag = namespaced_tag, "plugin message tag has no declared policy");
+            return None;
+        };
+        (
+            text.to_string(),
+            Some(namespaced_tag),
+            policy.user_visible,
+            policy.model_visible,
+        )
+    } else {
+        (format_hook_context(&hook, context), None, false, true)
+    };
+    (user_visible || model_visible).then(|| AutomationHookMessage {
+        text: if tag.is_some() {
+            truncate_context(text)
+        } else {
+            text
+        },
+        tag,
+        user_visible,
+        model_visible,
     })
 }
 
-pub(crate) async fn run_automation_hooks(
+fn format_hook_context(hook: &AutomationHookConfig, context: &str) -> String {
+        let label = if hook.name.is_empty() {
+            &hook.id
+        } else {
+            &hook.name
+        };
+        truncate_context(format!("[Automation hook: {label}]\n{context}"))
+}
+
+pub(crate) async fn run_automation_hook_messages(
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
     event: AutomationHookEvent,
     invocation: AutomationHookInvocation<'_>,
-) -> Vec<String> {
+    plugin_roots: Option<&AgentPluginRoots>,
+) -> Vec<AutomationHookMessage> {
     let hooks = config
         .lock()
         .await
@@ -174,12 +254,29 @@ pub(crate) async fn run_automation_hooks(
             config.clone(),
             workspace.clone(),
             process_sandbox.clone(),
+            plugin_roots,
         )
     }))
     .await
     .into_iter()
     .flatten()
     .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) async fn run_automation_hooks(
+    config: Arc<Mutex<Config>>,
+    workspace: WorkspaceArc,
+    process_sandbox: Option<SharedProcessSandbox>,
+    event: AutomationHookEvent,
+    invocation: AutomationHookInvocation<'_>,
+) -> Vec<String> {
+    run_automation_hook_messages(config, workspace, process_sandbox, event, invocation, None)
+        .await
+        .into_iter()
+        .filter(|message| message.model_visible)
+        .map(|message| message.text)
+        .collect()
 }
 
 #[cfg(test)]
