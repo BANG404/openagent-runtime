@@ -28,8 +28,6 @@ pub struct RuntimeBuilder {
     model_backends: HashMap<String, SharedModelBackend>,
     process_sandbox: Option<SharedProcessSandbox>,
     tool_servers: Option<(ToolServerHandle, ToolServerHandle)>,
-    // Agent Plugin support was removed; this field remains private only to
-    // preserve the state layout until the next SDK ABI revision.
     agent_plugin_roots: Option<AgentPluginRoots>,
 }
 
@@ -132,10 +130,24 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Configure the product-owned roots for portable Agent Plugins.
+    pub fn agent_plugin_roots(mut self, roots: AgentPluginRoots) -> Self {
+        self.agent_plugin_roots = Some(roots);
+        self
+    }
+
     pub fn build(self) -> Result<RuntimeBootstrap, RuntimeBuilderError> {
+        let mut config_value = self.config;
+        if let Some(roots) = self.agent_plugin_roots.as_ref() {
+            config_value.automation_hooks.extend(
+                crate::agent_plugins::automation_hooks_from_installed_plugins(
+                    &roots.packages,
+                    &roots.data,
+                ),
+            );
+        }
         for provider_id in self.model_backends.keys() {
-            if !self
-                .config
+            if !config_value
                 .providers
                 .iter()
                 .any(|provider| provider.enabled && provider.id == *provider_id)
@@ -145,8 +157,8 @@ impl RuntimeBuilder {
                 ));
             }
         }
-        let initial_locale = self.config.language.clone();
-        let config = Arc::new(Mutex::new(self.config));
+        let initial_locale = config_value.language.clone();
+        let config = Arc::new(Mutex::new(config_value));
         let workspace = self.workspace;
         let interrupt_channels: InterruptChannels = Arc::new(Mutex::new(HashMap::new()));
         let runtime_handle = SharedRuntimeHandle::default();

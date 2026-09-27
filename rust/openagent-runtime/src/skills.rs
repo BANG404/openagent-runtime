@@ -190,13 +190,20 @@ pub fn retain_role_skills(skills: &mut Vec<SkillMetadata>, role_skill_ids: Optio
     });
 }
 
-/// Compatibility shim for embedders compiled against the former plugin-aware
-/// loader. Agent Plugin packages are no longer discovered or loaded.
 pub async fn load_all_skills_with_plugins(
     workspace: Option<&str>,
-    _plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
+    plugin_roots: Option<&crate::agent_plugins::AgentPluginRoots>,
 ) -> Vec<SkillMetadata> {
-    load_all_skills(workspace).await
+    let mut skills = load_all_skills(workspace).await;
+    if let Some(roots) = plugin_roots {
+        for plugin in
+            crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
+        {
+            skills.extend(plugin.skills);
+        }
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    skills
 }
 
 fn frontmatter_bounds(content: &str) -> Option<(usize, usize)> {

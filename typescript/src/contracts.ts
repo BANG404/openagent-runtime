@@ -1,5 +1,6 @@
 import type {
   AgentRole,
+  AgentPluginSummary,
   AgentMemoryEntry,
   AskUserField,
   CheckpointMessage,
@@ -458,6 +459,19 @@ export interface DesktopProductCommandMap {
     response: AgentRole[];
   };
   list_skills: { request: Record<string, never>; response: unknown[] };
+  list_agent_plugins: {
+    request: Record<string, never>;
+    response: AgentPluginSummary[];
+  };
+  install_agent_plugin: {
+    request: { source: string };
+    response: AgentPluginSummary;
+  };
+  uninstall_agent_plugin: { request: { id: string }; response: void };
+  read_agent_plugin_asset: {
+    request: { plugin_id: string; entry: string };
+    response: { content: string; mime: string };
+  };
   save_agent_role: {
     request: {
       id: string | null;
@@ -575,6 +589,10 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_agent_roles",
   "list_agent_roles_for_workspace",
   "list_skills",
+  "list_agent_plugins",
+  "install_agent_plugin",
+  "uninstall_agent_plugin",
+  "read_agent_plugin_asset",
   "save_agent_role",
   "delete_agent_role",
   "trigger_memory_agent",

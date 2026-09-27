@@ -9,7 +9,7 @@ use openagent_runtime::commands::get_workspace_launch_context;
 use openagent_runtime::config::{self, ensure_global_memory, load_config};
 use openagent_runtime::conversation_memory::ConversationMemory;
 use openagent_runtime::state::OpenAgentRuntime;
-use openagent_runtime::{RuntimeBootstrap, RuntimeBuilder};
+use openagent_runtime::{agent_plugins::AgentPluginRoots, RuntimeBootstrap, RuntimeBuilder};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -247,6 +247,7 @@ fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstra
         .filter(|workspace| !workspace.is_empty());
     let mut builder = RuntimeBuilder::new(config)
         .conversation_memory(conversation_memory)
+        .agent_plugin_roots(AgentPluginRoots::under(config::config_dir()))
         .process_sandbox(
             openagent_runtime::process_sandbox::NativeProcessSandbox::new()
                 .with_state_root(config::config_dir().join("sandbox")),

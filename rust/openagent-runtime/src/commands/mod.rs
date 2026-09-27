@@ -82,6 +82,8 @@ mod chat_entry;
 pub use chat_entry::*;
 mod agent_facade;
 pub use agent_facade::*;
+mod agent_plugins;
+pub use agent_plugins::*;
 mod goals;
 pub(crate) use goals::*;
 mod chat_run;

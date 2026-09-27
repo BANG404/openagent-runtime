@@ -1232,6 +1232,17 @@ async fn desktop_product_operation(
                 )
             }
             "list_skills" => desktop_operation_value(super::list_skills(runtime_state).await?),
+            "list_agent_plugins" => {
+                desktop_operation_value(super::list_agent_plugins(runtime_state).await?)
+            }
+            "install_agent_plugin" => {
+                let source = desktop_operation_arg(&request.args, "source")?;
+                desktop_operation_value(super::install_agent_plugin(runtime_state, source).await?)
+            }
+            "uninstall_agent_plugin" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::uninstall_agent_plugin(runtime_state, id).await?)
+            }
             "save_agent_role" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
                 let name = desktop_operation_arg(&request.args, "name")?;

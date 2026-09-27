@@ -2,7 +2,11 @@ use super::*;
 
 pub async fn list_skills(state: &AppState) -> Result<Vec<SkillMetadata>, String> {
     let workspace = state.current_workspace.lock().await.clone();
-    Ok(skills::load_all_skills(workspace.as_deref()).await)
+    Ok(skills::load_all_skills_with_plugins(
+        workspace.as_deref(),
+        state.agent_plugin_roots.as_ref(),
+    )
+    .await)
 }
 
 pub async fn get_skill_content(path: String) -> Result<String, String> {
@@ -358,8 +362,15 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
 }
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
-    let _ = state;
-    config.mcp.servers.clone()
+    let mut servers = config.mcp.servers.clone();
+    if let Some(roots) = &state.agent_plugin_roots {
+        for plugin in
+            crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
+        {
+            servers.extend(plugin.mcp_servers);
+        }
+    }
+    servers
 }
 
 pub async fn save_mcp_servers(

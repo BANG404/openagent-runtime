@@ -193,6 +193,25 @@ export class OpenAgentClient {
     return this.transport.request("gateway.list_commands", {});
   }
 
+  listAgentPlugins(): Promise<import("./types").AgentPluginSummary[]> {
+    return this.invokeProduct("list_agent_plugins", {});
+  }
+
+  installAgentPlugin(source: string): Promise<import("./types").AgentPluginSummary> {
+    return this.invokeProduct("install_agent_plugin", { source });
+  }
+
+  uninstallAgentPlugin(id: string): Promise<void> {
+    return this.invokeProduct("uninstall_agent_plugin", { id });
+  }
+
+  readAgentPluginAsset(
+    pluginId: string,
+    entry: string,
+  ): Promise<{ content: string; mime: string }> {
+    return this.invokeProduct("read_agent_plugin_asset", { plugin_id: pluginId, entry });
+  }
+
   getRemotePreferences(): Promise<RemotePreferences> {
     return this.transport.request("gateway.get_preferences", {});
   }

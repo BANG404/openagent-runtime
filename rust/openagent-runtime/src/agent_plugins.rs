@@ -1,4 +1,6 @@
-use crate::config::{McpServerConfig, McpTransport};
+use crate::config::{
+    AutomationHookAction, AutomationHookConfig, AutomationHookEvent, McpServerConfig, McpTransport,
+};
 use crate::skills::SkillMetadata;
 use http::{HeaderName, HeaderValue};
 use serde::Serialize;
@@ -53,14 +55,40 @@ pub struct AgentPluginMcpSummary {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginSidebarViewSummary {
+    pub id: String,
+    pub title: String,
+    pub entry: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginAutomationHookSummary {
+    pub id: String,
+    pub event: String,
+    pub matcher: String,
+    pub timeout_secs: u64,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginAsset {
+    pub content: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
     pub id: String,
     pub name: String,
     pub version: Option<String>,
     pub description: Option<String>,
     pub path: String,
+    pub capabilities: Vec<String>,
     pub skills: Vec<AgentPluginSkillSummary>,
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
+    pub sidebar_views: Vec<AgentPluginSidebarViewSummary>,
+    pub automation_hooks: Vec<AgentPluginAutomationHookSummary>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
@@ -78,6 +106,9 @@ struct Manifest {
     version: Option<String>,
     description: Option<String>,
     warnings: Vec<String>,
+    capabilities: Vec<String>,
+    sidebar_views: Vec<AgentPluginSidebarViewSummary>,
+    automation_hooks: Vec<AgentPluginAutomationHookSummary>,
 }
 
 fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
@@ -93,8 +124,11 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             version: None,
             description: None,
             path: root.to_string_lossy().into_owned(),
+            capabilities: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
+            sidebar_views: Vec::new(),
+            automation_hooks: Vec::new(),
             warnings: Vec::new(),
             error: Some(error.into()),
         },
@@ -125,6 +159,171 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Result<Option<String>
                 .ok_or_else(|| format!("plugin.json field '{key}' must be a string"))
         })
         .transpose()
+}
+
+fn component_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !value.is_empty()
+        && !value.contains(':')
+        && !value.starts_with(['/', '\\'])
+        && !value.split(['/', '\\']).any(|part| part == "..")
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| !matches!(component, std::path::Component::ParentDir))
+}
+
+fn parse_openagent_extensions(
+    object: &Map<String, Value>,
+    plugin_name: &str,
+    warnings: &mut Vec<String>,
+) -> (
+    Vec<String>,
+    Vec<AgentPluginSidebarViewSummary>,
+    Vec<AgentPluginAutomationHookSummary>,
+) {
+    let Some(extensions) = object.get("extensions") else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Some(extensions) = extensions.as_object() else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Some(openagent) = extensions.get("openagent") else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let Some(openagent) = openagent.as_object() else {
+        warnings.push("Ignored non-object extensions.openagent".to_string());
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+
+    let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
+        Ok(values) => values,
+        Err(error) => {
+            warnings.push(format!("Ignored plugin capabilities: {error}"));
+            Vec::new()
+        }
+    };
+    let mut sidebar_views = Vec::new();
+    if let Some(value) = openagent.get("sidebar") {
+        let entries = match value.as_array() {
+            Some(entries) => entries.as_slice(),
+            None => {
+                warnings.push("Disabled plugin sidebar: 'sidebar' must be an array".to_string());
+                &[]
+            }
+        };
+        for (index, value) in entries.iter().enumerate() {
+            let Some(entry) = value.as_object() else {
+                warnings.push(format!(
+                    "Skipped sidebar view {index}: entry must be an object"
+                ));
+                continue;
+            };
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path = entry
+                .get("entry")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let scope = entry
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("global");
+            if !is_plugin_name(id) || title.trim().is_empty() || !component_path(path) {
+                warnings.push(format!(
+                    "Skipped sidebar view {index}: invalid id, title, or entry"
+                ));
+                continue;
+            }
+            if !matches!(scope, "global" | "workspace" | "conversation") {
+                warnings.push(format!(
+                    "Skipped sidebar view '{id}': unsupported scope '{scope}'"
+                ));
+                continue;
+            }
+            sidebar_views.push(AgentPluginSidebarViewSummary {
+                id: format!("plugin:{plugin_name}:{id}"),
+                title: title.to_string(),
+                entry: path.to_string(),
+                scope: scope.to_string(),
+            });
+        }
+    }
+
+    let mut automation_hooks = Vec::new();
+    if let Some(value) = openagent.get("automation") {
+        let entries = match value.as_array() {
+            Some(entries) => entries.as_slice(),
+            None => {
+                warnings
+                    .push("Disabled plugin automation: 'automation' must be an array".to_string());
+                &[]
+            }
+        };
+        for (index, value) in entries.iter().enumerate() {
+            let Some(entry) = value.as_object() else {
+                warnings.push(format!(
+                    "Skipped automation hook {index}: entry must be an object"
+                ));
+                continue;
+            };
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+            let event = entry
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let matcher = entry
+                .get("matcher")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let command = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let timeout_secs = entry
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(30);
+            let valid_event = matches!(
+                event,
+                "session_start"
+                    | "session_end"
+                    | "user_prompt_submit"
+                    | "subagent_start"
+                    | "subagent_stop"
+                    | "permission_request"
+                    | "pre_compact"
+                    | "post_compact"
+                    | "stop"
+                    | "interrupt"
+                    | "before_model"
+                    | "after_model"
+                    | "before_tool"
+                    | "after_tool"
+            );
+            if !is_plugin_name(id)
+                || !valid_event
+                || !(1..=300).contains(&timeout_secs)
+                || !component_path(command)
+            {
+                warnings.push(format!(
+                    "Skipped automation hook {index}: invalid id, event, or timeout"
+                ));
+                continue;
+            }
+            automation_hooks.push(AgentPluginAutomationHookSummary {
+                id: format!("plugin:{plugin_name}:{id}"),
+                event: event.to_string(),
+                matcher: matcher.to_string(),
+                timeout_secs,
+                command: command.to_string(),
+            });
+        }
+    }
+    (capabilities, sidebar_views, automation_hooks)
 }
 
 fn validate_manifest(root: &Path) -> Result<Manifest, String> {
@@ -203,11 +402,18 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         warnings.push("Ignored non-object plugin.json field 'extensions'".to_string());
     }
 
+    let mut extension_warnings = Vec::new();
+    let (capabilities, sidebar_views, automation_hooks) =
+        parse_openagent_extensions(object, &name, &mut extension_warnings);
+    warnings.extend(extension_warnings);
     Ok(Manifest {
         name,
         version: string_field(object, "version")?,
         description: string_field(object, "description")?,
         warnings,
+        capabilities,
+        sidebar_views,
+        automation_hooks,
     })
 }
 
@@ -673,6 +879,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         version: manifest.version,
         description: manifest.description,
         path: root.to_string_lossy().into_owned(),
+        capabilities: manifest.capabilities,
         skills: skills
             .iter()
             .map(|skill| AgentPluginSkillSummary {
@@ -696,6 +903,8 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
                 .to_string(),
             })
             .collect(),
+        sidebar_views: manifest.sidebar_views,
+        automation_hooks: manifest.automation_hooks,
         warnings,
         error: None,
     };
@@ -730,6 +939,84 @@ pub async fn load_installed_plugins(
     tokio::task::spawn_blocking(move || load_all_blocking(&packages_root, &data_root))
         .await
         .unwrap_or_default()
+}
+
+pub fn automation_hooks_from_installed_plugins(
+    packages_root: &Path,
+    data_root: &Path,
+) -> Vec<AutomationHookConfig> {
+    load_all_blocking(packages_root, data_root)
+        .into_iter()
+        .flat_map(|plugin| {
+            let plugin_name = plugin.summary.name;
+            plugin
+                .summary
+                .automation_hooks
+                .into_iter()
+                .filter_map(move |hook| {
+                    let event = serde_json::from_value::<AutomationHookEvent>(Value::String(
+                        hook.event.clone(),
+                    ))
+                    .ok()?;
+                    Some(AutomationHookConfig {
+                        id: hook.id,
+                        name: format!("{} automation", plugin_name),
+                        enabled: true,
+                        event,
+                        matcher: hook.matcher,
+                        timeout_secs: hook.timeout_secs,
+                        action: AutomationHookAction::Command {
+                            command: hook.command,
+                        },
+                    })
+                })
+        })
+        .collect()
+}
+
+pub async fn read_plugin_asset(
+    packages_root: PathBuf,
+    plugin_id: String,
+    entry: String,
+) -> Result<AgentPluginAsset, String> {
+    tokio::task::spawn_blocking(move || {
+        if !is_plugin_name(&plugin_id) || !component_path(&entry) {
+            return Err("Plugin asset entry must be a relative path".to_string());
+        }
+        let packages_root = std::fs::canonicalize(&packages_root)
+            .map_err(|error| format!("plugins directory is unavailable: {error}"))?;
+        let plugin_root = std::fs::canonicalize(packages_root.join(&plugin_id))
+            .map_err(|error| format!("plugin is unavailable: {error}"))?;
+        if plugin_root.parent() != Some(packages_root.as_path()) {
+            return Err("plugin root resolves outside the plugins directory".to_string());
+        }
+        let target = plugin_root.join(&entry);
+        let resolved = std::fs::canonicalize(&target)
+            .map_err(|error| format!("plugin asset is unavailable: {error}"))?;
+        if !resolved.starts_with(&plugin_root)
+            || !std::fs::metadata(&resolved)
+                .map_err(|error| format!("failed to inspect plugin asset: {error}"))?
+                .is_file()
+        {
+            return Err("plugin asset resolves outside the plugin root".to_string());
+        }
+        let bytes = std::fs::read(&resolved)
+            .map_err(|error| format!("failed to read plugin asset: {error}"))?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| "plugin sidebar entry must be UTF-8 HTML".to_string())?;
+        let mime = match resolved.extension().and_then(|value| value.to_str()) {
+            Some("htm") | Some("html") => "text/html; charset=utf-8",
+            Some("css") => "text/css; charset=utf-8",
+            Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+            _ => "text/plain; charset=utf-8",
+        };
+        Ok(AgentPluginAsset {
+            content,
+            mime: mime.to_string(),
+        })
+    })
+    .await
+    .map_err(|error| format!("plugin asset task failed: {error}"))?
 }
 
 fn copy_package(source: &Path, destination: &Path) -> Result<(), String> {
@@ -857,7 +1144,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","future":true}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
             ),
         );
         write(
@@ -879,6 +1166,14 @@ mod tests {
         assert!(loaded.summary.error.is_none());
         assert_eq!(loaded.skills.len(), 1);
         assert_eq!(loaded.mcp_servers.len(), 1);
+        assert_eq!(loaded.summary.capabilities, vec!["sidebar", "automation"]);
+        assert_eq!(loaded.summary.sidebar_views.len(), 1);
+        assert_eq!(
+            loaded.summary.sidebar_views[0].id,
+            "plugin:portable-plugin:dashboard"
+        );
+        assert_eq!(loaded.summary.automation_hooks.len(), 1);
+        assert_eq!(loaded.summary.automation_hooks[0].event, "after_tool");
         assert!(loaded
             .summary
             .warnings
@@ -889,6 +1184,14 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("legacy")));
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_plugin_components() {
+        assert!(!component_path("../ui/index.html"));
+        assert!(!component_path(r"ui\..\index.html"));
+        assert!(!component_path("C:/outside.html"));
+        assert!(!component_path("/outside.html"));
     }
 
     #[tokio::test]
