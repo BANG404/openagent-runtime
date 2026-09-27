@@ -1246,6 +1246,13 @@ async fn desktop_product_operation(
                 let id = desktop_operation_arg(&request.args, "id")?;
                 desktop_operation_value(super::uninstall_agent_plugin(runtime_state, id).await?)
             }
+            "read_agent_plugin_asset" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                let entry = desktop_operation_arg(&request.args, "entry")?;
+                desktop_operation_value(
+                    super::read_agent_plugin_asset(runtime_state, plugin_id, entry).await?,
+                )
+            }
             "save_agent_role" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
                 let name = desktop_operation_arg(&request.args, "name")?;
