@@ -79,6 +79,126 @@ pub struct AgentPluginMessagePolicy {
     pub model_visible: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinMessagePolicy {
+    pub tag: &'static str,
+    pub user_visible: bool,
+    pub model_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinPluginRuntime {
+    ChatGroups,
+    Goal,
+    Graph,
+    CuaDriver,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinAgentPluginRegistration {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub capabilities: &'static [&'static str],
+    pub commands: &'static [&'static str],
+    pub message_policies: &'static [BuiltinMessagePolicy],
+    pub mcp_server: Option<&'static str>,
+    pub runtime: BuiltinPluginRuntime,
+}
+
+const CHAT_GROUP_POLICIES: &[BuiltinMessagePolicy] = &[BuiltinMessagePolicy {
+    tag: "chat_group_mention",
+    user_visible: false,
+    model_visible: true,
+}];
+const GOAL_POLICIES: &[BuiltinMessagePolicy] = &[
+    BuiltinMessagePolicy {
+        tag: "goal_bootstrap",
+        user_visible: true,
+        model_visible: true,
+    },
+    BuiltinMessagePolicy {
+        tag: "goal_continuation",
+        user_visible: false,
+        model_visible: true,
+    },
+];
+const GRAPH_POLICIES: &[BuiltinMessagePolicy] = &[
+    BuiltinMessagePolicy {
+        tag: "graph_bootstrap",
+        user_visible: true,
+        model_visible: true,
+    },
+    BuiltinMessagePolicy {
+        tag: "graph_continuation",
+        user_visible: false,
+        model_visible: true,
+    },
+    BuiltinMessagePolicy {
+        tag: "graph_node_bootstrap",
+        user_visible: false,
+        model_visible: true,
+    },
+    BuiltinMessagePolicy {
+        tag: "graph_node_continuation",
+        user_visible: false,
+        model_visible: true,
+    },
+];
+
+pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
+    &[
+        BuiltinAgentPluginRegistration {
+            id: "chat-groups",
+            name: "Chat Groups",
+            description: "Mention-aware group conversations.",
+            capabilities: &["chat-groups"],
+            commands: &[],
+            message_policies: CHAT_GROUP_POLICIES,
+            mcp_server: None,
+            runtime: BuiltinPluginRuntime::ChatGroups,
+        },
+        BuiltinAgentPluginRegistration {
+            id: "goal",
+            name: "Goal Mode",
+            description: "Persistent goal execution through checkpoints.",
+            capabilities: &["command", "checkpoint"],
+            commands: &["/goal"],
+            message_policies: GOAL_POLICIES,
+            mcp_server: None,
+            runtime: BuiltinPluginRuntime::Goal,
+        },
+        BuiltinAgentPluginRegistration {
+            id: "graph",
+            name: "Graph Mode",
+            description: "Dependency graph execution through checkpoints.",
+            capabilities: &["command", "checkpoint"],
+            commands: &["/graph"],
+            message_policies: GRAPH_POLICIES,
+            mcp_server: None,
+            runtime: BuiltinPluginRuntime::Graph,
+        },
+        BuiltinAgentPluginRegistration {
+            id: "cua-driver",
+            name: "Cua Driver",
+            description: "Desktop control through the Cua Driver MCP server.",
+            capabilities: &["mcp", "desktop-control"],
+            commands: &[],
+            message_policies: &[],
+            mcp_server: Some("cua-driver"),
+            runtime: BuiltinPluginRuntime::CuaDriver,
+        },
+    ]
+}
+
+pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
+    builtin_plugin_registry()
+        .iter()
+        .flat_map(|plugin| plugin.message_policies)
+        .find(|policy| policy.tag == tag)
+        .map(|policy| (policy.user_visible, policy.model_visible))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginUpdateSummary {
     pub id: String,
@@ -130,6 +250,7 @@ struct Manifest {
     repository: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
+    message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
 }
@@ -200,27 +321,41 @@ fn component_path(value: &str) -> bool {
             .all(|component| !matches!(component, std::path::Component::ParentDir))
 }
 
+fn is_message_tag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !value.contains("--")
+        && !value.contains("__")
+        && !value.contains("..")
+}
+
 fn parse_openagent_extensions(
     object: &Map<String, Value>,
     plugin_name: &str,
     warnings: &mut Vec<String>,
 ) -> (
     Vec<String>,
+    Vec<AgentPluginMessagePolicy>,
     Vec<AgentPluginSidebarViewSummary>,
     Vec<AgentPluginAutomationHookSummary>,
 ) {
     let Some(extensions) = object.get("extensions") else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(extensions) = extensions.as_object() else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(openagent) = extensions.get("openagent") else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     let Some(openagent) = openagent.as_object() else {
         warnings.push("Ignored non-object extensions.openagent".to_string());
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -230,6 +365,49 @@ fn parse_openagent_extensions(
             Vec::new()
         }
     };
+    let mut message_policies = Vec::new();
+    if let Some(value) = openagent.get("message_policies") {
+        let entries = match value.as_array() {
+            Some(entries) => entries.as_slice(),
+            None => {
+                warnings.push(
+                    "Disabled plugin message policies: 'message_policies' must be an array"
+                        .to_string(),
+                );
+                &[]
+            }
+        };
+        for (index, value) in entries.iter().enumerate() {
+            let Some(entry) = value.as_object() else {
+                warnings.push(format!(
+                    "Skipped message policy {index}: entry must be an object"
+                ));
+                continue;
+            };
+            let tag = entry.get("tag").and_then(Value::as_str).unwrap_or_default();
+            let user_visible = entry.get("user_visible").and_then(Value::as_bool);
+            let model_visible = entry.get("model_visible").and_then(Value::as_bool);
+            let unknown = entry
+                .keys()
+                .any(|key| !matches!(key.as_str(), "tag" | "user_visible" | "model_visible"));
+            if unknown
+                || !is_message_tag(tag)
+                || user_visible.is_none()
+                || model_visible.is_none()
+                || !user_visible.unwrap_or(false) && !model_visible.unwrap_or(false)
+            {
+                warnings.push(format!(
+                    "Skipped message policy {index}: expected tag and at least one audience"
+                ));
+                continue;
+            }
+            message_policies.push(AgentPluginMessagePolicy {
+                tag: format!("plugin:{plugin_name}:{tag}"),
+                user_visible: user_visible.unwrap_or(false),
+                model_visible: model_visible.unwrap_or(false),
+            });
+        }
+    }
     let mut sidebar_views = Vec::new();
     if let Some(value) = openagent.get("sidebar") {
         let entries = match value.as_array() {
@@ -350,7 +528,12 @@ fn parse_openagent_extensions(
             });
         }
     }
-    (capabilities, sidebar_views, automation_hooks)
+    (
+        capabilities,
+        message_policies,
+        sidebar_views,
+        automation_hooks,
+    )
 }
 
 fn validate_manifest(root: &Path) -> Result<Manifest, String> {
@@ -430,7 +613,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     }
 
     let mut extension_warnings = Vec::new();
-    let (capabilities, sidebar_views, automation_hooks) =
+    let (capabilities, message_policies, sidebar_views, automation_hooks) =
         parse_openagent_extensions(object, &name, &mut extension_warnings);
     warnings.extend(extension_warnings);
     Ok(Manifest {
@@ -440,6 +623,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         repository: string_field(object, "repository")?,
         warnings,
         capabilities,
+        message_policies,
         sidebar_views,
         automation_hooks,
     })
@@ -911,7 +1095,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         repository: manifest.repository,
         capabilities: manifest.capabilities,
         commands: Vec::new(),
-        message_policies: Vec::new(),
+        message_policies: manifest.message_policies,
         skills: skills
             .iter()
             .map(|skill| AgentPluginSkillSummary {
@@ -948,119 +1132,51 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
 }
 
 pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
-    vec![
-        AgentPluginSummary {
-            id: "chat-groups".to_string(),
-            name: "Chat Groups".to_string(),
+    builtin_plugin_registry()
+        .iter()
+        .map(|plugin| AgentPluginSummary {
+            id: plugin.id.to_string(),
+            name: plugin.name.to_string(),
             builtin: true,
             version: None,
-            description: Some("Mention-aware group conversations.".to_string()),
-            path: "builtin://chat-groups".to_string(),
-            repository: None,
-            capabilities: vec!["chat-groups".to_string()],
-            commands: Vec::new(),
-            message_policies: vec![AgentPluginMessagePolicy {
-                tag: "chat_group_mention".to_string(),
-                user_visible: false,
-                model_visible: true,
-            }],
+            description: Some(plugin.description.to_string()),
+            path: format!("builtin://{}", plugin.id),
+            repository: (plugin.runtime == BuiltinPluginRuntime::CuaDriver)
+                .then(|| "https://github.com/trycua/cua".to_string()),
+            capabilities: plugin
+                .capabilities
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            commands: plugin
+                .commands
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            message_policies: plugin
+                .message_policies
+                .iter()
+                .map(|policy| AgentPluginMessagePolicy {
+                    tag: policy.tag.to_string(),
+                    user_visible: policy.user_visible,
+                    model_visible: policy.model_visible,
+                })
+                .collect(),
             skills: Vec::new(),
-            mcp_servers: Vec::new(),
+            mcp_servers: plugin
+                .mcp_server
+                .map(|name| AgentPluginMcpSummary {
+                    name: name.to_string(),
+                    transport: "stdio".to_string(),
+                })
+                .into_iter()
+                .collect(),
             sidebar_views: Vec::new(),
             automation_hooks: Vec::new(),
             warnings: Vec::new(),
             error: None,
-        },
-        AgentPluginSummary {
-            id: "goal".to_string(),
-            name: "Goal Mode".to_string(),
-            builtin: true,
-            version: None,
-            description: Some("Persistent goal execution through checkpoints.".to_string()),
-            path: "builtin://goal".to_string(),
-            repository: None,
-            capabilities: vec!["command".to_string(), "checkpoint".to_string()],
-            commands: vec!["/goal".to_string()],
-            message_policies: vec![
-                AgentPluginMessagePolicy {
-                    tag: "goal_bootstrap".to_string(),
-                    user_visible: true,
-                    model_visible: true,
-                },
-                AgentPluginMessagePolicy {
-                    tag: "goal_continuation".to_string(),
-                    user_visible: false,
-                    model_visible: true,
-                },
-            ],
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            sidebar_views: Vec::new(),
-            automation_hooks: Vec::new(),
-            warnings: Vec::new(),
-            error: None,
-        },
-        AgentPluginSummary {
-            id: "graph".to_string(),
-            name: "Graph Mode".to_string(),
-            builtin: true,
-            version: None,
-            description: Some("Dependency graph execution through checkpoints.".to_string()),
-            path: "builtin://graph".to_string(),
-            repository: None,
-            capabilities: vec!["command".to_string(), "checkpoint".to_string()],
-            commands: vec!["/graph".to_string()],
-            message_policies: vec![
-                AgentPluginMessagePolicy {
-                    tag: "graph_bootstrap".to_string(),
-                    user_visible: true,
-                    model_visible: true,
-                },
-                AgentPluginMessagePolicy {
-                    tag: "graph_continuation".to_string(),
-                    user_visible: false,
-                    model_visible: true,
-                },
-                AgentPluginMessagePolicy {
-                    tag: "graph_node_bootstrap".to_string(),
-                    user_visible: false,
-                    model_visible: true,
-                },
-                AgentPluginMessagePolicy {
-                    tag: "graph_node_continuation".to_string(),
-                    user_visible: false,
-                    model_visible: true,
-                },
-            ],
-            skills: Vec::new(),
-            mcp_servers: Vec::new(),
-            sidebar_views: Vec::new(),
-            automation_hooks: Vec::new(),
-            warnings: Vec::new(),
-            error: None,
-        },
-        AgentPluginSummary {
-            id: "cua-driver".to_string(),
-            name: "Cua Driver".to_string(),
-            builtin: true,
-            version: None,
-            description: Some("Desktop control through the Cua Driver MCP server.".to_string()),
-            path: "builtin://cua-driver".to_string(),
-            repository: Some("https://github.com/trycua/cua".to_string()),
-            capabilities: vec!["mcp".to_string(), "desktop-control".to_string()],
-            commands: Vec::new(),
-            message_policies: Vec::new(),
-            skills: Vec::new(),
-            mcp_servers: vec![AgentPluginMcpSummary {
-                name: "cua-driver".to_string(),
-                transport: "stdio".to_string(),
-            }],
-            sidebar_views: Vec::new(),
-            automation_hooks: Vec::new(),
-            warnings: Vec::new(),
-            error: None,
-        },
-    ]
+        })
+        .collect()
 }
 
 fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentPlugin> {
@@ -1437,7 +1553,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","version":"1.0.0","repository":"https://github.com/example/portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","version":"1.0.0","repository":"https://github.com/example/portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"message_policies":[{{"tag":"notice","user_visible":true,"model_visible":false}}],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
             ),
         );
         write(
@@ -1464,6 +1580,14 @@ mod tests {
             Some("https://github.com/example/portable-plugin")
         );
         assert_eq!(loaded.summary.capabilities, vec!["sidebar", "automation"]);
+        assert_eq!(
+            loaded.summary.message_policies,
+            vec![AgentPluginMessagePolicy {
+                tag: "plugin:portable-plugin:notice".to_string(),
+                user_visible: true,
+                model_visible: false,
+            }]
+        );
         assert_eq!(loaded.summary.sidebar_views.len(), 1);
         assert_eq!(
             loaded.summary.sidebar_views[0].id,
@@ -1495,7 +1619,10 @@ mod tests {
     fn exposes_builtin_features_through_the_plugin_descriptor() {
         let plugins = builtin_agent_plugins();
         assert_eq!(
-            plugins.iter().map(|plugin| plugin.id.as_str()).collect::<Vec<_>>(),
+            plugins
+                .iter()
+                .map(|plugin| plugin.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["chat-groups", "goal", "graph", "cua-driver"]
         );
         assert!(plugins.iter().all(|plugin| plugin.builtin));
@@ -1505,6 +1632,34 @@ mod tests {
             .iter()
             .any(|policy| policy.tag == "graph_node_continuation" && !policy.user_visible));
         assert_eq!(plugins[3].mcp_servers[0].name, "cua-driver");
+        assert_eq!(
+            builtin_message_policy("goal_continuation"),
+            Some((false, true))
+        );
+        assert_eq!(builtin_message_policy("unknown"), None);
+    }
+
+    #[test]
+    fn namespaces_and_filters_portable_message_policies() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","extensions":{{"openagent":{{"message_policies":[{{"tag":"notice","user_visible":true,"model_visible":false}},{{"tag":"bad tag","user_visible":true,"model_visible":true}},{{"tag":"silent","user_visible":false,"model_visible":false}},{{"tag":"extra","user_visible":true,"model_visible":true,"other":true}}]}}}}}}"#
+            ),
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert_eq!(
+            loaded.summary.message_policies,
+            vec![AgentPluginMessagePolicy {
+                tag: "plugin:portable-plugin:notice".to_string(),
+                user_visible: true,
+                model_visible: false,
+            }]
+        );
+        assert_eq!(loaded.summary.warnings.len(), 3);
     }
 
     #[test]

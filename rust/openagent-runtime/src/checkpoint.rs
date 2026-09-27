@@ -618,23 +618,47 @@ pub struct AgentMessageVisibility {
 }
 
 impl AgentMessageTag {
-    pub const fn visibility(self) -> AgentMessageVisibility {
+    pub fn visibility(self) -> AgentMessageVisibility {
+        if let Some((user_visible, model_visible)) =
+            crate::agent_plugins::builtin_message_policy(self.as_str())
+        {
+            return AgentMessageVisibility {
+                user_visible,
+                model_visible,
+            };
+        }
         match self {
             Self::ContextCompaction => AgentMessageVisibility {
                 user_visible: true,
                 model_visible: true,
             },
-            Self::ChatGroupMention | Self::GoalContinuation | Self::GraphContinuation
-            | Self::GraphNodeBootstrap | Self::GraphNodeContinuation | Self::TerminalPoll => {
-                AgentMessageVisibility {
-                    user_visible: false,
-                    model_visible: true,
-                }
-            }
+            Self::ChatGroupMention
+            | Self::GoalContinuation
+            | Self::GraphContinuation
+            | Self::GraphNodeBootstrap
+            | Self::GraphNodeContinuation
+            | Self::TerminalPoll => AgentMessageVisibility {
+                user_visible: false,
+                model_visible: true,
+            },
             Self::GoalBootstrap | Self::GraphBootstrap => AgentMessageVisibility {
                 user_visible: true,
                 model_visible: true,
             },
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextCompaction => "context_compaction",
+            Self::ChatGroupMention => "chat_group_mention",
+            Self::TerminalPoll => "terminal_poll",
+            Self::GoalBootstrap => "goal_bootstrap",
+            Self::GraphBootstrap => "graph_bootstrap",
+            Self::GoalContinuation => "goal_continuation",
+            Self::GraphContinuation => "graph_continuation",
+            Self::GraphNodeBootstrap => "graph_node_bootstrap",
+            Self::GraphNodeContinuation => "graph_node_continuation",
         }
     }
 }
