@@ -1235,6 +1235,9 @@ async fn desktop_product_operation(
             "list_agent_plugins" => {
                 desktop_operation_value(super::list_agent_plugins(runtime_state).await?)
             }
+            "check_agent_plugin_updates" => {
+                desktop_operation_value(super::check_agent_plugin_updates(runtime_state).await?)
+            }
             "install_agent_plugin" => {
                 let source = desktop_operation_arg(&request.args, "source")?;
                 desktop_operation_value(super::install_agent_plugin(runtime_state, source).await?)

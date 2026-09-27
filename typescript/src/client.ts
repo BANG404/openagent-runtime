@@ -197,6 +197,10 @@ export class OpenAgentClient {
     return this.invokeProduct("list_agent_plugins", {});
   }
 
+  checkAgentPluginUpdates(): Promise<import("./types").AgentPluginUpdateSummary[]> {
+    return this.invokeProduct("check_agent_plugin_updates", {});
+  }
+
   installAgentPlugin(source: string): Promise<import("./types").AgentPluginSummary> {
     return this.invokeProduct("install_agent_plugin", { source });
   }

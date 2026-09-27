@@ -3,11 +3,12 @@ use crate::config::{
 };
 use crate::skills::SkillMetadata;
 use http::{HeaderName, HeaderValue};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 use walkdir::WalkDir;
 
 pub const PLUGIN_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
@@ -72,6 +73,16 @@ pub struct AgentPluginAutomationHookSummary {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginUpdateSummary {
+    pub id: String,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub update_available: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginAsset {
     pub content: String,
     pub mime: String,
@@ -84,6 +95,7 @@ pub struct AgentPluginSummary {
     pub version: Option<String>,
     pub description: Option<String>,
     pub path: String,
+    pub repository: Option<String>,
     pub capabilities: Vec<String>,
     pub skills: Vec<AgentPluginSkillSummary>,
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
@@ -105,6 +117,7 @@ struct Manifest {
     name: String,
     version: Option<String>,
     description: Option<String>,
+    repository: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
@@ -124,6 +137,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             version: None,
             description: None,
             path: root.to_string_lossy().into_owned(),
+            repository: None,
             capabilities: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
@@ -410,6 +424,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         name,
         version: string_field(object, "version")?,
         description: string_field(object, "description")?,
+        repository: string_field(object, "repository")?,
         warnings,
         capabilities,
         sidebar_views,
@@ -879,6 +894,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         version: manifest.version,
         description: manifest.description,
         path: root.to_string_lossy().into_owned(),
+        repository: manifest.repository,
         capabilities: manifest.capabilities,
         skills: skills
             .iter()
@@ -939,6 +955,138 @@ pub async fn load_installed_plugins(
     tokio::task::spawn_blocking(move || load_all_blocking(&packages_root, &data_root))
         .await
         .unwrap_or_default()
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: String,
+    html_url: String,
+}
+
+fn github_repository_path(repository: &str) -> Option<String> {
+    let url = reqwest::Url::parse(repository).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return None;
+    }
+    let mut segments = url.path_segments()?.filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?.trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() || segments.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn version_parts(value: &str) -> Vec<u64> {
+    value
+        .trim_start_matches(['v', 'V'])
+        .split(|character: char| !character.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+fn version_is_newer(current: &str, latest: &str) -> bool {
+    let mut current_parts = version_parts(current);
+    let mut latest_parts = version_parts(latest);
+    let width = current_parts.len().max(latest_parts.len());
+    current_parts.resize(width, 0);
+    latest_parts.resize(width, 0);
+    latest_parts > current_parts
+}
+
+pub async fn check_plugin_updates(
+    packages_root: PathBuf,
+    data_root: PathBuf,
+) -> Vec<AgentPluginUpdateSummary> {
+    let plugins = load_installed_plugins(&packages_root, &data_root).await;
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return plugins
+                .into_iter()
+                .map(|plugin| AgentPluginUpdateSummary {
+                    id: plugin.summary.id,
+                    current_version: plugin.summary.version,
+                    latest_version: None,
+                    release_url: None,
+                    update_available: false,
+                    error: Some(error.to_string()),
+                })
+                .collect();
+        }
+    };
+
+    let mut results = Vec::new();
+    for plugin in plugins {
+        let current_version = plugin.summary.version.clone();
+        let Some(repository) = plugin.summary.repository.as_deref() else {
+            results.push(AgentPluginUpdateSummary {
+                id: plugin.summary.id,
+                current_version,
+                latest_version: None,
+                release_url: None,
+                update_available: false,
+                error: None,
+            });
+            continue;
+        };
+        let Some(repository_path) = github_repository_path(repository) else {
+            results.push(AgentPluginUpdateSummary {
+                id: plugin.summary.id,
+                current_version,
+                latest_version: None,
+                release_url: None,
+                update_available: false,
+                error: Some("repository is not a supported GitHub URL".to_string()),
+            });
+            continue;
+        };
+        let endpoint = format!("https://api.github.com/repos/{repository_path}/releases/latest");
+        let result = client
+            .get(endpoint)
+            .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status);
+        match result {
+            Ok(response) => match response.json::<GitHubLatestRelease>().await {
+                Ok(release) => {
+                    let update_available = current_version
+                        .as_deref()
+                        .is_some_and(|current| version_is_newer(current, &release.tag_name));
+                    results.push(AgentPluginUpdateSummary {
+                        id: plugin.summary.id,
+                        current_version,
+                        latest_version: Some(release.tag_name),
+                        release_url: Some(release.html_url),
+                        update_available,
+                        error: None,
+                    });
+                }
+                Err(error) => results.push(AgentPluginUpdateSummary {
+                    id: plugin.summary.id,
+                    current_version,
+                    latest_version: None,
+                    release_url: None,
+                    update_available: false,
+                    error: Some(format!("invalid GitHub release response: {error}")),
+                }),
+            },
+            Err(error) => results.push(AgentPluginUpdateSummary {
+                id: plugin.summary.id,
+                current_version,
+                latest_version: None,
+                release_url: None,
+                update_available: false,
+                error: Some(format!("GitHub update check failed: {error}")),
+            }),
+        }
+    }
+    results
 }
 
 pub fn automation_hooks_from_installed_plugins(
@@ -1144,7 +1292,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin","version":"1.0.0","repository":"https://github.com/example/portable-plugin","future":true,"extensions":{{"openagent":{{"capabilities":["sidebar","automation"],"sidebar":[{{"id":"dashboard","title":"Dashboard","entry":"ui/dashboard.html","scope":"conversation"}}],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
             ),
         );
         write(
@@ -1166,6 +1314,10 @@ mod tests {
         assert!(loaded.summary.error.is_none());
         assert_eq!(loaded.skills.len(), 1);
         assert_eq!(loaded.mcp_servers.len(), 1);
+        assert_eq!(
+            loaded.summary.repository.as_deref(),
+            Some("https://github.com/example/portable-plugin")
+        );
         assert_eq!(loaded.summary.capabilities, vec!["sidebar", "automation"]);
         assert_eq!(loaded.summary.sidebar_views.len(), 1);
         assert_eq!(
@@ -1192,6 +1344,25 @@ mod tests {
         assert!(!component_path(r"ui\..\index.html"));
         assert!(!component_path("C:/outside.html"));
         assert!(!component_path("/outside.html"));
+    }
+
+    #[test]
+    fn parses_github_repositories_and_compares_release_versions() {
+        assert_eq!(
+            github_repository_path("https://github.com/example/plugin.git"),
+            Some("example/plugin".to_string())
+        );
+        assert_eq!(
+            github_repository_path("http://github.com/example/plugin"),
+            None
+        );
+        assert_eq!(
+            github_repository_path("https://gitlab.com/example/plugin"),
+            None
+        );
+        assert!(version_is_newer("0.28.2", "0.30.1"));
+        assert!(!version_is_newer("1.0.0", "v1.0.0"));
+        assert!(!version_is_newer("1.2.0", "1.1.9"));
     }
 
     #[tokio::test]

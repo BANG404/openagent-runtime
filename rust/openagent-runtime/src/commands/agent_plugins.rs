@@ -31,6 +31,13 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     )
 }
 
+pub async fn check_agent_plugin_updates(
+    state: &AppState,
+) -> Result<Vec<agent_plugins::AgentPluginUpdateSummary>, String> {
+    let roots = roots(state)?;
+    Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data).await)
+}
+
 pub async fn install_agent_plugin(
     state: &AppState,
     source: String,
