@@ -1238,6 +1238,10 @@ async fn desktop_product_operation(
             "check_agent_plugin_updates" => {
                 desktop_operation_value(super::check_agent_plugin_updates(runtime_state).await?)
             }
+            "update_agent_plugin" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(super::update_agent_plugin(runtime_state, id).await?)
+            }
             "install_agent_plugin" => {
                 let source = desktop_operation_arg(&request.args, "source")?;
                 desktop_operation_value(super::install_agent_plugin(runtime_state, source).await?)

@@ -63,6 +63,9 @@ os_info = { version = "3.15.0", default-features = false }
 diffy = "0.3"
 zstd = "0.13"
 sha2 = "0.10"
+zip = "2"
+tar = "0.4"
+flate2 = "1"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 lark-channel = { version = "0.6", features = ["websocket"] }

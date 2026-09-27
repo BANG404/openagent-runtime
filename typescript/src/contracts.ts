@@ -471,6 +471,10 @@ export interface DesktopProductCommandMap {
     request: Record<string, never>;
     response: AgentPluginUpdateSummary[];
   };
+  update_agent_plugin: {
+    request: { id: string };
+    response: AgentPluginSummary;
+  };
   install_agent_plugin: {
     request: { source: string };
     response: AgentPluginSummary;
@@ -599,6 +603,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_skills",
   "list_agent_plugins",
   "check_agent_plugin_updates",
+  "update_agent_plugin",
   "install_agent_plugin",
   "uninstall_agent_plugin",
   "read_agent_plugin_asset",

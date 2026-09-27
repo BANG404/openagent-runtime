@@ -68,6 +68,17 @@ pub async fn check_agent_plugin_updates(
     Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data).await)
 }
 
+pub async fn update_agent_plugin(
+    state: &AppState,
+    id: String,
+) -> Result<AgentPluginSummary, String> {
+    let roots = roots(state)?;
+    let summary = agent_plugins::update_plugin(id, roots.packages, roots.data).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    refresh_plugin_automation_hooks(state).await?;
+    Ok(summary)
+}
+
 pub async fn install_agent_plugin(
     state: &AppState,
     source: String,

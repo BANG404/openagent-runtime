@@ -6,7 +6,9 @@ use http::{HeaderName, HeaderValue};
 use openagent_protocol::{CommandArgument, CommandOwner, CommandSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -312,6 +314,9 @@ pub struct AgentPluginUpdateSummary {
     pub current_version: Option<String>,
     pub latest_version: Option<String>,
     pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_digest: Option<String>,
     pub update_available: bool,
     pub error: Option<String>,
 }
@@ -1547,6 +1552,63 @@ pub async fn resolve_installed_plugin_command(
 struct GitHubLatestRelease {
     tag_name: String,
     html_url: String,
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectedPluginAsset {
+    name: String,
+    url: String,
+    digest: String,
+}
+
+const MAX_PLUGIN_ASSET_BYTES: usize = 50 * 1024 * 1024;
+const MAX_PLUGIN_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024;
+
+fn select_plugin_asset(release: &GitHubLatestRelease) -> Option<SelectedPluginAsset> {
+    release
+        .assets
+        .iter()
+        .filter(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz"))
+                && asset.browser_download_url.starts_with("https://github.com/")
+                && asset.digest.as_deref().is_some_and(|digest| {
+                    digest.strip_prefix("sha256:").is_some_and(|value| {
+                        value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+                })
+        })
+        .min_by_key(|asset| asset.name.len())
+        .map(|asset| SelectedPluginAsset {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            digest: asset.digest.clone().unwrap(),
+        })
+}
+
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+    repository_path: &str,
+) -> Result<GitHubLatestRelease, String> {
+    let endpoint = format!("https://api.github.com/repos/{repository_path}/releases/latest");
+    client
+        .get(endpoint)
+        .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("GitHub update check failed: {error}"))?
+        .json::<GitHubLatestRelease>()
+        .await
+        .map_err(|error| format!("invalid GitHub release response: {error}"))
 }
 
 fn github_repository_path(repository: &str) -> Option<String> {
@@ -1611,6 +1673,9 @@ pub async fn check_plugin_updates(
                     current_version: plugin.summary.version,
                     latest_version: None,
                     release_url: None,
+                    asset_name: None,
+                    asset_url: None,
+                    asset_digest: None,
                     update_available: false,
                     error: Some(error.to_string()),
                 })
@@ -1627,6 +1692,9 @@ pub async fn check_plugin_updates(
                 current_version,
                 latest_version: None,
                 release_url: None,
+                asset_name: None,
+                asset_url: None,
+                asset_digest: None,
                 update_available: false,
                 error: None,
             });
@@ -1638,49 +1706,46 @@ pub async fn check_plugin_updates(
                 current_version,
                 latest_version: None,
                 release_url: None,
+                asset_name: None,
+                asset_url: None,
+                asset_digest: None,
                 update_available: false,
                 error: Some("repository is not a supported GitHub URL".to_string()),
             });
             continue;
         };
-        let endpoint = format!("https://api.github.com/repos/{repository_path}/releases/latest");
-        let result = client
-            .get(endpoint)
-            .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status);
-        match result {
-            Ok(response) => match response.json::<GitHubLatestRelease>().await {
-                Ok(release) => {
-                    let update_available = current_version
-                        .as_deref()
-                        .is_some_and(|current| version_is_newer(current, &release.tag_name));
-                    results.push(AgentPluginUpdateSummary {
-                        id: plugin.summary.id,
-                        current_version,
-                        latest_version: Some(release.tag_name),
-                        release_url: Some(release.html_url),
-                        update_available,
-                        error: None,
-                    });
-                }
-                Err(error) => results.push(AgentPluginUpdateSummary {
+        match fetch_latest_release(&client, &repository_path).await {
+            Ok(release) => {
+                let asset = select_plugin_asset(&release);
+                let update_available = current_version
+                    .as_deref()
+                    .is_some_and(|current| version_is_newer(current, &release.tag_name));
+                results.push(AgentPluginUpdateSummary {
                     id: plugin.summary.id,
                     current_version,
-                    latest_version: None,
-                    release_url: None,
-                    update_available: false,
-                    error: Some(format!("invalid GitHub release response: {error}")),
-                }),
-            },
+                    latest_version: Some(release.tag_name),
+                    release_url: Some(release.html_url),
+                    asset_name: asset.as_ref().map(|value| value.name.clone()),
+                    asset_url: asset.as_ref().map(|value| value.url.clone()),
+                    asset_digest: asset.as_ref().map(|value| value.digest.clone()),
+                    update_available,
+                    error: if update_available && asset.is_none() {
+                        Some("latest release has no verified .zip or .tar.gz asset".to_string())
+                    } else {
+                        None
+                    },
+                });
+            }
             Err(error) => results.push(AgentPluginUpdateSummary {
                 id: plugin.summary.id,
                 current_version,
                 latest_version: None,
                 release_url: None,
+                asset_name: None,
+                asset_url: None,
+                asset_digest: None,
                 update_available: false,
-                error: Some(format!("GitHub update check failed: {error}")),
+                error: Some(error),
             }),
         }
     }
@@ -1808,6 +1873,249 @@ fn copy_package(source: &Path, destination: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn archive_relative_path(path: &Path) -> Result<PathBuf, String> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(value) => relative.push(value),
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => {
+                return Err(format!("archive path escapes package root: {}", path.display()))
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err("archive contains an empty path".to_string());
+    }
+    Ok(relative)
+}
+
+fn write_extracted_file(
+    mut source: impl Read,
+    target: &Path,
+    extracted_bytes: &mut u64,
+) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create extracted directory: {error}"))?;
+    }
+    let mut output = std::fs::File::create(target)
+        .map_err(|error| format!("failed to create extracted file: {error}"))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| format!("failed to read plugin archive: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        *extracted_bytes = extracted_bytes.saturating_add(read as u64);
+        if *extracted_bytes > MAX_PLUGIN_EXTRACTED_BYTES {
+            return Err("plugin archive expands beyond the size limit".to_string());
+        }
+        std::io::Write::write_all(&mut output, &buffer[..read])
+            .map_err(|error| format!("failed to write extracted plugin file: {error}"))?;
+    }
+    Ok(())
+}
+
+fn extract_plugin_archive(bytes: &[u8], asset_name: &str, destination: &Path) -> Result<(), String> {
+    let lower_name = asset_name.to_ascii_lowercase();
+    std::fs::create_dir_all(destination)
+        .map_err(|error| format!("failed to create plugin extraction directory: {error}"))?;
+    let mut extracted_bytes = 0_u64;
+    if lower_name.ends_with(".zip") {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+            .map_err(|error| format!("invalid plugin zip archive: {error}"))?;
+        for index in 0..archive.len() {
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|error| format!("failed to read plugin zip entry: {error}"))?;
+            let relative = archive_relative_path(Path::new(entry.name()))?;
+            let target = destination.join(relative);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&target)
+                    .map_err(|error| format!("failed to create extracted directory: {error}"))?;
+                continue;
+            }
+            if entry
+                .unix_mode()
+                .is_some_and(|mode| mode & 0o170000 == 0o120000)
+            {
+                return Err("plugin archives cannot contain symbolic links".to_string());
+            }
+            write_extracted_file(&mut entry, &target, &mut extracted_bytes)?;
+        }
+        return Ok(());
+    }
+    if !(lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz")) {
+        return Err("plugin update asset must be a .zip or .tar.gz archive".to_string());
+    }
+    let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("invalid plugin tar archive: {error}"))?;
+    for entry_result in entries {
+        let mut entry = entry_result.map_err(|error| format!("failed to read plugin tar entry: {error}"))?;
+        let relative = archive_relative_path(
+            &entry
+                .path()
+                .map_err(|error| format!("invalid plugin tar path: {error}"))?,
+        )?;
+        let target = destination.join(relative);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err("plugin archives cannot contain links".to_string());
+        }
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&target)
+                .map_err(|error| format!("failed to create extracted directory: {error}"))?;
+        } else if entry_type.is_file() {
+            write_extracted_file(&mut entry, &target, &mut extracted_bytes)?;
+        } else {
+            return Err("plugin archives may contain only files and directories".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn find_extracted_package(root: &Path) -> Result<PathBuf, String> {
+    if root.join("plugin.json").is_file() {
+        return Ok(root.to_path_buf());
+    }
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(root)
+        .map_err(|error| format!("failed to inspect extracted plugin: {error}"))?
+    {
+        let entry = entry.map_err(|error| format!("failed to inspect extracted plugin: {error}"))?;
+        if entry.file_type().map_err(|error| error.to_string())?.is_dir()
+            && entry.path().join("plugin.json").is_file()
+        {
+            candidates.push(entry.path());
+        }
+    }
+    match candidates.as_slice() {
+        [candidate] => Ok(candidate.clone()),
+        [] => Err("plugin archive does not contain a plugin.json manifest".to_string()),
+        _ => Err("plugin archive contains multiple plugin packages".to_string()),
+    }
+}
+
+async fn download_plugin_asset(
+    client: &reqwest::Client,
+    asset: &SelectedPluginAsset,
+) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(&asset.url)
+        .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("plugin asset download failed: {error}"))?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PLUGIN_ASSET_BYTES as u64)
+    {
+        return Err("plugin asset exceeds the 50 MiB download limit".to_string());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("failed to read plugin asset: {error}"))?;
+    if bytes.len() > MAX_PLUGIN_ASSET_BYTES {
+        return Err("plugin asset exceeds the 50 MiB download limit".to_string());
+    }
+    let expected = asset
+        .digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| "GitHub asset is missing a sha256 digest".to_string())?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err("plugin asset sha256 digest did not match GitHub".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
+pub async fn update_plugin(
+    id: String,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+) -> Result<AgentPluginSummary, String> {
+    if !is_plugin_name(&id) {
+        return Err("invalid Agent Plugin id".to_string());
+    }
+    let plugin = load_installed_plugins(&packages_root, &data_root)
+        .await
+        .into_iter()
+        .find(|plugin| plugin.summary.id == id)
+        .ok_or_else(|| format!("Agent Plugin '{id}' is not installed"))?;
+    let repository = plugin
+        .summary
+        .repository
+        .as_deref()
+        .ok_or_else(|| "Agent Plugin does not declare a GitHub repository".to_string())?;
+    let repository_path = github_repository_path(repository)
+        .ok_or_else(|| "repository is not a supported GitHub URL".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let release = fetch_latest_release(&client, &repository_path).await?;
+    let current_version = plugin.summary.version.as_deref().unwrap_or("0.0.0");
+    if !version_is_newer(current_version, &release.tag_name) {
+        return Err("Agent Plugin is already up to date".to_string());
+    }
+    let asset = select_plugin_asset(&release)
+        .ok_or_else(|| "latest release has no verified .zip or .tar.gz asset".to_string())?;
+    let bytes = download_plugin_asset(&client, &asset).await?;
+    tokio::task::spawn_blocking(move || {
+        let packages_root = std::fs::canonicalize(&packages_root)
+            .map_err(|error| format!("failed to resolve plugins directory: {error}"))?;
+        let destination = packages_root.join(&id);
+        let installed = std::fs::canonicalize(&destination)
+            .map_err(|error| format!("failed to resolve installed plugin: {error}"))?;
+        if installed.parent() != Some(packages_root.as_path()) || !installed.is_dir() {
+            return Err("plugin replacement target escapes the plugins directory".to_string());
+        }
+        let staging = packages_root.join(format!(".{id}.{}.updating", uuid::Uuid::new_v4()));
+        let extracted = staging.join("extracted");
+        let normalized = staging.join("package");
+        let result = (|| {
+            extract_plugin_archive(&bytes, &asset.name, &extracted)?;
+            let source = find_extracted_package(&extracted)?;
+            copy_package(&source, &normalized)?;
+            let validated = load_one(&normalized, &data_root);
+            if validated.summary.error.is_some() {
+                return Err(validated.summary.error.unwrap());
+            }
+            if validated.summary.id != id || validated.summary.name != id {
+                return Err("updated plugin manifest name does not match installed plugin".to_string());
+            }
+            let backup = packages_root.join(format!(".{id}.{}.backup", uuid::Uuid::new_v4()));
+            std::fs::rename(&destination, &backup)
+                .map_err(|error| format!("failed to stage current plugin for replacement: {error}"))?;
+            if let Err(error) = std::fs::rename(&normalized, &destination) {
+                let _ = std::fs::rename(&backup, &destination);
+                return Err(format!("failed to activate updated plugin: {error}"));
+            }
+            let _ = std::fs::remove_dir_all(&backup);
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        result?;
+        let _ = std::fs::remove_dir_all(&staging);
+        let installed = load_one(&destination, &data_root);
+        installed.summary.error.clone().map_or(Ok(installed.summary), Err)
+    })
+    .await
+    .map_err(|error| format!("plugin update task failed: {error}"))?
 }
 
 pub async fn install_plugin(
@@ -2169,6 +2477,40 @@ mod tests {
         assert!(version_is_newer("0.28.2", "0.30.1"));
         assert!(!version_is_newer("1.0.0", "v1.0.0"));
         assert!(!version_is_newer("1.2.0", "1.1.9"));
+    }
+
+    #[test]
+    fn selects_only_verified_github_archives() {
+        let release = GitHubLatestRelease {
+            tag_name: "v2.0.0".to_string(),
+            html_url: "https://github.com/example/plugin/releases/tag/v2.0.0".to_string(),
+            assets: vec![GitHubReleaseAsset {
+                name: "plugin.zip".to_string(),
+                browser_download_url:
+                    "https://github.com/example/plugin/releases/download/v2/plugin.zip".to_string(),
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
+            }],
+        };
+        let asset = select_plugin_asset(&release).unwrap();
+        assert_eq!(asset.name, "plugin.zip");
+        assert!(select_plugin_asset(&GitHubLatestRelease {
+            assets: vec![GitHubReleaseAsset {
+                digest: None,
+                ..release.assets[0].clone()
+            }],
+            ..release
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn rejects_archive_path_traversal() {
+        assert!(archive_relative_path(Path::new("../outside")).is_err());
+        assert!(archive_relative_path(Path::new("C:/outside")).is_err());
+        assert_eq!(
+            archive_relative_path(Path::new("nested/plugin.json")).unwrap(),
+            PathBuf::from("nested/plugin.json")
+        );
     }
 
     #[tokio::test]
