@@ -607,6 +607,38 @@ pub enum AgentMessageTag {
     GraphNodeContinuation,
 }
 
+/// Audience projection owned by the Runtime for each checkpoint tag.
+/// Builtin plugins declare the same policy in their plugin descriptor; the
+/// Runtime remains the authority that applies it to provider and transcript
+/// projections.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageVisibility {
+    pub user_visible: bool,
+    pub model_visible: bool,
+}
+
+impl AgentMessageTag {
+    pub const fn visibility(self) -> AgentMessageVisibility {
+        match self {
+            Self::ContextCompaction => AgentMessageVisibility {
+                user_visible: true,
+                model_visible: true,
+            },
+            Self::ChatGroupMention | Self::GoalContinuation | Self::GraphContinuation
+            | Self::GraphNodeBootstrap | Self::GraphNodeContinuation | Self::TerminalPoll => {
+                AgentMessageVisibility {
+                    user_visible: false,
+                    model_visible: true,
+                }
+            }
+            Self::GoalBootstrap | Self::GraphBootstrap => AgentMessageVisibility {
+                user_visible: true,
+                model_visible: true,
+            },
+        }
+    }
+}
+
 pub const CONTEXT_COMPACTION_MARKER: &str = "## Compacted Conversation Context";
 pub const RECENT_CHECKPOINT_TIMELINE_MARKER: &str = "## Recent Checkpoint Timeline";
 const LEGACY_CONTEXT_COMPACTION_PREFIX: &str = "This summary replaces older checkpoint messages.";
@@ -1318,6 +1350,10 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
                             | SerializableContent::RuntimeInterrupted { .. }
                     )
                 })
+                && message
+                    .tags
+                    .iter()
+                    .all(|tag| tag.visibility().model_visible)
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();
@@ -2032,6 +2068,15 @@ fn normalize_loaded_checkpoint_provider_metadata(messages: &mut [CheckpointMessa
 #[cfg(test)]
 mod checkpoint_message_tests {
     use super::*;
+
+    #[test]
+    fn tag_visibility_keeps_model_prompts_and_hides_internal_replays() {
+        assert!(AgentMessageTag::GoalBootstrap.visibility().user_visible);
+        assert!(AgentMessageTag::GoalBootstrap.visibility().model_visible);
+        assert!(!AgentMessageTag::GoalContinuation.visibility().user_visible);
+        assert!(AgentMessageTag::GoalContinuation.visibility().model_visible);
+        assert!(!AgentMessageTag::TerminalPoll.visibility().user_visible);
+    }
 
     #[test]
     fn provider_message_metadata_is_durable_and_projects_as_hidden_text() {

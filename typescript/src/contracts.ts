@@ -38,6 +38,7 @@ export interface AgentCommandSpec {
   argument: "none" | "required_text";
   label_key: string;
   description_key: string;
+  plugin_id: string | null;
 }
 
 export interface SubmitAgentInputRequest {

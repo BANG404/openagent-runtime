@@ -22,13 +22,18 @@ async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String>
 
 pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSummary>, String> {
     let roots = roots(state)?;
-    Ok(
-        agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
-            .await
-            .into_iter()
-            .map(|plugin| plugin.summary)
-            .collect(),
-    )
+    let installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
+        .await
+        .into_iter()
+        .map(|plugin| plugin.summary);
+    let mut builtins = agent_plugins::builtin_agent_plugins();
+    let chat_groups = builtins.remove(0);
+    let cua_driver = builtins.pop().expect("Cua Driver builtin is registered");
+    let mut plugins = vec![chat_groups];
+    plugins.extend(installed.collect::<Vec<_>>());
+    plugins.extend(builtins);
+    plugins.push(cua_driver);
+    Ok(plugins)
 }
 
 pub async fn check_agent_plugin_updates(

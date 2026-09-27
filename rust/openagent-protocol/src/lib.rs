@@ -31,6 +31,8 @@ pub struct CommandSpec {
     pub argument: CommandArgument,
     pub label_key: String,
     pub description_key: String,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +378,10 @@ fn runtime_spec(
         argument,
         label_key: label_key.to_string(),
         description_key: description_key.to_string(),
+        plugin_id: match name {
+            "goal" | "graph" => Some(name.to_string()),
+            _ => None,
+        },
     }
 }
 
@@ -386,6 +392,7 @@ fn client_spec(name: &str, label_key: &str, description_key: &str) -> CommandSpe
         argument: CommandArgument::None,
         label_key: label_key.to_string(),
         description_key: description_key.to_string(),
+        plugin_id: None,
     }
 }
 
