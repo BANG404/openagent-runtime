@@ -1450,6 +1450,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
 }
 
 fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentPlugin> {
+    recover_plugin_transactions(packages_root);
     let entries = match std::fs::read_dir(packages_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -1462,6 +1463,41 @@ fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentP
         .collect::<Vec<_>>();
     plugins.sort_by(|left, right| left.summary.name.cmp(&right.summary.name));
     plugins
+}
+
+fn recover_plugin_transactions(packages_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(packages_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(core) = name.strip_prefix('.') else {
+            continue;
+        };
+        if let Some(core) = core.strip_suffix(".backup") {
+            let Some((plugin_id, _transaction_id)) = core.rsplit_once('.') else {
+                continue;
+            };
+            if !is_plugin_name(plugin_id) {
+                continue;
+            }
+            let destination = packages_root.join(plugin_id);
+            if destination.exists() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if let Err(error) = std::fs::rename(&path, &destination) {
+                tracing::warn!(
+                    plugin_id,
+                    error = %error,
+                    "failed to recover interrupted Agent Plugin update"
+                );
+            }
+        } else if core.ends_with(".installing") || core.ends_with(".updating") {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 pub async fn load_installed_plugins(
@@ -2512,6 +2548,22 @@ mod tests {
             archive_relative_path(Path::new("nested/plugin.json")).unwrap(),
             PathBuf::from("nested/plugin.json")
         );
+    }
+
+    #[test]
+    fn recovers_interrupted_plugin_replacements() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        std::fs::create_dir_all(&packages).unwrap();
+        let backup = packages.join(".portable-plugin.1234.backup");
+        write(
+            &backup.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin"}}"#),
+        );
+        std::fs::create_dir_all(packages.join(".portable-plugin.5678.updating")).unwrap();
+        recover_plugin_transactions(&packages);
+        assert!(packages.join("portable-plugin/plugin.json").is_file());
+        assert!(!packages.join(".portable-plugin.5678.updating").exists());
     }
 
     #[tokio::test]
