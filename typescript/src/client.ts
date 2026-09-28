@@ -197,6 +197,20 @@ export class OpenAgentClient {
     return this.invokeProduct("list_agent_plugins", {});
   }
 
+  listAgentPluginMarketplaces(): Promise<import("./types").AgentPluginMarketplaceSummary[]> {
+    return this.invokeProduct("list_agent_plugin_marketplaces", {});
+  }
+
+  installMarketplaceAgentPlugin(
+    marketplacePath: string,
+    pluginName: string,
+  ): Promise<import("./types").AgentPluginSummary> {
+    return this.invokeProduct("install_marketplace_agent_plugin", {
+      marketplace_path: marketplacePath,
+      plugin_name: pluginName,
+    });
+  }
+
   checkAgentPluginUpdates(): Promise<import("./types").AgentPluginUpdateSummary[]> {
     return this.invokeProduct("check_agent_plugin_updates", {});
   }

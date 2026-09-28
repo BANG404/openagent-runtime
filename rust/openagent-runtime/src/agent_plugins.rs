@@ -451,6 +451,44 @@ pub struct AgentPluginUpdateSummary {
     pub error: Option<String>,
 }
 
+/// A local or repository marketplace catalog discovered from the standard
+/// `.agents/plugins/marketplace.json` location. Marketplace metadata controls
+/// discovery and installation policy only; plugin manifests remain the source
+/// of truth for capabilities and trust.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginMarketplaceSummary {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub path: String,
+    pub source: String,
+    pub plugins: Vec<AgentPluginMarketplaceEntry>,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginMarketplaceEntry {
+    pub name: String,
+    pub display_name: Option<String>,
+    pub category: Option<String>,
+    pub installation: String,
+    pub authentication: String,
+    pub source: AgentPluginMarketplaceSource,
+    pub installed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginMarketplaceSource {
+    pub kind: String,
+    pub path: Option<String>,
+    pub url: Option<String>,
+    pub reference: Option<String>,
+    pub package: Option<String>,
+    pub version: Option<String>,
+    pub registry: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginAsset {
     pub content: String,
@@ -1197,7 +1235,10 @@ fn parse_openai_app_connectors(
 ) -> Vec<AgentPluginAppConnectorSummary> {
     let relative = configured_path.unwrap_or("./.app.json");
     if !component_path(relative) || !relative.starts_with("./") {
-        warnings.push("Ignored OpenAI apps manifest: path must start with './' and stay inside the package".to_string());
+        warnings.push(
+            "Ignored OpenAI apps manifest: path must start with './' and stay inside the package"
+                .to_string(),
+        );
         return Vec::new();
     }
     let path = root.join(relative);
@@ -1224,14 +1265,18 @@ fn parse_openai_app_connectors(
     let bytes = match std::fs::read(&resolved) {
         Ok(bytes) => bytes,
         Err(error) => {
-            warnings.push(format!("Ignored OpenAI apps manifest: failed to read file: {error}"));
+            warnings.push(format!(
+                "Ignored OpenAI apps manifest: failed to read file: {error}"
+            ));
             return Vec::new();
         }
     };
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(error) => {
-            warnings.push(format!("Ignored OpenAI apps manifest: invalid JSON: {error}"));
+            warnings.push(format!(
+                "Ignored OpenAI apps manifest: invalid JSON: {error}"
+            ));
             return Vec::new();
         }
     };
@@ -1243,11 +1288,15 @@ fn parse_openai_app_connectors(
     let mut connector_ids = std::collections::HashSet::new();
     for (name, app) in apps {
         let Some(app) = app.as_object() else {
-            warnings.push(format!("Ignored OpenAI app '{name}': value must be an object"));
+            warnings.push(format!(
+                "Ignored OpenAI app '{name}': value must be an object"
+            ));
             continue;
         };
         let Some(connector_id) = app.get("id").and_then(Value::as_str) else {
-            warnings.push(format!("Ignored OpenAI app '{name}': 'id' must be a string"));
+            warnings.push(format!(
+                "Ignored OpenAI app '{name}': 'id' must be a string"
+            ));
             continue;
         };
         let connector_id = connector_id.trim();
@@ -2373,6 +2422,422 @@ pub async fn load_installed_plugins(
     tokio::task::spawn_blocking(move || load_all_blocking(&packages_root, &data_root))
         .await
         .unwrap_or_default()
+}
+
+const MARKETPLACE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+fn marketplace_source_from_value(
+    value: &Value,
+    entry_name: &str,
+    warnings: &mut Vec<String>,
+) -> Result<AgentPluginMarketplaceSource, String> {
+    let (kind, object) = match value {
+        Value::String(path) => {
+            if !component_path(path) || !path.starts_with("./") {
+                return Err("local source path must start with './' and stay relative".to_string());
+            }
+            return Ok(AgentPluginMarketplaceSource {
+                kind: "local".to_string(),
+                path: Some(path.clone()),
+                url: None,
+                reference: None,
+                package: None,
+                version: None,
+                registry: None,
+            });
+        }
+        Value::Object(object) => {
+            let Some(kind) = object.get("source").and_then(Value::as_str) else {
+                return Err("source object requires a string 'source' discriminator".to_string());
+            };
+            (kind, object)
+        }
+        _ => return Err("source must be a relative path or object".to_string()),
+    };
+
+    let allowed = match kind {
+        "local" => ["source", "path"].as_slice(),
+        "url" => ["source", "url"].as_slice(),
+        "git-subdir" => ["source", "url", "path", "ref", "sha"].as_slice(),
+        "npm" => ["source", "package", "version", "registry"].as_slice(),
+        _ => return Err(format!("unsupported marketplace source '{kind}'")),
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            warnings.push(format!(
+                "Marketplace entry '{entry_name}' ignored unknown source field '{key}'"
+            ));
+        }
+    }
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if matches!(kind, "local" | "git-subdir") {
+        let Some(path) = path.as_deref() else {
+            return Err(format!("{kind} source requires a path"));
+        };
+        if !component_path(path) || !path.starts_with("./") {
+            return Err("source path must start with './' and stay relative".to_string());
+        }
+    }
+    let url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if matches!(kind, "url" | "git-subdir") {
+        let Some(url) = url.as_deref() else {
+            return Err(format!("{kind} source requires a URL"));
+        };
+        let parsed =
+            reqwest::Url::parse(url).map_err(|error| format!("invalid source URL: {error}"))?;
+        if parsed.scheme() != "https" || parsed.username() != "" || parsed.query().is_some() {
+            return Err(
+                "marketplace source URL must be HTTPS without credentials or a query".to_string(),
+            );
+        }
+    }
+    let package = object
+        .get("package")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if kind == "npm"
+        && package
+            .as_deref()
+            .is_none_or(|package| package.trim().is_empty())
+    {
+        return Err("npm source requires a package name".to_string());
+    }
+    let registry = object
+        .get("registry")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(registry) = registry.as_deref() {
+        let parsed = reqwest::Url::parse(registry)
+            .map_err(|error| format!("invalid npm registry URL: {error}"))?;
+        if parsed.scheme() != "https"
+            || parsed.username() != ""
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(
+                "npm registry must be HTTPS without credentials, query, or fragment".to_string(),
+            );
+        }
+    }
+    Ok(AgentPluginMarketplaceSource {
+        kind: kind.to_string(),
+        path,
+        url,
+        reference: object
+            .get("ref")
+            .or_else(|| object.get("sha"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        package,
+        version: object
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        registry,
+    })
+}
+
+fn parse_marketplace_file(
+    path: &Path,
+    installed_ids: &std::collections::HashSet<String>,
+) -> AgentPluginMarketplaceSummary {
+    let path_string = path.to_string_lossy().into_owned();
+    let source = if path_string.contains(".agents") {
+        "local".to_string()
+    } else {
+        "compatibility".to_string()
+    };
+    let invalid = |error: String| AgentPluginMarketplaceSummary {
+        name: path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("marketplace")
+            .to_string(),
+        display_name: None,
+        path: path_string.clone(),
+        source: source.clone(),
+        plugins: Vec::new(),
+        warnings: Vec::new(),
+        error: Some(error),
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) if bytes.len() <= MARKETPLACE_MAX_BYTES => bytes,
+        Ok(_) => return invalid("marketplace.json exceeds the 2 MiB limit".to_string()),
+        Err(error) => return invalid(format!("failed to read marketplace.json: {error}")),
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => return invalid(format!("invalid marketplace JSON: {error}")),
+    };
+    let Some(object) = value.as_object() else {
+        return invalid("marketplace root must be an object".to_string());
+    };
+    let Some(name) = object.get("name").and_then(Value::as_str) else {
+        return invalid("marketplace requires a string 'name'".to_string());
+    };
+    if !is_plugin_name(name) {
+        return invalid("marketplace name must use the plugin identifier format".to_string());
+    }
+    let mut warnings = Vec::new();
+    let display_name = object
+        .get("interface")
+        .and_then(Value::as_object)
+        .and_then(|interface| interface.get("displayName"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let entries = match object.get("plugins").and_then(Value::as_array) {
+        Some(entries) => entries,
+        None => return invalid("marketplace requires a 'plugins' array".to_string()),
+    };
+    let marketplace_root = path
+        .parent()
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut plugins = Vec::new();
+    let mut names = BTreeSet::new();
+    for (index, value) in entries.iter().enumerate() {
+        let Some(entry) = value.as_object() else {
+            warnings.push(format!(
+                "Skipped marketplace plugin {index}: entry must be an object"
+            ));
+            continue;
+        };
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !is_plugin_name(name) || !names.insert(name.to_string()) {
+            warnings.push(format!(
+                "Skipped marketplace plugin {index}: invalid or duplicate name"
+            ));
+            continue;
+        }
+        let display_name = entry
+            .get("interface")
+            .and_then(Value::as_object)
+            .and_then(|interface| interface.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let category = entry
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut entry_warnings = Vec::new();
+        let source = match entry.get("source") {
+            Some(value) => match marketplace_source_from_value(value, name, &mut entry_warnings) {
+                Ok(source) => source,
+                Err(error) => {
+                    plugins.push(AgentPluginMarketplaceEntry {
+                        name: name.to_string(),
+                        display_name,
+                        category,
+                        installation: "AVAILABLE".to_string(),
+                        authentication: "ON_INSTALL".to_string(),
+                        source: AgentPluginMarketplaceSource {
+                            kind: "invalid".to_string(),
+                            path: None,
+                            url: None,
+                            reference: None,
+                            package: None,
+                            version: None,
+                            registry: None,
+                        },
+                        installed: installed_ids.contains(name),
+                        error: Some(error),
+                    });
+                    warnings.extend(entry_warnings);
+                    continue;
+                }
+            },
+            None => {
+                plugins.push(AgentPluginMarketplaceEntry {
+                    name: name.to_string(),
+                    display_name,
+                    category,
+                    installation: "AVAILABLE".to_string(),
+                    authentication: "ON_INSTALL".to_string(),
+                    source: AgentPluginMarketplaceSource {
+                        kind: "invalid".to_string(),
+                        path: None,
+                        url: None,
+                        reference: None,
+                        package: None,
+                        version: None,
+                        registry: None,
+                    },
+                    installed: installed_ids.contains(name),
+                    error: Some("plugin entry requires a source".to_string()),
+                });
+                continue;
+            }
+        };
+        let policy = entry.get("policy").and_then(Value::as_object);
+        let installation = policy
+            .and_then(|policy| policy.get("installation"))
+            .and_then(Value::as_str)
+            .unwrap_or("AVAILABLE")
+            .to_string();
+        let authentication = policy
+            .and_then(|policy| policy.get("authentication"))
+            .and_then(Value::as_str)
+            .unwrap_or("ON_INSTALL")
+            .to_string();
+        let error = if !matches!(
+            installation.as_str(),
+            "AVAILABLE" | "INSTALLED_BY_DEFAULT" | "NOT_AVAILABLE"
+        ) {
+            Some(
+                "policy.installation must be AVAILABLE, INSTALLED_BY_DEFAULT, or NOT_AVAILABLE"
+                    .to_string(),
+            )
+        } else if !matches!(authentication.as_str(), "ON_INSTALL" | "ON_FIRST_USE") {
+            Some("policy.authentication must be ON_INSTALL or ON_FIRST_USE".to_string())
+        } else if source.kind == "local" {
+            match source.path.as_deref() {
+                Some(relative) => {
+                    let candidate = marketplace_root.join(relative);
+                    match contained_existing(&marketplace_root, &candidate) {
+                        Ok(resolved)
+                            if resolved.is_dir() && resolved.join("plugin.json").is_file() =>
+                        {
+                            None
+                        }
+                        Ok(_) => Some("local plugin source must contain plugin.json".to_string()),
+                        Err(error) => Some(format!("local plugin source is unavailable: {error}")),
+                    }
+                }
+                None => Some("local source requires a path".to_string()),
+            }
+        } else {
+            None
+        };
+        warnings.extend(entry_warnings);
+        plugins.push(AgentPluginMarketplaceEntry {
+            name: name.to_string(),
+            display_name,
+            category,
+            installation,
+            authentication,
+            source,
+            installed: installed_ids.contains(name),
+            error,
+        });
+    }
+    AgentPluginMarketplaceSummary {
+        name: name.to_string(),
+        display_name,
+        path: path_string,
+        source,
+        plugins,
+        warnings,
+        error: None,
+    }
+}
+
+/// Discover repo and personal marketplaces using the paths specified by the
+/// OpenAI plugin packaging contract. Invalid catalogs are returned with an
+/// error so one broken source cannot hide valid marketplaces.
+pub async fn discover_agent_plugin_marketplaces(
+    workspace: Option<&Path>,
+    home: Option<&Path>,
+    packages_root: &Path,
+    data_root: &Path,
+) -> Vec<AgentPluginMarketplaceSummary> {
+    let workspace = workspace.map(Path::to_path_buf);
+    let home = home.map(Path::to_path_buf);
+    let packages_root = packages_root.to_path_buf();
+    let data_root = data_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut candidates = Vec::new();
+        if let Some(workspace) = workspace {
+            candidates.push(workspace.join(".agents/plugins/marketplace.json"));
+            candidates.push(workspace.join(".claude-plugin/marketplace.json"));
+        }
+        if let Some(home) = home {
+            candidates.push(home.join(".agents/plugins/marketplace.json"));
+        }
+        let installed_ids = load_all_blocking(&packages_root, &data_root)
+            .into_iter()
+            .map(|plugin| plugin.summary.id)
+            .collect::<std::collections::HashSet<_>>();
+        let mut seen = BTreeSet::new();
+        candidates
+            .into_iter()
+            .filter_map(|candidate| {
+                let resolved = std::fs::canonicalize(&candidate).ok()?;
+                if !seen.insert(resolved.clone()) {
+                    return None;
+                }
+                Some(parse_marketplace_file(&resolved, &installed_ids))
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Install one local source from a discovered marketplace. Remote Git/npm
+/// entries remain visible and validated, but are deliberately not fetched by
+/// this operation until their source-specific verifier is selected.
+pub async fn install_marketplace_plugin(
+    marketplace_path: PathBuf,
+    plugin_name: String,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+) -> Result<AgentPluginSummary, String> {
+    if !is_plugin_name(&plugin_name) {
+        return Err("invalid marketplace plugin name".to_string());
+    }
+    let marketplace_root = marketplace_path
+        .parent()
+        .ok_or_else(|| "marketplace path has no parent".to_string())?
+        .to_path_buf();
+    let marketplace_root = std::fs::canonicalize(&marketplace_root)
+        .map_err(|error| format!("failed to resolve marketplace root: {error}"))?;
+    let installed_ids = load_installed_plugins(&packages_root, &data_root)
+        .await
+        .into_iter()
+        .map(|plugin| plugin.summary.id)
+        .collect::<std::collections::HashSet<_>>();
+    if installed_ids.contains(&plugin_name) {
+        return Err(format!("Agent Plugin '{plugin_name}' is already installed"));
+    }
+    let marketplace = parse_marketplace_file(&marketplace_path, &installed_ids);
+    if let Some(error) = marketplace.error {
+        return Err(error);
+    }
+    let entry = marketplace
+        .plugins
+        .into_iter()
+        .find(|entry| entry.name == plugin_name)
+        .ok_or_else(|| format!("Marketplace does not contain plugin '{plugin_name}'"))?;
+    if let Some(error) = entry.error {
+        return Err(error);
+    }
+    if entry.installation == "NOT_AVAILABLE" {
+        return Err("Marketplace policy marks this plugin as unavailable".to_string());
+    }
+    if entry.source.kind != "local" {
+        return Err(format!(
+            "Marketplace source '{}' requires its source-specific installer",
+            entry.source.kind
+        ));
+    }
+    let relative = entry
+        .source
+        .path
+        .ok_or_else(|| "local marketplace source is missing path".to_string())?;
+    let source = contained_existing(&marketplace_root, &marketplace_root.join(relative))?;
+    if !source.is_dir() {
+        return Err("marketplace plugin source is not a directory".to_string());
+    }
+    install_plugin(source, packages_root, data_root).await
 }
 
 /// Resolve one enabled installed plugin daemon for a host supervisor.
@@ -3946,5 +4411,72 @@ mod tests {
             .unwrap();
         assert!(!packages.join("portable-plugin").exists());
         assert!(data.join("portable-plugin/state").exists());
+    }
+
+    #[test]
+    fn parses_marketplace_sources_and_rejects_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let marketplace_root = temp.path().join(".agents/plugins");
+        let plugin_root = temp.path().join(".agents/plugins/plugins/demo-plugin");
+        write(
+            &plugin_root.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-plugin"}}"#),
+        );
+        let marketplace = marketplace_root.join("marketplace.json");
+        write(
+            &marketplace,
+            r#"{
+              "name":"local-marketplace",
+              "interface":{"displayName":"Local Plugins"},
+              "plugins":[
+                {"name":"demo-plugin","source":{"source":"local","path":"./plugins/demo-plugin"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"}},
+                {"name":"escape-plugin","source":{"source":"local","path":"./../../../outside"}}
+              ]
+            }"#,
+        );
+        let installed = std::collections::HashSet::new();
+        let parsed = parse_marketplace_file(&marketplace, &installed);
+        assert_eq!(parsed.name, "local-marketplace");
+        assert_eq!(parsed.display_name.as_deref(), Some("Local Plugins"));
+        assert_eq!(parsed.plugins.len(), 2);
+        assert!(parsed.plugins[0].error.is_none());
+        assert!(parsed.plugins[1].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn discovers_repo_and_personal_marketplaces_and_installs_local_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let home = temp.path().join("home");
+        let plugin = workspace.join(".agents/plugins/plugins/demo-plugin");
+        write(
+            &plugin.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-plugin","version":"1.0.0"}}"#
+            ),
+        );
+        let marketplace = workspace.join(".agents/plugins/marketplace.json");
+        write(
+            &marketplace,
+            r#"{"name":"repo-marketplace","plugins":[{"name":"demo-plugin","source":"./plugins/demo-plugin","policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL"}}]}"#,
+        );
+        let personal = home.join(".agents/plugins/marketplace.json");
+        write(&personal, r#"{"name":"personal-marketplace","plugins":[]}"#);
+        let packages = temp.path().join("installed");
+        let data = temp.path().join("plugin-data");
+        let discovered =
+            discover_agent_plugin_marketplaces(Some(&workspace), Some(&home), &packages, &data)
+                .await;
+        assert_eq!(discovered.len(), 2);
+        let summary = install_marketplace_plugin(
+            marketplace,
+            "demo-plugin".to_string(),
+            packages.clone(),
+            data,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.id, "demo-plugin");
+        assert!(packages.join("demo-plugin/plugin.json").is_file());
     }
 }

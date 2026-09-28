@@ -1235,6 +1235,9 @@ async fn desktop_product_operation(
             "list_agent_plugins" => {
                 desktop_operation_value(super::list_agent_plugins(runtime_state).await?)
             }
+            "list_agent_plugin_marketplaces" => {
+                desktop_operation_value(super::list_agent_plugin_marketplaces(runtime_state).await?)
+            }
             "check_agent_plugin_updates" => {
                 desktop_operation_value(super::check_agent_plugin_updates(runtime_state).await?)
             }
@@ -1245,6 +1248,18 @@ async fn desktop_product_operation(
             "install_agent_plugin" => {
                 let source = desktop_operation_arg(&request.args, "source")?;
                 desktop_operation_value(super::install_agent_plugin(runtime_state, source).await?)
+            }
+            "install_marketplace_agent_plugin" => {
+                let marketplace_path = desktop_operation_arg(&request.args, "marketplace_path")?;
+                let plugin_name = desktop_operation_arg(&request.args, "plugin_name")?;
+                desktop_operation_value(
+                    super::install_marketplace_agent_plugin(
+                        runtime_state,
+                        marketplace_path,
+                        plugin_name,
+                    )
+                    .await?,
+                )
             }
             "uninstall_agent_plugin" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
@@ -1391,7 +1406,11 @@ async fn desktop_product_operation(
             "get_mcp_prompt" => {
                 let server_id = desktop_operation_arg(&request.args, "server_id")?;
                 let name = desktop_operation_arg(&request.args, "name")?;
-                let arguments = request.args.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let arguments = request
+                    .args
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
                 desktop_operation_value(
                     super::get_mcp_prompt(runtime_state, server_id, name, arguments).await?,
                 )

@@ -52,9 +52,10 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     for id in ["chat-groups", "goal", "graph", "cua-driver"] {
         if let Some(index) = builtins.iter().position(|plugin| plugin.id == id) {
             let mut builtin = builtins.remove(index);
-            if let Some(installed_index) = installed.iter().position(|plugin| {
-                plugin.id == id && plugin.runtime.as_deref() == Some(id)
-            }) {
+            if let Some(installed_index) = installed
+                .iter()
+                .position(|plugin| plugin.id == id && plugin.runtime.as_deref() == Some(id))
+            {
                 let overlay = installed.remove(installed_index);
                 builtin.path = overlay.path;
                 builtin.version = overlay.version.or(builtin.version);
@@ -83,6 +84,73 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
         }
     }
     Ok(plugins)
+}
+
+pub async fn list_agent_plugin_marketplaces(
+    state: &AppState,
+) -> Result<Vec<agent_plugins::AgentPluginMarketplaceSummary>, String> {
+    let roots = roots(state)?;
+    let workspace = state.current_workspace.lock().await.clone();
+    let workspace = workspace.as_deref().map(std::path::Path::new);
+    Ok(agent_plugins::discover_agent_plugin_marketplaces(
+        workspace,
+        dirs::home_dir().as_deref(),
+        &roots.packages,
+        &roots.data,
+    )
+    .await)
+}
+
+pub async fn install_marketplace_agent_plugin(
+    state: &AppState,
+    marketplace_path: String,
+    plugin_name: String,
+) -> Result<AgentPluginSummary, String> {
+    let roots = roots(state)?;
+    let path = std::path::PathBuf::from(&marketplace_path);
+    let resolved = std::fs::canonicalize(&path)
+        .map_err(|error| format!("marketplace path is unavailable: {error}"))?;
+    if resolved.file_name().and_then(|value| value.to_str()) != Some("marketplace.json") {
+        return Err("marketplace path must point to marketplace.json".to_string());
+    }
+    let workspace = state.current_workspace.lock().await.clone();
+    let mut allowed_roots = Vec::new();
+    if let Some(workspace) = workspace {
+        allowed_roots.push(std::path::PathBuf::from(&workspace).join(".agents/plugins"));
+        allowed_roots.push(std::path::PathBuf::from(workspace).join(".claude-plugin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        allowed_roots.push(home.join(".agents/plugins"));
+    }
+    let allowed = allowed_roots
+        .into_iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| resolved.starts_with(root));
+    if !allowed {
+        return Err(
+            "marketplace path is outside the supported repository or personal marketplace roots"
+                .to_string(),
+        );
+    }
+    let summary = agent_plugins::install_marketplace_plugin(
+        resolved,
+        plugin_name,
+        roots.packages,
+        roots.data,
+    )
+    .await?;
+    let plugin_id = summary.id.clone();
+    super::settings::update_config(state, move |config| {
+        config
+            .agent_plugins_enabled
+            .entry(plugin_id)
+            .or_insert(true);
+        Ok(())
+    })
+    .await?;
+    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    refresh_plugin_automation_hooks(state).await?;
+    Ok(summary)
 }
 
 pub async fn check_agent_plugin_updates(

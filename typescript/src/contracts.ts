@@ -2,6 +2,7 @@ import type {
   AgentRole,
   AgentPluginSummary,
   AgentPluginUpdateSummary,
+  AgentPluginMarketplaceSummary,
   AgentMemoryEntry,
   AskUserField,
   CheckpointMessage,
@@ -467,6 +468,14 @@ export interface DesktopProductCommandMap {
     request: Record<string, never>;
     response: AgentPluginSummary[];
   };
+  list_agent_plugin_marketplaces: {
+    request: Record<string, never>;
+    response: AgentPluginMarketplaceSummary[];
+  };
+  install_marketplace_agent_plugin: {
+    request: { marketplace_path: string; plugin_name: string };
+    response: AgentPluginSummary;
+  };
   check_agent_plugin_updates: {
     request: Record<string, never>;
     response: AgentPluginUpdateSummary[];
@@ -666,9 +675,11 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_agent_roles_for_workspace",
   "list_skills",
   "list_agent_plugins",
+  "list_agent_plugin_marketplaces",
   "check_agent_plugin_updates",
   "update_agent_plugin",
   "install_agent_plugin",
+  "install_marketplace_agent_plugin",
   "uninstall_agent_plugin",
   "read_agent_plugin_asset",
   "save_agent_role",
