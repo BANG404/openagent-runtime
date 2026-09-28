@@ -2443,7 +2443,10 @@ pub async fn check_plugin_updates(
         .filter(|plugin| plugin.id != "cua-driver")
         .collect::<Vec<_>>();
     for plugin in installed {
-        if let Some(index) = plugins.iter().position(|builtin| builtin.id == plugin.summary.id) {
+        if let Some(index) = plugins
+            .iter()
+            .position(|builtin| builtin.id == plugin.summary.id)
+        {
             if plugin.summary.runtime.as_deref() == Some(plugin.summary.id.as_str()) {
                 if plugin.summary.version.is_some() {
                     plugins[index].version = plugin.summary.version.clone();
@@ -2867,15 +2870,24 @@ pub async fn update_plugin(
         .into_iter()
         .find(|plugin| plugin.id == id);
     if installed.is_none() && builtin.is_none() {
-        return Err(format!("Agent Plugin '{id}' is not installed or subscribed"));
+        return Err(format!(
+            "Agent Plugin '{id}' is not installed or subscribed"
+        ));
     }
-    if builtin.as_ref().is_some_and(|plugin| plugin.id == "cua-driver") {
+    if builtin
+        .as_ref()
+        .is_some_and(|plugin| plugin.id == "cua-driver")
+    {
         return Err("Cua Driver is updated through the product component updater".to_string());
     }
     let repository = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.repository.as_deref())
-        .or_else(|| builtin.as_ref().and_then(|plugin| plugin.repository.as_deref()))
+        .or_else(|| {
+            builtin
+                .as_ref()
+                .and_then(|plugin| plugin.repository.as_deref())
+        })
         .ok_or_else(|| "Agent Plugin does not declare a GitHub repository".to_string())?;
     let repository_path = github_repository_path(repository)
         .ok_or_else(|| "repository is not a supported GitHub URL".to_string())?;
@@ -2887,7 +2899,11 @@ pub async fn update_plugin(
     let current_version = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.version.as_deref())
-        .or_else(|| builtin.as_ref().and_then(|plugin| plugin.version.as_deref()))
+        .or_else(|| {
+            builtin
+                .as_ref()
+                .and_then(|plugin| plugin.version.as_deref())
+        })
         .unwrap_or("0.0.0");
     if !version_is_newer(current_version, &release.tag_name) {
         return Err("Agent Plugin is already up to date".to_string());
@@ -2928,10 +2944,13 @@ pub async fn update_plugin(
                     "updated plugin manifest name does not match installed plugin".to_string(),
                 );
             }
-            if runtime_binding.as_deref().is_some_and(|runtime| {
-                validated.summary.runtime.as_deref() != Some(runtime)
-            }) {
-                return Err("updated plugin does not declare the subscribed Runtime binding".to_string());
+            if runtime_binding
+                .as_deref()
+                .is_some_and(|runtime| validated.summary.runtime.as_deref() != Some(runtime))
+            {
+                return Err(
+                    "updated plugin does not declare the subscribed Runtime binding".to_string(),
+                );
             }
             let backup = packages_root.join(format!(".{id}.{}.backup", uuid::Uuid::new_v4()));
             if installed.is_some() {
@@ -3250,6 +3269,21 @@ mod tests {
             vec!["chat-groups", "goal", "graph", "cua-driver"]
         );
         assert!(plugins.iter().all(|plugin| plugin.builtin));
+        assert_eq!(
+            plugins
+                .iter()
+                .map(|plugin| plugin.repository.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("https://github.com/BANG404/openagent-chat-groups"),
+                Some("https://github.com/BANG404/openagent-goal"),
+                Some("https://github.com/BANG404/openagent-graph"),
+                Some("https://github.com/trycua/cua"),
+            ]
+        );
+        assert_eq!(plugins[0].runtime.as_deref(), Some("chat-groups"));
+        assert_eq!(plugins[1].runtime.as_deref(), Some("goal"));
+        assert_eq!(plugins[2].runtime.as_deref(), Some("graph"));
         assert_eq!(plugins[1].commands, vec!["/goal"]);
         assert!(plugins[2]
             .message_policies
