@@ -1181,6 +1181,25 @@ macro_rules! stream_chat_agent_tracked {
                             ui.structured_content = result_content
                                 .iter()
                                 .find_map(|value| value.as_json().cloned());
+                            // Rig's stream item exposes the model-facing
+                            // content directly. Preserve the serialized result
+                            // as an additional envelope when the provider type
+                            // carries `_meta`/`isError`, so the UI bridge can
+                            // forward those fields without projection loss.
+                            if let Ok(raw) = serde_json::to_value(&tool_result) {
+                                let descriptor_meta = ui.meta.clone();
+                                ui.tool_result = Some(raw.clone());
+                                ui.is_error = raw
+                                    .get("isError")
+                                    .or_else(|| raw.get("is_error"))
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false);
+                                ui.result_meta = raw
+                                    .get("_meta")
+                                    .or_else(|| raw.get("meta"))
+                                    .cloned();
+                                ui.meta = descriptor_meta;
+                            }
                         }
                         let is_temporary_terminal_poll =
                             crate::terminal::is_temporary_terminal_result(&result_content);

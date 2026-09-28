@@ -524,6 +524,59 @@ export interface DesktopProductCommandMap {
     request: { server_id: string; uri: string };
     response: unknown;
   };
+  list_mcp_prompts: {
+    request: { server_id: string };
+    response: unknown;
+  };
+  get_mcp_prompt: {
+    request: { server_id: string; name: string; arguments?: unknown };
+    response: unknown;
+  };
+  list_mcp_resources: {
+    request: { server_id: string };
+    response: unknown;
+  };
+  list_mcp_resource_templates: {
+    request: { server_id: string };
+    response: unknown;
+  };
+  get_mcp_app_state: {
+    request: {
+      conversation_id?: string | null;
+      server_id: string;
+      resource_uri: string;
+    };
+    response: unknown;
+  };
+  set_mcp_app_state: {
+    request: {
+      conversation_id?: string | null;
+      server_id: string;
+      resource_uri: string;
+      widget_state: unknown;
+    };
+    response: void;
+  };
+  update_mcp_app_model_context: {
+    request: {
+      conversation_id: string;
+      content?: unknown;
+      structured_content?: unknown;
+    };
+    response: void;
+  };
+  mcp_app_import_file: {
+    request: { path: string };
+    response: { fileId: string; fileName: string; mimeType: string };
+  };
+  mcp_app_upload_file: {
+    request: { name: string; mime_type: string; content_base64: string };
+    response: { fileId: string; fileName: string; mimeType: string };
+  };
+  mcp_app_get_file_download_url: {
+    request: { file_id: string };
+    response: { fileId: string; downloadUrl: string; mimeType: string };
+  };
   save_pasted_attachment: {
     request: { name: string; contentBase64: string };
     response: string;
@@ -637,6 +690,16 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "refresh_mcp_servers",
   "call_mcp_tool",
   "read_mcp_resource",
+  "list_mcp_prompts",
+  "get_mcp_prompt",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "get_mcp_app_state",
+  "set_mcp_app_state",
+  "update_mcp_app_model_context",
+  "mcp_app_import_file",
+  "mcp_app_upload_file",
+  "mcp_app_get_file_download_url",
   "save_pasted_attachment",
   "materialize_attachment_blob",
   "repair_attachment_blob",
@@ -896,6 +959,10 @@ export interface McpUiInvocation {
   content: unknown[];
   structured_content?: unknown;
   meta?: unknown;
+  result_meta?: unknown;
+  tool_result?: unknown;
+  is_error?: boolean;
+  state_key?: string | null;
 }
 
 export interface ChatEventHandlers {

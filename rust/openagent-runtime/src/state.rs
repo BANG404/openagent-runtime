@@ -353,6 +353,13 @@ pub struct AppState {
     pub tool_server: Arc<Mutex<ToolServerHandle>>,
     pub recall_tool_server: Arc<Mutex<ToolServerHandle>>,
     pub mcp_join_handles: Arc<Mutex<Vec<crate::mcp::McpConnectionHandle>>>,
+    /// Widget state keyed by conversation, server, and resource. This is
+    /// intentionally host-owned so an iframe can be recreated without losing
+    /// its last state during the current application session.
+    pub mcp_app_states: Arc<Mutex<HashMap<String, crate::mcp::McpAppState>>>,
+    /// The latest model-visible context update for each conversation. A chat
+    /// lifecycle hook consumes the value at the next provider request.
+    pub mcp_app_model_context: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     /// Product-selected roots for installed portable Agent Plugins and their
     /// persistent writable data. Embedders opt in explicitly through the builder.
     pub agent_plugin_roots: Option<AgentPluginRoots>,
@@ -416,6 +423,8 @@ impl AppState {
             tool_server: Arc::new(Mutex::new(tool_server)),
             recall_tool_server: Arc::new(Mutex::new(recall_tool_server)),
             mcp_join_handles: Arc::new(Mutex::new(Vec::new())),
+            mcp_app_states: Arc::new(Mutex::new(HashMap::new())),
+            mcp_app_model_context: Arc::new(Mutex::new(HashMap::new())),
             agent_plugin_roots,
             interrupt_channels,
             frontend_tool_results: Arc::new(Mutex::new(HashMap::new())),

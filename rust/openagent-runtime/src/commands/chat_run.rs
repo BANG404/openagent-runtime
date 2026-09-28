@@ -753,7 +753,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         state.current_workspace.clone(),
         state.process_sandbox.clone(),
     )
-    .with_plugin_roots(state.agent_plugin_roots.clone());
+    .with_plugin_roots(state.agent_plugin_roots.clone())
+    .with_mcp_app_context_store(state.mcp_app_model_context.clone());
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
     // Queue: positional match between tool-call and tool-result events.

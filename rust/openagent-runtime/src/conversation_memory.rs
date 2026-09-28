@@ -69,11 +69,12 @@ pub enum AgentMemorySaveOutcome {
     },
 }
 
+#[derive(Clone)]
 pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 7;
+const CURRENT_SCHEMA_VERSION: i64 = 8;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -404,6 +405,17 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
             "created_at",
         ],
     )?;
+    require_columns(
+        conn,
+        "mcp_app_state",
+        &[
+            "state_key",
+            "conversation_id",
+            "widget_state",
+            "model_context",
+            "updated_at",
+        ],
+    )?;
     for index in [
         "idx_chat_groups_workspace",
         "idx_chat_group_members_group",
@@ -425,7 +437,8 @@ fn contains_application_tables(conn: &Connection) -> Result<bool> {
                    'agent_memories', 'agent_roles', 'conversations', 'branches',
                    'checkpoints', 'attachment_blobs', 'task_traces', 'file_changes',
                    'follow_up_suggestions', 'new_conversation_suggestions',
-                   'chat_groups', 'chat_group_members', 'chat_group_roles', 'chat_group_messages'
+                   'chat_groups', 'chat_group_members', 'chat_group_roles', 'chat_group_messages',
+                   'mcp_app_state'
                )
          )",
         [],
@@ -924,7 +937,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=6).contains(&version) {
+        if (1..=7).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -1015,7 +1028,16 @@ impl ConversationMemory {
                      UNIQUE(group_id, seq)
                  );
                  CREATE INDEX IF NOT EXISTS idx_chat_group_messages_group_seq
-                     ON chat_group_messages(group_id, seq);",
+                     ON chat_group_messages(group_id, seq);
+                 CREATE TABLE IF NOT EXISTS mcp_app_state (
+                     state_key       TEXT PRIMARY KEY,
+                     conversation_id TEXT,
+                     widget_state    TEXT,
+                     model_context   TEXT,
+                     updated_at      INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_mcp_app_state_conversation
+                     ON mcp_app_state(conversation_id, updated_at DESC);",
                 )
                 .context("Failed to migrate chat groups")?;
             add_column_if_missing(&transaction, "chat_group_members", "branch_id", "TEXT")?;
@@ -1238,6 +1260,16 @@ impl ConversationMemory {
                  byte_length INTEGER NOT NULL,
                  created_at  INTEGER NOT NULL
              );
+
+             CREATE TABLE IF NOT EXISTS mcp_app_state (
+                 state_key       TEXT PRIMARY KEY,
+                 conversation_id TEXT,
+                 widget_state    TEXT,
+                 model_context   TEXT,
+                 updated_at      INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mcp_app_state_conversation
+                 ON mcp_app_state(conversation_id, updated_at DESC);
 
              -- Compaction boundaries are represented by complete tagged System
              -- messages in checkpoint payloads; the old marker table is no
@@ -2075,6 +2107,128 @@ impl ConversationMemory {
                 )
                 .optional()?;
             Ok::<_, anyhow::Error>(data)
+        })
+        .await?
+    }
+
+    pub async fn get_attachment_blob_with_mime(
+        &self,
+        blob_id: String,
+    ) -> Result<Option<(Vec<u8>, String)>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            let data = conn
+                .query_row(
+                    "SELECT data, mime_type FROM attachment_blobs WHERE blob_id = ?1",
+                    params![blob_id],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            Ok::<_, anyhow::Error>(data)
+        })
+        .await?
+    }
+
+    pub async fn get_mcp_app_widget_state(
+        &self,
+        state_key: String,
+    ) -> Result<Option<serde_json::Value>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let value = conn
+                .query_row(
+                    "SELECT widget_state FROM mcp_app_state WHERE state_key = ?1",
+                    params![state_key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            Ok::<_, anyhow::Error>(value)
+        })
+        .await?
+    }
+
+    pub async fn set_mcp_app_widget_state(
+        &self,
+        state_key: String,
+        conversation_id: Option<String>,
+        widget_state: serde_json::Value,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        let widget_state = serde_json::to_string(&widget_state)?;
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            conn.execute(
+                "INSERT INTO mcp_app_state
+                 (state_key, conversation_id, widget_state, model_context, updated_at)
+                 VALUES (?1, ?2, ?3, NULL, ?4)
+                 ON CONFLICT(state_key) DO UPDATE SET
+                   conversation_id = excluded.conversation_id,
+                   widget_state = excluded.widget_state,
+                   updated_at = excluded.updated_at",
+                params![state_key, conversation_id, widget_state, now_secs()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn set_mcp_app_model_context(
+        &self,
+        conversation_id: String,
+        model_context: serde_json::Value,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        let model_context = serde_json::to_string(&model_context)?;
+        let state_key = format!("model-context:{conversation_id}");
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            conn.execute(
+                "INSERT INTO mcp_app_state
+                 (state_key, conversation_id, widget_state, model_context, updated_at)
+                 VALUES (?1, ?2, NULL, ?3, ?4)
+                 ON CONFLICT(state_key) DO UPDATE SET
+                   conversation_id = excluded.conversation_id,
+                   model_context = excluded.model_context,
+                   updated_at = excluded.updated_at",
+                params![state_key, conversation_id, model_context, now_secs()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn take_mcp_app_model_context(
+        &self,
+        conversation_id: String,
+    ) -> Result<Option<serde_json::Value>> {
+        let db_path = self.db_path.clone();
+        let state_key = format!("model-context:{conversation_id}");
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(db_path)?;
+            let transaction = conn.transaction()?;
+            let value = transaction
+                .query_row(
+                    "SELECT model_context FROM mcp_app_state WHERE state_key = ?1",
+                    params![state_key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+            transaction.execute(
+                "DELETE FROM mcp_app_state WHERE state_key = ?1",
+                params![state_key],
+            )?;
+            transaction.commit()?;
+            Ok::<_, anyhow::Error>(value)
         })
         .await?
     }
@@ -3582,7 +3736,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
                 CheckpointMessage {
                     id: "assistant".into(),
@@ -3598,7 +3753,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
             ],
             file_change_ids: vec!["change".into()],
@@ -3796,7 +3952,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
                 CheckpointMessage {
                     id: "later-assistant".into(),
@@ -3812,7 +3969,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
             ],
             file_change_ids: Vec::new(),
@@ -4358,7 +4516,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
                 CheckpointMessage {
                     id: "assistant-record".into(),
@@ -4374,7 +4533,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
             ],
             file_change_ids: Vec::new(),
@@ -5529,6 +5689,56 @@ mod tests {
         assert_eq!(results.len(), 2);
 
         drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_app_state_and_model_context_survive_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-mcp-app-state-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .set_mcp_app_widget_state(
+                "conv\u{1f}server\u{1f}ui://widget/app".into(),
+                Some("conv".into()),
+                serde_json::json!({"selected": 2}),
+            )
+            .await
+            .unwrap();
+        memory
+            .set_mcp_app_model_context(
+                "conv".into(),
+                serde_json::json!({"structuredContent": {"ready": true}}),
+            )
+            .await
+            .unwrap();
+        drop(memory);
+
+        let reloaded = ConversationMemory::try_new(dir.clone()).unwrap();
+        assert_eq!(
+            reloaded
+                .get_mcp_app_widget_state("conv\u{1f}server\u{1f}ui://widget/app".into())
+                .await
+                .unwrap(),
+            Some(serde_json::json!({"selected": 2}))
+        );
+        assert_eq!(
+            reloaded
+                .take_mcp_app_model_context("conv".into())
+                .await
+                .unwrap(),
+            Some(serde_json::json!({"structuredContent": {"ready": true}}))
+        );
+        assert_eq!(
+            reloaded
+                .take_mcp_app_model_context("conv".into())
+                .await
+                .unwrap(),
+            None
+        );
+        drop(reloaded);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

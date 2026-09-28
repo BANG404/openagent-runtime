@@ -179,6 +179,10 @@ pub(crate) struct ChatLifecycleHook {
     batch_approval_decisions: Arc<Mutex<HashMap<String, crate::tool_approval::ApprovalDecision>>>,
     pending_pre_tool_context: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pending_model_context: Arc<Mutex<Vec<String>>>,
+    /// Host-owned MCP App context updates waiting for the next model request.
+    /// The map is shared with the desktop operation bridge so an iframe update
+    /// can arrive while a turn is between tool rounds.
+    mcp_app_model_context: Option<Arc<Mutex<HashMap<String, serde_json::Value>>>>,
     after_model_hook_continued: Arc<AtomicBool>,
     session_started_hook_fired: Arc<AtomicBool>,
     prompt_submit_hook_fired: Arc<AtomicBool>,
@@ -1056,14 +1060,15 @@ impl PromptCheckpointWriter {
         let timestamp = Self::now_ms();
         let snapshot = {
             let mut snapshots = self.conversation_snapshots.lock().await;
-            let snapshot = snapshots
-                .entry(self.conv_id.clone())
-                .or_insert_with(|| CheckpointData {
-                    messages: Vec::new(),
-                    file_change_ids: Vec::new(),
-                    phase: None,
-                    flow: None,
-                });
+            let snapshot =
+                snapshots
+                    .entry(self.conv_id.clone())
+                    .or_insert_with(|| CheckpointData {
+                        messages: Vec::new(),
+                        file_change_ids: Vec::new(),
+                        phase: None,
+                        flow: None,
+                    });
             snapshot.messages.push(CheckpointMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 role: "user".to_string(),
@@ -1324,6 +1329,7 @@ impl ChatLifecycleHook {
             batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
             pending_pre_tool_context: Arc::new(Mutex::new(HashMap::new())),
             pending_model_context: Arc::new(Mutex::new(Vec::new())),
+            mcp_app_model_context: None,
             after_model_hook_continued: Arc::new(AtomicBool::new(false)),
             session_started_hook_fired: Arc::new(AtomicBool::new(false)),
             prompt_submit_hook_fired: Arc::new(AtomicBool::new(false)),
@@ -1335,6 +1341,14 @@ impl ChatLifecycleHook {
         plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
     ) -> Self {
         self.plugin_roots = plugin_roots;
+        self
+    }
+
+    pub(crate) fn with_mcp_app_context_store(
+        mut self,
+        context_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    ) -> Self {
+        self.mcp_app_model_context = Some(context_store);
         self
     }
 
@@ -1598,19 +1612,20 @@ impl AgentHook for ChatLifecycleHook {
         }
 
         let run_id = ctx.run_id().to_string();
-        let context = self.run_automation_invocation(
-            AutomationHookEvent::AfterModel,
-            crate::automation_hooks::AutomationHookInvocation {
-                conversation_id: &self.conv_id,
-                run_id: &run_id,
-                turn: event.turn,
-                tool_name: None,
-                tool_use_id: None,
-                tool_input: None,
-                tool_response: None,
-            },
-        )
-        .await;
+        let context = self
+            .run_automation_invocation(
+                AutomationHookEvent::AfterModel,
+                crate::automation_hooks::AutomationHookInvocation {
+                    conversation_id: &self.conv_id,
+                    run_id: &run_id,
+                    turn: event.turn,
+                    tool_name: None,
+                    tool_use_id: None,
+                    tool_input: None,
+                    tool_response: None,
+                },
+            )
+            .await;
         if context.is_empty() {
             return ModelTurnAction::continue_run();
         }
@@ -1655,19 +1670,20 @@ impl AgentHook for ChatLifecycleHook {
     ) -> ToolCallAction {
         self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
-        let context = self.run_automation_invocation(
-            AutomationHookEvent::BeforeTool,
-            crate::automation_hooks::AutomationHookInvocation {
-                conversation_id: &self.conv_id,
-                run_id: &run_id,
-                turn: ctx.turn(),
-                tool_name: Some(event.tool_name),
-                tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
-                tool_input: serde_json::from_str(event.args).ok(),
-                tool_response: None,
-            },
-        )
-        .await;
+        let context = self
+            .run_automation_invocation(
+                AutomationHookEvent::BeforeTool,
+                crate::automation_hooks::AutomationHookInvocation {
+                    conversation_id: &self.conv_id,
+                    run_id: &run_id,
+                    turn: ctx.turn(),
+                    tool_name: Some(event.tool_name),
+                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
+                    tool_input: serde_json::from_str(event.args).ok(),
+                    tool_response: None,
+                },
+            )
+            .await;
         let messages = self.split_automation_context(context).await;
         if !messages.is_empty() {
             self.pending_pre_tool_context
@@ -1675,19 +1691,20 @@ impl AgentHook for ChatLifecycleHook {
                 .await
                 .insert(event.internal_call_id.to_string(), messages);
         }
-        let context = self.run_automation_invocation(
-            AutomationHookEvent::PermissionRequest,
-            crate::automation_hooks::AutomationHookInvocation {
-                conversation_id: &self.conv_id,
-                run_id: &run_id,
-                turn: ctx.turn(),
-                tool_name: Some(event.tool_name),
-                tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
-                tool_input: serde_json::from_str(event.args).ok(),
-                tool_response: None,
-            },
-        )
-        .await;
+        let context = self
+            .run_automation_invocation(
+                AutomationHookEvent::PermissionRequest,
+                crate::automation_hooks::AutomationHookInvocation {
+                    conversation_id: &self.conv_id,
+                    run_id: &run_id,
+                    turn: ctx.turn(),
+                    tool_name: Some(event.tool_name),
+                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
+                    tool_input: serde_json::from_str(event.args).ok(),
+                    tool_response: None,
+                },
+            )
+            .await;
         let permission_context = self.split_automation_context(context).await;
         if !permission_context.is_empty() {
             self.pending_pre_tool_context
@@ -1963,6 +1980,33 @@ impl AgentHook for ChatLifecycleHook {
             has_request_patch = true;
         }
         let mut automation_context = std::mem::take(&mut *self.pending_model_context.lock().await);
+        let mut consumed_mcp_app_context = false;
+        if let Some(store) = &self.mcp_app_model_context {
+            if let Some(value) = store.lock().await.remove(&self.conv_id) {
+                consumed_mcp_app_context = true;
+                automation_context.push(format!(
+                    "MCP App model context update:\n{}",
+                    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                ));
+            }
+        }
+        if let Some(writer) = &self.checkpoint_writer {
+            let memory = writer.conversation_memory.lock().await.clone();
+            if let Some(memory) = memory {
+                if let Some(value) = memory
+                    .take_mcp_app_model_context(self.conv_id.clone())
+                    .await
+                    .unwrap_or(None)
+                {
+                    if !consumed_mcp_app_context {
+                        automation_context.push(format!(
+                            "MCP App model context update:\n{}",
+                            serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
+                        ));
+                    }
+                }
+            }
+        }
         automation_context.extend(lifecycle_context);
         automation_context.extend(
             self.run_automation_invocation(

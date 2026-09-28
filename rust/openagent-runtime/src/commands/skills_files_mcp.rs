@@ -458,6 +458,132 @@ pub async fn read_mcp_ui_resource(
     mcp::read_ui_resource_for_server(&connections, &server_id, &uri).await
 }
 
+pub async fn list_mcp_prompts(
+    state: &AppState,
+    server_id: String,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::list_prompts_for_server(&connections, &server_id).await
+}
+
+pub async fn get_mcp_prompt(
+    state: &AppState,
+    server_id: String,
+    name: String,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::get_prompt_for_server(&connections, &server_id, &name, arguments).await
+}
+
+pub async fn list_mcp_resources(
+    state: &AppState,
+    server_id: String,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::list_resources_for_server(&connections, &server_id).await
+}
+
+pub async fn list_mcp_resource_templates(
+    state: &AppState,
+    server_id: String,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::list_resource_templates_for_server(&connections, &server_id).await
+}
+
+pub async fn read_mcp_resource(
+    state: &AppState,
+    server_id: String,
+    uri: String,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::read_resource_for_server(&connections, &server_id, &uri).await
+}
+
+fn mcp_app_state_key(conversation_id: Option<&str>, server_id: &str, resource_uri: &str) -> String {
+    mcp::app_state_key(conversation_id, server_id, resource_uri)
+}
+
+pub async fn get_mcp_app_state(
+    state: &AppState,
+    conversation_id: Option<String>,
+    server_id: String,
+    resource_uri: String,
+) -> Result<serde_json::Value, String> {
+    let key = mcp_app_state_key(conversation_id.as_deref(), &server_id, &resource_uri);
+    if let Some(memory) = state.conversation_memory.lock().await.as_ref() {
+        if let Some(value) = memory
+            .get_mcp_app_widget_state(key.clone())
+            .await
+            .map_err(|error| format!("Failed to read MCP App state: {error}"))?
+        {
+            return Ok(value);
+        }
+    }
+    let states = state.mcp_app_states.lock().await;
+    Ok(states
+        .get(&key)
+        .and_then(|state| state.widget_state.clone())
+        .unwrap_or(serde_json::Value::Null))
+}
+
+pub async fn set_mcp_app_state(
+    state: &AppState,
+    conversation_id: Option<String>,
+    server_id: String,
+    resource_uri: String,
+    widget_state: serde_json::Value,
+) -> Result<(), String> {
+    let key = mcp_app_state_key(conversation_id.as_deref(), &server_id, &resource_uri);
+    if let Some(memory) = state.conversation_memory.lock().await.as_ref() {
+        memory
+            .set_mcp_app_widget_state(key.clone(), conversation_id.clone(), widget_state.clone())
+            .await
+            .map_err(|error| format!("Failed to persist MCP App state: {error}"))?;
+    }
+    state.mcp_app_states.lock().await.insert(
+        key,
+        mcp::McpAppState {
+            widget_state: Some(widget_state),
+        },
+    );
+    Ok(())
+}
+
+pub async fn update_mcp_app_model_context(
+    state: &AppState,
+    conversation_id: String,
+    content: Option<serde_json::Value>,
+    structured_content: Option<serde_json::Value>,
+) -> Result<(), String> {
+    if conversation_id.trim().is_empty() {
+        return Err("MCP App model context requires a conversation".to_string());
+    }
+    let mut context = serde_json::Map::new();
+    if let Some(content) = content {
+        context.insert("content".to_string(), content);
+    }
+    if let Some(structured_content) = structured_content {
+        context.insert("structuredContent".to_string(), structured_content);
+    }
+    if context.is_empty() {
+        return Err("MCP App model context cannot be empty".to_string());
+    }
+    state
+        .mcp_app_model_context
+        .lock()
+        .await
+        .insert(conversation_id.clone(), serde_json::Value::Object(context.clone()));
+    if let Some(memory) = state.conversation_memory.lock().await.as_ref() {
+        memory
+            .set_mcp_app_model_context(conversation_id, serde_json::Value::Object(context))
+            .await
+            .map_err(|error| format!("Failed to persist MCP App model context: {error}"))?;
+    }
+    Ok(())
+}
+
 pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
     let config = state.config.lock().await.clone();
     reload_mcp_tool_servers(&state, &config).await;

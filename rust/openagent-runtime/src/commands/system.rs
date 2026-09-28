@@ -91,6 +91,137 @@ pub async fn save_pasted_attachment(
     Ok(path.to_string_lossy().into_owned())
 }
 
+#[derive(Serialize)]
+pub struct McpAppFile {
+    #[serde(rename = "fileId")]
+    pub file_id: String,
+    #[serde(rename = "fileName")]
+    pub file_name: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+}
+
+/// Store a file selected by an MCP App in the content-addressed attachment
+/// store. The path came from an explicit native file picker selection; it is
+/// still bounded and reduced to a basename before crossing the plugin boundary.
+pub async fn mcp_app_import_file(state: &AppState, path: String) -> Result<McpAppFile, String> {
+    let path = PathBuf::from(&path);
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| format!("Cannot inspect selected file: {error}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err("Selected file is unavailable or exceeds 20 MB".to_string());
+    }
+    let name = safe_attachment_name(
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("attachment"),
+    );
+    let mime_type = mime_guess::from_path(&name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|error| format!("Cannot read selected file: {error}"))?;
+    mcp_app_store_bytes(state, name, mime_type, bytes).await
+}
+
+pub async fn mcp_app_upload_file(
+    state: &AppState,
+    name: String,
+    mime_type: String,
+    content_base64: String,
+) -> Result<McpAppFile, String> {
+    let max_encoded_len = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+    if content_base64.len() > max_encoded_len {
+        return Err("MCP App upload exceeds 20 MB".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64)
+        .map_err(|error| format!("Invalid MCP App upload data: {error}"))?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("MCP App upload exceeds 20 MB".to_string());
+    }
+    let name = safe_attachment_name(&name);
+    let mime_type = if mime_type.trim().is_empty() {
+        mime_guess::from_path(&name)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string()
+    } else {
+        mime_type
+    };
+    mcp_app_store_bytes(state, name, mime_type, bytes).await
+}
+
+async fn mcp_app_store_bytes(
+    state: &AppState,
+    name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+) -> Result<McpAppFile, String> {
+    let store = {
+        let memory = state.conversation_memory.lock().await;
+        memory
+            .as_ref()
+            .map(|memory| ConversationMemory {
+                db_path: memory.db_path.clone(),
+            })
+            .ok_or_else(|| "Attachment storage is unavailable".to_string())?
+    };
+    let file_id = store
+        .store_attachment_blob(bytes, &mime_type)
+        .await
+        .map_err(|error| format!("Cannot store MCP App file: {error}"))?;
+    Ok(McpAppFile {
+        file_id,
+        file_name: name,
+        mime_type,
+    })
+}
+
+#[derive(Serialize)]
+pub struct McpAppDownload {
+    #[serde(rename = "fileId")]
+    pub file_id: String,
+    #[serde(rename = "downloadUrl")]
+    pub download_url: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+}
+
+pub async fn mcp_app_get_file_download_url(
+    state: &AppState,
+    file_id: String,
+) -> Result<McpAppDownload, String> {
+    if !file_id.starts_with("sha256:") {
+        return Err("Invalid MCP App file ID".to_string());
+    }
+    let store = {
+        let memory = state.conversation_memory.lock().await;
+        memory
+            .as_ref()
+            .map(|memory| ConversationMemory {
+                db_path: memory.db_path.clone(),
+            })
+            .ok_or_else(|| "Attachment storage is unavailable".to_string())?
+    };
+    let Some((bytes, mime_type)) = store
+        .get_attachment_blob_with_mime(file_id.clone())
+        .await
+        .map_err(|error| format!("Cannot read MCP App file: {error}"))?
+    else {
+        return Err("MCP App file was not found".to_string());
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(McpAppDownload {
+        file_id,
+        download_url: format!("data:{mime_type};base64,{encoded}"),
+        mime_type,
+    })
+}
+
 pub async fn materialize_attachment_blob(
     state: &AppState,
     blob_id: String,

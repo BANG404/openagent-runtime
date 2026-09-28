@@ -20,7 +20,7 @@ use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rmcp::model::{ClientInfo, ResourceContents};
+use rmcp::model::{ClientCapabilities, ClientInfo, ExtensionCapabilities, ResourceContents};
 use rmcp::service::{Peer, RoleClient};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -39,6 +39,8 @@ const TOOL_LOAD_NAME: &str = "load_tool";
 const DEFAULT_TOOL_LOAD_LIMIT: usize = 8;
 const MAX_TOOL_LOAD_LIMIT: usize = 20;
 const MIN_TOOL_LOAD_SCORE: f32 = 0.35;
+const MCP_APPS_EXTENSION: &str = "io.modelcontextprotocol/ui";
+const MCP_UI_RESOURCE_MIME: &str = "text/html;profile=mcp-app";
 
 #[derive(serde::Serialize)]
 pub struct McpProbeResult {
@@ -47,8 +49,23 @@ pub struct McpProbeResult {
     pub fingerprint: String,
 }
 
-const MCP_UI_RESOURCE_MIME: &str = "text/html;profile=mcp-app";
 const MCP_UI_MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+fn mcp_apps_client_info() -> ClientInfo {
+    let mut extensions = ExtensionCapabilities::new();
+    extensions.insert(
+        MCP_APPS_EXTENSION.to_string(),
+        serde_json::json!({ "mimeTypes": [MCP_UI_RESOURCE_MIME] })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let mut info = ClientInfo::default();
+    info.capabilities = ClientCapabilities::builder()
+        .enable_extensions_with(extensions)
+        .build();
+    info
+}
 
 /// Metadata needed to associate a model tool call with an MCP Apps resource.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -81,6 +98,34 @@ pub struct McpUiInvocation {
     pub content: Vec<serde_json::Value>,
     pub structured_content: Option<serde_json::Value>,
     pub meta: Option<serde_json::Value>,
+    /// `_meta` attached to the tool result, kept separate from descriptor metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_meta: Option<serde_json::Value>,
+    /// The complete MCP CallToolResult envelope. Keeping this alongside the
+    /// projected fields lets hosts expose `_meta` and `isError` without
+    /// reconstructing a result from model-facing text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// Stable key used by the host to persist widget state for this app view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct McpAppState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_state: Option<serde_json::Value>,
+}
+
+pub fn app_state_key(conversation_id: Option<&str>, server_id: &str, resource_uri: &str) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        conversation_id.unwrap_or(""),
+        server_id,
+        resource_uri
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +345,9 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
             .as_ref()
             .and_then(|metadata| metadata.authorization_servers.first())
             .cloned()
-            .ok_or_else(|| "MCP OAuth metadata did not advertise an authorization server".to_string())?
+            .ok_or_else(|| {
+                "MCP OAuth metadata did not advertise an authorization server".to_string()
+            })?
     };
     let metadata = crate::mcp_oauth::discover_authorization_server(&client, &issuer).await?;
     let token = match stored_token {
@@ -308,7 +355,10 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
         Some(token)
             if token.refresh_token.is_some()
                 && (!cfg.oauth_client_id.trim().is_empty()
-                    || token.client_id.as_deref().is_some_and(|value| !value.trim().is_empty())) =>
+                    || token
+                        .client_id
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())) =>
         {
             let client_id = if cfg.oauth_client_id.trim().is_empty() {
                 token.client_id.as_deref().unwrap_or_default()
@@ -398,6 +448,7 @@ pub struct McpConnectionHandle {
     plugin_owned: bool,
     tool_source: McpToolSource,
     ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,
+    peer: Arc<Mutex<Option<Peer<RoleClient>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -443,8 +494,14 @@ fn ui_resource_uri(meta: &rmcp::model::Meta) -> Option<String> {
         .and_then(serde_json::Value::as_object)
         .and_then(|ui| ui.get("resourceUri"))
         .and_then(serde_json::Value::as_str)
-        .or_else(|| meta.get("ui/resourceUri").and_then(serde_json::Value::as_str))
-        .or_else(|| meta.get("openai/outputTemplate").and_then(serde_json::Value::as_str));
+        .or_else(|| {
+            meta.get("ui/resourceUri")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            meta.get("openai/outputTemplate")
+                .and_then(serde_json::Value::as_str)
+        });
     nested
         .filter(|uri| uri.starts_with("ui://"))
         .map(ToOwned::to_owned)
@@ -463,7 +520,9 @@ fn resource_to_ui(resource: ResourceContents) -> Result<McpUiResource, String> {
             }
             let mime_type = mime_type.unwrap_or_else(|| MCP_UI_RESOURCE_MIME.to_string());
             if mime_type != MCP_UI_RESOURCE_MIME {
-                return Err(format!("unsupported MCP UI resource MIME type: {mime_type}"));
+                return Err(format!(
+                    "unsupported MCP UI resource MIME type: {mime_type}"
+                ));
             }
             Ok(McpUiResource {
                 uri,
@@ -487,7 +546,9 @@ fn resource_to_ui(resource: ResourceContents) -> Result<McpUiResource, String> {
             }
             let mime_type = mime_type.unwrap_or_else(|| MCP_UI_RESOURCE_MIME.to_string());
             if mime_type != MCP_UI_RESOURCE_MIME {
-                return Err(format!("unsupported MCP UI resource MIME type: {mime_type}"));
+                return Err(format!(
+                    "unsupported MCP UI resource MIME type: {mime_type}"
+                ));
             }
             Ok(McpUiResource {
                 uri,
@@ -542,6 +603,11 @@ pub async fn ui_invocation_for_tool(
         };
         let resource = read_ui_resource(&entry).await.ok();
         let meta = entry.descriptor.meta.clone();
+        let state_key = app_state_key(
+            conversation_id,
+            &entry.descriptor.server_id,
+            &entry.descriptor.resource_uri,
+        );
         return Some(McpUiInvocation {
             conversation_id: conversation_id.map(ToOwned::to_owned),
             descriptor: entry.descriptor,
@@ -550,6 +616,10 @@ pub async fn ui_invocation_for_tool(
             content,
             structured_content,
             meta,
+            result_meta: None,
+            tool_result: None,
+            is_error: false,
+            state_key: Some(state_key),
         });
     }
     None
@@ -561,14 +631,21 @@ pub async fn call_ui_tool(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let Some(connection) = connections.iter().find(|connection| connection.server_id == server_id)
+    let Some(connection) = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
     else {
         return Err("unknown MCP server".to_string());
     };
     let Some(entry) = connection.ui_tool(tool_name).await else {
         return Err("tool is not exposed to MCP Apps".to_string());
     };
-    if !entry.descriptor.visibility.iter().any(|value| value == "app") {
+    if !entry
+        .descriptor
+        .visibility
+        .iter()
+        .any(|value| value == "app")
+    {
         return Err("tool is not app-callable".to_string());
     }
     let peer = entry
@@ -582,10 +659,14 @@ pub async fn call_ui_tool(
         .cloned()
         .ok_or_else(|| "MCP Apps tool arguments must be an object".to_string())?;
     let result = peer
-        .call_tool(rmcp::model::CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments))
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new(tool_name.to_string())
+                .with_arguments(arguments),
+        )
         .await
         .map_err(|error| format!("MCP Apps tool call failed: {error}"))?;
-    serde_json::to_value(result).map_err(|error| format!("failed to serialize MCP Apps result: {error}"))
+    serde_json::to_value(result)
+        .map_err(|error| format!("failed to serialize MCP Apps result: {error}"))
 }
 
 pub async fn read_ui_resource_for_server(
@@ -593,7 +674,9 @@ pub async fn read_ui_resource_for_server(
     server_id: &str,
     uri: &str,
 ) -> Result<McpUiResource, String> {
-    let Some(connection) = connections.iter().find(|connection| connection.server_id == server_id)
+    let Some(connection) = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
     else {
         return Err("unknown MCP server".to_string());
     };
@@ -606,6 +689,127 @@ pub async fn read_ui_resource_for_server(
         .cloned()
         .ok_or_else(|| "resource is not associated with an MCP App tool".to_string())?;
     read_ui_resource(&entry).await
+}
+
+/// Forward the standard MCP discovery methods to a connected server. These
+/// helpers deliberately return the rmcp result envelope unchanged so clients
+/// can consume pagination, `_meta`, and future fields without a lossy projection.
+pub async fn list_prompts_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let prompts = peer
+        .list_all_prompts()
+        .await
+        .map_err(|error| format!("failed to list MCP prompts: {error}"))?;
+    serde_json::to_value(serde_json::json!({ "prompts": prompts }))
+        .map_err(|error| format!("failed to serialize MCP prompts: {error}"))
+}
+
+pub async fn get_prompt_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let params = if let Some(arguments) = arguments.as_object() {
+        rmcp::model::GetPromptRequestParams::new(name).with_arguments(arguments.clone())
+    } else {
+        rmcp::model::GetPromptRequestParams::new(name)
+    };
+    let result = peer
+        .get_prompt(params)
+        .await
+        .map_err(|error| format!("failed to get MCP prompt: {error}"))?;
+    serde_json::to_value(result)
+        .map_err(|error| format!("failed to serialize MCP prompt: {error}"))
+}
+
+pub async fn list_resources_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let resources = peer
+        .list_all_resources()
+        .await
+        .map_err(|error| format!("failed to list MCP resources: {error}"))?;
+    serde_json::to_value(serde_json::json!({ "resources": resources }))
+        .map_err(|error| format!("failed to serialize MCP resources: {error}"))
+}
+
+pub async fn list_resource_templates_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let resource_templates = peer
+        .list_all_resource_templates()
+        .await
+        .map_err(|error| format!("failed to list MCP resource templates: {error}"))?;
+    serde_json::to_value(serde_json::json!({ "resourceTemplates": resource_templates }))
+        .map_err(|error| format!("failed to serialize MCP resource templates: {error}"))
+}
+
+pub async fn read_resource_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+    uri: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let result = peer
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(uri.to_string()))
+        .await
+        .map_err(|error| format!("failed to read MCP resource: {error}"))?;
+    serde_json::to_value(result)
+        .map_err(|error| format!("failed to serialize MCP resource: {error}"))
 }
 
 pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHandle> {
@@ -629,7 +833,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
-                let handler = McpClientHandler::new(ClientInfo::default(), tool_server);
+                let handler = McpClientHandler::new(mcp_apps_client_info(), tool_server);
 
                 let connect = async {
                     match cfg.transport {
@@ -665,7 +869,9 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                         if let Ok(tools) = service.list_all_tools().await {
                             let mut descriptors = task_ui_tools.lock().await;
                             for tool in tools {
-                                if let Some(resource_uri) = tool.meta.as_ref().and_then(ui_resource_uri) {
+                                if let Some(resource_uri) =
+                                    tool.meta.as_ref().and_then(ui_resource_uri)
+                                {
                                     let visibility = tool
                                         .meta
                                         .as_ref()
@@ -680,7 +886,9 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                                                 .map(ToOwned::to_owned)
                                                 .collect::<Vec<_>>()
                                         })
-                                        .unwrap_or_else(|| vec!["model".to_string(), "app".to_string()]);
+                                        .unwrap_or_else(|| {
+                                            vec!["model".to_string(), "app".to_string()]
+                                        });
                                     descriptors.insert(
                                         tool.name.to_string(),
                                         McpUiToolEntry {
@@ -721,6 +929,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                 plugin_owned,
                 tool_source,
                 ui_tools,
+                peer,
                 shutdown_tx: Some(shutdown_tx),
                 task,
             }
@@ -1471,14 +1680,14 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
                 build_same_origin_http_client()?,
                 build_http_transport_config(&http_cfg),
             );
-            ClientInfo::default()
+            mcp_apps_client_info()
                 .serve(transport)
                 .await
                 .map_err(|e| format!("Connection failed: {e}"))?
         }
         McpTransport::Stdio => {
             let transport = build_stdio_transport(cfg)?;
-            ClientInfo::default()
+            mcp_apps_client_info()
                 .serve(transport)
                 .await
                 .map_err(|e| format!("Connection failed: {e}"))?
@@ -1577,36 +1786,41 @@ mod tests {
     }
 
     #[test]
+    fn mcp_apps_client_advertises_html_extension() {
+        let json = serde_json::to_value(super::mcp_apps_client_info()).expect("client info JSON");
+        assert_eq!(
+            json["capabilities"]["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"],
+            serde_json::json!(["text/html;profile=mcp-app"])
+        );
+    }
+
+    #[test]
     fn ui_resource_requires_mcp_apps_mime_type_and_size_limit() {
-        let accepted = super::resource_to_ui(
-            rmcp::model::ResourceContents::TextResourceContents {
-                uri: "ui://widget/test.html".to_string(),
-                mime_type: Some("text/html;profile=mcp-app".to_string()),
-                text: "<p>ok</p>".to_string(),
-                meta: None,
-            },
-        )
+        let accepted = super::resource_to_ui(rmcp::model::ResourceContents::TextResourceContents {
+            uri: "ui://widget/test.html".to_string(),
+            mime_type: Some("text/html;profile=mcp-app".to_string()),
+            text: "<p>ok</p>".to_string(),
+            meta: None,
+        })
         .expect("valid MCP Apps resource");
         assert_eq!(accepted.mime_type, "text/html;profile=mcp-app");
 
-        let wrong_mime = super::resource_to_ui(
-            rmcp::model::ResourceContents::TextResourceContents {
+        let wrong_mime =
+            super::resource_to_ui(rmcp::model::ResourceContents::TextResourceContents {
                 uri: "ui://widget/test.html".to_string(),
                 mime_type: Some("text/html".to_string()),
                 text: "<p>no</p>".to_string(),
                 meta: None,
-            },
-        );
+            });
         assert!(wrong_mime.is_err());
 
-        let oversized = super::resource_to_ui(
-            rmcp::model::ResourceContents::TextResourceContents {
+        let oversized =
+            super::resource_to_ui(rmcp::model::ResourceContents::TextResourceContents {
                 uri: "ui://widget/test.html".to_string(),
                 mime_type: Some("text/html;profile=mcp-app".to_string()),
                 text: "x".repeat(super::MCP_UI_MAX_RESOURCE_BYTES + 1),
                 meta: None,
-            },
-        );
+            });
         assert!(oversized.is_err());
     }
     use std::collections::{HashMap, HashSet};
@@ -1744,6 +1958,7 @@ mod tests {
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
             },
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
+            peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
@@ -1833,6 +2048,7 @@ mod tests {
                 disabled_tools: HashSet::new(),
             },
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
+            peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
@@ -1892,6 +2108,7 @@ mod tests {
                 disabled_tools: HashSet::new(),
             },
             ui_tools,
+            peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
@@ -1930,6 +2147,7 @@ mod tests {
                     disabled_tools: HashSet::new(),
                 },
                 ui_tools: Arc::new(Mutex::new(HashMap::new())),
+                peer: Arc::new(Mutex::new(None)),
                 shutdown_tx: None,
                 task: tokio::spawn(async {}),
             }

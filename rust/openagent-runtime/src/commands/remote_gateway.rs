@@ -1381,7 +1381,91 @@ async fn desktop_product_operation(
                 let server_id = desktop_operation_arg(&request.args, "server_id")?;
                 let uri = desktop_operation_arg(&request.args, "uri")?;
                 desktop_operation_value(
-                    super::read_mcp_ui_resource(runtime_state, server_id, uri).await?,
+                    super::read_mcp_resource(runtime_state, server_id, uri).await?,
+                )
+            }
+            "list_mcp_prompts" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                desktop_operation_value(super::list_mcp_prompts(runtime_state, server_id).await?)
+            }
+            "get_mcp_prompt" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                let name = desktop_operation_arg(&request.args, "name")?;
+                let arguments = request.args.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+                desktop_operation_value(
+                    super::get_mcp_prompt(runtime_state, server_id, name, arguments).await?,
+                )
+            }
+            "list_mcp_resources" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                desktop_operation_value(super::list_mcp_resources(runtime_state, server_id).await?)
+            }
+            "list_mcp_resource_templates" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                desktop_operation_value(
+                    super::list_mcp_resource_templates(runtime_state, server_id).await?,
+                )
+            }
+            "get_mcp_app_state" => {
+                let conversation_id = desktop_operation_arg(&request.args, "conversation_id")?;
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                let resource_uri = desktop_operation_arg(&request.args, "resource_uri")?;
+                desktop_operation_value(
+                    super::get_mcp_app_state(
+                        runtime_state,
+                        conversation_id,
+                        server_id,
+                        resource_uri,
+                    )
+                    .await?,
+                )
+            }
+            "set_mcp_app_state" => {
+                let conversation_id = desktop_operation_arg(&request.args, "conversation_id")?;
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                let resource_uri = desktop_operation_arg(&request.args, "resource_uri")?;
+                let widget_state = desktop_operation_arg(&request.args, "widget_state")?;
+                super::set_mcp_app_state(
+                    runtime_state,
+                    conversation_id,
+                    server_id,
+                    resource_uri,
+                    widget_state,
+                )
+                .await?;
+                desktop_operation_value(())
+            }
+            "update_mcp_app_model_context" => {
+                let conversation_id = desktop_operation_arg(&request.args, "conversation_id")?;
+                let content = desktop_operation_arg(&request.args, "content")?;
+                let structured_content =
+                    desktop_operation_arg(&request.args, "structured_content")?;
+                super::update_mcp_app_model_context(
+                    runtime_state,
+                    conversation_id,
+                    content,
+                    structured_content,
+                )
+                .await?;
+                desktop_operation_value(())
+            }
+            "mcp_app_import_file" => {
+                let path = desktop_operation_arg(&request.args, "path")?;
+                desktop_operation_value(super::mcp_app_import_file(runtime_state, path).await?)
+            }
+            "mcp_app_upload_file" => {
+                let name = desktop_operation_arg(&request.args, "name")?;
+                let mime_type = desktop_operation_arg(&request.args, "mime_type")?;
+                let content_base64 = desktop_operation_arg(&request.args, "content_base64")?;
+                desktop_operation_value(
+                    super::mcp_app_upload_file(runtime_state, name, mime_type, content_base64)
+                        .await?,
+                )
+            }
+            "mcp_app_get_file_download_url" => {
+                let file_id = desktop_operation_arg(&request.args, "file_id")?;
+                desktop_operation_value(
+                    super::mcp_app_get_file_download_url(runtime_state, file_id).await?,
                 )
             }
             "save_pasted_attachment" => {
@@ -2254,7 +2338,9 @@ async fn agent_commands(
     headers: HeaderMap,
 ) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    Ok(Json(super::agent_commands_for_state(state.runtime.state()).await))
+    Ok(Json(
+        super::agent_commands_for_state(state.runtime.state()).await,
+    ))
 }
 
 async fn remote_preferences(
@@ -4641,7 +4727,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 }],
                 file_change_ids: Vec::new(),
                 phase: Some(CheckpointPhase::FinalCompleted),
@@ -4732,7 +4819,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
                 CheckpointMessage {
                     id: "assistant-1".into(),
@@ -4763,7 +4851,8 @@ mod tests {
                     tags: Vec::new(),
                     plugin_tags: Vec::new(),
                     plugin_user_visible: true,
-                    plugin_model_visible: true,                    metadata: None,
+                    plugin_model_visible: true,
+                    metadata: None,
                 },
             ],
             interrupts: Vec::new(),
