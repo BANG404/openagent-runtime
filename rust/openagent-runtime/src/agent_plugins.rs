@@ -89,6 +89,19 @@ pub struct AgentPluginDaemonSummary {
     pub capabilities: Vec<String>,
 }
 
+/// Resolved launch information for a daemon declared by an installed plugin.
+/// The executable path is canonicalized inside the package root so hosts can
+/// supervise the process without interpreting untrusted manifest paths.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginDaemonLaunch {
+    pub plugin_id: String,
+    pub root: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub transport: String,
+    pub capabilities: Vec<String>,
+}
+
 /// OpenAI install-surface metadata. These fields are presentation-only; the
 /// Runtime never treats them as authority for capabilities or trust.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -274,7 +287,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             id: "cua-driver",
             name: "Cua Driver",
             description: "Desktop control through the Cua Driver MCP server.",
-            repository: "https://github.com/trycua/cua",
+            repository: "https://github.com/BANG404/openagent-cua-driver",
             capabilities: &["mcp", "desktop-control"],
             commands: &[],
             tools: &[],
@@ -2224,6 +2237,47 @@ pub async fn load_installed_plugins(
         .unwrap_or_default()
 }
 
+/// Resolve one enabled installed plugin daemon for a host supervisor.
+pub async fn resolve_installed_plugin_daemon(
+    packages_root: &Path,
+    data_root: &Path,
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    plugin_id: &str,
+) -> Result<AgentPluginDaemonLaunch, String> {
+    let plugins = load_installed_plugins(packages_root, data_root).await;
+    let plugin = plugins
+        .into_iter()
+        .find(|plugin| {
+            plugin.summary.id == plugin_id
+                && enabled_plugins.get(plugin_id).copied().unwrap_or(true)
+                && plugin.summary.error.is_none()
+        })
+        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' is not installed or enabled"))?;
+    let daemon = plugin
+        .summary
+        .daemon
+        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' does not declare a daemon"))?;
+    let root = std::fs::canonicalize(&plugin.summary.path)
+        .map_err(|error| format!("failed to resolve plugin root: {error}"))?;
+    let command = std::fs::canonicalize(root.join(&daemon.command)).map_err(|error| {
+        format!(
+            "failed to resolve daemon command '{}': {error}",
+            daemon.command
+        )
+    })?;
+    if !command.starts_with(&root) || !command.is_file() {
+        return Err("plugin daemon command escapes the package root or is not a file".to_string());
+    }
+    Ok(AgentPluginDaemonLaunch {
+        plugin_id: plugin.summary.id,
+        root: root.to_string_lossy().into_owned(),
+        command: command.to_string_lossy().into_owned(),
+        args: daemon.args,
+        transport: daemon.transport,
+        capabilities: daemon.capabilities,
+    })
+}
+
 /// Build the Runtime command projection for enabled portable plugins. The
 /// returned catalog intentionally contains only display and routing metadata;
 /// executable paths remain inside `LoadedAgentPlugin` for the submit path.
@@ -2438,10 +2492,7 @@ pub async fn check_plugin_updates(
     data_root: PathBuf,
 ) -> Vec<AgentPluginUpdateSummary> {
     let installed = load_installed_plugins(&packages_root, &data_root).await;
-    let mut plugins = builtin_agent_plugins()
-        .into_iter()
-        .filter(|plugin| plugin.id != "cua-driver")
-        .collect::<Vec<_>>();
+    let mut plugins = builtin_agent_plugins().into_iter().collect::<Vec<_>>();
     for plugin in installed {
         if let Some(index) = plugins
             .iter()
@@ -2874,12 +2925,6 @@ pub async fn update_plugin(
             "Agent Plugin '{id}' is not installed or subscribed"
         ));
     }
-    if builtin
-        .as_ref()
-        .is_some_and(|plugin| plugin.id == "cua-driver")
-    {
-        return Err("Cua Driver is updated through the product component updater".to_string());
-    }
     let repository = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.repository.as_deref())
@@ -3278,7 +3323,7 @@ mod tests {
                 Some("https://github.com/BANG404/openagent-chat-groups"),
                 Some("https://github.com/BANG404/openagent-goal"),
                 Some("https://github.com/BANG404/openagent-graph"),
-                Some("https://github.com/trycua/cua"),
+                Some("https://github.com/BANG404/openagent-cua-driver"),
             ]
         );
         assert_eq!(plugins[0].runtime.as_deref(), Some("chat-groups"));
