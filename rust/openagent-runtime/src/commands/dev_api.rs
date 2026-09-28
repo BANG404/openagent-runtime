@@ -240,6 +240,10 @@ pub fn start_dev_api(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
                 "/v1/diagnostics/context-compaction",
                 post(context_compaction_diagnostic),
             )
+            .route(
+                "/v1/diagnostics/chat-group-conversation",
+                post(chat_group_conversation_diagnostic),
+            )
             .route("/v1/interrupts", post(resume_interrupt))
             .route("/v1/conversations/{conv_id}/state", get(conversation_state))
             .route("/v1/conversations/{conv_id}/interrupts", get(interrupts))
@@ -402,6 +406,21 @@ async fn goal(
         .map_err(ApiError::bad_request)?;
     set_branch_head_to_active_tip(&api.runtime, &conv_id, &branch_id).await?;
     Ok(Json(run_result(&api.runtime, conv_id).await))
+}
+
+/// Seed an isolated conversation whose durable transcript already completed a
+/// chat-group tool round. Unlike the compaction diagnostic this never calls a
+/// provider, so a committed black-box scenario can verify the chat-group
+/// sidebar deterministically.
+async fn chat_group_conversation_diagnostic(
+    AxumState(api): AxumState<DevApiState>,
+    headers: HeaderMap,
+) -> Result<Json<super::chat_entry::ChatGroupConversationDiagnostic>, ApiError> {
+    authorize(&headers, &api)?;
+    super::chat_entry::create_chat_group_conversation_diagnostic(api.runtime.state())
+        .await
+        .map(Json)
+        .map_err(ApiError::bad_request)
 }
 
 /// Seed a complete, isolated checkpoint at the configured compaction size,

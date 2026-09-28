@@ -467,3 +467,177 @@ pub async fn create_context_compaction_diagnostic(
     });
     Ok(conv_id)
 }
+
+#[derive(Serialize)]
+pub struct ChatGroupConversationDiagnostic {
+    pub conv_id: String,
+    pub checkpoint_id: String,
+    pub group_id: String,
+    pub title: String,
+}
+
+/// Seed an isolated conversation whose durable transcript already contains a
+/// completed chat-group tool round. Debug-only: the group is registered through
+/// the product tool and the checkpoint is written in the canonical shape, so
+/// the chat-group sidebar and its scope reader can be verified without a
+/// provider run and without committing a database fixture.
+pub async fn create_chat_group_conversation_diagnostic(
+    state: &AppState,
+) -> Result<ChatGroupConversationDiagnostic, String> {
+    let conv_id = uuid::Uuid::new_v4().to_string();
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let workspace = state
+        .current_workspace
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let title = "Chat group sidebar diagnostic".to_string();
+    let group_title = "Diagnostic group".to_string();
+    let group_message =
+        "Deterministic first message recorded by the chat-group diagnostic.".to_string();
+
+    let started = crate::sub_agent::ChatGroupStartTool {
+        config: state.config.clone(),
+        workspace: state.current_workspace.clone(),
+        runtime_handle: state.runtime_handle.clone(),
+        conversation_memory: state.conversation_memory.clone(),
+    }
+    .call(
+        &mut rig::tool::ToolContext::new(),
+        crate::sub_agent::ChatGroupStartArgs {
+            title: group_title.clone(),
+            roles: Vec::new(),
+            content: group_message.clone(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let group_id = started.group.id.clone();
+    let tool_result = serde_json::to_string(&started).map_err(|error| error.to_string())?;
+
+    let now = now_millis();
+    let tool_call_id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+    let assistant_message_id = uuid::Uuid::new_v4().to_string();
+    let prompt = format!(
+        "Start a collaboration group titled \"{group_title}\" and record its first message."
+    );
+    let message = |role: &str, content: Vec<SerializableContent>| CheckpointMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        role: role.to_string(),
+        content,
+        items: None,
+        status: crate::checkpoint::CheckpointMessageStatus::Completed,
+        timestamp: now,
+        first_token_at: None,
+        completed_at: Some(now),
+        tags: Vec::new(),
+        plugin_tags: Vec::new(),
+        plugin_user_visible: true,
+        plugin_model_visible: true,
+        metadata: None,
+    };
+    let data = CheckpointData {
+        messages: vec![
+            message("user", vec![SerializableContent::Text { text: prompt }]),
+            CheckpointMessage {
+                id: assistant_message_id.clone(),
+                first_token_at: Some(now),
+                content: vec![SerializableContent::ToolUse {
+                    id: tool_call_id.clone(),
+                    call_id: None,
+                    name: "chat_group_start".to_string(),
+                    input: serde_json::json!({
+                        "title": group_title,
+                        "content": group_message,
+                    }),
+                    signature: None,
+                    additional_params: None,
+                }],
+                ..message("assistant", Vec::new())
+            },
+            message(
+                "user",
+                vec![SerializableContent::ToolResult {
+                    tool_use_id: tool_call_id,
+                    call_id: None,
+                    content: vec![rig::message::ToolResultContent::text(tool_result)],
+                }],
+            ),
+        ],
+        file_change_ids: Vec::new(),
+        phase: Some(CheckpointPhase::FinalCompleted),
+        flow: None,
+    };
+    let turn = checkpoint_turn_metadata(
+        &data.messages,
+        Some(&assistant_message_id),
+        CheckpointPhase::FinalCompleted,
+        now,
+    );
+    let metadata = serde_json::to_string(&CheckpointMetadataFields {
+        step: 1,
+        tools_used: vec!["chat_group_start".to_string()],
+        turn,
+    })
+    .map_err(|error| error.to_string())?;
+    let checkpoint_id = uuid::Uuid::new_v4().to_string();
+    let memory = state.conversation_memory.lock().await;
+    let store = memory
+        .as_ref()
+        .ok_or_else(|| "Conversation storage is unavailable".to_string())?;
+    store
+        .create_conversation(ConversationMeta {
+            id: conv_id.clone(),
+            title: title.clone(),
+            workspace,
+            created_at: now_secs(),
+            updated_at: now_secs(),
+            pinned: false,
+            is_last_active: false,
+            parent_conv_id: None,
+            compacted_from_conv_id: None,
+            flow_kind: Some("debug_chat_group".to_string()),
+            flow_status: Some("completed".to_string()),
+            role_id: None,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    store
+        .create_branch(BranchMeta {
+            id: branch_id.clone(),
+            conv_id: conv_id.clone(),
+            parent_branch_id: None,
+            forked_from_checkpoint_id: None,
+            forked_from_message_id: None,
+            head_checkpoint_id: None,
+            created_at: now_secs(),
+            updated_at: now_secs(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    store
+        .create_checkpoint(
+            conv_id.clone(),
+            checkpoint_id.clone(),
+            None,
+            metadata,
+            &data,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    store
+        .set_branch_head(branch_id, checkpoint_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    store
+        .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(ChatGroupConversationDiagnostic {
+        conv_id,
+        checkpoint_id,
+        group_id,
+        title,
+    })
+}

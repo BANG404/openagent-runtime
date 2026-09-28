@@ -46,6 +46,21 @@ An HTTP 200 means only that the API request completed. Inspect `phase`: a value
 of `interrupted` requires recovery, while `final_completed` is the normal
 terminal state.
 
+## Seed a chat-group conversation
+
+Use the dedicated diagnostic when a UI surface needs a durable chat-group tool
+round without a provider run. It registers a real group through the product
+tool and writes one renderable checkpoint, then returns the conversation,
+checkpoint, and group ids:
+
+```powershell
+python .agents/skills/openagent-dev-chat/scripts/openagent_dev.py chat-group-conversation
+```
+
+The command fails when chat groups are disabled or conversation storage is
+unavailable. Verify the seeded conversation with `renderability <conv-id>`
+before relying on it.
+
 Use `approve` and `deny` for a tool approval. They always submit the correct
 payload (`{"values":{"approved":true|false}}`). For an `ask_user` interrupt,
 first inspect its listed fields, then answer exactly once:
