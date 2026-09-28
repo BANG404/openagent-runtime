@@ -513,6 +513,9 @@ export interface DesktopProductCommandMap {
   list_project_drafts: { request: { scope: string }; response: unknown };
   list_workspace_files: { request: { query?: string | null }; response: string[] };
   test_mcp_server: { request: { server: unknown }; response: unknown };
+  begin_mcp_oauth: { request: { server: unknown }; response: unknown };
+  get_mcp_oauth_status: { request: { server_id: string }; response: unknown };
+  refresh_mcp_servers: { request: Record<string, never>; response: void };
   call_mcp_tool: {
     request: { server_id: string; tool_name: string; arguments: unknown };
     response: unknown;
@@ -629,6 +632,9 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_project_drafts",
   "list_workspace_files",
   "test_mcp_server",
+  "begin_mcp_oauth",
+  "get_mcp_oauth_status",
+  "refresh_mcp_servers",
   "call_mcp_tool",
   "read_mcp_resource",
   "save_pasted_attachment",

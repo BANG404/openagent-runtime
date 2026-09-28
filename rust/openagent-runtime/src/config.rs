@@ -322,6 +322,20 @@ pub struct McpServerConfig {
     /// Arbitrary extra HTTP request headers
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
+    /// RFC 8707 resource indicator used by OAuth-protected MCP servers.
+    #[serde(default)]
+    pub oauth_resource: String,
+    /// Explicit authorization-server issuer discovered or supplied by the
+    /// connector. Empty values trigger protected-resource discovery.
+    #[serde(default)]
+    pub oauth_authorization_server: String,
+    /// Public OAuth client identifier. Dynamic registration may populate this
+    /// at authorization time when the connector does not provide one.
+    #[serde(default)]
+    pub oauth_client_id: String,
+    /// Space-delimited OAuth scopes requested by the MCP connector.
+    #[serde(default)]
+    pub oauth_scope: String,
     // Stdio transport
     #[serde(default)]
     pub command: String,
@@ -1968,6 +1982,10 @@ network = "restricted"
             url: String::new(),
             bearer_token: String::new(),
             headers: HashMap::new(),
+            oauth_resource: String::new(),
+            oauth_authorization_server: String::new(),
+            oauth_client_id: String::new(),
+            oauth_scope: String::new(),
             command: String::new(),
             args: vec![],
             env: HashMap::new(),

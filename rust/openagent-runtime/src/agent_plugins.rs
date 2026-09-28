@@ -122,7 +122,18 @@ pub struct AgentPluginOpenAiSummary {
     pub logo_dark: Option<String>,
     pub screenshots: Vec<String>,
     pub apps: Option<String>,
+    pub app_connectors: Vec<AgentPluginAppConnectorSummary>,
     pub hooks: Option<String>,
+}
+
+/// Connector presentation metadata declared by an OpenAI `.app.json` file.
+/// The connector id is resolved by the host; this file does not grant MCP
+/// transport authority or capabilities.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginAppConnectorSummary {
+    pub name: String,
+    pub connector_id: String,
+    pub category: Option<String>,
 }
 
 /// A portable plugin command exposed through the shared slash-command catalog.
@@ -1156,6 +1167,7 @@ fn parse_openai_extension(
                 .push("Ignored OpenAI plugin field 'hooks': path must start with './'".to_string());
         }
     }
+    let app_connectors = parse_openai_app_connectors(root, apps.as_deref(), warnings);
     Some(AgentPluginOpenAiSummary {
         display_name,
         short_description,
@@ -1173,8 +1185,101 @@ fn parse_openai_extension(
         logo_dark,
         screenshots,
         apps,
+        app_connectors,
         hooks,
     })
+}
+
+fn parse_openai_app_connectors(
+    root: &Path,
+    configured_path: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Vec<AgentPluginAppConnectorSummary> {
+    let relative = configured_path.unwrap_or("./.app.json");
+    if !component_path(relative) || !relative.starts_with("./") {
+        warnings.push("Ignored OpenAI apps manifest: path must start with './' and stay inside the package".to_string());
+        return Vec::new();
+    }
+    let path = root.join(relative);
+    if !path.is_file() {
+        if configured_path.is_some() {
+            warnings.push(format!(
+                "Ignored OpenAI apps manifest: file '{}' is missing",
+                relative
+            ));
+        }
+        return Vec::new();
+    }
+    let resolved = match contained_existing(root, &path) {
+        Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) => path,
+        Ok(_) => {
+            warnings.push("Ignored OpenAI apps manifest: path is not a regular file".to_string());
+            return Vec::new();
+        }
+        Err(error) => {
+            warnings.push(format!("Ignored OpenAI apps manifest: {error}"));
+            return Vec::new();
+        }
+    };
+    let bytes = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            warnings.push(format!("Ignored OpenAI apps manifest: failed to read file: {error}"));
+            return Vec::new();
+        }
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            warnings.push(format!("Ignored OpenAI apps manifest: invalid JSON: {error}"));
+            return Vec::new();
+        }
+    };
+    let Some(apps) = value.get("apps").and_then(Value::as_object) else {
+        warnings.push("Ignored OpenAI apps manifest: 'apps' must be an object".to_string());
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut connector_ids = std::collections::HashSet::new();
+    for (name, app) in apps {
+        let Some(app) = app.as_object() else {
+            warnings.push(format!("Ignored OpenAI app '{name}': value must be an object"));
+            continue;
+        };
+        let Some(connector_id) = app.get("id").and_then(Value::as_str) else {
+            warnings.push(format!("Ignored OpenAI app '{name}': 'id' must be a string"));
+            continue;
+        };
+        let connector_id = connector_id.trim();
+        if connector_id.is_empty() {
+            continue;
+        }
+        if !connector_ids.insert(connector_id.to_string()) {
+            warnings.push(format!(
+                "Ignored OpenAI app '{name}': duplicate connector id '{connector_id}'"
+            ));
+            continue;
+        }
+        let category = match app.get("category") {
+            None => None,
+            Some(value) => match value.as_str() {
+                Some(value) if !value.trim().is_empty() => Some(value.to_string()),
+                Some(_) => None,
+                None => {
+                    warnings.push(format!(
+                        "Ignored OpenAI app '{name}': 'category' must be a string"
+                    ));
+                    None
+                }
+            },
+        };
+        result.push(AgentPluginAppConnectorSummary {
+            name: name.clone(),
+            connector_id: connector_id.to_string(),
+            category,
+        });
+    }
+    result
 }
 
 fn openai_event_name(value: &str) -> Option<&'static str> {
@@ -1919,6 +2024,10 @@ fn parse_mcp_servers(
                         url: String::new(),
                         bearer_token: String::new(),
                         headers: HashMap::new(),
+                        oauth_resource: String::new(),
+                        oauth_authorization_server: String::new(),
+                        oauth_client_id: String::new(),
+                        oauth_scope: String::new(),
                         command,
                         args,
                         env,
@@ -1930,7 +2039,16 @@ fn parse_mcp_servers(
                 }
                 "streamable-http" | "http" => {
                     if entry.keys().any(|key| {
-                        !matches!(key.as_str(), "type" | "url" | "headers" | "oauth_resource")
+                        !matches!(
+                            key.as_str(),
+                            "type"
+                                | "url"
+                                | "headers"
+                                | "oauth_resource"
+                                | "oauth_authorization_server"
+                                | "oauth_client_id"
+                                | "oauth_scope"
+                        )
                     }) {
                         return Err("streamable-http entry contains an unknown field".to_string());
                     }
@@ -1956,6 +2074,26 @@ fn parse_mcp_servers(
                         url: url.to_string(),
                         bearer_token: String::new(),
                         headers,
+                        oauth_resource: entry
+                            .get("oauth_resource")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        oauth_authorization_server: entry
+                            .get("oauth_authorization_server")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        oauth_client_id: entry
+                            .get("oauth_client_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        oauth_scope: entry
+                            .get("oauth_scope")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
                         command: String::new(),
                         args: Vec::new(),
                         env: HashMap::new(),
@@ -3132,6 +3270,88 @@ mod tests {
         assert_eq!(openai.logo.as_deref(), Some("./assets/logo.txt"));
         assert_eq!(loaded.summary.automation_hooks.len(), 1);
         assert_eq!(loaded.summary.automation_hooks[0].event, "after_tool");
+    }
+
+    #[test]
+    fn loads_default_app_json_connector_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openai-app-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"openai-app-plugin","extensions":{{"com.openai":{{"interface":{{"displayName":"Apps"}}}}}}}}"#
+            ),
+        );
+        write(
+            &root.join(".app.json"),
+            r#"{"apps":{"calendar":{"id":"connector_calendar","category":"productivity"},"drive":{"id":"connector_drive"},"duplicate":{"id":"connector_calendar"},"empty":{"id":" "},"bad":{"id":42}}}"#,
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        let openai = loaded.summary.openai.as_ref().unwrap();
+        assert_eq!(
+            openai.app_connectors,
+            vec![
+                AgentPluginAppConnectorSummary {
+                    name: "calendar".to_string(),
+                    connector_id: "connector_calendar".to_string(),
+                    category: Some("productivity".to_string()),
+                },
+                AgentPluginAppConnectorSummary {
+                    name: "drive".to_string(),
+                    connector_id: "connector_drive".to_string(),
+                    category: None,
+                },
+            ]
+        );
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("duplicate connector id")));
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("'id' must be a string")));
+    }
+
+    #[test]
+    fn loads_explicit_app_json_path_and_rejects_outside_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("explicit-app-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"explicit-app-plugin","extensions":{{"com.openai":{{"apps":"./metadata/apps.json"}}}}}}"#
+            ),
+        );
+        write(
+            &root.join("metadata/apps.json"),
+            r#"{"apps":{"mail":{"id":"connector_mail"}}}"#,
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert_eq!(
+            loaded.summary.openai.unwrap().app_connectors[0].connector_id,
+            "connector_mail"
+        );
+
+        let outside = temp.path().join("outside.json");
+        write(&outside, r#"{"apps":{"bad":{"id":"connector_bad"}}}"#);
+        let root = temp.path().join("outside-app-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"outside-app-plugin","extensions":{{"com.openai":{{"apps":"../outside.json"}}}}}}"#
+            ),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.openai.unwrap().app_connectors.is_empty());
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("path must start with './'")));
     }
 
     #[test]

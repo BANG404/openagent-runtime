@@ -71,7 +71,14 @@ export interface AgentPluginOpenAiSummary {
   logo_dark: string | null;
   screenshots: string[];
   apps: string | null;
+  app_connectors: AgentPluginAppConnectorSummary[];
   hooks: string | null;
+}
+
+export interface AgentPluginAppConnectorSummary {
+  name: string;
+  connector_id: string;
+  category: string | null;
 }
 
 export interface AgentPluginSummary {

@@ -1119,6 +1119,7 @@ macro_rules! stream_chat_agent_tracked {
                         let mcp_ui = if tc_name != "ask_user" {
                             crate::mcp::ui_invocation_for_tool(
                                 &*$runtime.state().mcp_join_handles.lock().await,
+                                Some($cid),
                                 &tc_name,
                                 tc_args.clone(),
                                 Vec::new(),

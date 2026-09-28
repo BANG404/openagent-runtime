@@ -415,6 +415,30 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeRes
     mcp::probe_mcp_server(&server).await
 }
 
+pub async fn begin_mcp_oauth(
+    server: McpServerConfig,
+) -> Result<crate::mcp_oauth::OAuthAuthorizationStart, String> {
+    if server.transport != crate::config::McpTransport::Http || server.url.trim().is_empty() {
+        return Err("OAuth authorization requires an HTTP MCP server URL".to_string());
+    }
+    crate::mcp_oauth::begin_loopback_authorization(
+        &server.id,
+        &server.url,
+        (!server.oauth_resource.trim().is_empty()).then_some(server.oauth_resource.as_str()),
+        (!server.oauth_authorization_server.trim().is_empty())
+            .then_some(server.oauth_authorization_server.as_str()),
+        (!server.oauth_client_id.trim().is_empty()).then_some(server.oauth_client_id.as_str()),
+        (!server.oauth_scope.trim().is_empty()).then_some(server.oauth_scope.as_str()),
+    )
+    .await
+}
+
+pub async fn get_mcp_oauth_status(
+    server_id: String,
+) -> Result<crate::mcp_oauth::OAuthAuthorizationStatus, String> {
+    crate::mcp_oauth::authorization_status(&crate::config::config_dir(), &server_id).await
+}
+
 pub async fn call_mcp_ui_tool(
     state: &AppState,
     server_id: String,

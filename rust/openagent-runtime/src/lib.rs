@@ -13,6 +13,7 @@ pub mod conversation_memory;
 pub mod embedding;
 pub mod goal;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod model;
 pub mod permissions;
 pub mod process_sandbox;

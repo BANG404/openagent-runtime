@@ -1357,6 +1357,18 @@ async fn desktop_product_operation(
                 let server = desktop_operation_arg(&request.args, "server")?;
                 desktop_operation_value(super::test_mcp_server(server).await?)
             }
+            "begin_mcp_oauth" => {
+                let server = desktop_operation_arg(&request.args, "server")?;
+                desktop_operation_value(super::begin_mcp_oauth(server).await?)
+            }
+            "get_mcp_oauth_status" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                desktop_operation_value(super::get_mcp_oauth_status(server_id).await?)
+            }
+            "refresh_mcp_servers" => {
+                super::skills_files_mcp::refresh_mcp_servers(runtime_state).await?;
+                desktop_operation_value(())
+            }
             "call_mcp_tool" => {
                 let server_id = desktop_operation_arg(&request.args, "server_id")?;
                 let tool_name = desktop_operation_arg(&request.args, "tool_name")?;

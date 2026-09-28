@@ -1,0 +1,765 @@
+//! OAuth 2.1 support for Streamable HTTP MCP connectors.
+//!
+//! The MCP transport itself stays deliberately small: this module owns the
+//! discovery, PKCE, token exchange, challenge parsing, and persistence rules
+//! that must happen before a bearer header is attached to the transport.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const TOKEN_REFRESH_SKEW_SECS: i64 = 60;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProtectedResourceMetadata {
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default, rename = "authorization_servers")]
+    pub authorization_servers: Vec<String>,
+    #[serde(default, rename = "scopes_supported")]
+    pub scopes_supported: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuthorizationServerMetadata {
+    pub issuer: String,
+    #[serde(rename = "authorization_endpoint")]
+    pub authorization_endpoint: String,
+    #[serde(rename = "token_endpoint")]
+    pub token_endpoint: String,
+    #[serde(default, rename = "registration_endpoint")]
+    pub registration_endpoint: Option<String>,
+    #[serde(default, rename = "code_challenge_methods_supported")]
+    pub code_challenge_methods_supported: Vec<String>,
+    #[serde(default, rename = "token_endpoint_auth_methods_supported")]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DynamicClientRegistration {
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StoredToken {
+    pub access_token: String,
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+}
+
+fn default_token_type() -> String {
+    "Bearer".to_string()
+}
+
+impl StoredToken {
+    pub fn valid_for(&self, now: i64) -> bool {
+        !self.access_token.trim().is_empty()
+            && self
+                .expires_at
+                .is_none_or(|expires_at| expires_at > now + TOKEN_REFRESH_SKEW_SECS)
+    }
+
+    pub fn expires_at_from_now(expires_in: Option<i64>) -> Option<i64> {
+        expires_in.map(|seconds| unix_now().saturating_add(seconds.max(0)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BearerChallenge {
+    pub resource_metadata: Option<String>,
+    pub resource: Option<String>,
+    pub scope: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkcePair {
+    pub verifier: String,
+    pub challenge: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OAuthAuthorizationStart {
+    pub authorization_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    pub client_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OAuthAuthorizationStatus {
+    pub authorized: bool,
+    pub expires_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAuthorization {
+    server_id: String,
+    state: String,
+    verifier: String,
+    redirect_uri: String,
+    resource: String,
+    client_id: String,
+    client_secret: Option<String>,
+    metadata: AuthorizationServerMetadata,
+}
+
+static PENDING_AUTHORIZATIONS: OnceLock<Mutex<HashMap<String, PendingAuthorization>>> =
+    OnceLock::new();
+
+fn pending_authorizations() -> &'static Mutex<HashMap<String, PendingAuthorization>> {
+    PENDING_AUTHORIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+pub fn create_pkce_pair() -> PkcePair {
+    // Four UUIDs provide 512 bits of entropy and produce a verifier well
+    // inside RFC 7636's 43..128 character range after base64url encoding.
+    let mut entropy = Vec::with_capacity(64);
+    for _ in 0..4 {
+        entropy.extend_from_slice(Uuid::new_v4().as_bytes());
+    }
+    let verifier = URL_SAFE_NO_PAD.encode(entropy);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    PkcePair {
+        verifier,
+        challenge,
+    }
+}
+
+pub fn create_state() -> String {
+    let mut entropy = Vec::with_capacity(32);
+    entropy.extend_from_slice(Uuid::new_v4().as_bytes());
+    entropy.extend_from_slice(Uuid::new_v4().as_bytes());
+    URL_SAFE_NO_PAD.encode(entropy)
+}
+
+pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
+    let mut parts = header.trim().splitn(2, char::is_whitespace);
+    if !parts.next()?.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let parameters = parts.next().unwrap_or_default();
+    let mut result = BearerChallenge {
+        resource_metadata: None,
+        resource: None,
+        scope: None,
+        error: None,
+    };
+    for item in split_auth_parameters(parameters) {
+        let Some((name, value)) = item.split_once('=') else {
+            continue;
+        };
+        let value = unquote(value.trim());
+        match name.trim().to_ascii_lowercase().as_str() {
+            "resource_metadata" => result.resource_metadata = Some(value),
+            "resource" => result.resource = Some(value),
+            "scope" => result.scope = Some(value),
+            "error" => result.error = Some(value),
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
+fn split_auth_parameters(value: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in value.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        if quoted && character == '\\' {
+            current.push(character);
+            escaped = true;
+            continue;
+        }
+        match character {
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            ',' if !quoted => {
+                if !current.trim().is_empty() {
+                    result.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        result.push(current.trim().to_string());
+    }
+    result
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1].replace("\\\"", "\"")
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn protected_resource_metadata_url(
+    mcp_url: &str,
+    resource: Option<&str>,
+) -> Result<Url, String> {
+    if let Some(resource) = resource.filter(|value| !value.trim().is_empty()) {
+        let mut url =
+            Url::parse(resource).map_err(|error| format!("invalid OAuth resource URL: {error}"))?;
+        url.set_path(&format!(
+            "{}/.well-known/oauth-protected-resource",
+            url.path().trim_end_matches('/')
+        ));
+        url.set_query(None);
+        url.set_fragment(None);
+        return Ok(url);
+    }
+    let mut url = Url::parse(mcp_url).map_err(|error| format!("invalid MCP URL: {error}"))?;
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{path}/.well-known/oauth-protected-resource"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+pub fn authorization_server_metadata_url(issuer: &str) -> Result<Url, String> {
+    let mut url =
+        Url::parse(issuer).map_err(|error| format!("invalid OAuth issuer URL: {error}"))?;
+    let path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{path}/.well-known/oauth-authorization-server"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
+pub async fn discover_protected_resource(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    resource: Option<&str>,
+) -> Result<ProtectedResourceMetadata, String> {
+    let url = protected_resource_metadata_url(mcp_url, resource)?;
+    client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP protected resource metadata: {error}"))
+}
+
+pub async fn discover_authorization_server(
+    client: &reqwest::Client,
+    issuer: &str,
+) -> Result<AuthorizationServerMetadata, String> {
+    let url = authorization_server_metadata_url(issuer)?;
+    let metadata: AuthorizationServerMetadata = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("OAuth authorization server discovery failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("OAuth authorization server discovery failed: {error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("invalid OAuth authorization server metadata: {error}"))?;
+    validate_metadata_issuer(&metadata, issuer)?;
+    if !metadata.code_challenge_methods_supported.is_empty()
+        && !metadata
+            .code_challenge_methods_supported
+            .iter()
+            .any(|method| method.eq_ignore_ascii_case("S256"))
+    {
+        return Err("OAuth authorization server does not support PKCE S256".to_string());
+    }
+    Ok(metadata)
+}
+
+fn validate_metadata_issuer(
+    metadata: &AuthorizationServerMetadata,
+    expected: &str,
+) -> Result<(), String> {
+    let expected =
+        Url::parse(expected).map_err(|error| format!("invalid OAuth issuer URL: {error}"))?;
+    let issuer = Url::parse(&metadata.issuer)
+        .map_err(|error| format!("invalid OAuth metadata issuer: {error}"))?;
+    if issuer.scheme() != expected.scheme()
+        || issuer.host_str() != expected.host_str()
+        || issuer.port_or_known_default() != expected.port_or_known_default()
+        || issuer.path().trim_end_matches('/') != expected.path().trim_end_matches('/')
+    {
+        return Err("OAuth metadata issuer does not match the discovered issuer".to_string());
+    }
+    Ok(())
+}
+
+pub fn authorization_url(
+    metadata: &AuthorizationServerMetadata,
+    client_id: &str,
+    redirect_uri: &str,
+    resource: &str,
+    scope: Option<&str>,
+    state: &str,
+    pkce: &PkcePair,
+) -> Result<Url, String> {
+    let mut url = Url::parse(&metadata.authorization_endpoint)
+        .map_err(|error| format!("invalid OAuth authorization endpoint: {error}"))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", scope.unwrap_or(""))
+            .append_pair("state", state)
+            .append_pair("code_challenge", &pkce.challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", resource);
+    }
+    Ok(url)
+}
+
+pub async fn exchange_code(
+    client: &reqwest::Client,
+    metadata: &AuthorizationServerMetadata,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
+    resource: &str,
+) -> Result<StoredToken, String> {
+    let mut form = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("client_id", client_id.to_string()),
+        ("code", code.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+        ("code_verifier", verifier.to_string()),
+        ("resource", resource.to_string()),
+    ];
+    let mut request = client.post(&metadata.token_endpoint).form(&form);
+    if let Some(secret) = client_secret.filter(|value| !value.is_empty()) {
+        form.retain(|(key, _)| *key != "client_id");
+        request = client
+            .post(&metadata.token_endpoint)
+            .form(&form)
+            .basic_auth(client_id, Some(secret));
+    }
+    token_response(
+        request
+            .send()
+            .await
+            .map_err(|error| format!("OAuth token exchange failed: {error}"))?,
+    )
+    .await
+}
+
+pub async fn refresh_token(
+    client: &reqwest::Client,
+    metadata: &AuthorizationServerMetadata,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+    resource: &str,
+) -> Result<StoredToken, String> {
+    let mut request = client
+        .post(&metadata.token_endpoint)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("resource", resource),
+        ]);
+    if let Some(secret) = client_secret.filter(|value| !value.is_empty()) {
+        request = request.basic_auth(client_id, Some(secret));
+    } else {
+        request = request.form(&[("client_id", client_id)]);
+    }
+    token_response(
+        request
+            .send()
+            .await
+            .map_err(|error| format!("OAuth token refresh failed: {error}"))?,
+    )
+    .await
+}
+
+pub async fn register_public_client(
+    client: &reqwest::Client,
+    metadata: &AuthorizationServerMetadata,
+    redirect_uri: &str,
+) -> Result<DynamicClientRegistration, String> {
+    let endpoint = metadata
+        .registration_endpoint
+        .as_deref()
+        .ok_or_else(|| "OAuth authorization server does not support dynamic client registration".to_string())?;
+    let response = client
+        .post(endpoint)
+        .json(&serde_json::json!({
+            "client_name": "OpenAgent",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("OAuth dynamic client registration failed: {error}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("failed to read OAuth client registration response: {error}"))?;
+    if !status.is_success() {
+        return Err(format!("OAuth client registration returned {status}: {body}"));
+    }
+    serde_json::from_str(&body)
+        .map_err(|error| format!("invalid OAuth client registration response: {error}"))
+}
+
+pub async fn begin_loopback_authorization(
+    server_id: &str,
+    mcp_url: &str,
+    resource: Option<&str>,
+    authorization_server: Option<&str>,
+    configured_client_id: Option<&str>,
+    scope: Option<&str>,
+) -> Result<OAuthAuthorizationStart, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| format!("failed to build OAuth client: {error}"))?;
+    let resource = resource
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(mcp_url)
+        .to_string();
+    let protected = if let Some(issuer) = authorization_server.filter(|value| !value.trim().is_empty()) {
+        Some(issuer.to_string())
+    } else {
+        let protected = discover_protected_resource(&client, mcp_url, Some(&resource)).await?;
+        protected.authorization_servers.first().cloned()
+    };
+    let issuer = protected.ok_or_else(|| {
+        "MCP protected resource metadata did not advertise an authorization server".to_string()
+    })?;
+    let metadata = discover_authorization_server(&client, &issuer).await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("failed to bind OAuth loopback callback: {error}"))?;
+    let address = listener
+        .local_addr()
+        .map_err(|error| format!("failed to read OAuth callback address: {error}"))?;
+    let redirect_uri = format!("http://127.0.0.1:{}/oauth/callback", address.port());
+    let registration = match configured_client_id.filter(|value| !value.trim().is_empty()) {
+        Some(client_id) => DynamicClientRegistration {
+            client_id: client_id.to_string(),
+            client_secret: None,
+        },
+        None => register_public_client(&client, &metadata, &redirect_uri).await?,
+    };
+    let pkce = create_pkce_pair();
+    let state = create_state();
+    let url = authorization_url(
+        &metadata,
+        &registration.client_id,
+        &redirect_uri,
+        &resource,
+        scope,
+        &state,
+        &pkce,
+    )?;
+    let pending = PendingAuthorization {
+        server_id: server_id.to_string(),
+        state: state.clone(),
+        verifier: pkce.verifier,
+        redirect_uri: redirect_uri.clone(),
+        resource,
+        client_id: registration.client_id.clone(),
+        client_secret: registration.client_secret.clone(),
+        metadata,
+    };
+    pending_authorizations()
+        .lock()
+        .map_err(|_| "OAuth pending state lock is poisoned".to_string())?
+        .insert(state.clone(), pending.clone());
+    tokio::spawn(wait_for_loopback_callback(listener, pending));
+    Ok(OAuthAuthorizationStart {
+        authorization_url: url.to_string(),
+        redirect_uri,
+        state,
+        client_id: registration.client_id,
+    })
+}
+
+pub async fn authorization_status(
+    root: &Path,
+    server_id: &str,
+) -> Result<OAuthAuthorizationStatus, String> {
+    let token = load_token(root, server_id).await?;
+    Ok(match token {
+        Some(token) if token.valid_for(unix_now()) => OAuthAuthorizationStatus {
+            authorized: true,
+            expires_at: token.expires_at,
+            error: None,
+        },
+        Some(token) => OAuthAuthorizationStatus {
+            authorized: false,
+            expires_at: token.expires_at,
+            error: token
+                .refresh_token
+                .is_none()
+                .then_some("MCP OAuth token expired and has no refresh token".to_string()),
+        },
+        None => OAuthAuthorizationStatus {
+            authorized: false,
+            expires_at: None,
+            error: None,
+        },
+    })
+}
+
+async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAuthorization) {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(600), listener.accept()).await;
+    let Ok(Ok((mut stream, _))) = result else {
+        remove_pending(&pending.state);
+        return;
+    };
+    let mut bytes = [0u8; 8192];
+    let count = match tokio::io::AsyncReadExt::read(&mut stream, &mut bytes).await {
+        Ok(count) => count,
+        Err(error) => {
+            remove_pending(&pending.state);
+            tracing::warn!(%error, "failed to read MCP OAuth callback");
+            return;
+        }
+    };
+    let request = String::from_utf8_lossy(&bytes[..count]);
+    let Some(target) = request
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("GET "))
+        .and_then(|line| line.split_whitespace().next())
+    else {
+        remove_pending(&pending.state);
+        return;
+    };
+    let callback = Url::parse(&format!("http://127.0.0.1{target}"));
+    let (status, message) = match callback {
+        Ok(callback) => {
+            let query = callback.query_pairs().collect::<HashMap<_, _>>();
+            if query.get("state").map(|value| value.as_ref()) != Some(pending.state.as_str()) {
+                (400, "OAuth state validation failed")
+            } else if let Some(error) = query.get("error") {
+                tracing::warn!(server_id = %pending.server_id, %error, "MCP OAuth authorization denied");
+                (400, "MCP authorization was denied")
+            } else if let Some(code) = query.get("code") {
+                let client = reqwest::Client::new();
+                match exchange_code(
+                    &client,
+                    &pending.metadata,
+                    &pending.client_id,
+                    pending.client_secret.as_deref(),
+                    code,
+                    &pending.redirect_uri,
+                    &pending.verifier,
+                    &pending.resource,
+                )
+                .await
+                {
+                    Ok(mut token) => {
+                        token.client_id = Some(pending.client_id.clone());
+                        token.client_secret = pending.client_secret.clone();
+                        match save_token(&crate::config::config_dir(), &pending.server_id, &token).await {
+                            Ok(()) => (200, "MCP authorization completed. You may close this window."),
+                            Err(error) => {
+                                tracing::warn!(%error, "failed to persist MCP OAuth token");
+                                (500, "MCP authorization completed but token storage failed")
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "MCP OAuth code exchange failed");
+                        (500, "MCP authorization failed")
+                    }
+                }
+            } else {
+                (400, "MCP authorization response did not contain a code")
+            }
+        }
+        Err(_) => (400, "Invalid MCP OAuth callback"),
+    };
+    let body = message.as_bytes();
+    let response = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
+        body.len()
+    );
+    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+    remove_pending(&pending.state);
+}
+
+fn remove_pending(state: &str) {
+    if let Ok(mut pending) = pending_authorizations().lock() {
+        pending.remove(state);
+    }
+}
+
+async fn token_response(response: reqwest::Response) -> Result<StoredToken, String> {
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("failed to read OAuth token response: {error}"))?;
+    if !status.is_success() {
+        return Err(format!("OAuth token endpoint returned {status}: {body}"));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| format!("invalid OAuth token response: {error}"))?;
+    let access_token = value
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| "OAuth token response is missing access_token".to_string())?;
+    Ok(StoredToken {
+        access_token: access_token.to_string(),
+        token_type: value
+            .get("token_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Bearer")
+            .to_string(),
+        refresh_token: value
+            .get("refresh_token")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        expires_at: StoredToken::expires_at_from_now(
+            value.get("expires_in").and_then(serde_json::Value::as_i64),
+        ),
+        scope: value
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        client_id: None,
+        client_secret: None,
+    })
+}
+
+pub fn token_path(root: &Path, server_id: &str) -> PathBuf {
+    let digest = Sha256::digest(server_id.as_bytes());
+    root.join("mcp-oauth")
+        .join(format!("{:x}.json", digest))
+}
+
+pub async fn load_token(root: &Path, server_id: &str) -> Result<Option<StoredToken>, String> {
+    let path = token_path(root, server_id);
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("failed to read MCP OAuth token: {error}")),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| format!("invalid MCP OAuth token store: {error}"))
+}
+
+pub async fn save_token(root: &Path, server_id: &str, token: &StoredToken) -> Result<(), String> {
+    let path = token_path(root, server_id);
+    let directory = path
+        .parent()
+        .ok_or_else(|| "MCP OAuth token path has no parent".to_string())?;
+    tokio::fs::create_dir_all(directory)
+        .await
+        .map_err(|error| format!("failed to create MCP OAuth token directory: {error}"))?;
+    let bytes = serde_json::to_vec(token)
+        .map_err(|error| format!("failed to encode MCP OAuth token: {error}"))?;
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|error| format!("failed to persist MCP OAuth token: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|error| format!("failed to restrict MCP OAuth token permissions: {error}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_uses_s256_and_rfc_length() {
+        let pair = create_pkce_pair();
+        assert!((43..=128).contains(&pair.verifier.len()));
+        assert_eq!(pair.challenge.len(), 43);
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(pair.verifier.as_bytes())),
+            pair.challenge
+        );
+    }
+
+    #[test]
+    fn parses_quoted_bearer_challenge_parameters() {
+        let challenge = parse_bearer_challenge(
+            r#"Bearer realm="mcp", resource_metadata="https://auth.example/.well-known/oauth-protected-resource", scope="read write""#,
+        )
+        .expect("bearer challenge");
+        assert_eq!(
+            challenge.resource_metadata.as_deref(),
+            Some("https://auth.example/.well-known/oauth-protected-resource")
+        );
+        assert_eq!(challenge.scope.as_deref(), Some("read write"));
+    }
+
+    #[test]
+    fn rejects_non_bearer_challenges() {
+        assert!(parse_bearer_challenge("Basic realm=demo").is_none());
+    }
+
+    #[test]
+    fn token_path_is_contained_and_not_server_named() {
+        let path = token_path(Path::new("C:/openagent"), "../../secret");
+        assert!(path.starts_with("C:/openagent/mcp-oauth"));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".json"));
+    }
+}

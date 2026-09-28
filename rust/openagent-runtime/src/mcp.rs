@@ -15,6 +15,7 @@ use crate::tools::{
     ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
     UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, ViewImageTool, WorkspaceArc,
 };
+use base64::Engine;
 use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
@@ -72,6 +73,8 @@ pub struct McpUiResource {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct McpUiInvocation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     pub descriptor: McpUiToolDescriptor,
     pub resource: Option<McpUiResource>,
     pub arguments: serde_json::Value,
@@ -249,6 +252,98 @@ fn build_http_transport_config(cfg: &McpServerConfig) -> StreamableHttpClientTra
     transport_cfg
 }
 
+async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerConfig, String> {
+    if cfg.transport != McpTransport::Http {
+        return Ok(cfg.clone());
+    }
+    let token_root = crate::config::config_dir();
+    let stored_token = crate::mcp_oauth::load_token(&token_root, &cfg.id).await?;
+    let oauth_configured = !cfg.oauth_resource.trim().is_empty()
+        || !cfg.oauth_authorization_server.trim().is_empty()
+        || !cfg.oauth_client_id.trim().is_empty();
+    if !oauth_configured {
+        match stored_token.as_ref() {
+            Some(token) if token.valid_for(crate::mcp_oauth::unix_now()) => {
+                let mut prepared = cfg.clone();
+                prepared.bearer_token = token.access_token.clone();
+                return Ok(prepared);
+            }
+            None => return Ok(cfg.clone()),
+            Some(_) => {}
+        }
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| format!("failed to build OAuth discovery client: {error}"))?;
+    let resource = if cfg.oauth_resource.trim().is_empty() {
+        cfg.url.clone()
+    } else {
+        cfg.oauth_resource.clone()
+    };
+    let protected = if cfg.oauth_authorization_server.trim().is_empty() {
+        Some(
+            crate::mcp_oauth::discover_protected_resource(
+                &client,
+                &cfg.url,
+                Some(resource.as_str()),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let issuer = if !cfg.oauth_authorization_server.trim().is_empty() {
+        cfg.oauth_authorization_server.clone()
+    } else {
+        protected
+            .as_ref()
+            .and_then(|metadata| metadata.authorization_servers.first())
+            .cloned()
+            .ok_or_else(|| "MCP OAuth metadata did not advertise an authorization server".to_string())?
+    };
+    let metadata = crate::mcp_oauth::discover_authorization_server(&client, &issuer).await?;
+    let token = match stored_token {
+        Some(token) if token.valid_for(crate::mcp_oauth::unix_now()) => token,
+        Some(token)
+            if token.refresh_token.is_some()
+                && (!cfg.oauth_client_id.trim().is_empty()
+                    || token.client_id.as_deref().is_some_and(|value| !value.trim().is_empty())) =>
+        {
+            let client_id = if cfg.oauth_client_id.trim().is_empty() {
+                token.client_id.as_deref().unwrap_or_default()
+            } else {
+                cfg.oauth_client_id.trim()
+            };
+            let mut refreshed = crate::mcp_oauth::refresh_token(
+                &client,
+                &metadata,
+                client_id,
+                token.client_secret.as_deref(),
+                token.refresh_token.as_deref().unwrap_or_default(),
+                &resource,
+            )
+            .await?;
+            if refreshed.refresh_token.is_none() {
+                refreshed.refresh_token = token.refresh_token.clone();
+            }
+            refreshed.client_id = Some(client_id.to_string());
+            refreshed.client_secret = token.client_secret.clone();
+            crate::mcp_oauth::save_token(&token_root, &cfg.id, &refreshed).await?;
+            refreshed
+        }
+        _ => {
+            return Err(format!(
+                "MCP server '{}' requires OAuth authorization; authorize the connector before connecting",
+                cfg.name
+            ));
+        }
+    };
+    let mut prepared = cfg.clone();
+    prepared.bearer_token = token.access_token;
+    Ok(prepared)
+}
+
 fn build_same_origin_http_client() -> Result<reqwest_mcp::Client, String> {
     let policy = reqwest_mcp::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
@@ -384,7 +479,10 @@ fn resource_to_ui(resource: ResourceContents) -> Result<McpUiResource, String> {
             blob,
             meta,
         } => {
-            if blob.len() > MCP_UI_MAX_RESOURCE_BYTES * 2 {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&blob)
+                .map_err(|error| format!("invalid MCP UI resource base64: {error}"))?;
+            if decoded.len() > MCP_UI_MAX_RESOURCE_BYTES {
                 return Err("MCP UI resource exceeds the 4 MiB limit".to_string());
             }
             let mime_type = mime_type.unwrap_or_else(|| MCP_UI_RESOURCE_MIME.to_string());
@@ -432,6 +530,7 @@ async fn read_ui_resource(entry: &McpUiToolEntry) -> Result<McpUiResource, Strin
 
 pub async fn ui_invocation_for_tool(
     connections: &[McpConnectionHandle],
+    conversation_id: Option<&str>,
     tool_name: &str,
     arguments: serde_json::Value,
     content: Vec<serde_json::Value>,
@@ -442,13 +541,15 @@ pub async fn ui_invocation_for_tool(
             continue;
         };
         let resource = read_ui_resource(&entry).await.ok();
+        let meta = entry.descriptor.meta.clone();
         return Some(McpUiInvocation {
+            conversation_id: conversation_id.map(ToOwned::to_owned),
             descriptor: entry.descriptor,
             resource,
             arguments,
             content,
             structured_content,
-            meta: None,
+            meta,
         });
     }
     None
@@ -536,9 +637,10 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                             if cfg.url.trim().is_empty() {
                                 return Err("no URL configured".to_string());
                             }
+                            let http_cfg = prepare_oauth_http_config(&cfg).await?;
                             let transport = StreamableHttpClientTransport::with_client(
                                 build_same_origin_http_client()?,
-                                build_http_transport_config(&cfg),
+                                build_http_transport_config(&http_cfg),
                             );
                             handler.connect(transport).await.map_err(|e| e.to_string())
                         }
@@ -1364,9 +1466,10 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
             if cfg.url.trim().is_empty() {
                 return Err("URL is empty".to_string());
             }
+            let http_cfg = prepare_oauth_http_config(cfg).await?;
             let transport = StreamableHttpClientTransport::with_client(
                 build_same_origin_http_client()?,
-                build_http_transport_config(cfg),
+                build_http_transport_config(&http_cfg),
             );
             ClientInfo::default()
                 .serve(transport)
