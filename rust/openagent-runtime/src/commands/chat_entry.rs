@@ -144,20 +144,6 @@ pub(super) async fn submit_agent_input_impl(
     }
 }
 
-/// Exposes the canonical command catalog to UI and SDK adapters.
-pub fn agent_commands() -> Vec<CommandSpec> {
-    command_specs()
-}
-
-fn retain_enabled_plugin_commands(commands: &mut Vec<CommandSpec>, config: &Config) {
-    commands.retain(|command| {
-        command
-            .plugin_id
-            .as_deref()
-            .is_none_or(|plugin_id| crate::config::agent_plugin_enabled(config, plugin_id))
-    });
-}
-
 struct ResolvedPluginCommand {
     plugin_id: String,
     name: String,
@@ -218,7 +204,7 @@ async fn resolve_plugin_command(
 pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
     let config = state.config.lock().await.clone();
     let mut commands = command_specs();
-    retain_enabled_plugin_commands(&mut commands, &config);
+    crate::agent_plugins::retain_enabled_commands(&mut commands, &config);
     let Some(roots) = state.agent_plugin_roots.as_ref() else {
         return commands;
     };
@@ -239,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hides_disabled_builtin_plugin_commands() {
+    fn hides_disabled_builtin_plugin_commands_through_the_registry() {
         let mut config = Config::default();
         config
             .agent_plugins_enabled
@@ -248,9 +234,32 @@ mod tests {
             .agent_plugins_enabled
             .insert("graph".to_string(), true);
         let mut commands = command_specs();
-        retain_enabled_plugin_commands(&mut commands, &config);
+        crate::agent_plugins::retain_enabled_commands(&mut commands, &config);
         assert!(!commands.iter().any(|command| command.name == "goal"));
         assert!(commands.iter().any(|command| command.name == "graph"));
+        assert!(commands.iter().any(|command| command.name == "compact"));
+    }
+
+    #[test]
+    fn registry_ownership_hides_commands_with_a_stale_descriptor() {
+        let mut config = Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("goal".to_string(), false);
+        // A descriptor that lost its owner tag must still be gated by the
+        // registry entry that owns the command name.
+        let mut commands = vec![CommandSpec {
+            name: "goal".to_string(),
+            owner: openagent_protocol::CommandOwner::Runtime,
+            argument: openagent_protocol::CommandArgument::RequiredText,
+            label_key: String::new(),
+            description_key: String::new(),
+            plugin_id: None,
+            label: None,
+            description: None,
+        }];
+        crate::agent_plugins::retain_enabled_commands(&mut commands, &config);
+        assert!(commands.is_empty());
     }
 }
 

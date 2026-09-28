@@ -260,6 +260,24 @@ pub fn builtin_plugin_for_command(
         .find(|plugin| plugin.commands.iter().any(|name| *name == command))
 }
 
+/// Resolve a builtin plugin from a shared command-spec name. The registry
+/// stores slash-prefixed names while `CommandSpec::name` omits the slash, so
+/// catalog consumers resolve ownership through the registry instead of
+/// maintaining a second name-to-plugin table.
+pub fn builtin_plugin_for_command_name(
+    name: &str,
+) -> Option<&'static BuiltinAgentPluginRegistration> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if name.starts_with('/') {
+        builtin_plugin_for_command(name)
+    } else {
+        builtin_plugin_for_command(&format!("/{name}"))
+    }
+}
+
 pub fn builtin_plugin_for_tool(tool: &str) -> Option<&'static BuiltinAgentPluginRegistration> {
     builtin_plugin_registry()
         .iter()
@@ -269,6 +287,50 @@ pub fn builtin_plugin_for_tool(tool: &str) -> Option<&'static BuiltinAgentPlugin
 pub fn builtin_tool_enabled(config: &crate::config::Config, tool: &str) -> bool {
     builtin_plugin_for_tool(tool)
         .is_none_or(|plugin| crate::config::agent_plugin_enabled(config, plugin.id))
+}
+
+/// The admission rule for one Runtime command. Registry ownership wins over
+/// descriptor metadata, so a stale or missing `plugin_id` on a builtin command
+/// cannot keep a disabled capability visible.
+pub fn builtin_command_enabled(config: &crate::config::Config, command: &str) -> bool {
+    builtin_plugin_for_command_name(command)
+        .is_none_or(|plugin| crate::config::agent_plugin_enabled(config, plugin.id))
+}
+
+/// Project the shared command catalog down to enabled owners. Every host and
+/// Runtime adapter builds the catalog from `openagent_protocol::command_specs()`
+/// plus portable plugin descriptors and then routes it through here, so a
+/// disabled plugin contributes no command to any consumer.
+pub fn retain_enabled_commands(commands: &mut Vec<CommandSpec>, config: &crate::config::Config) {
+    commands.retain(|command| {
+        builtin_command_enabled(config, &command.name)
+            && command
+                .plugin_id
+                .as_deref()
+                .is_none_or(|plugin_id| crate::config::agent_plugin_enabled(config, plugin_id))
+    });
+}
+
+/// Merge live tool-server definitions into the advertised set for one model
+/// request. `allows` carries consumer-specific narrowing such as run kind or
+/// model vision support; the plugin switch is applied here so no consumer can
+/// re-advertise a tool whose owning builtin is disabled while the Runtime tool
+/// server keeps every builtin tool registered.
+pub fn extend_advertised_tool_names(
+    config: &crate::config::Config,
+    names: &mut Vec<String>,
+    definitions: impl IntoIterator<Item = String>,
+    allows: impl Fn(&str) -> bool,
+) {
+    for name in definitions {
+        if !allows(&name)
+            || !builtin_tool_enabled(config, &name)
+            || names.iter().any(|advertised| advertised == &name)
+        {
+            continue;
+        }
+        names.push(name);
+    }
 }
 
 pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
@@ -2437,6 +2499,78 @@ mod tests {
             Some((false, true))
         );
         assert_eq!(builtin_message_policy("unknown"), None);
+    }
+
+    #[test]
+    fn command_catalog_projection_follows_registry_ownership() {
+        let mut config = crate::config::Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("goal".to_string(), false);
+        assert!(!builtin_command_enabled(&config, "goal"));
+        assert!(!builtin_command_enabled(&config, "/goal"));
+        assert!(builtin_command_enabled(&config, "graph"));
+        assert!(builtin_command_enabled(&config, "compact"));
+
+        let mut commands = openagent_protocol::command_specs();
+        retain_enabled_commands(&mut commands, &config);
+        assert!(!commands.iter().any(|command| command.name == "goal"));
+        assert!(commands.iter().any(|command| command.name == "graph"));
+
+        // Portable specs keep their own owner tag and are filtered by the same
+        // projection so every catalog consumer shares one admission rule.
+        let portable_spec = || CommandSpec {
+            name: "summarize".to_string(),
+            owner: CommandOwner::Runtime,
+            argument: CommandArgument::None,
+            label_key: String::new(),
+            description_key: String::new(),
+            plugin_id: Some("demo-plugin".to_string()),
+            label: Some("Summarize".to_string()),
+            description: None,
+        };
+        let mut portable = vec![portable_spec()];
+        retain_enabled_commands(&mut portable, &config);
+        assert_eq!(portable.len(), 1);
+        config
+            .agent_plugins_enabled
+            .insert("demo-plugin".to_string(), false);
+        let mut disabled_portable = vec![portable_spec()];
+        retain_enabled_commands(&mut disabled_portable, &config);
+        assert!(disabled_portable.is_empty());
+    }
+
+    #[test]
+    fn advertised_tool_projection_skips_disabled_builtins() {
+        let mut config = crate::config::Config::default();
+        config
+            .agent_plugins_enabled
+            .insert("goal".to_string(), false);
+        let mut names = vec!["exec_command".to_string()];
+        extend_advertised_tool_names(
+            &config,
+            &mut names,
+            [
+                "update_goal",
+                "create_goal",
+                "graph_read",
+                "exec_command",
+                "exec_command",
+            ]
+            .map(str::to_string),
+            |_| true,
+        );
+        assert_eq!(names, vec!["exec_command", "graph_read"]);
+
+        // Consumer-specific narrowing stays in the caller's predicate.
+        let mut narrowed = vec!["exec_command".to_string()];
+        extend_advertised_tool_names(
+            &config,
+            &mut narrowed,
+            ["view_image", "graph_read"].map(str::to_string),
+            |name| name != "view_image",
+        );
+        assert_eq!(narrowed, vec!["exec_command", "graph_read"]);
     }
 
     #[test]

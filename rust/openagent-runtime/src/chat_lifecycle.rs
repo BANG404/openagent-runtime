@@ -1958,16 +1958,15 @@ impl AgentHook for ChatLifecycleHook {
             let allow_view_image = names.iter().any(|name| name == "view_image");
             let allow_create_goal = names.iter().any(|name| name == "create_goal");
             if let Ok(definitions) = tool_server.get_tool_defs(None).await {
-                for definition in definitions {
-                    if (definition.name == "view_image" && !allow_view_image)
-                        || (definition.name == "create_goal" && !allow_create_goal)
-                    {
-                        continue;
-                    }
-                    if !names.contains(&definition.name) {
-                        names.push(definition.name);
-                    }
-                }
+                crate::agent_plugins::extend_advertised_tool_names(
+                    &config,
+                    &mut names,
+                    definitions.into_iter().map(|definition| definition.name),
+                    |name| {
+                        !(name == "view_image" && !allow_view_image)
+                            && !(name == "create_goal" && !allow_create_goal)
+                    },
+                );
             }
             Some(names)
         } else {
