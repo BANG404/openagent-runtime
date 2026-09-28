@@ -678,6 +678,11 @@ state transition over reconciliation or reconstruction heuristics.
 - Keep pre-tool context correlated by Rig's internal call id so parallel calls
   cannot exchange messages. An after-model message may continue a tool-free
   run only once; lifecycle automation must never create an unbounded model loop.
+- Deliver plugin-owned automation messages through their own durable channel.
+  A tagged hook result is persisted once with the audience its plugin declared
+  and reaches the model as completion-request context, never as an extra part on
+  the tool result that triggered it, so tool results keep their structured
+  payload. Untagged plain-text hook output keeps the hook-site behavior.
 - Invoke a plugin hook through its resolved executable. A plugin hook
   `command` names a file inside the plugin root, not a shell fragment, so the
   Runtime resolves the contained path and starts it directly; on Windows a

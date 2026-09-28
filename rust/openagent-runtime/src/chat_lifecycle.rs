@@ -184,6 +184,29 @@ pub(crate) struct ChatLifecycleHook {
     prompt_submit_hook_fired: Arc<AtomicBool>,
 }
 
+/// Model context produced by one lifecycle event.
+///
+/// `inline` belongs to the hook site, so it becomes a tool-result suffix or a
+/// completion-request patch. `deferred` carries model-visible plugin messages
+/// that are already persisted with the audience the plugin declared, so they
+/// are re-delivered as request context instead of rewriting a durable tool
+/// result.
+#[derive(Default)]
+pub(crate) struct AutomationHookContext {
+    inline: Vec<String>,
+    deferred: Vec<String>,
+}
+
+impl AutomationHookContext {
+    fn is_empty(&self) -> bool {
+        self.inline.is_empty() && self.deferred.is_empty()
+    }
+
+    fn into_all(self) -> Vec<String> {
+        self.inline.into_iter().chain(self.deferred).collect()
+    }
+}
+
 /// Persists an application-owned recovery snapshot before every distinct Rig
 /// completion request. The state is shared by hook clones used in one turn.
 #[derive(Clone)]
@@ -1441,13 +1464,14 @@ impl ChatLifecycleHook {
             },
         )
         .await
+        .into_all()
     }
 
     async fn run_automation_invocation<'a>(
         &self,
         event: AutomationHookEvent,
         invocation: crate::automation_hooks::AutomationHookInvocation<'a>,
-    ) -> Vec<String> {
+    ) -> AutomationHookContext {
         let messages = crate::automation_hooks::run_automation_hook_messages(
             self.config.clone(),
             self.workspace.clone(),
@@ -1457,7 +1481,7 @@ impl ChatLifecycleHook {
             self.plugin_roots.as_ref(),
         )
         .await;
-        let mut model_context = Vec::new();
+        let mut context = AutomationHookContext::default();
         for message in messages {
             if let Some(tag) = message.tag.clone() {
                 if let Some(writer) = self.checkpoint_writer.as_ref() {
@@ -1470,12 +1494,29 @@ impl ChatLifecycleHook {
                         )
                         .await;
                 }
-            }
-            if message.model_visible {
-                model_context.push(message.text);
+                // A tagged message is already durable with the audience the
+                // plugin declared. Re-delivering it as request context keeps
+                // the persisted tool result exactly what the tool returned.
+                if message.model_visible {
+                    context.deferred.push(message.text);
+                }
+            } else if message.model_visible {
+                context.inline.push(message.text);
             }
         }
-        model_context
+        context
+    }
+
+    /// Deliver durable plugin messages as request-patch context and return the
+    /// inline context that belongs to the current hook site.
+    async fn split_automation_context(&self, context: AutomationHookContext) -> Vec<String> {
+        if !context.deferred.is_empty() {
+            self.pending_model_context
+                .lock()
+                .await
+                .extend(context.deferred);
+        }
+        context.inline
     }
 }
 
@@ -1555,7 +1596,7 @@ impl AgentHook for ChatLifecycleHook {
         }
 
         let run_id = ctx.run_id().to_string();
-        let messages = self.run_automation_invocation(
+        let context = self.run_automation_invocation(
             AutomationHookEvent::AfterModel,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1568,9 +1609,10 @@ impl AgentHook for ChatLifecycleHook {
             },
         )
         .await;
-        if messages.is_empty() {
+        if context.is_empty() {
             return ModelTurnAction::continue_run();
         }
+        let messages = context.into_all();
         if calls.is_empty() {
             if !self.after_model_hook_continued.swap(true, Ordering::SeqCst) {
                 return ModelTurnAction::retry_with_feedback(messages.join("\n\n"));
@@ -1611,7 +1653,7 @@ impl AgentHook for ChatLifecycleHook {
     ) -> ToolCallAction {
         self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
-        let messages = self.run_automation_invocation(
+        let context = self.run_automation_invocation(
             AutomationHookEvent::BeforeTool,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1624,13 +1666,14 @@ impl AgentHook for ChatLifecycleHook {
             },
         )
         .await;
+        let messages = self.split_automation_context(context).await;
         if !messages.is_empty() {
             self.pending_pre_tool_context
                 .lock()
                 .await
                 .insert(event.internal_call_id.to_string(), messages);
         }
-        let permission_context = self.run_automation_invocation(
+        let context = self.run_automation_invocation(
             AutomationHookEvent::PermissionRequest,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
@@ -1643,6 +1686,7 @@ impl AgentHook for ChatLifecycleHook {
             },
         )
         .await;
+        let permission_context = self.split_automation_context(context).await;
         if !permission_context.is_empty() {
             self.pending_pre_tool_context
                 .lock()
@@ -1754,8 +1798,8 @@ impl AgentHook for ChatLifecycleHook {
             .remove(event.internal_call_id)
             .unwrap_or_default();
         let run_id = ctx.run_id().to_string();
-        messages.extend(
-            self.run_automation_invocation(
+        let context = self
+            .run_automation_invocation(
                 AutomationHookEvent::AfterTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
@@ -1767,8 +1811,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_response: Some(event.presentation.render()),
                 },
             )
-            .await,
-        );
+            .await;
+        messages.extend(self.split_automation_context(context).await);
         if messages.is_empty() {
             return ToolResultAction::keep();
         }
@@ -1931,7 +1975,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_response: None,
                 },
             )
-            .await,
+            .await
+            .into_all(),
         );
         for (index, text) in automation_context.into_iter().enumerate() {
             request_patch = request_patch.context(rig::completion::Document {
