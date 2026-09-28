@@ -678,6 +678,11 @@ state transition over reconciliation or reconstruction heuristics.
 - Keep pre-tool context correlated by Rig's internal call id so parallel calls
   cannot exchange messages. An after-model message may continue a tool-free
   run only once; lifecycle automation must never create an unbounded model loop.
+- Invoke a plugin hook through its resolved executable. A plugin hook
+  `command` names a file inside the plugin root, not a shell fragment, so the
+  Runtime resolves the contained path and starts it directly; on Windows a
+  canonical verbatim (`\\?\`) path cannot be executed and a quoted path passed
+  to PowerShell prints itself instead of running.
 
 ## Verification
 

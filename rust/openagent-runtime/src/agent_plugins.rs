@@ -1764,11 +1764,31 @@ fn version_is_newer(current: &str, latest: &str) -> bool {
     latest_parts > current_parts
 }
 
+/// Windows canonicalization returns verbatim (`\\?\`) paths. Neither
+/// PowerShell nor process creation can execute them, so the prefix is removed
+/// before the executable is handed to a shell.
+#[cfg(windows)]
+fn strip_verbatim_prefix(value: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    match value.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::borrow::Cow::Borrowed(rest),
+        _ => std::borrow::Cow::Borrowed(value),
+    }
+}
+
+/// Render a contained plugin executable as a shell command line.
+///
+/// Windows hooks and plugin commands always run through PowerShell, where a
+/// bare quoted string is an expression that prints itself instead of a command;
+/// the call operator is required for the hook to execute at all.
 fn shell_quote_path(path: &Path) -> String {
     let value = path.to_string_lossy();
     #[cfg(windows)]
     {
-        format!("\"{}\"", value.replace('"', "\"\""))
+        let value = strip_verbatim_prefix(&value);
+        format!("& '{}'", value.replace('\'', "''"))
     }
     #[cfg(not(windows))]
     {
@@ -2737,6 +2757,82 @@ mod tests {
         assert_eq!(
             archive_relative_path(Path::new("nested/plugin.json")).unwrap(),
             PathBuf::from("nested/plugin.json")
+        );
+    }
+
+    #[test]
+    fn renders_plugin_executables_as_invocations() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(r"\\?\C:\plugins\demo\hooks\after-tool.cmd"),
+                r"C:\plugins\demo\hooks\after-tool.cmd"
+            );
+            assert_eq!(
+                strip_verbatim_prefix(r"\\?\UNC\server\share\hook.cmd"),
+                r"\\server\share\hook.cmd"
+            );
+            assert_eq!(
+                strip_verbatim_prefix(r"C:\plugins\demo"),
+                r"C:\plugins\demo"
+            );
+            assert_eq!(
+                strip_verbatim_prefix(r"\\?\Volume{9f}\hook.cmd"),
+                r"\\?\Volume{9f}\hook.cmd"
+            );
+            // PowerShell prints a bare quoted string instead of running it, so
+            // the executable needs the call operator and no verbatim prefix.
+            assert_eq!(
+                shell_quote_path(Path::new(r"\\?\C:\plugins\demo hooks\after-tool.cmd")),
+                r"& 'C:\plugins\demo hooks\after-tool.cmd'"
+            );
+            assert_eq!(
+                shell_quote_path(Path::new(r"C:\plugins\it's\hook.cmd")),
+                r"& 'C:\plugins\it''s\hook.cmd'"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                shell_quote_path(Path::new("/plugins/demo/hooks/after-tool.cmd")),
+                "'/plugins/demo/hooks/after-tool.cmd'"
+            );
+            assert_eq!(
+                shell_quote_path(Path::new("/plugins/it's/hook.sh")),
+                r"'/plugins/it'\''s/hook.sh'"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_hooks_invoke_the_contained_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("hook-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"hook-plugin","version":"1.0.0","extensions":{{"openagent":{{"capabilities":["automation"],"automation":[{{"id":"after-tool","event":"after_tool","matcher":"*","timeout_secs":15,"command":"hooks/after-tool.cmd"}}]}}}}}}"#
+            ),
+        );
+        write(&root.join("hooks/after-tool.cmd"), "@echo off\necho hook\n");
+
+        let hooks = automation_hooks_from_installed_plugins(&packages, &data);
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].id, "plugin:hook-plugin:after-tool");
+        let AutomationHookAction::Command { command } = &hooks[0].action else {
+            panic!("plugin automation must stay a command action");
+        };
+        assert!(command.contains("after-tool.cmd"));
+        assert!(
+            !command.contains(r"\\?\"),
+            "a verbatim path cannot be executed: {command}"
+        );
+        #[cfg(windows)]
+        assert!(
+            command.starts_with("& '"),
+            "PowerShell prints a bare quoted path instead of running it: {command}"
         );
     }
 
