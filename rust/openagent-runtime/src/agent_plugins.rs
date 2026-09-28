@@ -900,6 +900,39 @@ fn is_skill_name(value: &str) -> bool {
         && !value.contains("--")
 }
 
+/// Returns the Agent Skills rule a discovered Skill violates, or `None` when the
+/// Skill may be loaded. Each message names the offending rule so an installed
+/// plugin card reports an actionable reason instead of a generic specification
+/// error.
+fn skill_violation(dir_name: &str, frontmatter: &PortableSkillFrontmatter) -> Option<String> {
+    let name = frontmatter.name.trim();
+    if !is_skill_name(name) {
+        return Some(format!(
+            "name '{name}' must be 1-64 lowercase letters, digits, or single hyphens"
+        ));
+    }
+    if name != dir_name {
+        return Some(format!(
+            "name '{name}' must match its directory name '{dir_name}'"
+        ));
+    }
+    let description_length = frontmatter.description.trim().chars().count();
+    if !(1..=1024).contains(&description_length) {
+        return Some(format!(
+            "description must be 1-1024 characters but is {description_length}"
+        ));
+    }
+    if let Some(compatibility) = frontmatter.compatibility.as_ref() {
+        let compatibility_length = compatibility.trim().chars().count();
+        if !(1..=500).contains(&compatibility_length) {
+            return Some(format!(
+                "compatibility must be 1-500 characters but is {compatibility_length}"
+            ));
+        }
+    }
+    None
+}
+
 fn discover_skills(
     root: &Path,
     plugin_name: &str,
@@ -950,26 +983,16 @@ fn discover_skills(
             }
         };
         let frontmatter = match skill_frontmatter(&content) {
-            Ok(frontmatter)
-                if is_skill_name(frontmatter.name.trim())
-                    && frontmatter.name.trim() == directory_name
-                    && (1..=1024).contains(&frontmatter.description.trim().chars().count())
-                    && frontmatter
-                        .compatibility
-                        .as_ref()
-                        .is_none_or(|value| (1..=500).contains(&value.trim().chars().count())) =>
-            {
-                frontmatter
-            }
-            Ok(_) => {
-                warnings.push(format!(
-                    "Skipped skill '{directory_name}': name or description violates the Agent Skills specification"
-                ));
-                continue;
-            }
             Err(error) => {
                 warnings.push(format!("Skipped skill '{directory_name}': {error}"));
                 continue;
+            }
+            Ok(frontmatter) => {
+                if let Some(violation) = skill_violation(&directory_name, &frontmatter) {
+                    warnings.push(format!("Skipped skill '{directory_name}': {violation}"));
+                    continue;
+                }
+                frontmatter
             }
         };
         skills.push(SkillMetadata {
@@ -2263,6 +2286,9 @@ mod tests {
         let loaded = load_one(&root, &temp.path().join("data"));
         assert!(loaded.summary.error.is_none());
         assert_eq!(loaded.skills.len(), 1);
+        assert!(loaded.summary.warnings.iter().any(|warning| {
+            warning == "Skipped skill 'bad': name 'mismatch' must match its directory name 'bad'"
+        }));
         assert_eq!(loaded.mcp_servers.len(), 1);
         assert_eq!(
             loaded.summary.repository.as_deref(),
@@ -2299,6 +2325,36 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("legacy")));
+    }
+
+    #[test]
+    fn names_the_agent_skills_rule_that_rejects_a_skill() {
+        let skill = |name: &str, description: &str| PortableSkillFrontmatter {
+            name: name.to_string(),
+            description: description.to_string(),
+            _license: None,
+            compatibility: None,
+            _metadata: None,
+            _allowed_tools: None,
+        };
+        assert_eq!(
+            skill_violation("good", &skill("good", "Use for good work.")),
+            None
+        );
+        assert_eq!(
+            skill_violation("bad", &skill("mismatch", "Invalid.")),
+            Some("name 'mismatch' must match its directory name 'bad'".to_string())
+        );
+        assert_eq!(
+            skill_violation("good", &skill("Good", "Invalid.")),
+            Some(
+                "name 'Good' must be 1-64 lowercase letters, digits, or single hyphens".to_string()
+            )
+        );
+        assert_eq!(
+            skill_violation("good", &skill("good", "   ")),
+            Some("description must be 1-1024 characters but is 0".to_string())
+        );
     }
 
     #[test]
