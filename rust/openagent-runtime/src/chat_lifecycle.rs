@@ -1039,7 +1039,9 @@ impl PromptCheckpointWriter {
     }
 
     /// Persist a policy-validated plugin lifecycle message in the canonical
-    /// checkpoint stream. Plugin messages never use the builtin enum tag.
+    /// checkpoint stream. External plugin messages use the provider's user
+    /// role so every host can project them through the common user-message
+    /// surface while `plugin_tags` preserves ownership and audience policy.
     pub(crate) async fn append_plugin_message(
         &self,
         text: String,
@@ -1064,7 +1066,7 @@ impl PromptCheckpointWriter {
                 });
             snapshot.messages.push(CheckpointMessage {
                 id: uuid::Uuid::new_v4().to_string(),
-                role: "assistant".to_string(),
+                role: "user".to_string(),
                 content: vec![SerializableContent::Text { text }],
                 items: None,
                 status: CheckpointMessageStatus::Completed,

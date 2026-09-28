@@ -38,6 +38,15 @@ export type {
   Unsubscribe,
 } from "./transport";
 export type {
+  AgentPluginAutomationHookSummary,
+  AgentPluginCommandSummary,
+  AgentPluginDaemonSummary,
+  AgentPluginMessagePolicy,
+  AgentPluginMcpSummary,
+  AgentPluginSidebarViewSummary,
+  AgentPluginSkillSummary,
+  AgentPluginSummary,
+  AgentPluginUpdateSummary,
   AgentRole,
   AgentMemoryEntry,
   AskUserField,

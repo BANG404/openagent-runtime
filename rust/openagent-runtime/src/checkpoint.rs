@@ -288,6 +288,7 @@ pub fn checkpoint_turn_metadata(
 
 fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
     message.role == "user"
+        && message.plugin_tags.is_empty()
         && message.timestamp > 0
         && message
             .content

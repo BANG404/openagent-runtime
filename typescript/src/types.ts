@@ -33,6 +33,13 @@ export interface AgentPluginAutomationHookSummary {
   command: string;
 }
 
+export interface AgentPluginDaemonSummary {
+  command: string;
+  args: string[];
+  transport: "stdio" | "socket";
+  capabilities: string[];
+}
+
 export interface AgentPluginMessagePolicy {
   tag: string;
   user_visible: boolean;
@@ -64,6 +71,7 @@ export interface AgentPluginSummary {
   mcp_servers: AgentPluginMcpSummary[];
   sidebar_views: AgentPluginSidebarViewSummary[];
   automation_hooks: AgentPluginAutomationHookSummary[];
+  daemon?: AgentPluginDaemonSummary | null;
   warnings: string[];
   error: string | null;
 }

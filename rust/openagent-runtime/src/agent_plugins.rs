@@ -78,6 +78,17 @@ pub struct AgentPluginAutomationHookSummary {
     pub command: String,
 }
 
+/// A long-lived plugin process that can own a capability daemon (for example
+/// a desktop-control bridge). The Runtime validates and reports this contract
+/// alongside the portable package; hosts decide how to supervise the process.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginDaemonSummary {
+    pub command: String,
+    pub args: Vec<String>,
+    pub transport: String,
+    pub capabilities: Vec<String>,
+}
+
 /// A portable plugin command exposed through the shared slash-command catalog.
 /// The executable path and timeout are retained only inside the Runtime
 /// loader; frontend descriptors never receive package filesystem details.
@@ -407,6 +418,7 @@ pub struct AgentPluginSummary {
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
     pub sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     pub automation_hooks: Vec<AgentPluginAutomationHookSummary>,
+    pub daemon: Option<AgentPluginDaemonSummary>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
@@ -431,6 +443,7 @@ struct Manifest {
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
+    daemon: Option<AgentPluginDaemonSummary>,
 }
 
 fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
@@ -457,6 +470,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             mcp_servers: Vec::new(),
             sidebar_views: Vec::new(),
             automation_hooks: Vec::new(),
+            daemon: None,
             warnings: Vec::new(),
             error: Some(error.into()),
         },
@@ -535,19 +549,48 @@ fn parse_openagent_extensions(
     Vec<AgentPluginMessagePolicy>,
     Vec<AgentPluginSidebarViewSummary>,
     Vec<AgentPluginAutomationHookSummary>,
+    Option<AgentPluginDaemonSummary>,
 ) {
     let Some(extensions) = object.get("extensions") else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
     };
     let Some(extensions) = extensions.as_object() else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
     };
     let Some(openagent) = extensions.get("openagent") else {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
     };
     let Some(openagent) = openagent.as_object() else {
         warnings.push("Ignored non-object extensions.openagent".to_string());
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
     };
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -802,12 +845,80 @@ fn parse_openagent_extensions(
             });
         }
     }
+    let daemon = match openagent.get("daemon") {
+        None => None,
+        Some(value) => {
+            let Some(entry) = value.as_object() else {
+                warnings.push("Disabled plugin daemon: expected an object".to_string());
+                return (
+                    capabilities,
+                    commands,
+                    message_policies,
+                    sidebar_views,
+                    automation_hooks,
+                    None,
+                );
+            };
+            let command = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = entry.get("args").and_then(|value| {
+                value.as_array().and_then(|values| {
+                    values
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .map(|values| values.into_iter().map(str::to_string).collect::<Vec<_>>())
+                })
+            });
+            let transport = entry
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("stdio");
+            let capabilities = entry.get("capabilities").and_then(|value| {
+                value.as_array().and_then(|values| {
+                    values
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .map(|values| values.into_iter().map(str::to_string).collect::<Vec<_>>())
+                })
+            });
+            let unknown = entry.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "command" | "args" | "transport" | "capabilities"
+                )
+            });
+            if unknown
+                || !component_path(command)
+                || args.is_none()
+                || capabilities.is_none()
+                || !matches!(transport, "stdio" | "socket")
+            {
+                warnings.push(
+                    "Disabled plugin daemon: expected command, string args/capabilities, and stdio or socket transport"
+                        .to_string(),
+                );
+                None
+            } else {
+                Some(AgentPluginDaemonSummary {
+                    command: command.to_string(),
+                    args: args.unwrap_or_default(),
+                    transport: transport.to_string(),
+                    capabilities: capabilities.unwrap_or_default(),
+                })
+            }
+        }
+    };
     (
         capabilities,
         commands,
         message_policies,
         sidebar_views,
         automation_hooks,
+        daemon,
     )
 }
 
@@ -888,7 +999,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     }
 
     let mut extension_warnings = Vec::new();
-    let (capabilities, commands, message_policies, sidebar_views, automation_hooks) =
+    let (capabilities, commands, message_policies, sidebar_views, automation_hooks, daemon) =
         parse_openagent_extensions(object, &name, &mut extension_warnings);
     warnings.extend(extension_warnings);
     Ok(Manifest {
@@ -902,6 +1013,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         message_policies,
         sidebar_views,
         automation_hooks,
+        daemon,
     })
 }
 
@@ -1432,6 +1544,17 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             Some(AgentPluginCommand { summary })
         })
         .collect::<Vec<_>>();
+    let daemon = manifest.daemon.filter(|daemon| {
+        if contained_file(&root, &root.join(&daemon.command)) {
+            true
+        } else {
+            warnings.push(format!(
+                "Disabled plugin daemon: command '{}' is missing or outside the plugin root",
+                daemon.command
+            ));
+            false
+        }
+    });
     let summary = AgentPluginSummary {
         id: manifest.name.clone(),
         name: manifest.name.clone(),
@@ -1473,6 +1596,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             .collect(),
         sidebar_views,
         automation_hooks,
+        daemon,
         warnings,
         error: None,
     };
@@ -1492,11 +1616,16 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             name: plugin.name.to_string(),
             builtin: true,
             enabled: true,
-            version: None,
+            version: Some("1.0.0".to_string()),
             description: Some(plugin.description.to_string()),
             path: format!("builtin://{}", plugin.id),
-            repository: (plugin.runtime == BuiltinPluginRuntime::CuaDriver)
-                .then(|| "https://github.com/trycua/cua".to_string()),
+            repository: Some(
+                match plugin.runtime {
+                    BuiltinPluginRuntime::CuaDriver => "https://github.com/trycua/cua",
+                    _ => "https://github.com/BANG404/openagent-plugin-kit",
+                }
+                .to_string(),
+            ),
             capabilities: plugin
                 .capabilities
                 .iter()
@@ -1528,6 +1657,14 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                 .collect(),
             sidebar_views: Vec::new(),
             automation_hooks: Vec::new(),
+            daemon: (plugin.runtime == BuiltinPluginRuntime::CuaDriver).then(|| {
+                AgentPluginDaemonSummary {
+                    command: "cua-driver".to_string(),
+                    args: vec!["serve".to_string(), "--embedded".to_string()],
+                    transport: "socket".to_string(),
+                    capabilities: vec!["desktop-control".to_string()],
+                }
+            }),
             warnings: Vec::new(),
             error: None,
         })
