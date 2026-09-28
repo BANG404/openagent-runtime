@@ -703,6 +703,10 @@ macro_rules! stream_chat_agent_tracked {
             let mut in_tagged_thinking = false;
             let mut temporary_terminal_poll = false;
             let mut stream_items: Vec<serde_json::Value> = Vec::new();
+            let mut mcp_ui_by_internal_call: std::collections::HashMap<
+                String,
+                crate::mcp::McpUiInvocation,
+            > = std::collections::HashMap::new();
             let mut cancel_rx = $cancel.subscribe();
             let mut pause_rx = $cancel.subscribe_stream_pause();
             let mut disconnect_rx = $cancel.subscribe_disconnect();
@@ -1112,13 +1116,37 @@ macro_rules! stream_chat_agent_tracked {
                             }));
                         }
 
-                        runtime_events.emit("chat-tool-call", serde_json::json!({
-                            "conv_id": $cid,
-                            "tool_use_id": &tool_call.id,
-                            "name": &tc_name,
-                            "args": &tc_args,
-                        }))
-                        .ok();
+                        let mcp_ui = if tc_name != "ask_user" {
+                            crate::mcp::ui_invocation_for_tool(
+                                &*$runtime.state().mcp_join_handles.lock().await,
+                                &tc_name,
+                                tc_args.clone(),
+                                Vec::new(),
+                                None,
+                            )
+                            .await
+                        } else {
+                            None
+                        };
+                        if let Some(mcp_ui) = mcp_ui {
+                            runtime_events.emit("chat-tool-call", serde_json::json!({
+                                "conv_id": $cid,
+                                "tool_use_id": &tool_call.id,
+                                "name": &tc_name,
+                                "args": &tc_args,
+                                "mcp_ui": &mcp_ui,
+                            }))
+                            .ok();
+                            mcp_ui_by_internal_call.insert(internal_call_id.clone(), mcp_ui);
+                        } else {
+                            runtime_events.emit("chat-tool-call", serde_json::json!({
+                                "conv_id": $cid,
+                                "tool_use_id": &tool_call.id,
+                                "name": &tc_name,
+                                "args": &tc_args,
+                            }))
+                            .ok();
+                        }
 
                         // Capture pre-write file state before the tool runs
                         if tc_name == "write_file" || tc_name == "edit_file" || tc_name == "apply_patch" {
@@ -1143,6 +1171,16 @@ macro_rules! stream_chat_agent_tracked {
                         let call_id = tool_result.call_id.clone();
                         let result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
                         let content = crate::checkpoint::tool_result_text(&result_content);
+                        let mut mcp_ui = mcp_ui_by_internal_call.remove(&internal_call_id);
+                        if let Some(ui) = mcp_ui.as_mut() {
+                            ui.content = result_content
+                                .iter()
+                                .filter_map(|value| serde_json::to_value(value).ok())
+                                .collect();
+                            ui.structured_content = result_content
+                                .iter()
+                                .find_map(|value| value.as_json().cloned());
+                        }
                         let is_temporary_terminal_poll =
                             crate::terminal::is_temporary_terminal_result(&result_content);
                         // A call the turn could not dispatch never reached the
@@ -1211,12 +1249,15 @@ macro_rules! stream_chat_agent_tracked {
                                 break;
                             }
                         }
-                        runtime_events.emit("chat-tool-result", serde_json::json!({
+                        let mut result_event = serde_json::json!({
                             "conv_id": $cid,
                             "tool_use_id": tool_use_id,
                             "result": content,
-                        }))
-                        .ok();
+                        });
+                        if let Some(mcp_ui) = mcp_ui {
+                            result_event["mcp_ui"] = serde_json::to_value(mcp_ui).unwrap_or_default();
+                        }
+                        runtime_events.emit("chat-tool-result", result_event).ok();
                         for item in stream_items.iter_mut().rev() {
                             if item.get("type").and_then(|v| v.as_str()) == Some("tool_call")
                                 && item.get("result").is_none()

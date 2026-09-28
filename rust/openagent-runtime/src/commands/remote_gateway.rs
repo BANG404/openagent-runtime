@@ -1357,6 +1357,21 @@ async fn desktop_product_operation(
                 let server = desktop_operation_arg(&request.args, "server")?;
                 desktop_operation_value(super::test_mcp_server(server).await?)
             }
+            "call_mcp_tool" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                let tool_name = desktop_operation_arg(&request.args, "tool_name")?;
+                let arguments = desktop_operation_arg(&request.args, "arguments")?;
+                desktop_operation_value(
+                    super::call_mcp_ui_tool(runtime_state, server_id, tool_name, arguments).await?,
+                )
+            }
+            "read_mcp_resource" => {
+                let server_id = desktop_operation_arg(&request.args, "server_id")?;
+                let uri = desktop_operation_arg(&request.args, "uri")?;
+                desktop_operation_value(
+                    super::read_mcp_ui_resource(runtime_state, server_id, uri).await?,
+                )
+            }
             "save_pasted_attachment" => {
                 let name = desktop_operation_arg(&request.args, "name")?;
                 let content_base64 = desktop_operation_arg(&request.args, "contentBase64")?;

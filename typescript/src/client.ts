@@ -339,11 +339,11 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.thinking_chunk", ({ conv_id, text }) =>
         handlers.onThinkingChunk(conv_id, text),
       ),
-      this.transport.subscribe("chat.tool_call", ({ conv_id, name, args, tool_use_id }) =>
-        handlers.onToolCall(conv_id, name, args, tool_use_id),
+      this.transport.subscribe("chat.tool_call", ({ conv_id, name, args, tool_use_id, mcp_ui }) =>
+        handlers.onToolCall(conv_id, name, args, tool_use_id, mcp_ui),
       ),
-      this.transport.subscribe("chat.tool_result", ({ conv_id, result, tool_use_id }) =>
-        handlers.onToolResult(conv_id, result, tool_use_id),
+      this.transport.subscribe("chat.tool_result", ({ conv_id, result, tool_use_id, mcp_ui }) =>
+        handlers.onToolResult(conv_id, result, tool_use_id, mcp_ui),
       ),
       this.transport.subscribe("chat.file_change", ({ conv_id, change }) =>
         handlers.onFileChange(conv_id, change),

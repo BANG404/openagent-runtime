@@ -513,6 +513,14 @@ export interface DesktopProductCommandMap {
   list_project_drafts: { request: { scope: string }; response: unknown };
   list_workspace_files: { request: { query?: string | null }; response: string[] };
   test_mcp_server: { request: { server: unknown }; response: unknown };
+  call_mcp_tool: {
+    request: { server_id: string; tool_name: string; arguments: unknown };
+    response: unknown;
+  };
+  read_mcp_resource: {
+    request: { server_id: string; uri: string };
+    response: unknown;
+  };
   save_pasted_attachment: {
     request: { name: string; contentBase64: string };
     response: string;
@@ -621,6 +629,8 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_project_drafts",
   "list_workspace_files",
   "test_mcp_server",
+  "call_mcp_tool",
+  "read_mcp_resource",
   "save_pasted_attachment",
   "materialize_attachment_blob",
   "repair_attachment_blob",
@@ -777,11 +787,13 @@ export interface OpenAgentEventMap {
     name: string;
     args: unknown;
     tool_use_id?: string;
+    mcp_ui?: McpUiInvocation;
   };
   "chat.tool_result": {
     conv_id: string;
     result: string;
     tool_use_id?: string;
+    mcp_ui?: McpUiInvocation;
   };
   "chat.file_change": { conv_id: string; change: FileChange };
   "chat.checkpoint": { conv_id: string; checkpoint_id: string };
@@ -855,6 +867,30 @@ export interface ChatModelUsageEvent {
   usage: TaskTokenUsage;
 }
 
+export interface McpUiToolDescriptor {
+  server_id: string;
+  tool_name: string;
+  resource_uri: string;
+  visibility: string[];
+}
+
+export interface McpUiResource {
+  uri: string;
+  mime_type: string;
+  text?: string | null;
+  blob?: string | null;
+  meta?: unknown;
+}
+
+export interface McpUiInvocation {
+  descriptor: McpUiToolDescriptor;
+  resource?: McpUiResource | null;
+  arguments: unknown;
+  content: unknown[];
+  structured_content?: unknown;
+  meta?: unknown;
+}
+
 export interface ChatEventHandlers {
   onRunStarted: (event: ChatRunStartedEvent) => void;
   onResponseStarted: (convId: string) => void;
@@ -862,8 +898,19 @@ export interface ChatEventHandlers {
   onMemoryRetrieval: (convId: string, stage: ChatMemoryRetrievalStage) => void;
   onChunk: (convId: string, text: string) => void;
   onThinkingChunk: (convId: string, text: string) => void;
-  onToolCall: (convId: string, name: string, args: unknown, toolUseId?: string) => void;
-  onToolResult: (convId: string, result: string, toolUseId?: string) => void;
+  onToolCall: (
+    convId: string,
+    name: string,
+    args: unknown,
+    toolUseId?: string,
+    mcpUi?: McpUiInvocation,
+  ) => void;
+  onToolResult: (
+    convId: string,
+    result: string,
+    toolUseId?: string,
+    mcpUi?: McpUiInvocation,
+  ) => void;
   onFileChange: (convId: string, change: FileChange) => void;
   onCheckpoint: (convId: string, checkpointId: string) => void;
   onRetry: (

@@ -19,7 +19,8 @@ use http::{HeaderName, HeaderValue};
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rmcp::model::ClientInfo;
+use rmcp::model::{ClientInfo, ResourceContents};
+use rmcp::service::{Peer, RoleClient};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::ServiceExt;
@@ -43,6 +44,45 @@ pub struct McpProbeResult {
     pub tools: Vec<String>,
     pub resources: Vec<String>,
     pub fingerprint: String,
+}
+
+const MCP_UI_RESOURCE_MIME: &str = "text/html;profile=mcp-app";
+const MCP_UI_MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Metadata needed to associate a model tool call with an MCP Apps resource.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpUiToolDescriptor {
+    pub server_id: String,
+    pub tool_name: String,
+    pub resource_uri: String,
+    pub visibility: Vec<String>,
+}
+
+/// A fetched MCP Apps HTML resource. The raw metadata is retained so the host
+/// can enforce CSP and permission policy without interpreting server HTML.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpUiResource {
+    pub uri: String,
+    pub mime_type: String,
+    pub text: Option<String>,
+    pub blob: Option<String>,
+    pub meta: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpUiInvocation {
+    pub descriptor: McpUiToolDescriptor,
+    pub resource: Option<McpUiResource>,
+    pub arguments: serde_json::Value,
+    pub content: Vec<serde_json::Value>,
+    pub structured_content: Option<serde_json::Value>,
+    pub meta: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+struct McpUiToolEntry {
+    descriptor: McpUiToolDescriptor,
+    peer: Arc<Mutex<Option<Peer<RoleClient>>>>,
 }
 
 fn discovery_fingerprint(tools: &[String], resources: &[String]) -> String {
@@ -261,6 +301,7 @@ pub struct McpConnectionHandle {
     server_id: String,
     plugin_owned: bool,
     tool_source: McpToolSource,
+    ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -272,6 +313,10 @@ struct McpToolSource {
 }
 
 impl McpConnectionHandle {
+    async fn ui_tool(&self, exposed_name: &str) -> Option<McpUiToolEntry> {
+        self.ui_tools.lock().await.get(exposed_name).cloned()
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
@@ -288,6 +333,179 @@ impl McpConnectionHandle {
     }
 }
 
+fn ui_tool_visible_to_model(entry: &McpUiToolEntry) -> bool {
+    entry
+        .descriptor
+        .visibility
+        .iter()
+        .any(|value| value == "model")
+}
+
+fn ui_resource_uri(meta: &rmcp::model::Meta) -> Option<String> {
+    let nested = meta
+        .get("ui")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|ui| ui.get("resourceUri"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| meta.get("ui/resourceUri").and_then(serde_json::Value::as_str))
+        .or_else(|| meta.get("openai/outputTemplate").and_then(serde_json::Value::as_str));
+    nested
+        .filter(|uri| uri.starts_with("ui://"))
+        .map(ToOwned::to_owned)
+}
+
+fn resource_to_ui(resource: ResourceContents) -> Result<McpUiResource, String> {
+    match resource {
+        ResourceContents::TextResourceContents {
+            uri,
+            mime_type,
+            text,
+            meta,
+        } => {
+            if text.len() > MCP_UI_MAX_RESOURCE_BYTES {
+                return Err("MCP UI resource exceeds the 4 MiB limit".to_string());
+            }
+            let mime_type = mime_type.unwrap_or_else(|| MCP_UI_RESOURCE_MIME.to_string());
+            if mime_type != MCP_UI_RESOURCE_MIME {
+                return Err(format!("unsupported MCP UI resource MIME type: {mime_type}"));
+            }
+            Ok(McpUiResource {
+                uri,
+                mime_type,
+                text: Some(text),
+                blob: None,
+                meta: meta.map(|value| serde_json::to_value(value).unwrap_or_default()),
+            })
+        }
+        ResourceContents::BlobResourceContents {
+            uri,
+            mime_type,
+            blob,
+            meta,
+        } => {
+            if blob.len() > MCP_UI_MAX_RESOURCE_BYTES * 2 {
+                return Err("MCP UI resource exceeds the 4 MiB limit".to_string());
+            }
+            let mime_type = mime_type.unwrap_or_else(|| MCP_UI_RESOURCE_MIME.to_string());
+            if mime_type != MCP_UI_RESOURCE_MIME {
+                return Err(format!("unsupported MCP UI resource MIME type: {mime_type}"));
+            }
+            Ok(McpUiResource {
+                uri,
+                mime_type,
+                text: None,
+                blob: Some(blob),
+                meta: meta.map(|value| serde_json::to_value(value).unwrap_or_default()),
+            })
+        }
+        _ => Err("unsupported MCP UI resource content variant".to_string()),
+    }
+}
+
+async fn read_ui_resource(entry: &McpUiToolEntry) -> Result<McpUiResource, String> {
+    let peer = entry
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let result = peer
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            entry.descriptor.resource_uri.clone(),
+        ))
+        .await
+        .map_err(|error| format!("failed to read MCP UI resource: {error}"))?;
+    let content = result
+        .contents
+        .into_iter()
+        .find(|content| match content {
+            ResourceContents::TextResourceContents { uri, .. }
+            | ResourceContents::BlobResourceContents { uri, .. } => {
+                uri == &entry.descriptor.resource_uri
+            }
+            _ => false,
+        })
+        .ok_or_else(|| "MCP UI resource response did not contain the requested URI".to_string())?;
+    resource_to_ui(content)
+}
+
+pub async fn ui_invocation_for_tool(
+    connections: &[McpConnectionHandle],
+    tool_name: &str,
+    arguments: serde_json::Value,
+    content: Vec<serde_json::Value>,
+    structured_content: Option<serde_json::Value>,
+) -> Option<McpUiInvocation> {
+    for connection in connections {
+        let Some(entry) = connection.ui_tool(tool_name).await else {
+            continue;
+        };
+        let resource = read_ui_resource(&entry).await.ok();
+        return Some(McpUiInvocation {
+            descriptor: entry.descriptor,
+            resource,
+            arguments,
+            content,
+            structured_content,
+            meta: None,
+        });
+    }
+    None
+}
+
+pub async fn call_ui_tool(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let Some(connection) = connections.iter().find(|connection| connection.server_id == server_id)
+    else {
+        return Err("unknown MCP server".to_string());
+    };
+    let Some(entry) = connection.ui_tool(tool_name).await else {
+        return Err("tool is not exposed to MCP Apps".to_string());
+    };
+    if !entry.descriptor.visibility.iter().any(|value| value == "app") {
+        return Err("tool is not app-callable".to_string());
+    }
+    let peer = entry
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let arguments = arguments
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "MCP Apps tool arguments must be an object".to_string())?;
+    let result = peer
+        .call_tool(rmcp::model::CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments))
+        .await
+        .map_err(|error| format!("MCP Apps tool call failed: {error}"))?;
+    serde_json::to_value(result).map_err(|error| format!("failed to serialize MCP Apps result: {error}"))
+}
+
+pub async fn read_ui_resource_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+    uri: &str,
+) -> Result<McpUiResource, String> {
+    let Some(connection) = connections.iter().find(|connection| connection.server_id == server_id)
+    else {
+        return Err("unknown MCP server".to_string());
+    };
+    let entry = connection
+        .ui_tools
+        .lock()
+        .await
+        .values()
+        .find(|entry| entry.descriptor.resource_uri == uri)
+        .cloned()
+        .ok_or_else(|| "resource is not associated with an MCP App tool".to_string())?;
+    read_ui_resource(&entry).await
+}
+
 pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHandle> {
     servers
         .iter()
@@ -297,11 +515,15 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
             let server_id = cfg.id.clone();
             let plugin_owned = cfg.plugin_owned;
             let tool_server = ToolServer::new().run();
+            let ui_tools = Arc::new(Mutex::new(HashMap::new()));
+            let peer = Arc::new(Mutex::new(None));
             let tool_source = McpToolSource {
                 tool_server: tool_server.clone(),
                 disabled_tools: cfg.disabled_tools.iter().cloned().collect(),
             };
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+            let task_ui_tools = ui_tools.clone();
+            let task_peer = peer.clone();
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
@@ -336,6 +558,41 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                 match result {
                     Ok(service) => {
                         tracing::info!("[MCP] '{}' connected", name);
+                        *task_peer.lock().await = Some(service.peer().clone());
+                        if let Ok(tools) = service.list_all_tools().await {
+                            let mut descriptors = task_ui_tools.lock().await;
+                            for tool in tools {
+                                if let Some(resource_uri) = tool.meta.as_ref().and_then(ui_resource_uri) {
+                                    let visibility = tool
+                                        .meta
+                                        .as_ref()
+                                        .and_then(|meta| meta.get("ui"))
+                                        .and_then(serde_json::Value::as_object)
+                                        .and_then(|ui| ui.get("visibility"))
+                                        .and_then(serde_json::Value::as_array)
+                                        .map(|values| {
+                                            values
+                                                .iter()
+                                                .filter_map(serde_json::Value::as_str)
+                                                .map(ToOwned::to_owned)
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_else(|| vec!["model".to_string(), "app".to_string()]);
+                                    descriptors.insert(
+                                        tool.name.to_string(),
+                                        McpUiToolEntry {
+                                            descriptor: McpUiToolDescriptor {
+                                                server_id: cfg.id.clone(),
+                                                tool_name: tool.name.to_string(),
+                                                resource_uri,
+                                                visibility,
+                                            },
+                                            peer: task_peer.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         let cancellation = service.cancellation_token();
                         let mut waiting = Box::pin(service.waiting());
                         tokio::select! {
@@ -357,6 +614,7 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                 server_id,
                 plugin_owned,
                 tool_source,
+                ui_tools,
                 shutdown_tx: Some(shutdown_tx),
                 task,
             }
@@ -652,6 +910,7 @@ struct DeferredTool {
     definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
     server_id: String,
+    ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,
     search_text: String,
     embedding: Option<Vec<f32>>,
 }
@@ -817,12 +1076,18 @@ async fn build_deferred_catalog(
             {
                 continue;
             }
+            if let Some(ui_entry) = connection.ui_tool(&definition.name).await {
+                if !ui_tool_visible_to_model(&ui_entry) {
+                    continue;
+                }
+            }
             let search_text = search_text(&definition, &connection.server_id);
             let embedding = embed_text(embedding_model, &search_text).await;
             tools.push(DeferredTool {
                 definition,
                 source: connection.tool_source.tool_server.clone(),
                 server_id: connection.server_id.clone(),
+                ui_tools: connection.ui_tools.clone(),
                 search_text,
                 embedding,
             });
@@ -954,6 +1219,18 @@ fn build_tool_load_tool(
                             ) {
                                 Ok(dynamic_tool) => {
                                     server.add_dynamic_tool(dynamic_tool).await;
+                                    if let Some(ui_entry) = tool
+                                        .ui_tools
+                                        .lock()
+                                        .await
+                                        .get(&source_name)
+                                        .cloned()
+                                    {
+                                        tool.ui_tools
+                                            .lock()
+                                            .await
+                                            .insert(mounted_name.clone(), ui_entry);
+                                    }
                                     mounted.insert(key.clone());
                                     exposed.insert(mounted_name.clone());
                                 }
@@ -1054,8 +1331,15 @@ pub async fn compose_tool_server_for_role_with_embedding(
                     .tool_source
                     .disabled_tools
                     .contains(&definition.name)
-                || !exposed.insert(definition.name.clone())
             {
+                continue;
+            }
+            if let Some(ui_entry) = connection.ui_tool(&definition.name).await {
+                if !ui_tool_visible_to_model(&ui_entry) {
+                    continue;
+                }
+            }
+            if !exposed.insert(definition.name.clone()) {
                 continue;
             }
             match proxy_tool(definition, connection.tool_source.tool_server.clone()) {
@@ -1160,6 +1444,63 @@ mod tests {
                 &["resource://a".to_string(), "resource://z".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn ui_metadata_accepts_standard_and_openai_resource_aliases() {
+        let mut standard = rmcp::model::Meta::new();
+        standard.insert(
+            "ui".to_string(),
+            serde_json::json!({"resourceUri": "ui://widget/standard.html"}),
+        );
+        assert_eq!(
+            super::ui_resource_uri(&standard).as_deref(),
+            Some("ui://widget/standard.html")
+        );
+
+        let mut openai = rmcp::model::Meta::new();
+        openai.insert(
+            "openai/outputTemplate".to_string(),
+            serde_json::json!("ui://widget/legacy.html"),
+        );
+        assert_eq!(
+            super::ui_resource_uri(&openai).as_deref(),
+            Some("ui://widget/legacy.html")
+        );
+    }
+
+    #[test]
+    fn ui_resource_requires_mcp_apps_mime_type_and_size_limit() {
+        let accepted = super::resource_to_ui(
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri: "ui://widget/test.html".to_string(),
+                mime_type: Some("text/html;profile=mcp-app".to_string()),
+                text: "<p>ok</p>".to_string(),
+                meta: None,
+            },
+        )
+        .expect("valid MCP Apps resource");
+        assert_eq!(accepted.mime_type, "text/html;profile=mcp-app");
+
+        let wrong_mime = super::resource_to_ui(
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri: "ui://widget/test.html".to_string(),
+                mime_type: Some("text/html".to_string()),
+                text: "<p>no</p>".to_string(),
+                meta: None,
+            },
+        );
+        assert!(wrong_mime.is_err());
+
+        let oversized = super::resource_to_ui(
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri: "ui://widget/test.html".to_string(),
+                mime_type: Some("text/html;profile=mcp-app".to_string()),
+                text: "x".repeat(super::MCP_UI_MAX_RESOURCE_BYTES + 1),
+                meta: None,
+            },
+        );
+        assert!(oversized.is_err());
     }
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -1295,6 +1636,7 @@ mod tests {
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
             },
+            ui_tools: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
@@ -1383,6 +1725,7 @@ mod tests {
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
             },
+            ui_tools: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx: None,
             task: tokio::spawn(async {}),
         };
@@ -1411,6 +1754,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
+        let base = ToolServer::new().run();
+        let mcp_tools = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "render_widget",
+                "Render widget",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("rendered")) }),
+            ))
+            .run();
+        let ui_tools = Arc::new(Mutex::new(HashMap::from([(
+            "render_widget".to_string(),
+            super::McpUiToolEntry {
+                descriptor: super::McpUiToolDescriptor {
+                    server_id: "ui-server".to_string(),
+                    tool_name: "render_widget".to_string(),
+                    resource_uri: "ui://widget/render.html".to_string(),
+                    visibility: vec!["app".to_string()],
+                },
+                peer: Arc::new(Mutex::new(None)),
+            },
+        )])));
+        let connection = McpConnectionHandle {
+            server_id: "ui-server".into(),
+            plugin_owned: false,
+            tool_source: McpToolSource {
+                tool_server: mcp_tools,
+                disabled_tools: HashSet::new(),
+            },
+            ui_tools,
+            shutdown_tx: None,
+            task: tokio::spawn(async {}),
+        };
+
+        let composed = compose_tool_server(base, &[connection]).await;
+        let names = composed
+            .get_tool_defs(None)
+            .await
+            .expect("tool definitions")
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![TOOL_LOAD_NAME]);
+    }
+
+    #[tokio::test]
     async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
         async fn connection(
             server_id: &str,
@@ -1432,6 +1821,7 @@ mod tests {
                     tool_server: tools,
                     disabled_tools: HashSet::new(),
                 },
+                ui_tools: Arc::new(Mutex::new(HashMap::new())),
                 shutdown_tx: None,
                 task: tokio::spawn(async {}),
             }

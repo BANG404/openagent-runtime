@@ -415,6 +415,25 @@ pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeRes
     mcp::probe_mcp_server(&server).await
 }
 
+pub async fn call_mcp_ui_tool(
+    state: &AppState,
+    server_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::call_ui_tool(&connections, &server_id, &tool_name, arguments).await
+}
+
+pub async fn read_mcp_ui_resource(
+    state: &AppState,
+    server_id: String,
+    uri: String,
+) -> Result<mcp::McpUiResource, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::read_ui_resource_for_server(&connections, &server_id, &uri).await
+}
+
 pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
     let config = state.config.lock().await.clone();
     reload_mcp_tool_servers(&state, &config).await;
