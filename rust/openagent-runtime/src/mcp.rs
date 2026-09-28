@@ -56,6 +56,7 @@ pub struct McpUiToolDescriptor {
     pub tool_name: String,
     pub resource_uri: String,
     pub visibility: Vec<String>,
+    pub meta: Option<serde_json::Value>,
 }
 
 /// A fetched MCP Apps HTML resource. The raw metadata is retained so the host
@@ -586,6 +587,9 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                                                 tool_name: tool.name.to_string(),
                                                 resource_uri,
                                                 visibility,
+                                                meta: tool.meta.as_ref().map(|meta| {
+                                                    serde_json::to_value(meta).unwrap_or_default()
+                                                }),
                                             },
                                             peer: task_peer.clone(),
                                         },
@@ -1772,6 +1776,7 @@ mod tests {
                     tool_name: "render_widget".to_string(),
                     resource_uri: "ui://widget/render.html".to_string(),
                     visibility: vec!["app".to_string()],
+                    meta: None,
                 },
                 peer: Arc::new(Mutex::new(None)),
             },

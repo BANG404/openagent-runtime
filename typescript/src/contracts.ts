@@ -872,6 +872,7 @@ export interface McpUiToolDescriptor {
   tool_name: string;
   resource_uri: string;
   visibility: string[];
+  meta?: unknown;
 }
 
 export interface McpUiResource {
