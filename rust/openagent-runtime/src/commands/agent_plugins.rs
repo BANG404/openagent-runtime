@@ -38,21 +38,45 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     let mut installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
         .await
         .into_iter()
-        .map(|plugin| {
-            let mut summary = plugin.summary;
-            summary.enabled = config
-                .agent_plugins_enabled
-                .get(&summary.id)
-                .copied()
-                .unwrap_or(true);
-            summary
-        })
+        .map(|plugin| plugin.summary)
         .collect::<Vec<_>>();
+    for plugin in &mut installed {
+        plugin.enabled = config
+            .agent_plugins_enabled
+            .get(&plugin.id)
+            .copied()
+            .unwrap_or(true);
+    }
     installed.sort_by(|left, right| left.name.cmp(&right.name));
     let mut plugins = Vec::with_capacity(builtins.len() + installed.len());
     for id in ["chat-groups", "goal", "graph", "cua-driver"] {
         if let Some(index) = builtins.iter().position(|plugin| plugin.id == id) {
-            plugins.push(builtins.remove(index));
+            let mut builtin = builtins.remove(index);
+            if let Some(installed_index) = installed.iter().position(|plugin| {
+                plugin.id == id && plugin.runtime.as_deref() == Some(id)
+            }) {
+                let overlay = installed.remove(installed_index);
+                builtin.path = overlay.path;
+                builtin.version = overlay.version.or(builtin.version);
+                builtin.repository = overlay.repository.or(builtin.repository);
+                builtin.capabilities.extend(overlay.capabilities);
+                builtin.commands.extend(overlay.commands);
+                builtin.command_specs.extend(overlay.command_specs);
+                builtin.message_policies.extend(overlay.message_policies);
+                builtin.skills = overlay.skills;
+                builtin.mcp_servers = overlay.mcp_servers;
+                builtin.sidebar_views = overlay.sidebar_views;
+                builtin.automation_hooks = overlay.automation_hooks;
+                builtin.daemon = overlay.daemon.or(builtin.daemon);
+                builtin.warnings = overlay.warnings;
+                builtin.error = overlay.error;
+            }
+            builtin.enabled = config
+                .agent_plugins_enabled
+                .get(id)
+                .copied()
+                .unwrap_or(builtin.enabled);
+            plugins.push(builtin);
         }
         if id == "chat-groups" {
             plugins.append(&mut installed);

@@ -89,6 +89,29 @@ pub struct AgentPluginDaemonSummary {
     pub capabilities: Vec<String>,
 }
 
+/// OpenAI install-surface metadata. These fields are presentation-only; the
+/// Runtime never treats them as authority for capabilities or trust.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginOpenAiSummary {
+    pub display_name: Option<String>,
+    pub short_description: Option<String>,
+    pub long_description: Option<String>,
+    pub developer_name: Option<String>,
+    pub category: Option<String>,
+    pub capabilities: Vec<String>,
+    pub website_url: Option<String>,
+    pub privacy_policy_url: Option<String>,
+    pub terms_of_service_url: Option<String>,
+    pub default_prompt: Vec<String>,
+    pub brand_color: Option<String>,
+    pub composer_icon: Option<String>,
+    pub logo: Option<String>,
+    pub logo_dark: Option<String>,
+    pub screenshots: Vec<String>,
+    pub apps: Option<String>,
+    pub hooks: Option<String>,
+}
+
 /// A portable plugin command exposed through the shared slash-command catalog.
 /// The executable path and timeout are retained only inside the Runtime
 /// loader; frontend descriptors never receive package filesystem details.
@@ -146,6 +169,7 @@ pub struct BuiltinAgentPluginRegistration {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
+    pub repository: &'static str,
     pub capabilities: &'static [&'static str],
     pub commands: &'static [&'static str],
     pub tools: &'static [&'static str],
@@ -200,6 +224,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             id: "chat-groups",
             name: "Chat Groups",
             description: "Mention-aware group conversations.",
+            repository: "https://github.com/BANG404/openagent-chat-groups",
             capabilities: &["chat-groups"],
             commands: &[],
             tools: &[
@@ -219,6 +244,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             id: "goal",
             name: "Goal Mode",
             description: "Persistent goal execution through checkpoints.",
+            repository: "https://github.com/BANG404/openagent-goal",
             capabilities: &["command", "checkpoint"],
             commands: &["/goal"],
             tools: &["create_goal", "update_goal"],
@@ -230,6 +256,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             id: "graph",
             name: "Graph Mode",
             description: "Dependency graph execution through checkpoints.",
+            repository: "https://github.com/BANG404/openagent-graph",
             capabilities: &["command", "checkpoint"],
             commands: &["/graph"],
             tools: &[
@@ -247,6 +274,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             id: "cua-driver",
             name: "Cua Driver",
             description: "Desktop control through the Cua Driver MCP server.",
+            repository: "https://github.com/trycua/cua",
             capabilities: &["mcp", "desktop-control"],
             commands: &[],
             tools: &[],
@@ -358,7 +386,12 @@ pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
 pub fn builtin_message_owner(tag: &str) -> Option<&'static str> {
     builtin_plugin_registry()
         .iter()
-        .find(|plugin| plugin.message_policies.iter().any(|policy| policy.tag == tag))
+        .find(|plugin| {
+            plugin
+                .message_policies
+                .iter()
+                .any(|policy| policy.tag == tag)
+        })
         .map(|plugin| plugin.id)
 }
 
@@ -410,6 +443,8 @@ pub struct AgentPluginSummary {
     pub description: Option<String>,
     pub path: String,
     pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     pub capabilities: Vec<String>,
     pub commands: Vec<String>,
     pub command_specs: Vec<AgentPluginCommandSummary>,
@@ -419,6 +454,8 @@ pub struct AgentPluginSummary {
     pub sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     pub automation_hooks: Vec<AgentPluginAutomationHookSummary>,
     pub daemon: Option<AgentPluginDaemonSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai: Option<AgentPluginOpenAiSummary>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
@@ -437,6 +474,7 @@ struct Manifest {
     version: Option<String>,
     description: Option<String>,
     repository: Option<String>,
+    runtime: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
@@ -444,6 +482,8 @@ struct Manifest {
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
     daemon: Option<AgentPluginDaemonSummary>,
+    openai: Option<AgentPluginOpenAiSummary>,
+    mcp_file: Option<String>,
 }
 
 fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
@@ -462,6 +502,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             description: None,
             path: root.to_string_lossy().into_owned(),
             repository: None,
+            runtime: None,
             capabilities: Vec::new(),
             commands: Vec::new(),
             command_specs: Vec::new(),
@@ -471,6 +512,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             sidebar_views: Vec::new(),
             automation_hooks: Vec::new(),
             daemon: None,
+            openai: None,
             warnings: Vec::new(),
             error: Some(error.into()),
         },
@@ -517,13 +559,16 @@ fn component_path(value: &str) -> bool {
 }
 
 fn contained_file(root: &Path, path: &Path) -> bool {
-    contained_existing(root, path)
-        .ok()
-        .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|metadata| metadata.is_file()))
+    contained_existing(root, path).ok().is_some_and(|resolved| {
+        std::fs::metadata(resolved).is_ok_and(|metadata| metadata.is_file())
+    })
 }
 
 fn sidebar_capability(value: &str) -> bool {
-    matches!(value, "workspace" | "conversation" | "branch" | "files" | "locale" | "theme")
+    matches!(
+        value,
+        "workspace" | "conversation" | "branch" | "files" | "locale" | "theme"
+    )
 }
 
 fn is_message_tag(value: &str) -> bool {
@@ -544,6 +589,7 @@ fn parse_openagent_extensions(
     plugin_name: &str,
     warnings: &mut Vec<String>,
 ) -> (
+    Option<String>,
     Vec<String>,
     Vec<AgentPluginCommandSummary>,
     Vec<AgentPluginMessagePolicy>,
@@ -553,6 +599,7 @@ fn parse_openagent_extensions(
 ) {
     let Some(extensions) = object.get("extensions") else {
         return (
+            None,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -563,6 +610,7 @@ fn parse_openagent_extensions(
     };
     let Some(extensions) = extensions.as_object() else {
         return (
+            None,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -573,6 +621,7 @@ fn parse_openagent_extensions(
     };
     let Some(openagent) = extensions.get("openagent") else {
         return (
+            None,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -584,6 +633,7 @@ fn parse_openagent_extensions(
     let Some(openagent) = openagent.as_object() else {
         warnings.push("Ignored non-object extensions.openagent".to_string());
         return (
+            None,
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -591,6 +641,22 @@ fn parse_openagent_extensions(
             Vec::new(),
             None,
         );
+    };
+
+    let runtime = match openagent.get("runtime") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(value) if matches!(value, "chat-groups" | "goal" | "graph" | "cua-driver") => {
+                Some(value.to_string())
+            }
+            Some(_) | None => {
+                warnings.push(
+                    "Ignored plugin runtime binding: expected chat-groups, goal, graph, or cua-driver"
+                        .to_string(),
+                );
+                None
+            }
+        },
     };
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -611,11 +677,16 @@ fn parse_openagent_extensions(
         };
         for (index, value) in entries.iter().enumerate() {
             let Some(entry) = value.as_object() else {
-                warnings.push(format!("Skipped plugin command {index}: entry must be an object"));
+                warnings.push(format!(
+                    "Skipped plugin command {index}: entry must be an object"
+                ));
                 continue;
             };
             let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-            let label = entry.get("label").and_then(Value::as_str).unwrap_or_default();
+            let label = entry
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let description = entry
                 .get("description")
                 .and_then(Value::as_str)
@@ -624,7 +695,10 @@ fn parse_openagent_extensions(
                 .get("argument")
                 .and_then(Value::as_str)
                 .unwrap_or("none");
-            let command = entry.get("command").and_then(Value::as_str).unwrap_or_default();
+            let command = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let timeout_secs = entry
                 .get("timeout_secs")
                 .and_then(Value::as_u64)
@@ -851,6 +925,7 @@ fn parse_openagent_extensions(
             let Some(entry) = value.as_object() else {
                 warnings.push("Disabled plugin daemon: expected an object".to_string());
                 return (
+                    runtime,
                     capabilities,
                     commands,
                     message_policies,
@@ -913,6 +988,7 @@ fn parse_openagent_extensions(
         }
     };
     (
+        runtime,
         capabilities,
         commands,
         message_policies,
@@ -922,33 +998,351 @@ fn parse_openagent_extensions(
     )
 }
 
+fn optional_string_field(
+    object: &Map<String, Value>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    match object.get(key) {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(value) if !value.trim().is_empty() => Some(value.to_string()),
+            Some(_) => None,
+            None => {
+                warnings.push(format!(
+                    "Ignored OpenAI plugin field '{key}': expected a string"
+                ));
+                None
+            }
+        },
+    }
+}
+
+fn optional_string_array(
+    object: &Map<String, Value>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    match object.get(key) {
+        None => Vec::new(),
+        Some(value) => match value.as_array() {
+            Some(values) => values
+                .iter()
+                .filter_map(|value| match value.as_str() {
+                    Some(value) if !value.trim().is_empty() => Some(value.to_string()),
+                    Some(_) => None,
+                    None => {
+                        warnings.push(format!(
+                            "Ignored non-string value in OpenAI plugin field '{key}'"
+                        ));
+                        None
+                    }
+                })
+                .collect(),
+            None => {
+                warnings.push(format!(
+                    "Ignored OpenAI plugin field '{key}': expected an array"
+                ));
+                Vec::new()
+            }
+        },
+    }
+}
+
+fn openai_path_field(
+    value: Option<&String>,
+    root: &Path,
+    field: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let Some(value) = value else { return None };
+    if !component_path(value) || !value.starts_with("./") {
+        warnings.push(format!("Ignored OpenAI plugin field '{field}': path must start with './' and stay inside the package"));
+        return None;
+    }
+    if !contained_file(root, &root.join(value)) && !root.join(value).is_file() {
+        warnings.push(format!("Ignored OpenAI plugin field '{field}': referenced asset is missing or outside the package"));
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn parse_openai_extension(
+    value: Option<&Value>,
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<AgentPluginOpenAiSummary> {
+    let Some(value) = value else { return None };
+    let Some(object) = value.as_object() else {
+        warnings.push("Ignored non-object OpenAI plugin extension".to_string());
+        return None;
+    };
+    let interface = match object.get("interface") {
+        None => Map::new(),
+        Some(value) => match value.as_object() {
+            Some(value) => value.clone(),
+            None => {
+                warnings.push("Ignored non-object OpenAI plugin field 'interface'".to_string());
+                Map::new()
+            }
+        },
+    };
+    let mut unknown = object
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "apps" | "hooks" | "interface"))
+        .cloned()
+        .collect::<Vec<_>>();
+    unknown.sort();
+    for key in unknown {
+        warnings.push(format!("Ignored unknown OpenAI plugin field '{key}'"));
+    }
+    let display_name = optional_string_field(&interface, "displayName", warnings);
+    let short_description = optional_string_field(&interface, "shortDescription", warnings);
+    let long_description = optional_string_field(&interface, "longDescription", warnings);
+    let developer_name = optional_string_field(&interface, "developerName", warnings);
+    let category = optional_string_field(&interface, "category", warnings);
+    let capabilities = optional_string_array(&interface, "capabilities", warnings);
+    let website_url = optional_string_field(&interface, "websiteURL", warnings);
+    let privacy_policy_url = optional_string_field(&interface, "privacyPolicyURL", warnings);
+    let terms_of_service_url = optional_string_field(&interface, "termsOfServiceURL", warnings);
+    let default_prompt = optional_string_array(&interface, "defaultPrompt", warnings);
+    let brand_color = optional_string_field(&interface, "brandColor", warnings);
+    let composer_icon = openai_path_field(
+        optional_string_field(&interface, "composerIcon", warnings).as_ref(),
+        root,
+        "interface.composerIcon",
+        warnings,
+    );
+    let logo = openai_path_field(
+        optional_string_field(&interface, "logo", warnings).as_ref(),
+        root,
+        "interface.logo",
+        warnings,
+    );
+    let logo_dark = openai_path_field(
+        optional_string_field(&interface, "logoDark", warnings).as_ref(),
+        root,
+        "interface.logoDark",
+        warnings,
+    );
+    let screenshots = optional_string_array(&interface, "screenshots", warnings)
+        .into_iter()
+        .filter_map(|path| openai_path_field(Some(&path), root, "interface.screenshots", warnings))
+        .collect();
+    let apps = optional_string_field(object, "apps", warnings);
+    let hooks = optional_string_field(object, "hooks", warnings);
+    if let Some(path) = apps.as_ref() {
+        if !component_path(path) || !path.starts_with("./") {
+            warnings
+                .push("Ignored OpenAI plugin field 'apps': path must start with './'".to_string());
+        }
+    }
+    if let Some(path) = hooks.as_ref() {
+        if !component_path(path) || !path.starts_with("./") {
+            warnings
+                .push("Ignored OpenAI plugin field 'hooks': path must start with './'".to_string());
+        }
+    }
+    Some(AgentPluginOpenAiSummary {
+        display_name,
+        short_description,
+        long_description,
+        developer_name,
+        category,
+        capabilities,
+        website_url,
+        privacy_policy_url,
+        terms_of_service_url,
+        default_prompt,
+        brand_color,
+        composer_icon,
+        logo,
+        logo_dark,
+        screenshots,
+        apps,
+        hooks,
+    })
+}
+
+fn openai_event_name(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "SessionStart" => "session_start",
+        "SessionEnd" => "session_end",
+        "UserPromptSubmit" => "user_prompt_submit",
+        "SubagentStart" => "subagent_start",
+        "SubagentStop" => "subagent_stop",
+        "PermissionRequest" => "permission_request",
+        "PreCompact" => "pre_compact",
+        "PostCompact" => "post_compact",
+        "Stop" => "stop",
+        "Interrupt" => "interrupt",
+        "BeforeModel" => "before_model",
+        "AfterModel" => "after_model",
+        "PreToolUse" => "before_tool",
+        "PostToolUse" => "after_tool",
+        _ => return None,
+    })
+}
+
+fn parse_openai_hooks(
+    root: &Path,
+    plugin_name: &str,
+    configured_path: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Vec<AgentPluginAutomationHookSummary> {
+    let relative = configured_path.unwrap_or("./hooks/hooks.json");
+    if !component_path(relative) || !relative.starts_with("./") {
+        warnings.push(
+            "Disabled OpenAI hooks: path must start with './' and stay inside the package"
+                .to_string(),
+        );
+        return Vec::new();
+    }
+    let path = root.join(relative);
+    if configured_path.is_none() && !path.exists() {
+        return Vec::new();
+    }
+    let resolved = match contained_existing(root, &path) {
+        Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) => path,
+        Ok(_) => {
+            warnings.push("Disabled OpenAI hooks: hook file is not a regular file".to_string());
+            return Vec::new();
+        }
+        Err(error) => {
+            warnings.push(format!("Disabled OpenAI hooks: {error}"));
+            return Vec::new();
+        }
+    };
+    let document: Value = match std::fs::read(&resolved)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+    {
+        Ok(value) => value,
+        Err(error) => {
+            warnings.push(format!(
+                "Disabled OpenAI hooks: invalid hook file ({error})"
+            ));
+            return Vec::new();
+        }
+    };
+    let Some(events) = document.get("hooks").and_then(Value::as_object) else {
+        warnings.push("Disabled OpenAI hooks: missing object field 'hooks'".to_string());
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for (event_name, groups) in events {
+        let Some(event) = openai_event_name(event_name) else {
+            warnings.push(format!(
+                "Skipped OpenAI hook event '{event_name}': unsupported event"
+            ));
+            continue;
+        };
+        let Some(groups) = groups.as_array() else {
+            warnings.push(format!(
+                "Skipped OpenAI hook event '{event_name}': expected an array"
+            ));
+            continue;
+        };
+        for (group_index, group) in groups.iter().enumerate() {
+            let Some(group) = group.as_object() else {
+                continue;
+            };
+            let matcher = group
+                .get("matcher")
+                .or_else(|| group.get("matchers"))
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let Some(hooks) = group.get("hooks").and_then(Value::as_array) else {
+                warnings.push(format!(
+                    "Skipped OpenAI hook group {event_name}[{group_index}]: missing hooks array"
+                ));
+                continue;
+            };
+            for (hook_index, hook) in hooks.iter().enumerate() {
+                let Some(hook) = hook.as_object() else {
+                    continue;
+                };
+                if hook.get("type").and_then(Value::as_str) != Some("command") {
+                    warnings.push(format!("Skipped OpenAI hook {event_name}[{group_index}][{hook_index}]: only command hooks are supported"));
+                    continue;
+                }
+                let command = hook
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let relative_command = command
+                    .strip_prefix("${PLUGIN_ROOT}/")
+                    .or_else(|| command.strip_prefix("${PLUGIN_ROOT}\\"))
+                    .or_else(|| command.strip_prefix("./"));
+                let Some(relative_command) = relative_command else {
+                    warnings.push(format!("Skipped OpenAI hook {event_name}[{group_index}][{hook_index}]: command must target ${{PLUGIN_ROOT}}"));
+                    continue;
+                };
+                if !component_path(relative_command)
+                    || !contained_file(root, &root.join(relative_command))
+                {
+                    warnings.push(format!("Skipped OpenAI hook {event_name}[{group_index}][{hook_index}]: command is missing or outside the package"));
+                    continue;
+                }
+                result.push(AgentPluginAutomationHookSummary {
+                    id: format!(
+                        "plugin:{plugin_name}:openai-{event_name}-{group_index}-{hook_index}"
+                    ),
+                    event: event.to_string(),
+                    matcher: matcher.clone(),
+                    timeout_secs: 30,
+                    command: relative_command.replace('\\', "/"),
+                });
+            }
+        }
+    }
+    result
+}
+
 fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     let root = std::fs::canonicalize(root)
         .map_err(|error| format!("failed to resolve plugin root: {error}"))?;
-    let manifest_path = root.join("plugin.json");
+    let portable_manifest = root.join("plugin.json");
+    let legacy_manifest = root.join(".codex-plugin").join("plugin.json");
+    let (manifest_path, manifest_is_root) = if portable_manifest.exists() {
+        (portable_manifest, true)
+    } else if legacy_manifest.exists() {
+        (legacy_manifest, false)
+    } else {
+        return Err(
+            "plugin package is missing plugin.json or .codex-plugin/plugin.json".to_string(),
+        );
+    };
     let resolved_manifest = std::fs::canonicalize(&manifest_path)
-        .map_err(|error| format!("plugin.json is missing or unreadable: {error}"))?;
+        .map_err(|error| format!("plugin manifest is missing or unreadable: {error}"))?;
     if !resolved_manifest.starts_with(&root) {
         return Err("plugin.json resolves outside the plugin root".to_string());
     }
     if !std::fs::metadata(&resolved_manifest)
-        .map_err(|error| format!("failed to inspect plugin.json: {error}"))?
+        .map_err(|error| format!("failed to inspect plugin manifest: {error}"))?
         .is_file()
     {
         return Err("plugin.json must be a regular file".to_string());
     }
     let value: Value = serde_json::from_slice(
         &std::fs::read(&resolved_manifest)
-            .map_err(|error| format!("failed to read plugin.json: {error}"))?,
+            .map_err(|error| format!("failed to read plugin manifest: {error}"))?,
     )
-    .map_err(|error| format!("plugin.json is not valid JSON: {error}"))?;
+    .map_err(|error| format!("plugin manifest is not valid JSON: {error}"))?;
     let object = value
         .as_object()
-        .ok_or_else(|| "plugin.json must contain a JSON object".to_string())?;
-    let schema = string_field(object, "$schema")?
-        .ok_or_else(|| "plugin.json is missing required '$schema'".to_string())?;
-    if schema != PLUGIN_SCHEMA_1_0 {
-        return Err(format!("unsupported Agent Plugins schema: {schema}"));
+        .ok_or_else(|| "plugin manifest must contain a JSON object".to_string())?;
+    // OpenAI also publishes legacy root manifests without an Agent Plugins
+    // schema. A schema-bearing root manifest remains the portable format.
+    let is_portable = manifest_is_root && object.get("$schema").is_some();
+    if is_portable {
+        let schema = string_field(object, "$schema")?
+            .ok_or_else(|| "plugin.json is missing required '$schema'".to_string())?;
+        if schema != PLUGIN_SCHEMA_1_0 {
+            return Err(format!("unsupported Agent Plugins schema: {schema}"));
+        }
     }
     let name = string_field(object, "name")?
         .ok_or_else(|| "plugin.json is missing required 'name'".to_string())?;
@@ -988,7 +1382,28 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
 
     let mut warnings = object
         .keys()
-        .filter(|key| !MANIFEST_FIELDS.contains(&key.as_str()))
+        .filter(|key| {
+            if is_portable {
+                !MANIFEST_FIELDS.contains(&key.as_str())
+            } else {
+                !matches!(
+                    key.as_str(),
+                    "name"
+                        | "version"
+                        | "description"
+                        | "author"
+                        | "homepage"
+                        | "repository"
+                        | "license"
+                        | "keywords"
+                        | "skills"
+                        | "apps"
+                        | "mcpServers"
+                        | "interface"
+                        | "hooks"
+                )
+            }
+        })
         .map(|key| format!("Ignored unknown plugin.json field '{key}'"))
         .collect::<Vec<_>>();
     if object
@@ -999,14 +1414,64 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     }
 
     let mut extension_warnings = Vec::new();
-    let (capabilities, commands, message_policies, sidebar_views, automation_hooks, daemon) =
-        parse_openagent_extensions(object, &name, &mut extension_warnings);
+    let (
+        runtime,
+        capabilities,
+        commands,
+        message_policies,
+        sidebar_views,
+        mut automation_hooks,
+        daemon,
+    ) = parse_openagent_extensions(object, &name, &mut extension_warnings);
     warnings.extend(extension_warnings);
+    let openai_inline = object
+        .get("extensions")
+        .and_then(Value::as_object)
+        .and_then(|extensions| extensions.get("com.openai"));
+    let legacy_overlay = if is_portable {
+        let overlay_path = root.join(".codex-plugin").join("plugin.json");
+        if openai_inline.is_none() && overlay_path.is_file() {
+            std::fs::read(&overlay_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        } else {
+            None
+        }
+    } else {
+        Some(Value::Object(object.clone()))
+    };
+    let openai_value = openai_inline.or_else(|| legacy_overlay.as_ref());
+    let openai = parse_openai_extension(openai_value, &root, &mut warnings);
+    if let Some(openai) = openai.as_ref() {
+        automation_hooks.extend(parse_openai_hooks(
+            &root,
+            &name,
+            openai.hooks.as_deref(),
+            &mut warnings,
+        ));
+    }
+    let mcp_file = if root.join("mcp.json").is_file() {
+        None
+    } else if let Some(value) = legacy_overlay.as_ref() {
+        value
+            .as_object()
+            .and_then(|object| object.get("mcpServers"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else if !is_portable {
+        object
+            .get("mcpServers")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        None
+    };
     Ok(Manifest {
         name,
         version: string_field(object, "version")?,
         description: string_field(object, "description")?,
         repository: string_field(object, "repository")?,
+        runtime,
         warnings,
         capabilities,
         commands,
@@ -1014,6 +1479,8 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         sidebar_views,
         automation_hooks,
         daemon,
+        openai,
+        mcp_file,
     })
 }
 
@@ -1287,12 +1754,22 @@ fn parse_mcp_servers(
     root: &Path,
     data_root: &Path,
     plugin_name: &str,
+    mcp_file: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Vec<McpServerConfig> {
-    let path = root.join("mcp.json");
-    if !path.exists() {
+    let (path, portable_schema) = if root.join("mcp.json").is_file() {
+        (root.join("mcp.json"), true)
+    } else if let Some(relative) = mcp_file {
+        if !component_path(relative) || !relative.starts_with("./") {
+            warnings.push("Disabled MCP: configured mcpServers path must start with './' and stay inside the package".to_string());
+            return Vec::new();
+        }
+        (root.join(relative), false)
+    } else if root.join(".mcp.json").is_file() {
+        (root.join(".mcp.json"), false)
+    } else {
         return Vec::new();
-    }
+    };
     let path = match contained_existing(root, &path) {
         Ok(path) if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) => path,
         Ok(_) => {
@@ -1318,12 +1795,18 @@ fn parse_mcp_servers(
         warnings.push("Disabled MCP: mcp.json must contain an object".to_string());
         return Vec::new();
     };
-    if document
-        .keys()
-        .any(|key| !matches!(key.as_str(), "$schema" | "mcpServers"))
-        || document.get("$schema").and_then(Value::as_str) != Some(MCP_SCHEMA_1_0)
+    if portable_schema
+        && (document
+            .keys()
+            .any(|key| !matches!(key.as_str(), "$schema" | "mcpServers"))
+            || document.get("$schema").and_then(Value::as_str) != Some(MCP_SCHEMA_1_0))
     {
         warnings.push("Disabled MCP: invalid or unsupported top-level mcp.json".to_string());
+        return Vec::new();
+    }
+    if !portable_schema && document.keys().any(|key| key != "mcpServers") {
+        warnings
+            .push("Disabled MCP: legacy MCP config contains unknown top-level fields".to_string());
         return Vec::new();
     }
     let Some(entries) = document.get("mcpServers").and_then(Value::as_object) else {
@@ -1432,11 +1915,10 @@ fn parse_mcp_servers(
                         catalog: None,
                     })
                 }
-                "streamable-http" => {
-                    if entry
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "type" | "url" | "headers"))
-                    {
+                "streamable-http" | "http" => {
+                    if entry.keys().any(|key| {
+                        !matches!(key.as_str(), "type" | "url" | "headers" | "oauth_resource")
+                    }) {
                         return Err("streamable-http entry contains an unknown field".to_string());
                     }
                     let url = entry.get("url").and_then(Value::as_str).ok_or_else(|| {
@@ -1495,7 +1977,13 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     };
     let mut warnings = manifest.warnings;
     let skills = discover_skills(&root, &manifest.name, &mut warnings);
-    let mcp_servers = parse_mcp_servers(&root, data_root, &manifest.name, &mut warnings);
+    let mcp_servers = parse_mcp_servers(
+        &root,
+        data_root,
+        &manifest.name,
+        manifest.mcp_file.as_deref(),
+        &mut warnings,
+    );
     let sidebar_views = manifest
         .sidebar_views
         .into_iter()
@@ -1533,7 +2021,9 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             let path = root.join(&summary.command);
             let valid = contained_existing(&root, &path)
                 .ok()
-                .is_some_and(|resolved| std::fs::metadata(resolved).is_ok_and(|meta| meta.is_file()));
+                .is_some_and(|resolved| {
+                    std::fs::metadata(resolved).is_ok_and(|meta| meta.is_file())
+                });
             if !valid {
                 warnings.push(format!(
                     "Skipped plugin command '{}': executable is missing or outside the plugin root",
@@ -1564,12 +2054,16 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         description: manifest.description,
         path: root.to_string_lossy().into_owned(),
         repository: manifest.repository,
+        runtime: manifest.runtime,
         capabilities: manifest.capabilities,
         commands: commands
             .iter()
             .map(|command| format!("/{}", command.summary.name))
             .collect(),
-        command_specs: commands.iter().map(|command| command.summary.clone()).collect(),
+        command_specs: commands
+            .iter()
+            .map(|command| command.summary.clone())
+            .collect(),
         message_policies: manifest.message_policies,
         skills: skills
             .iter()
@@ -1597,6 +2091,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         sidebar_views,
         automation_hooks,
         daemon,
+        openai: manifest.openai,
         warnings,
         error: None,
     };
@@ -1619,13 +2114,8 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             version: Some("1.0.0".to_string()),
             description: Some(plugin.description.to_string()),
             path: format!("builtin://{}", plugin.id),
-            repository: Some(
-                match plugin.runtime {
-                    BuiltinPluginRuntime::CuaDriver => "https://github.com/trycua/cua",
-                    _ => "https://github.com/BANG404/openagent-plugin-kit",
-                }
-                .to_string(),
-            ),
+            repository: Some(plugin.repository.to_string()),
+            runtime: Some(plugin.id.to_string()),
             capabilities: plugin
                 .capabilities
                 .iter()
@@ -1665,6 +2155,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                     capabilities: vec!["desktop-control".to_string()],
                 }
             }),
+            openai: None,
             warnings: Vec::new(),
             error: None,
         })
@@ -1753,19 +2244,23 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
-            plugin.summary.command_specs.into_iter().map(move |command| CommandSpec {
-                name: command.name,
-                owner: CommandOwner::Runtime,
-                argument: match command.argument.as_str() {
-                    "required_text" => CommandArgument::RequiredText,
-                    _ => CommandArgument::None,
-                },
-                label_key: String::new(),
-                description_key: String::new(),
-                plugin_id: Some(plugin_id.clone()),
-                label: Some(command.label),
-                description: Some(command.description),
-            })
+            plugin
+                .summary
+                .command_specs
+                .into_iter()
+                .map(move |command| CommandSpec {
+                    name: command.name,
+                    owner: CommandOwner::Runtime,
+                    argument: match command.argument.as_str() {
+                        "required_text" => CommandArgument::RequiredText,
+                        _ => CommandArgument::None,
+                    },
+                    label_key: String::new(),
+                    description_key: String::new(),
+                    plugin_id: Some(plugin_id.clone()),
+                    label: Some(command.label),
+                    description: Some(command.description),
+                })
         })
         .collect()
 }
@@ -1786,7 +2281,10 @@ pub async fn resolve_installed_plugin_command(
             .copied()
             .unwrap_or(true)
             && plugin.summary.error.is_none()
-            && plugin.commands.iter().any(|command| command.summary.name == name)
+            && plugin
+                .commands
+                .iter()
+                .any(|command| command.summary.name == name)
     })?;
     let command = plugin
         .commands
@@ -1837,7 +2335,9 @@ fn select_plugin_asset(release: &GitHubLatestRelease) -> Option<SelectedPluginAs
         .filter(|asset| {
             let name = asset.name.to_ascii_lowercase();
             (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".tgz"))
-                && asset.browser_download_url.starts_with("https://github.com/")
+                && asset
+                    .browser_download_url
+                    .starts_with("https://github.com/")
                 && asset.digest.as_deref().is_some_and(|digest| {
                     digest.strip_prefix("sha256:").is_some_and(|value| {
                         value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
@@ -1937,7 +2437,25 @@ pub async fn check_plugin_updates(
     packages_root: PathBuf,
     data_root: PathBuf,
 ) -> Vec<AgentPluginUpdateSummary> {
-    let plugins = load_installed_plugins(&packages_root, &data_root).await;
+    let installed = load_installed_plugins(&packages_root, &data_root).await;
+    let mut plugins = builtin_agent_plugins()
+        .into_iter()
+        .filter(|plugin| plugin.id != "cua-driver")
+        .collect::<Vec<_>>();
+    for plugin in installed {
+        if let Some(index) = plugins.iter().position(|builtin| builtin.id == plugin.summary.id) {
+            if plugin.summary.runtime.as_deref() == Some(plugin.summary.id.as_str()) {
+                if plugin.summary.version.is_some() {
+                    plugins[index].version = plugin.summary.version.clone();
+                }
+                if plugin.summary.repository.is_some() {
+                    plugins[index].repository = plugin.summary.repository.clone();
+                }
+                continue;
+            }
+        }
+        plugins.push(plugin.summary);
+    }
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
@@ -1947,8 +2465,8 @@ pub async fn check_plugin_updates(
             return plugins
                 .into_iter()
                 .map(|plugin| AgentPluginUpdateSummary {
-                    id: plugin.summary.id,
-                    current_version: plugin.summary.version,
+                    id: plugin.id,
+                    current_version: plugin.version,
                     latest_version: None,
                     release_url: None,
                     asset_name: None,
@@ -1963,10 +2481,10 @@ pub async fn check_plugin_updates(
 
     let mut results = Vec::new();
     for plugin in plugins {
-        let current_version = plugin.summary.version.clone();
-        let Some(repository) = plugin.summary.repository.as_deref() else {
+        let current_version = plugin.version.clone();
+        let Some(repository) = plugin.repository.as_deref() else {
             results.push(AgentPluginUpdateSummary {
-                id: plugin.summary.id,
+                id: plugin.id,
                 current_version,
                 latest_version: None,
                 release_url: None,
@@ -1980,7 +2498,7 @@ pub async fn check_plugin_updates(
         };
         let Some(repository_path) = github_repository_path(repository) else {
             results.push(AgentPluginUpdateSummary {
-                id: plugin.summary.id,
+                id: plugin.id,
                 current_version,
                 latest_version: None,
                 release_url: None,
@@ -1999,7 +2517,7 @@ pub async fn check_plugin_updates(
                     .as_deref()
                     .is_some_and(|current| version_is_newer(current, &release.tag_name));
                 results.push(AgentPluginUpdateSummary {
-                    id: plugin.summary.id,
+                    id: plugin.id,
                     current_version,
                     latest_version: Some(release.tag_name),
                     release_url: Some(release.html_url),
@@ -2015,7 +2533,7 @@ pub async fn check_plugin_updates(
                 });
             }
             Err(error) => results.push(AgentPluginUpdateSummary {
-                id: plugin.summary.id,
+                id: plugin.id,
                 current_version,
                 latest_version: None,
                 release_url: None,
@@ -2044,7 +2562,8 @@ pub fn automation_hooks_from_installed_plugins(
                 .automation_hooks
                 .into_iter()
                 .filter_map(move |hook| {
-                    let executable = contained_existing(&plugin_root, &plugin_root.join(&hook.command)).ok()?;
+                    let executable =
+                        contained_existing(&plugin_root, &plugin_root.join(&hook.command)).ok()?;
                     if !std::fs::metadata(&executable).ok()?.is_file() {
                         return None;
                     }
@@ -2162,7 +2681,10 @@ fn archive_relative_path(path: &Path) -> Result<PathBuf, String> {
             std::path::Component::Prefix(_)
             | std::path::Component::RootDir
             | std::path::Component::ParentDir => {
-                return Err(format!("archive path escapes package root: {}", path.display()))
+                return Err(format!(
+                    "archive path escapes package root: {}",
+                    path.display()
+                ))
             }
         }
     }
@@ -2201,7 +2723,11 @@ fn write_extracted_file(
     Ok(())
 }
 
-fn extract_plugin_archive(bytes: &[u8], asset_name: &str, destination: &Path) -> Result<(), String> {
+fn extract_plugin_archive(
+    bytes: &[u8],
+    asset_name: &str,
+    destination: &Path,
+) -> Result<(), String> {
     let lower_name = asset_name.to_ascii_lowercase();
     std::fs::create_dir_all(destination)
         .map_err(|error| format!("failed to create plugin extraction directory: {error}"))?;
@@ -2240,7 +2766,8 @@ fn extract_plugin_archive(bytes: &[u8], asset_name: &str, destination: &Path) ->
         .entries()
         .map_err(|error| format!("invalid plugin tar archive: {error}"))?;
     for entry_result in entries {
-        let mut entry = entry_result.map_err(|error| format!("failed to read plugin tar entry: {error}"))?;
+        let mut entry =
+            entry_result.map_err(|error| format!("failed to read plugin tar entry: {error}"))?;
         let relative = archive_relative_path(
             &entry
                 .path()
@@ -2271,8 +2798,12 @@ fn find_extracted_package(root: &Path) -> Result<PathBuf, String> {
     for entry in std::fs::read_dir(root)
         .map_err(|error| format!("failed to inspect extracted plugin: {error}"))?
     {
-        let entry = entry.map_err(|error| format!("failed to inspect extracted plugin: {error}"))?;
-        if entry.file_type().map_err(|error| error.to_string())?.is_dir()
+        let entry =
+            entry.map_err(|error| format!("failed to inspect extracted plugin: {error}"))?;
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
             && entry.path().join("plugin.json").is_file()
         {
             candidates.push(entry.path());
@@ -2328,15 +2859,23 @@ pub async fn update_plugin(
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
     }
-    let plugin = load_installed_plugins(&packages_root, &data_root)
+    let installed = load_installed_plugins(&packages_root, &data_root)
         .await
         .into_iter()
-        .find(|plugin| plugin.summary.id == id)
-        .ok_or_else(|| format!("Agent Plugin '{id}' is not installed"))?;
-    let repository = plugin
-        .summary
-        .repository
-        .as_deref()
+        .find(|plugin| plugin.summary.id == id);
+    let builtin = builtin_agent_plugins()
+        .into_iter()
+        .find(|plugin| plugin.id == id);
+    if installed.is_none() && builtin.is_none() {
+        return Err(format!("Agent Plugin '{id}' is not installed or subscribed"));
+    }
+    if builtin.as_ref().is_some_and(|plugin| plugin.id == "cua-driver") {
+        return Err("Cua Driver is updated through the product component updater".to_string());
+    }
+    let repository = installed
+        .as_ref()
+        .and_then(|plugin| plugin.summary.repository.as_deref())
+        .or_else(|| builtin.as_ref().and_then(|plugin| plugin.repository.as_deref()))
         .ok_or_else(|| "Agent Plugin does not declare a GitHub repository".to_string())?;
     let repository_path = github_repository_path(repository)
         .ok_or_else(|| "repository is not a supported GitHub URL".to_string())?;
@@ -2345,22 +2884,34 @@ pub async fn update_plugin(
         .build()
         .map_err(|error| error.to_string())?;
     let release = fetch_latest_release(&client, &repository_path).await?;
-    let current_version = plugin.summary.version.as_deref().unwrap_or("0.0.0");
+    let current_version = installed
+        .as_ref()
+        .and_then(|plugin| plugin.summary.version.as_deref())
+        .or_else(|| builtin.as_ref().and_then(|plugin| plugin.version.as_deref()))
+        .unwrap_or("0.0.0");
     if !version_is_newer(current_version, &release.tag_name) {
         return Err("Agent Plugin is already up to date".to_string());
     }
     let asset = select_plugin_asset(&release)
         .ok_or_else(|| "latest release has no verified .zip or .tar.gz asset".to_string())?;
     let bytes = download_plugin_asset(&client, &asset).await?;
+    let runtime_binding = builtin.as_ref().map(|plugin| plugin.id.to_string());
     tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&packages_root)
+            .map_err(|error| format!("failed to create plugins directory: {error}"))?;
         let packages_root = std::fs::canonicalize(&packages_root)
             .map_err(|error| format!("failed to resolve plugins directory: {error}"))?;
         let destination = packages_root.join(&id);
-        let installed = std::fs::canonicalize(&destination)
-            .map_err(|error| format!("failed to resolve installed plugin: {error}"))?;
-        if installed.parent() != Some(packages_root.as_path()) || !installed.is_dir() {
-            return Err("plugin replacement target escapes the plugins directory".to_string());
-        }
+        let installed = if destination.exists() {
+            let installed = std::fs::canonicalize(&destination)
+                .map_err(|error| format!("failed to resolve installed plugin: {error}"))?;
+            if installed.parent() != Some(packages_root.as_path()) || !installed.is_dir() {
+                return Err("plugin replacement target escapes the plugins directory".to_string());
+            }
+            Some(installed)
+        } else {
+            None
+        };
         let staging = packages_root.join(format!(".{id}.{}.updating", uuid::Uuid::new_v4()));
         let extracted = staging.join("extracted");
         let normalized = staging.join("package");
@@ -2373,16 +2924,30 @@ pub async fn update_plugin(
                 return Err(validated.summary.error.unwrap());
             }
             if validated.summary.id != id || validated.summary.name != id {
-                return Err("updated plugin manifest name does not match installed plugin".to_string());
+                return Err(
+                    "updated plugin manifest name does not match installed plugin".to_string(),
+                );
+            }
+            if runtime_binding.as_deref().is_some_and(|runtime| {
+                validated.summary.runtime.as_deref() != Some(runtime)
+            }) {
+                return Err("updated plugin does not declare the subscribed Runtime binding".to_string());
             }
             let backup = packages_root.join(format!(".{id}.{}.backup", uuid::Uuid::new_v4()));
-            std::fs::rename(&destination, &backup)
-                .map_err(|error| format!("failed to stage current plugin for replacement: {error}"))?;
+            if installed.is_some() {
+                std::fs::rename(&destination, &backup).map_err(|error| {
+                    format!("failed to stage current plugin for replacement: {error}")
+                })?;
+            }
             if let Err(error) = std::fs::rename(&normalized, &destination) {
-                let _ = std::fs::rename(&backup, &destination);
+                if installed.is_some() {
+                    let _ = std::fs::rename(&backup, &destination);
+                }
                 return Err(format!("failed to activate updated plugin: {error}"));
             }
-            let _ = std::fs::remove_dir_all(&backup);
+            if installed.is_some() {
+                let _ = std::fs::remove_dir_all(&backup);
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -2391,7 +2956,11 @@ pub async fn update_plugin(
         result?;
         let _ = std::fs::remove_dir_all(&staging);
         let installed = load_one(&destination, &data_root);
-        installed.summary.error.clone().map_or(Ok(installed.summary), Err)
+        installed
+            .summary
+            .error
+            .clone()
+            .map_or(Ok(installed.summary), Err)
     })
     .await
     .map_err(|error| format!("plugin update task failed: {error}"))?
@@ -2476,6 +3045,63 @@ mod tests {
     }
 
     #[test]
+    fn loads_openai_extension_metadata_and_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("openai-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"openai-plugin","version":"1.2.3","extensions":{{"com.openai":{{"hooks":"./hooks/hooks.json","interface":{{"displayName":"OpenAI Demo","category":"Productivity","capabilities":["Read"],"logo":"./assets/logo.txt"}}}}}}}}"#
+            ),
+        );
+        write(&root.join("assets/logo.txt"), "logo");
+        write(&root.join("hooks/tool.cmd"), "@echo off\necho hook\n");
+        write(
+            &root.join("hooks/hooks.json"),
+            r#"{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"${PLUGIN_ROOT}/hooks/tool.cmd"}]}]}}"#,
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        let openai = loaded.summary.openai.as_ref().unwrap();
+        assert_eq!(openai.display_name.as_deref(), Some("OpenAI Demo"));
+        assert_eq!(openai.logo.as_deref(), Some("./assets/logo.txt"));
+        assert_eq!(loaded.summary.automation_hooks.len(), 1);
+        assert_eq!(loaded.summary.automation_hooks[0].event, "after_tool");
+    }
+
+    #[test]
+    fn loads_codex_overlay_and_legacy_mcp_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("legacy-plugin");
+        write(
+            &root.join(".codex-plugin/plugin.json"),
+            r#"{"name":"legacy-plugin","version":"0.1.0","mcpServers":"./.mcp.json","interface":{"displayName":"Legacy Plugin"}}"#,
+        );
+        write(
+            &root.join(".mcp.json"),
+            r#"{"mcpServers":{"notion":{"type":"http","url":"https://mcp.example.com/mcp","oauth_resource":"https://mcp.example.com"}}}"#,
+        );
+
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(loaded.summary.name, "legacy-plugin");
+        assert_eq!(
+            loaded
+                .summary
+                .openai
+                .as_ref()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("Legacy Plugin")
+        );
+        assert_eq!(loaded.mcp_servers.len(), 1);
+        assert_eq!(loaded.mcp_servers[0].transport, McpTransport::Http);
+        assert_eq!(loaded.mcp_servers[0].url, "https://mcp.example.com/mcp");
+    }
+
+    #[test]
     fn isolates_invalid_skills_and_mcp_entries() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("portable-plugin");
@@ -2527,7 +3153,10 @@ mod tests {
             loaded.summary.sidebar_views[0].id,
             "plugin:portable-plugin:dashboard"
         );
-        assert_eq!(loaded.summary.sidebar_views[0].icon.as_deref(), Some("panel"));
+        assert_eq!(
+            loaded.summary.sidebar_views[0].icon.as_deref(),
+            Some("panel")
+        );
         assert_eq!(
             loaded.summary.sidebar_views[0].capabilities,
             vec!["conversation", "branch", "files", "theme"]
@@ -2771,7 +3400,10 @@ mod tests {
         assert!(loaded.summary.error.is_none());
         assert_eq!(loaded.summary.commands, vec!["/command-plugin:summarize"]);
         assert_eq!(loaded.summary.command_specs.len(), 1);
-        assert_eq!(loaded.summary.command_specs[0].id, "plugin:command-plugin:summarize");
+        assert_eq!(
+            loaded.summary.command_specs[0].id,
+            "plugin:command-plugin:summarize"
+        );
         assert_eq!(loaded.summary.command_specs[0].argument, "required_text");
 
         let enabled = std::collections::BTreeMap::from([("command-plugin".to_string(), true)]);

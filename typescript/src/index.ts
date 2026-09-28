@@ -41,6 +41,7 @@ export type {
   AgentPluginAutomationHookSummary,
   AgentPluginCommandSummary,
   AgentPluginDaemonSummary,
+  AgentPluginOpenAiSummary,
   AgentPluginMessagePolicy,
   AgentPluginMcpSummary,
   AgentPluginSidebarViewSummary,
