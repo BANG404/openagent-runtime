@@ -12,6 +12,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
+use tokio::process::Command;
 use walkdir::WalkDir;
 
 pub const PLUGIN_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
@@ -473,6 +474,7 @@ pub struct AgentPluginMarketplaceEntry {
     pub category: Option<String>,
     pub installation: String,
     pub authentication: String,
+    pub products: Vec<String>,
     pub source: AgentPluginMarketplaceSource,
     pub installed: bool,
     pub error: Option<String>,
@@ -2477,8 +2479,12 @@ fn marketplace_source_from_value(
         let Some(path) = path.as_deref() else {
             return Err(format!("{kind} source requires a path"));
         };
-        if !component_path(path) || !path.starts_with("./") {
-            return Err("source path must start with './' and stay relative".to_string());
+        if !component_path(path) || (kind == "local" && !path.starts_with("./")) {
+            return Err(if kind == "local" {
+                "local source path must start with './' and stay relative".to_string()
+            } else {
+                "git-subdir source path must stay relative to the repository".to_string()
+            });
         }
     }
     let url = object
@@ -2525,15 +2531,19 @@ fn marketplace_source_from_value(
             );
         }
     }
+    let reference = object
+        .get("ref")
+        .or_else(|| object.get("sha"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(reference) = reference.as_deref() {
+        validate_git_selector(reference)?;
+    }
     Ok(AgentPluginMarketplaceSource {
         kind: kind.to_string(),
         path,
         url,
-        reference: object
-            .get("ref")
-            .or_else(|| object.get("sha"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        reference,
         package,
         version: object
             .get("version")
@@ -2639,6 +2649,7 @@ fn parse_marketplace_file(
                         category,
                         installation: "AVAILABLE".to_string(),
                         authentication: "ON_INSTALL".to_string(),
+                        products: Vec::new(),
                         source: AgentPluginMarketplaceSource {
                             kind: "invalid".to_string(),
                             path: None,
@@ -2662,6 +2673,7 @@ fn parse_marketplace_file(
                     category,
                     installation: "AVAILABLE".to_string(),
                     authentication: "ON_INSTALL".to_string(),
+                    products: Vec::new(),
                     source: AgentPluginMarketplaceSource {
                         kind: "invalid".to_string(),
                         path: None,
@@ -2688,6 +2700,27 @@ fn parse_marketplace_file(
             .and_then(Value::as_str)
             .unwrap_or("ON_INSTALL")
             .to_string();
+        let products = match policy.and_then(|policy| policy.get("products")) {
+            None => Vec::new(),
+            Some(Value::Array(values)) => values
+                .iter()
+                .filter_map(|value| match value.as_str() {
+                    Some(value) if !value.trim().is_empty() => Some(value.to_string()),
+                    Some(_) => None,
+                    None => {
+                        entry_warnings.push(
+                            "Marketplace policy products must contain only strings".to_string(),
+                        );
+                        None
+                    }
+                })
+                .collect(),
+            Some(_) => {
+                entry_warnings
+                    .push("Marketplace policy 'products' must be an array of strings".to_string());
+                Vec::new()
+            }
+        };
         let error = if !matches!(
             installation.as_str(),
             "AVAILABLE" | "INSTALLED_BY_DEFAULT" | "NOT_AVAILABLE"
@@ -2696,8 +2729,17 @@ fn parse_marketplace_file(
                 "policy.installation must be AVAILABLE, INSTALLED_BY_DEFAULT, or NOT_AVAILABLE"
                     .to_string(),
             )
-        } else if !matches!(authentication.as_str(), "ON_INSTALL" | "ON_FIRST_USE") {
-            Some("policy.authentication must be ON_INSTALL or ON_FIRST_USE".to_string())
+        } else if !matches!(
+            authentication.as_str(),
+            "ON_INSTALL" | "ON_USE" | "ON_FIRST_USE"
+        ) {
+            Some("policy.authentication must be ON_INSTALL or ON_USE".to_string())
+        } else if !products.is_empty()
+            && !products
+                .iter()
+                .any(|product| product.eq_ignore_ascii_case("CODEX"))
+        {
+            Some("Marketplace policy excludes the CODEX product".to_string())
         } else if source.kind == "local" {
             match source.path.as_deref() {
                 Some(relative) => {
@@ -2724,6 +2766,7 @@ fn parse_marketplace_file(
             category,
             installation,
             authentication,
+            products,
             source,
             installed: installed_ids.contains(name),
             error,
@@ -2782,9 +2825,9 @@ pub async fn discover_agent_plugin_marketplaces(
     .unwrap_or_default()
 }
 
-/// Install one local source from a discovered marketplace. Remote Git/npm
-/// entries remain visible and validated, but are deliberately not fetched by
-/// this operation until their source-specific verifier is selected.
+/// Install one source from a discovered marketplace. Every source is staged
+/// and then passed through the same manifest validation and atomic local
+/// activation path used by direct plugin installs.
 pub async fn install_marketplace_plugin(
     marketplace_path: PathBuf,
     plugin_name: String,
@@ -2823,21 +2866,35 @@ pub async fn install_marketplace_plugin(
     if entry.installation == "NOT_AVAILABLE" {
         return Err("Marketplace policy marks this plugin as unavailable".to_string());
     }
-    if entry.source.kind != "local" {
+    let mut staging_guard = None;
+    let source = if entry.source.kind == "local" {
+        let relative = entry
+            .source
+            .path
+            .ok_or_else(|| "local marketplace source is missing path".to_string())?;
+        let source = contained_existing(&marketplace_root, &marketplace_root.join(relative))?;
+        if !source.is_dir() {
+            return Err("marketplace plugin source is not a directory".to_string());
+        }
+        source
+    } else {
+        let (staging, source) = materialize_marketplace_source(&entry.source).await?;
+        staging_guard = Some(staging);
+        source
+    };
+    let validated = load_one(&source, &data_root);
+    if let Some(error) = validated.summary.error {
+        return Err(error);
+    }
+    if validated.summary.name != plugin_name {
         return Err(format!(
-            "Marketplace source '{}' requires its source-specific installer",
-            entry.source.kind
+            "Marketplace plugin manifest name '{}' does not match entry '{plugin_name}'",
+            validated.summary.name
         ));
     }
-    let relative = entry
-        .source
-        .path
-        .ok_or_else(|| "local marketplace source is missing path".to_string())?;
-    let source = contained_existing(&marketplace_root, &marketplace_root.join(relative))?;
-    if !source.is_dir() {
-        return Err("marketplace plugin source is not a directory".to_string());
-    }
-    install_plugin(source, packages_root, data_root).await
+    let result = install_plugin(source, packages_root, data_root).await;
+    drop(staging_guard);
+    result
 }
 
 /// Resolve one enabled installed plugin daemon for a host supervisor.
@@ -3448,7 +3505,10 @@ fn extract_plugin_archive(
 }
 
 fn find_extracted_package(root: &Path) -> Result<PathBuf, String> {
-    if root.join("plugin.json").is_file() {
+    let is_package = |path: &Path| {
+        path.join("plugin.json").is_file() || path.join(".codex-plugin/plugin.json").is_file()
+    };
+    if is_package(root) {
         return Ok(root.to_path_buf());
     }
     let mut candidates = Vec::new();
@@ -3461,7 +3521,7 @@ fn find_extracted_package(root: &Path) -> Result<PathBuf, String> {
             .file_type()
             .map_err(|error| error.to_string())?
             .is_dir()
-            && entry.path().join("plugin.json").is_file()
+            && is_package(&entry.path())
         {
             candidates.push(entry.path());
         }
@@ -3471,6 +3531,271 @@ fn find_extracted_package(root: &Path) -> Result<PathBuf, String> {
         [] => Err("plugin archive does not contain a plugin.json manifest".to_string()),
         _ => Err("plugin archive contains multiple plugin packages".to_string()),
     }
+}
+
+const MAX_MARKETPLACE_DOWNLOAD_BYTES: usize = 50 * 1024 * 1024;
+const MARKETPLACE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn marketplace_archive_name(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let path = parsed.path();
+    let lower = path.to_ascii_lowercase();
+    [".zip", ".tar.gz", ".tgz"]
+        .iter()
+        .find(|suffix| lower.ends_with(**suffix))
+        .map(|suffix| {
+            let name = path
+                .rsplit('/')
+                .next()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("plugin.archive");
+            if name.to_ascii_lowercase().ends_with(suffix) {
+                name.to_string()
+            } else {
+                format!("plugin{suffix}")
+            }
+        })
+}
+
+async fn download_marketplace_archive(
+    client: &reqwest::Client,
+    url: &str,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| format!("Marketplace source download failed: {error}"))?;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_MARKETPLACE_DOWNLOAD_BYTES as u64)
+    {
+        return Err("Marketplace source exceeds the 50 MiB download limit".to_string());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("failed to read Marketplace source: {error}"))?;
+    if bytes.len() > MAX_MARKETPLACE_DOWNLOAD_BYTES {
+        return Err("Marketplace source exceeds the 50 MiB download limit".to_string());
+    }
+    if bytes.is_empty() {
+        return Err(format!("Marketplace source '{name}' is empty"));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn git_selector_is_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+fn validate_git_selector(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.starts_with('-')
+        || value.contains("..")
+        || value.contains("@{")
+        || value.chars().any(char::is_control)
+    {
+        return Err("Marketplace Git ref is invalid".to_string());
+    }
+    Ok(())
+}
+
+async fn clone_marketplace_repository(
+    url: &str,
+    reference: Option<&str>,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let repository = root.join("repository");
+    let mut command = Command::new("git");
+    command
+        .arg("-c")
+        .arg("protocol.file.allow=never")
+        .arg("clone")
+        .arg("--depth")
+        .arg("1")
+        .arg("--no-tags")
+        .arg("--single-branch");
+    if let Some(reference) = reference.filter(|value| !git_selector_is_sha(value)) {
+        command.arg("--branch").arg(reference);
+    }
+    command.arg(url).arg(&repository);
+    let output = tokio::time::timeout(MARKETPLACE_COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "Marketplace Git clone timed out".to_string())?
+        .map_err(|error| format!("failed to start Git for Marketplace source: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Marketplace Git clone failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if let Some(reference) = reference.filter(|value| git_selector_is_sha(value)) {
+        let fetch = Command::new("git")
+            .arg("-c")
+            .arg("protocol.file.allow=never")
+            .arg("-C")
+            .arg(&repository)
+            .arg("fetch")
+            .arg("--depth")
+            .arg("1")
+            .arg("origin")
+            .arg(reference)
+            .output();
+        let fetch = tokio::time::timeout(MARKETPLACE_COMMAND_TIMEOUT, fetch)
+            .await
+            .map_err(|_| "Marketplace Git ref fetch timed out".to_string())?
+            .map_err(|error| format!("failed to fetch Marketplace Git ref: {error}"))?;
+        if !fetch.status.success() {
+            return Err(format!(
+                "Marketplace Git ref fetch failed: {}",
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            ));
+        }
+        let checkout = Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .arg("checkout")
+            .arg("--detach")
+            .arg("FETCH_HEAD")
+            .output();
+        let checkout = tokio::time::timeout(MARKETPLACE_COMMAND_TIMEOUT, checkout)
+            .await
+            .map_err(|_| "Marketplace Git checkout timed out".to_string())?
+            .map_err(|error| format!("failed to checkout Marketplace Git ref: {error}"))?;
+        if !checkout.status.success() {
+            return Err(format!(
+                "Marketplace Git checkout failed: {}",
+                String::from_utf8_lossy(&checkout.stderr).trim()
+            ));
+        }
+    }
+    Ok(repository)
+}
+
+async fn materialize_npm_marketplace_source(
+    source: &AgentPluginMarketplaceSource,
+    root: &Path,
+) -> Result<PathBuf, String> {
+    let package = source
+        .package
+        .as_deref()
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= 214
+                && !value
+                    .chars()
+                    .any(|character| character.is_control() || character.is_whitespace())
+        })
+        .ok_or_else(|| "npm Marketplace source has an invalid package name".to_string())?;
+    let selector = source
+        .version
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|version| format!("{package}@{version}"))
+        .unwrap_or_else(|| package.to_string());
+    let destination = root.join("npm");
+    std::fs::create_dir_all(&destination)
+        .map_err(|error| format!("failed to create npm staging directory: {error}"))?;
+    let mut command = Command::new("npm");
+    command
+        .arg("pack")
+        .arg("--ignore-scripts")
+        .arg("--json")
+        .arg("--pack-destination")
+        .arg(&destination);
+    if let Some(registry) = source.registry.as_deref() {
+        command.arg("--registry").arg(registry);
+    }
+    command.arg(selector);
+    command.env("npm_config_ignore_scripts", "true");
+    let output = tokio::time::timeout(MARKETPLACE_COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "npm Marketplace install timed out".to_string())?
+        .map_err(|error| format!("failed to start npm for Marketplace source: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "npm Marketplace install failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        format!(
+            "npm returned invalid package metadata: {error}: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        )
+    })?;
+    let filename = value
+        .as_array()
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry.get("filename"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "npm did not report a packed plugin archive".to_string())?;
+    let archive = destination.join(filename);
+    let resolved = std::fs::canonicalize(&archive)
+        .map_err(|error| format!("npm package archive is unavailable: {error}"))?;
+    if resolved.parent() != Some(destination.as_path()) || !resolved.is_file() {
+        return Err("npm package archive escaped its staging directory".to_string());
+    }
+    let bytes = std::fs::read(&resolved)
+        .map_err(|error| format!("failed to read npm package archive: {error}"))?;
+    let extracted = root.join("npm-extracted");
+    extract_plugin_archive(&bytes, filename, &extracted)?;
+    find_extracted_package(&extracted)
+}
+
+async fn materialize_marketplace_source(
+    source: &AgentPluginMarketplaceSource,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let root = tempfile::tempdir()
+        .map_err(|error| format!("failed to create Marketplace staging directory: {error}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(MARKETPLACE_COMMAND_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| format!("failed to build Marketplace HTTP client: {error}"))?;
+    let package = match source.kind.as_str() {
+        "url" => {
+            let url = source
+                .url
+                .as_deref()
+                .ok_or_else(|| "url Marketplace source is missing a URL".to_string())?;
+            if let Some(name) = marketplace_archive_name(url) {
+                let bytes = download_marketplace_archive(&client, url, &name).await?;
+                let extracted = root.path().join("url-extracted");
+                extract_plugin_archive(&bytes, &name, &extracted)?;
+                find_extracted_package(&extracted)?
+            } else {
+                clone_marketplace_repository(url, source.reference.as_deref(), root.path()).await?
+            }
+        }
+        "git-subdir" => {
+            let url = source
+                .url
+                .as_deref()
+                .ok_or_else(|| "git-subdir Marketplace source is missing a URL".to_string())?;
+            let repository =
+                clone_marketplace_repository(url, source.reference.as_deref(), root.path()).await?;
+            let relative = source
+                .path
+                .as_deref()
+                .ok_or_else(|| "git-subdir Marketplace source is missing a path".to_string())?;
+            let relative = relative.strip_prefix("./").unwrap_or(relative);
+            let candidate = repository.join(relative);
+            let resolved = contained_existing(&repository, &candidate)?;
+            if !resolved.is_dir() {
+                return Err("git-subdir Marketplace source path is not a directory".to_string());
+            }
+            resolved
+        }
+        "npm" => materialize_npm_marketplace_source(source, root.path()).await?,
+        other => return Err(format!("unsupported Marketplace source '{other}'")),
+    };
+    Ok((root, package))
 }
 
 async fn download_plugin_asset(
@@ -4443,6 +4768,46 @@ mod tests {
         assert!(parsed.plugins[1].error.is_some());
     }
 
+    #[test]
+    fn accepts_official_marketplace_policy_and_git_subdir_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let marketplace = temp.path().join("marketplace.json");
+        write(
+            &marketplace,
+            r#"{
+              "name":"remote-marketplace",
+              "plugins":[
+                {"name":"qodo","source":{"source":"git-subdir","url":"https://github.com/example/plugins.git","path":"codex-packages/qodo","ref":"main"},"policy":{"installation":"AVAILABLE","authentication":"ON_USE","products":["CODEX"]}},
+                {"name":"chat-only","source":{"source":"url","url":"https://github.com/example/chat.git"},"policy":{"installation":"AVAILABLE","authentication":"ON_INSTALL","products":["CHATGPT"]}}
+              ]
+            }"#,
+        );
+        let parsed = parse_marketplace_file(&marketplace, &std::collections::HashSet::new());
+        assert_eq!(
+            parsed.plugins[0].source.path.as_deref(),
+            Some("codex-packages/qodo")
+        );
+        assert_eq!(parsed.plugins[0].authentication, "ON_USE");
+        assert_eq!(parsed.plugins[0].products, vec!["CODEX"]);
+        assert!(parsed.plugins[0].error.is_none());
+        assert_eq!(
+            parsed.plugins[1].error.as_deref(),
+            Some("Marketplace policy excludes the CODEX product")
+        );
+    }
+
+    #[test]
+    fn recognizes_archive_urls_and_legacy_package_roots() {
+        assert_eq!(
+            marketplace_archive_name("https://example.com/plugin.tar.gz"),
+            Some("plugin.tar.gz".to_string())
+        );
+        assert!(marketplace_archive_name("https://example.com/plugin").is_none());
+        let temp = tempfile::tempdir().unwrap();
+        write(&temp.path().join(".codex-plugin/plugin.json"), "{}");
+        assert_eq!(find_extracted_package(temp.path()).unwrap(), temp.path());
+    }
+
     #[tokio::test]
     async fn discovers_repo_and_personal_marketplaces_and_installs_local_source() {
         let temp = tempfile::tempdir().unwrap();
@@ -4478,5 +4843,65 @@ mod tests {
         .unwrap();
         assert_eq!(summary.id, "demo-plugin");
         assert!(packages.join("demo-plugin/plugin.json").is_file());
+    }
+
+    #[test]
+    fn rejects_insecure_marketplace_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let marketplace = temp.path().join("marketplace.json");
+        write(
+            &marketplace,
+            r#"{
+              "name":"boundary-marketplace",
+              "plugins":[
+                {"name":"plaintext","source":{"source":"url","url":"http://example.com/plugin.zip"}},
+                {"name":"credentials","source":{"source":"url","url":"https://user:pass@example.com/plugin.zip"}},
+                {"name":"escaping","source":{"source":"git-subdir","url":"https://example.com/repo.git","path":"./../../outside"}},
+                {"name":"bad-registry","source":{"source":"npm","package":"demo","registry":"http://registry.example.com"}},
+                {"name":"no-package","source":{"source":"npm"}},
+                {"name":"good","source":{"source":"npm","package":"@scope/demo","version":"^1.2.0","registry":"https://registry.example.com"}}
+              ]
+            }"#,
+        );
+        let parsed = parse_marketplace_file(&marketplace, &std::collections::HashSet::new());
+        let entry = |name: &str| {
+            parsed
+                .plugins
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+        };
+        for name in [
+            "plaintext",
+            "credentials",
+            "escaping",
+            "bad-registry",
+            "no-package",
+        ] {
+            assert!(entry(name).error.is_some(), "{name} should be rejected");
+        }
+        assert!(entry("good").error.is_none());
+        assert_eq!(entry("good").source.version.as_deref(), Some("^1.2.0"));
+        assert_eq!(entry("good").source.package.as_deref(), Some("@scope/demo"));
+    }
+
+    #[test]
+    fn rejects_archive_traversal_entries() {
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options: zip::write::SimpleFileOptions = Default::default();
+            writer.start_file("plugin.json", options).unwrap();
+            std::io::Write::write_all(&mut writer, b"{}").unwrap();
+            writer.start_file("../escaped.txt", options).unwrap();
+            std::io::Write::write_all(&mut writer, b"escape").unwrap();
+            writer.finish().unwrap();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("extracted");
+        let error = extract_plugin_archive(&buffer.into_inner(), "plugin.zip", &destination)
+            .expect_err("traversal entry must be rejected");
+        assert!(error.contains("escapes package root"), "{error}");
+        assert!(!temp.path().join("escaped.txt").exists());
     }
 }
