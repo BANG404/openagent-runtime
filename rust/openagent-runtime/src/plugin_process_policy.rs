@@ -222,6 +222,24 @@ impl ManagedPluginProcess {
         cwd: PathBuf,
         sandbox: &SharedProcessSandbox,
     ) -> Result<Command, String> {
+        // A plugin process is never the launch that provisions a backend. The
+        // restricted-network Windows tier installs an offline account and its
+        // filters on first use, which can ask the user to approve elevation, so
+        // an unprovisioned backend fails closed here instead. The gate sits
+        // first because provisioning is a property of the host, not of this
+        // launch: reporting it before the scratch root exists leaves nothing
+        // behind and keeps the reason identical for every plugin.
+        //
+        // The ordinary terminal path deliberately does not pass through this
+        // method — it is where a user's own command may complete that setup.
+        if let PermissionProfile::Managed { network, .. } = &self.profile {
+            if let Some(reason) = sandbox.pending_provisioning(*network) {
+                return Err(format!(
+                    "plugin '{}' cannot start a confined process: {reason}; provision it from an ordinary agent command, which may ask for elevation, and retry",
+                    self.plugin_id
+                ));
+            }
+        }
         // The managed backends bind no system temp directory, so the child's
         // scratch space is part of its confinement and must exist first.
         tokio::fs::create_dir_all(&self.temp_root)
@@ -821,7 +839,22 @@ mod tests {
     /// A backend that records what it was asked to prepare.
     struct RecordingSandbox {
         restricted_network: bool,
+        /// The reason this backend reports while it is unprovisioned, or `None`
+        /// when it is ready to start a managed process.
+        provisioning: Option<&'static str>,
+        asked_about: std::sync::Mutex<Option<NetworkAccess>>,
         seen: std::sync::Mutex<Option<(PathBuf, PathBuf)>>,
+    }
+
+    impl RecordingSandbox {
+        fn ready(restricted_network: bool) -> Self {
+            Self {
+                restricted_network,
+                provisioning: None,
+                asked_about: std::sync::Mutex::new(None),
+                seen: std::sync::Mutex::new(None),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -835,6 +868,11 @@ mod tests {
                 managed_file_system: true,
                 restricted_network: self.restricted_network,
             }
+        }
+
+        fn pending_provisioning(&self, network: NetworkAccess) -> Option<String> {
+            *self.asked_about.lock().unwrap() = Some(network);
+            self.provisioning.map(str::to_string)
         }
 
         async fn prepare(
@@ -873,10 +911,7 @@ mod tests {
             &data,
             Some(&workspace),
         ));
-        let recorder = std::sync::Arc::new(RecordingSandbox {
-            restricted_network: true,
-            seen: std::sync::Mutex::new(None),
-        });
+        let recorder = std::sync::Arc::new(RecordingSandbox::ready(true));
         let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
 
         let confined = policy
@@ -999,10 +1034,7 @@ mod tests {
             &temp.path().join("plugin-data").join("example"),
             Some(&workspace),
         ));
-        let recorder = std::sync::Arc::new(RecordingSandbox {
-            restricted_network: false,
-            seen: std::sync::Mutex::new(None),
-        });
+        let recorder = std::sync::Arc::new(RecordingSandbox::ready(false));
         let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
 
         let error = policy
@@ -1013,5 +1045,79 @@ mod tests {
 
         assert!(error.contains("restricted network"), "{error}");
         assert!(recorder.seen.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn confining_a_command_fails_closed_while_the_backend_is_unprovisioned() {
+        // The restricted-network Windows tier installs its account and filters on
+        // first use, which can ask the user to approve elevation. A plugin process
+        // must never be that launch, so an unready backend is refused here: before
+        // the scratch root is created and before the backend prepares anything.
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &temp.path().join("plugin-data").join("example"),
+            Some(&workspace),
+        ));
+        let recorder = std::sync::Arc::new(RecordingSandbox {
+            restricted_network: true,
+            provisioning: Some("no setup marker exists yet"),
+            asked_about: std::sync::Mutex::new(None),
+            seen: std::sync::Mutex::new(None),
+        });
+        let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
+
+        let error = policy
+            .confine_command(Command::new("plugin"), workspace, &sandbox)
+            .await
+            .map(|_| ())
+            .expect_err("an unprovisioned backend must not prepare a confined command");
+
+        assert!(error.contains("plugin 'example'"), "{error}");
+        assert!(error.contains("no setup marker exists yet"), "{error}");
+        assert!(
+            error.contains("ordinary agent command"),
+            "the diagnostic must name the launch that may provision: {error}"
+        );
+        assert!(recorder.seen.lock().unwrap().is_none());
+        assert!(
+            !policy.temp_root().exists(),
+            "the refusal must not leave the plugin's scratch root behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gate_asks_the_backend_about_the_resolved_network_tier() {
+        // The tier is the resolved profile's, not the package's declaration, and a
+        // backend that is ready for it must not be refused. `workspace_write()`
+        // resolves to the restricted tier, which is the one that provisions.
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &temp.path().join("plugin-data").join("example"),
+            Some(&workspace),
+        ));
+        let recorder = std::sync::Arc::new(RecordingSandbox::ready(true));
+        let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
+
+        policy
+            .confine_command(Command::new("plugin"), workspace, &sandbox)
+            .await
+            .expect("a provisioned backend must confine the command");
+
+        assert_eq!(
+            *recorder.asked_about.lock().unwrap(),
+            Some(NetworkAccess::Restricted),
+            "the gate must ask about the tier the profile resolved to"
+        );
+        assert!(recorder.seen.lock().unwrap().is_some());
     }
 }

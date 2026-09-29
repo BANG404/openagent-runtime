@@ -2,6 +2,7 @@ use super::{ManagedProcessSandboxPolicy, ProcessSandboxPathRule};
 use super::{
     ProcessSandbox, ProcessSandboxCapabilities, ProcessSandboxError, ProcessSandboxRequest,
 };
+use crate::permissions::NetworkAccess;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -66,6 +67,20 @@ impl ProcessSandbox for NativeProcessSandbox {
         ProcessSandboxCapabilities {
             managed_file_system: Self::is_supported(),
             restricted_network: Self::is_supported(),
+        }
+    }
+
+    fn pending_provisioning(&self, network: NetworkAccess) -> Option<String> {
+        #[cfg(windows)]
+        {
+            return windows::pending_provisioning(self.state_root.as_deref(), network);
+        }
+        #[cfg(not(windows))]
+        {
+            // Linux and macOS derive their confinement from the host's own
+            // executable at spawn time and persist no setup state.
+            let _ = network;
+            None
         }
     }
 

@@ -581,10 +581,26 @@ state transition over reconciliation or reconstruction heuristics.
   state to the sandbox scratch root unless the caller explicitly selected a
   directory, so global browser skills cannot require writes to the user's cache
   or poison sessions used outside the sandbox. Network-enabled profiles use the
-  non-elevated restricted-token path.
+  non-elevated restricted-token path, which installs no accounts and raises no
+  prompt.
   Restricted-network profiles must use Codex's elevated offline-account
   path, whose first launch provisions the account and installs persistent WFP
-  filters after UAC consent. Product packaging must place the matching
+  filters after UAC consent. A plugin process must never be that first launch:
+  `ProcessSandbox::pending_provisioning` answers whether a backend would have to
+  provision under a network tier, and `ManagedPluginProcess::confine_command`
+  asks it before it creates the scratch root or calls the backend, so an
+  unprovisioned backend fails closed with a diagnostic that names the plugin and
+  the ordinary agent command that may complete the setup. The ordinary terminal
+  path deliberately does not consult it, because a user-initiated command is
+  where asking for elevation is acceptable; keep that asymmetry, and never
+  resolve an unready backend by retrying the command through the non-elevated or
+  ambient path. The Windows answer reads Codex's own readiness marker for the
+  same `--codex-home` the launch passes, which makes it authoritative for the
+  state it covers rather than a proxy for it. It is coarse: the pinned revision
+  does not compare the proxy settings the offline account's filters depend on,
+  so a marker left by a previous proxy configuration still reads as provisioned.
+  The gate narrows that window instead of closing it, which is why an unready
+  backend is reported and never retried through an unconfined path. Product packaging must place the matching
   `codex-windows-sandbox-setup.exe` and `codex-command-runner.exe` beside the
   product executable or under its `codex-resources` directory. Missing helpers,
   declined elevation, stale setup state, or runner startup failure must fail the

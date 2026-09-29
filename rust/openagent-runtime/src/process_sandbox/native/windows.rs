@@ -85,6 +85,47 @@ fn sandbox_level(network: NetworkAccess) -> WindowsSandboxLevel {
     }
 }
 
+/// Why the elevated backend would have to provision before it could start, or
+/// `None` when it can start now.
+///
+/// The elevated backend owns an offline account and its WFP filters, and its
+/// first launch installs them — a step that may raise an elevation prompt. The
+/// restricted-token backend has no such state, so only the elevated level can
+/// be unready.
+///
+/// `sandbox_setup_is_complete` is the pinned crate's own cheap readiness
+/// predicate, and it reads the same `--codex-home` directory that the launch
+/// below hands to `create_windows_sandbox_command_args_for_permission_profile`,
+/// so this answer and the wrapper's own setup decision cannot disagree about
+/// which marker counts as provisioned. It is therefore authoritative for the
+/// case it covers rather than a proxy for it.
+///
+/// It is also coarse, which is the honest limit of this gate: the pinned
+/// revision compares a setup version and the stored accounts, not the proxy
+/// settings the offline account's filters depend on, so a host whose proxy
+/// configuration changed while a marker from the previous configuration
+/// survived still reads as provisioned here. Upstream fixed exactly that
+/// afterwards, in a revision this pin does not carry. The gate therefore keeps
+/// a plugin process from being the launch that provisions in the ordinary case,
+/// and an unusual one can still reach setup — which is why the caller reports
+/// the failure instead of retrying through an unconfined path.
+pub(super) fn pending_provisioning(
+    state_root: Option<&Path>,
+    network: NetworkAccess,
+) -> Option<String> {
+    if network != NetworkAccess::Restricted {
+        return None;
+    }
+    let state_root = state_root?;
+    if codex_windows_sandbox::sandbox_setup_is_complete(state_root) {
+        return None;
+    }
+    Some(format!(
+        "its restricted-network sandbox has not been provisioned for '{}'",
+        state_root.display()
+    ))
+}
+
 struct CompiledWindowsPolicy {
     permission_profile: CodexPermissionProfile,
     deny_read: Vec<AbsolutePathBuf>,

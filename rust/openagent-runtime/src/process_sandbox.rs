@@ -74,6 +74,24 @@ pub trait ProcessSandbox: Send + Sync + 'static {
 
     fn capabilities(&self) -> ProcessSandboxCapabilities;
 
+    /// Why this backend cannot start a managed process under `network` until
+    /// the host provisions it, or `None` when it can start one now.
+    ///
+    /// A backend that answers `Some` is not incapable, it is unready: preparing
+    /// the process would begin first-time setup, and setup is exactly the step
+    /// that may need the user to approve an elevation prompt. A caller decides
+    /// whether asking is acceptable for its launch, so this is a separate
+    /// question from [`Self::capabilities`] and a separate method from
+    /// [`Self::prepare`], which reports unenforceable profiles.
+    ///
+    /// The default is `None` because provisioning is a Windows sandbox concern:
+    /// the Unix backends derive everything they need from the host's own
+    /// executable at spawn time.
+    fn pending_provisioning(&self, network: NetworkAccess) -> Option<String> {
+        let _ = network;
+        None
+    }
+
     async fn prepare(&self, request: ProcessSandboxRequest)
         -> Result<Command, ProcessSandboxError>;
 }
