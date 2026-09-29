@@ -702,6 +702,7 @@ fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, Option<Stri
         }
         crate::goal::FlowState::Goal(_) => "goal".to_string(),
         crate::goal::FlowState::Graph(_) => "graph".to_string(),
+        crate::goal::FlowState::Plugin(_) => "plugin".to_string(),
     });
     let status = data
         .flow

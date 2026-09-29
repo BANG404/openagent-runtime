@@ -397,6 +397,34 @@ impl GraphState {
 pub enum FlowState {
     Goal(GoalState),
     Graph(GraphState),
+    Plugin(PluginFlowState),
+}
+
+/// Display projection a package flow steps returns for the UI.
+///
+/// The Runtime carries this to the event stream and the conversation
+/// checkpoint without interpreting it: the package owns the item vocabulary,
+/// the status names, and the completion rule, and this is only what it chose to
+/// show.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PluginFlowState {
+    pub plugin_id: String,
+    pub flow_id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default)]
+    pub items: Vec<PluginFlowItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PluginFlowItem {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl FlowState {
@@ -412,6 +440,11 @@ impl FlowState {
                 graph.reconcile_status();
                 graph.status
             }
+            // A package owns its own status vocabulary, so only the values the
+            // coarse run status shares are recognized here. The package's own
+            // string reaches the UI unchanged through the flow's serialized
+            // state.
+            Self::Plugin(plugin) => RunStatus::parse(&plugin.status).unwrap_or(RunStatus::Running),
         }
     }
 }
@@ -738,6 +771,30 @@ mod tests {
         assert_eq!(encoded["kind"], "goal");
         assert_eq!(encoded["state"]["objective"], "persist me");
         assert_eq!(encoded["state"]["status"], "running");
+    }
+
+    #[test]
+    fn plugin_flow_status_falls_back_for_a_package_vocabulary() {
+        let mut state = PluginFlowState {
+            plugin_id: "goal".into(),
+            flow_id: "goal".into(),
+            title: "Objective".into(),
+            status: "awaiting_review".into(),
+            items: Vec::new(),
+            summary: None,
+        };
+
+        assert_eq!(
+            FlowState::Plugin(state.clone()).status(),
+            RunStatus::Running
+        );
+
+        state.status = "completed".into();
+        let flow = FlowState::Plugin(state);
+        assert_eq!(flow.status(), RunStatus::Completed);
+        assert!(flow.status().is_terminal());
+        let encoded = serde_json::to_value(&flow).unwrap();
+        assert_eq!(encoded["state"]["status"], "completed");
     }
 
     #[test]

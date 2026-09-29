@@ -822,6 +822,7 @@ impl Tool for CreateGoalGraphTool {
             .map(|flow| match flow {
                 FlowState::Goal(goal) => goal.objective.clone(),
                 FlowState::Graph(graph) => graph.objective.clone(),
+                FlowState::Plugin(plugin) => plugin.title.clone(),
             });
         let objective = args
             .objective

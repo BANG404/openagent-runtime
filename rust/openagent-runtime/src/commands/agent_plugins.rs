@@ -100,6 +100,11 @@ fn merge_builtin_and_installed_plugins(
             }
             builtin.commands.extend(overlay.commands);
             builtin.command_specs.extend(overlay.command_specs);
+            // Flows are package behavior rather than product identity: the
+            // Runtime owns the loop and the package owns every decision inside
+            // it, so an overlay's list replaces the builtin's instead of
+            // extending it, exactly like its skills and MCP servers.
+            builtin.flows = overlay.flows;
             builtin.message_policies.extend(overlay.message_policies);
             builtin.skills = overlay.skills;
             builtin.mcp_servers = overlay.mcp_servers;
@@ -293,6 +298,7 @@ mod tests {
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],
             command_specs: Vec::new(),
+            flows: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),

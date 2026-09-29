@@ -7,12 +7,17 @@ const MAX_AUTONOMOUS_ITERATIONS: u32 = 50;
 struct GoalRunUpdatedEvent<'a> {
     conv_id: &'a str,
     kind: &'a str,
-    status: &'static str,
+    status: String,
     flow: FlowState,
 }
 
 pub(crate) fn emit_goal_run_updated(state: &AppState, conv_id: &str, kind: &str, flow: FlowState) {
-    let status = flow.status().as_str();
+    // A package flow owns its own status vocabulary, so its raw label is what
+    // the badge shows; the builtin flows keep their coarse run status.
+    let status = match &flow {
+        FlowState::Plugin(plugin) => plugin.status.clone(),
+        _ => flow.status().as_str().to_string(),
+    };
     state
         .events
         .emit(
@@ -27,7 +32,7 @@ pub(crate) fn emit_goal_run_updated(state: &AppState, conv_id: &str, kind: &str,
         .ok();
 }
 
-fn emit_goal_iteration_started(
+pub(super) fn emit_goal_iteration_started(
     state: &AppState,
     conv_id: &str,
     kind: &str,
@@ -956,7 +961,7 @@ fn graph_tool_result(conv_id: &str, graph: &GraphState) -> String {
     .to_string()
 }
 
-fn flow_iteration_assistant_message_id(
+pub(super) fn flow_iteration_assistant_message_id(
     first: bool,
     initial_assistant_message_id: Option<&str>,
 ) -> String {
@@ -1000,7 +1005,7 @@ mod tests {
         let event = GoalRunUpdatedEvent {
             conv_id: "conversation",
             kind: "goal",
-            status: goal.status.as_str(),
+            status: goal.status.as_str().to_string(),
             flow: FlowState::Goal(goal),
         };
 
@@ -1017,6 +1022,35 @@ mod tests {
     }
 
     #[test]
+    fn plugin_run_update_carries_the_package_state_verbatim() {
+        let event = GoalRunUpdatedEvent {
+            conv_id: "conversation",
+            kind: "plugin-flow",
+            status: "awaiting_review".to_string(),
+            flow: FlowState::Plugin(crate::goal::PluginFlowState {
+                plugin_id: "goal".into(),
+                flow_id: "goal".into(),
+                title: "Ship the release".into(),
+                status: "awaiting_review".into(),
+                items: vec![crate::goal::PluginFlowItem {
+                    id: "1".into(),
+                    label: "Cut the tag".into(),
+                    status: "settled".into(),
+                    detail: Some("v1.2.0".into()),
+                }],
+                summary: None,
+            }),
+        };
+
+        let payload = serde_json::to_value(event).unwrap();
+
+        assert_eq!(payload["flow"]["kind"], "plugin");
+        assert_eq!(payload["flow"]["state"]["title"], "Ship the release");
+        assert_eq!(payload["flow"]["state"]["items"][0]["label"], "Cut the tag");
+        assert_eq!(payload["flow"]["state"]["items"][0]["detail"], "v1.2.0");
+    }
+
+    #[test]
     fn graph_run_update_serializes_nodes_as_started_before_execution() {
         let mut graph = GraphState::new("show active nodes");
         graph.configure(&GraphConfig {
@@ -1030,7 +1064,7 @@ mod tests {
         let event = GoalRunUpdatedEvent {
             conv_id: "conversation",
             kind: "graph",
-            status: graph.status.as_str(),
+            status: graph.status.as_str().to_string(),
             flow: FlowState::Graph(graph),
         };
 

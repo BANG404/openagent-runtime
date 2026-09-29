@@ -700,11 +700,15 @@ pub(crate) struct AutomationCommandOutput {
 ///
 /// `plugin_policy` is `Some` only for a command an Agent Plugin package
 /// contributed, which supplies the policy the package launch resolved for it.
+/// `plugin_env` carries the package identity variables (`PLUGIN_ROOT`,
+/// `PLUGIN_DATA`) to that same child; it is empty for host-owned commands.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_automation_command(
     config: &Arc<Mutex<Config>>,
     workspace: &WorkspaceArc,
     process_sandbox: Option<&SharedProcessSandbox>,
     plugin_policy: Option<&PluginProcessPolicy>,
+    plugin_env: &[(String, String)],
     command: &str,
     input: &[u8],
     timeout_secs: u64,
@@ -712,6 +716,9 @@ pub(crate) async fn run_automation_command(
     let cwd = resolve_cwd(Some("."), workspace).await?;
     let shell = ShellKind::default_for_cwd(&cwd);
     let mut cmd = build_shell_command(shell, command, &cwd, None)?;
+    for (key, value) in plugin_env {
+        cmd.env(key, value);
+    }
     cmd =
         apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox, plugin_policy).await?;
     configure_terminal_child_for_spawn(&mut cmd, Stdio::piped());

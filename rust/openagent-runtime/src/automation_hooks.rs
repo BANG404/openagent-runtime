@@ -111,6 +111,7 @@ async fn execute_hook(
                 // catalog and the package daemon carry a resolved plugin
                 // policy.
                 None,
+                &[],
                 command,
                 payload.as_slice(),
                 hook.timeout_secs,
