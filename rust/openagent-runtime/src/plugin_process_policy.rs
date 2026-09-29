@@ -198,6 +198,16 @@ impl ManagedPluginProcess {
     /// directory and the only writable roots outside the workspace are
     /// deliberately narrow, so the temp contract is part of the confinement
     /// rather than an extra grant.
+    ///
+    /// Every backend learns this environment from the command itself, so it has
+    /// to be applied while the command is still the caller's — before
+    /// [`Self::confine_command`] hands it over. The Windows backend in
+    /// particular serializes the command's environment into the wrapper
+    /// invocation and starts the child from that copy, so a value set afterwards
+    /// never reaches the child at all. The scratch redirect is not decoration
+    /// there: the profile's `Tmpdir` write grant resolves from the child's own
+    /// `TEMP`/`TMP`, so an unredirected child keeps the host temp directory as a
+    /// writable root.
     pub fn apply_process_environment(&self, command: &mut Command) {
         remove_host_credentials(command, std::env::vars_os());
         let temp_root = self.temp_root.to_string_lossy().into_owned();
@@ -218,7 +228,7 @@ impl ManagedPluginProcess {
     /// creation flags afterwards, because the backends replace the command.
     pub async fn confine_command(
         &self,
-        command: Command,
+        mut command: Command,
         cwd: PathBuf,
         sandbox: &SharedProcessSandbox,
     ) -> Result<Command, String> {
@@ -250,7 +260,9 @@ impl ManagedPluginProcess {
                     self.temp_root.display()
                 )
             })?;
-        let mut confined = crate::process_sandbox::prepare_managed_process(
+        // Before the backend, never after: see `apply_process_environment`.
+        self.apply_process_environment(&mut command);
+        let confined = crate::process_sandbox::prepare_managed_process(
             command,
             cwd,
             &self.profile,
@@ -259,7 +271,6 @@ impl ManagedPluginProcess {
         )
         .await
         .map_err(|error| error.to_string())?;
-        self.apply_process_environment(&mut confined);
         // Recorded after the backend accepted the process, so the diagnostic
         // describes a child that is really starting rather than a launch that
         // failed for the profile's own reason.
@@ -844,6 +855,11 @@ mod tests {
         provisioning: Option<&'static str>,
         asked_about: std::sync::Mutex<Option<NetworkAccess>>,
         seen: std::sync::Mutex<Option<(PathBuf, PathBuf)>>,
+        /// The environment of the command as this backend received it. A backend
+        /// reads that environment while it prepares — the Windows one copies it
+        /// into the wrapper invocation — so this is what decides the child's
+        /// environment, not what the caller holds afterwards.
+        seen_environment: std::sync::Mutex<Option<Vec<(String, Option<String>)>>>,
     }
 
     impl RecordingSandbox {
@@ -853,6 +869,7 @@ mod tests {
                 provisioning: None,
                 asked_about: std::sync::Mutex::new(None),
                 seen: std::sync::Mutex::new(None),
+                seen_environment: std::sync::Mutex::new(None),
             }
         }
     }
@@ -881,6 +898,7 @@ mod tests {
         ) -> Result<tokio::process::Command, crate::process_sandbox::ProcessSandboxError> {
             *self.seen.lock().unwrap() =
                 Some((request.cwd.clone(), request.policy.workspace_root.clone()));
+            *self.seen_environment.lock().unwrap() = Some(environment(&request.command));
             Ok(tokio::process::Command::new("plugin"))
         }
     }
@@ -914,7 +932,7 @@ mod tests {
         let recorder = std::sync::Arc::new(RecordingSandbox::ready(true));
         let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
 
-        let confined = policy
+        policy
             .confine_command(Command::new("plugin"), workspace.clone(), &sandbox)
             .await
             .expect("a supported profile must confine the command");
@@ -923,15 +941,6 @@ mod tests {
             policy.temp_root().is_dir(),
             "the child's scratch directory must exist before it starts"
         );
-        let temp_root = policy.temp_root().to_string_lossy().into_owned();
-        for key in ["TMPDIR", "TEMP", "TMP"] {
-            assert!(
-                environment(&confined)
-                    .iter()
-                    .any(|(name, value)| name == key && value.as_deref() == Some(&temp_root)),
-                "{key} must point inside the plugin's own data root"
-            );
-        }
         assert!(
             write_roots(&policy)
                 .iter()
@@ -948,6 +957,61 @@ mod tests {
             std::fs::canonicalize(&workspace).unwrap(),
             "permission entries resolve against the canonical workspace root"
         );
+    }
+
+    #[tokio::test]
+    async fn the_backend_receives_the_plugin_environment_not_the_host_s() {
+        // A backend reads the command's environment while it prepares, and the
+        // Windows backend copies it into the wrapper invocation, so the plugin
+        // environment has to be on the command the backend is handed. Applied any
+        // later, the child keeps the host's environment: its credentials, and a
+        // temp directory that is also the root the profile's `Tmpdir` grant
+        // resolves to.
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &data,
+            Some(&workspace),
+        ));
+        let recorder = std::sync::Arc::new(RecordingSandbox::ready(true));
+        let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
+
+        policy
+            .confine_command(Command::new("plugin"), workspace, &sandbox)
+            .await
+            .expect("a supported profile must confine the command");
+
+        let seen = recorder.seen_environment.lock().unwrap().clone().unwrap();
+        let value = |key: &str| {
+            seen.iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, value)| value.clone())
+        };
+        let temp_root = policy.temp_root().to_string_lossy().into_owned();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(
+                value(key).as_deref(),
+                Some(temp_root.as_str()),
+                "{key} must already point inside the plugin's own data root when the backend \
+                 prepares the command"
+            );
+        }
+        // Which credentials this machine's host holds is not fixed, so the
+        // invariant is checked over whatever the backend was given: no
+        // credential-shaped name may reach it with a value.
+        for (name, value) in &seen {
+            if is_host_credential(name) {
+                assert!(
+                    value.is_none(),
+                    "'{name}' must reach the backend as an explicit removal, not with a value"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1068,6 +1132,7 @@ mod tests {
             provisioning: Some("no setup marker exists yet"),
             asked_about: std::sync::Mutex::new(None),
             seen: std::sync::Mutex::new(None),
+            seen_environment: std::sync::Mutex::new(None),
         });
         let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
 

@@ -131,10 +131,36 @@ fn apply_managed_scratch_environment(command: &mut Command) {
     // playwright-cli otherwise stores its daemon files in the user cache
     // directory. Managed sandboxes intentionally keep that directory
     // read-only, while every native backend already grants its scratch root.
+    //
+    // The scratch root is the command's own when it declares one, because a
+    // caller that redirected the command's temporary directory also changed
+    // which root the profile grants write access to. A confined plugin process
+    // is exactly that case: its host temp directory is not one of its writable
+    // roots, so pointing the daemon there would be a directory it cannot use.
+    let daemon_root = declared_scratch_root(command).unwrap_or_else(std::env::temp_dir);
     command.env(
         PLAYWRIGHT_DAEMON_SESSION_DIR,
-        std::env::temp_dir().join("openagent-playwright-daemon"),
+        daemon_root.join("openagent-playwright-daemon"),
     );
+}
+
+/// The temporary directory a command declares for itself, if it declares one.
+///
+/// `TMPDIR` is the name the Unix toolchains read and `TEMP`/`TMP` are the ones
+/// Windows reads, so the first absolute value among them is the root that
+/// command's own children will treat as scratch.
+fn declared_scratch_root(command: &Command) -> Option<PathBuf> {
+    ["TMPDIR", "TEMP", "TMP"]
+        .into_iter()
+        .find_map(|key| {
+            command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case(key))
+                .and_then(|(_, value)| value)
+                .map(PathBuf::from)
+        })
+        .filter(|path| path.is_absolute())
 }
 
 pub(super) struct CommandSnapshot {
@@ -301,6 +327,54 @@ mod tests {
         assert_eq!(
             configured,
             Some(std::ffi::OsStr::new("explicit-daemon-root"))
+        );
+    }
+
+    #[test]
+    fn daemon_state_follows_the_scratch_root_the_command_declares() {
+        // A command that redirected its own scratch directory also changed which
+        // root the profile grants it, so the daemon files have to live under
+        // that root rather than under the host's temporary directory.
+        let scratch = if cfg!(windows) {
+            std::path::PathBuf::from("C:\\scratch\\plugin")
+        } else {
+            std::path::PathBuf::from("/scratch/plugin")
+        };
+        let mut command = Command::new("sandboxed-command");
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            command.env(key, &scratch);
+        }
+
+        apply_managed_scratch_environment(&mut command);
+
+        let configured = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == PLAYWRIGHT_DAEMON_SESSION_DIR)
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from);
+        assert_eq!(
+            configured,
+            Some(scratch.join("openagent-playwright-daemon"))
+        );
+    }
+
+    #[test]
+    fn a_relative_declared_scratch_root_is_not_used_for_daemon_state() {
+        let mut command = Command::new("sandboxed-command");
+        command.env("TMPDIR", "relative-scratch");
+
+        apply_managed_scratch_environment(&mut command);
+
+        let configured = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy() == PLAYWRIGHT_DAEMON_SESSION_DIR)
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from);
+        assert_eq!(
+            configured,
+            Some(std::env::temp_dir().join("openagent-playwright-daemon"))
         );
     }
 }

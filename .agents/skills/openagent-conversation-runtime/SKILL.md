@@ -509,13 +509,25 @@ state transition over reconciliation or reconstruction heuristics.
   launch, where the current session profile and active workspace are known; the
   identity is `serde(skip)` on `McpServerConfig` so persisted configuration can
   never stand in for a package walk. Prepare every confined plugin process
-  through `ManagedPluginProcess::confine_command`, which creates the scratch
-  root, applies the backend, redirects temp, and lets the registered backend
-  fail closed on a profile it cannot enforce; callers must apply their platform
-  creation flags afterwards because the backend replaces the command. A
-  plugin-owned stdio server without an identity fails closed rather than
-  spawning unconfined, and an unenforceable profile must be reported against the
-  plugin instead of letting a connection disappear. A confined child must not
+  through `ManagedPluginProcess::confine_command`, which applies the plugin's
+  process environment to the command, creates the scratch root, and lets the
+  registered backend fail closed on a profile it cannot enforce; callers must
+  apply their platform creation flags afterwards because the backend replaces
+  the command. The environment has to be applied while the command is still the
+  caller's, before the backend sees it: every backend reads the child's
+  environment from the command it is handed — the Windows one serializes it into
+  the wrapper invocation — so a value applied to the prepared command instead
+  never reaches the child at all. That ordering is security-relevant rather than
+  cosmetic, because it leaves the child with the host's environment: its
+  credentials, and the host temp directory that the profile's `Tmpdir` write
+  grant resolves from, which would make the whole host temp tree a writable root
+  for a package. The redirect is therefore part of the confinement, not an extra
+  grant, and `<PLUGIN_DATA>/tmp` is the only temp root a confined plugin child
+  has; a boundary fixture that lets a plugin child write outside must put its
+  escape targets outside the plugin data root, not merely outside the host temp
+  directory. A plugin-owned stdio server without an identity fails closed rather
+  than spawning unconfined, and an unenforceable profile must be reported against
+  the plugin instead of letting a connection disappear. A confined child must not
   inherit the host process's credentials: remove credential-shaped names
   (`*_API_KEY`, `*_ACCESS_KEY`, `*_API_TOKEN`, `*_ACCESS_TOKEN`,
   `*_SECRET_KEY`, the GitHub/AWS token names, and the whole `OPENAI_`,
@@ -592,9 +604,13 @@ state transition over reconciliation or reconstruction heuristics.
   directory write access for tool runtime state. Redirect Playwright CLI daemon
   state to the sandbox scratch root unless the caller explicitly selected a
   directory, so global browser skills cannot require writes to the user's cache
-  or poison sessions used outside the sandbox. Network-enabled profiles use the
-  non-elevated restricted-token path, which installs no accounts and raises no
-  prompt.
+  or poison sessions used outside the sandbox. That scratch root is the
+  command's own `TMPDIR`/`TEMP`/`TMP` when it declares one, because a caller
+  that redirected the command's temporary directory also changed which root the
+  profile grants write access to; a confined plugin child is exactly that case,
+  and the host temp directory is not one of its writable roots. Network-enabled
+  profiles use the non-elevated restricted-token path, which installs no accounts
+  and raises no prompt.
   Restricted-network profiles must use Codex's elevated offline-account
   path, whose first launch provisions the account and installs persistent WFP
   filters after UAC consent. A plugin process must never be that first launch:
