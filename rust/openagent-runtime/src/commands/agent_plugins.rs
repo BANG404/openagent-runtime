@@ -86,7 +86,18 @@ fn merge_builtin_and_installed_plugins(
             builtin.license = overlay.license.or(builtin.license);
             builtin.author = overlay.author.or(builtin.author);
             builtin.keywords = overlay.keywords;
-            builtin.capabilities.extend(overlay.capabilities);
+            // Capabilities are a union rather than a concatenation. The builtin
+            // names what the Runtime owns for that product capability and the
+            // package names what it ships, so a package that restates a product
+            // token is saying something true, and the merged declaration should
+            // read as the set it means. Today's consumers match with `any` and
+            // the plugin card does not render this list, so the repetition was
+            // inert; the exposed summary is what would have carried it forward.
+            for capability in overlay.capabilities {
+                if !builtin.capabilities.contains(&capability) {
+                    builtin.capabilities.push(capability);
+                }
+            }
             builtin.commands.extend(overlay.commands);
             builtin.command_specs.extend(overlay.command_specs);
             builtin.message_policies.extend(overlay.message_policies);
@@ -338,6 +349,24 @@ mod tests {
                 "a claimed overlay must not also appear as a standalone package"
             );
         }
+    }
+
+    #[test]
+    fn a_claimed_overlay_unions_capabilities_without_repeating_them() {
+        // The product packages may name their own components beside the product
+        // capability the builtin already names, so the merged list is a set with
+        // the builtin's tokens first.
+        let mut overlay = installed_plugin("chat-groups", Some("chat-groups"));
+        overlay.capabilities = vec!["chat-groups".to_string(), "skills".to_string()];
+        let plugins = merged(vec![overlay], &Config::default());
+        let chat_groups = plugins
+            .iter()
+            .find(|plugin| plugin.id == "chat-groups")
+            .expect("the builtin stays present");
+        assert_eq!(
+            chat_groups.capabilities,
+            vec!["chat-groups".to_string(), "skills".to_string()]
+        );
     }
 
     #[test]
