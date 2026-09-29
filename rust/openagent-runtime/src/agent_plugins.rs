@@ -101,6 +101,26 @@ pub struct AgentPluginDaemonSummary {
     pub capabilities: Vec<String>,
 }
 
+/// The OS-ready launch shape of an executable an installed package declares.
+///
+/// A manifest names a file inside the package, not a runnable program, and a
+/// JavaScript launcher is where that distinction becomes real: no platform this
+/// product ships on executes a `.mjs` file, so the interpreter that runs it is
+/// part of the shape. Resolving it here, once, is what the daemon supervisor and
+/// the reserved MCP client both consume, so neither re-derives the rule and
+/// neither can start something the package did not declare.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginExecutable {
+    /// The program to start: the package's own file, or its interpreter.
+    pub program: String,
+    /// Arguments the caller's own arguments follow.
+    pub args: Vec<String>,
+    /// Canonical package root the program resolves inside.
+    pub root: String,
+    /// `<OPENAGENT_HOME>/plugin-data/<plugin>`, the package's writable state.
+    pub data_root: String,
+}
+
 /// Resolved launch information for a daemon declared by an installed plugin.
 /// The executable path is canonicalized inside the package root so hosts can
 /// supervise the process without interpreting untrusted manifest paths.
@@ -112,6 +132,9 @@ pub struct AgentPluginDaemonLaunch {
     pub args: Vec<String>,
     pub transport: String,
     pub capabilities: Vec<String>,
+    /// The package's own writable directory, so the daemon can keep durable
+    /// state without writing into the immutable package it was loaded from.
+    pub data_root: String,
     /// The kernel policy resolved for this daemon at launch time. Serialization
     /// deliberately omits it: the policy is a runtime decision, and a consumer
     /// that only read a serialized launch would not have resolved one.
@@ -3067,6 +3090,139 @@ pub async fn install_marketplace_plugin(
     result
 }
 
+/// A daemon contract read back from an installed package.
+struct InstalledPluginDaemon {
+    plugin_id: String,
+    root: PathBuf,
+    capabilities: Vec<String>,
+    daemon: AgentPluginDaemonSummary,
+    executable: AgentPluginExecutable,
+}
+
+/// Read one enabled installed package's daemon contract.
+///
+/// This is the only place a declared daemon command becomes a path, so package
+/// containment is decided once: the file must canonicalize inside the package
+/// root and be a file. Everything else a launch needs is derived from the result
+/// rather than from the manifest again.
+async fn load_installed_plugin_daemon(
+    packages_root: &Path,
+    data_root: &Path,
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    plugin_id: &str,
+) -> Result<InstalledPluginDaemon, String> {
+    let installed = load_installed_plugins(packages_root, data_root).await;
+    let plugin = installed
+        .iter()
+        .find(|plugin| {
+            plugin.summary.id == plugin_id
+                && enabled_plugins.get(plugin_id).copied().unwrap_or(true)
+                && plugin.summary.error.is_none()
+        })
+        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' is not installed or enabled"))?;
+    let (root, executable) = package_executable(plugin, data_root)?;
+    let daemon = plugin
+        .summary
+        .daemon
+        .clone()
+        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' does not declare a daemon"))?;
+    Ok(InstalledPluginDaemon {
+        plugin_id: plugin.summary.id.clone(),
+        root,
+        capabilities: plugin.summary.capabilities.clone(),
+        daemon,
+        executable,
+    })
+}
+
+/// Resolve the executable of the daemon contract an installed package declares,
+/// from a package list the caller has already loaded.
+///
+/// A reserved product capability runs a second process from the same package as
+/// the daemon — the Cua client attaches to the daemon the host supervises — so
+/// its mount point needs the package's executable without the daemon's
+/// arguments. Reading it out of the caller's snapshot keeps one walk of the
+/// packages root for the package's own MCP servers and for this entry, so the
+/// two cannot disagree about which file the package ships.
+///
+/// The executable belongs to the package: a reserved capability starts the file
+/// the manifest names or it does not start, whatever configuration holds.
+pub fn resolve_plugin_executable(
+    installed: &[LoadedAgentPlugin],
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    plugin_id: &str,
+    data_root: &Path,
+) -> Result<AgentPluginExecutable, String> {
+    let plugin = installed
+        .iter()
+        .find(|plugin| {
+            plugin.summary.id == plugin_id
+                && enabled_plugins.get(plugin_id).copied().unwrap_or(true)
+                && plugin.summary.error.is_none()
+        })
+        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' is not installed or enabled"))?;
+    package_executable(plugin, data_root).map(|(_, executable)| executable)
+}
+
+/// The canonical package root paired with the executable the package declares.
+///
+/// This is the only place a declared command becomes a path, so package
+/// containment is decided once: the file must canonicalize inside the package
+/// root and be a file. Consumers derive everything else from the result rather
+/// than reading the manifest again.
+fn package_executable(
+    plugin: &LoadedAgentPlugin,
+    data_root: &Path,
+) -> Result<(PathBuf, AgentPluginExecutable), String> {
+    let daemon = plugin.summary.daemon.as_ref().ok_or_else(|| {
+        format!(
+            "Agent Plugin '{}' does not declare a daemon",
+            plugin.summary.id
+        )
+    })?;
+    let root = std::fs::canonicalize(&plugin.summary.path)
+        .map_err(|error| format!("failed to resolve plugin root: {error}"))?;
+    let command = std::fs::canonicalize(root.join(&daemon.command)).map_err(|error| {
+        format!(
+            "failed to resolve daemon command '{}': {error}",
+            daemon.command
+        )
+    })?;
+    if !command.starts_with(&root) || !command.is_file() {
+        return Err("plugin daemon command escapes the package root or is not a file".to_string());
+    }
+    let executable = executable_launch(
+        &root,
+        &command,
+        &plugin_data_root(data_root, &plugin.summary.id)?,
+    );
+    Ok((root, executable))
+}
+
+/// Turn a resolved package file into the program an operating system will run.
+///
+/// The interpreter rule is a heuristic on the file extension, because that is
+/// the only signal the portable manifest format carries: it declares a path, and
+/// there is no field in which a package could name its runtime. The rule matches
+/// what a standalone installation of these launchers already is — a JavaScript
+/// entry point run by the user's own `node` — so a package and a hand-installed
+/// driver are the same thing, and no package can reach a different interpreter by
+/// naming one.
+fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPluginExecutable {
+    let command = command.to_string_lossy().into_owned();
+    let scripted = command.ends_with(".mjs") || command.ends_with(".js");
+    AgentPluginExecutable {
+        program: if scripted {
+            "node".to_string()
+        } else {
+            command.clone()
+        },
+        args: if scripted { vec![command] } else { Vec::new() },
+        root: root.to_string_lossy().into_owned(),
+        data_root: data_root.to_string_lossy().into_owned(),
+    }
+}
+
 /// Resolve one enabled installed plugin daemon for a host supervisor.
 ///
 /// The returned launch carries the kernel process policy resolved for the
@@ -3079,43 +3235,28 @@ pub async fn resolve_installed_plugin_daemon(
     launch: &PluginProcessLaunch,
     plugin_id: &str,
 ) -> Result<AgentPluginDaemonLaunch, String> {
-    let plugins = load_installed_plugins(packages_root, data_root).await;
-    let plugin = plugins
-        .into_iter()
-        .find(|plugin| {
-            plugin.summary.id == plugin_id
-                && enabled_plugins.get(plugin_id).copied().unwrap_or(true)
-                && plugin.summary.error.is_none()
-        })
-        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' is not installed or enabled"))?;
-    let daemon = plugin
-        .summary
-        .daemon
-        .ok_or_else(|| format!("Agent Plugin '{plugin_id}' does not declare a daemon"))?;
-    let root = std::fs::canonicalize(&plugin.summary.path)
-        .map_err(|error| format!("failed to resolve plugin root: {error}"))?;
-    let command = std::fs::canonicalize(root.join(&daemon.command)).map_err(|error| {
-        format!(
-            "failed to resolve daemon command '{}': {error}",
-            daemon.command
-        )
-    })?;
-    if !command.starts_with(&root) || !command.is_file() {
-        return Err("plugin daemon command escapes the package root or is not a file".to_string());
-    }
+    let resolved =
+        load_installed_plugin_daemon(packages_root, data_root, enabled_plugins, plugin_id).await?;
     let process_identity = plugin_process_identity(
-        &plugin.summary.id,
-        &root,
+        &resolved.plugin_id,
+        &resolved.root,
         data_root,
-        &plugin.summary.capabilities,
+        &resolved.capabilities,
     )?;
     Ok(AgentPluginDaemonLaunch {
-        plugin_id: plugin.summary.id,
-        root: root.to_string_lossy().into_owned(),
-        command: command.to_string_lossy().into_owned(),
-        args: daemon.args,
-        transport: daemon.transport,
-        capabilities: daemon.capabilities,
+        plugin_id: resolved.plugin_id,
+        root: resolved.executable.root.clone(),
+        command: resolved.executable.program.clone(),
+        args: resolved
+            .executable
+            .args
+            .iter()
+            .cloned()
+            .chain(resolved.daemon.args)
+            .collect(),
+        transport: resolved.daemon.transport,
+        capabilities: resolved.daemon.capabilities,
+        data_root: resolved.executable.data_root.clone(),
         process_policy: launch.resolve(&process_identity),
     })
 }
@@ -4875,6 +5016,102 @@ mod tests {
                 .is_none(),
             "a resolved policy is a runtime decision, not part of the launch contract"
         );
+    }
+
+    #[tokio::test]
+    async fn a_scripted_package_launcher_reaches_the_host_as_a_node_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("cua-driver");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"cua-driver","extensions":{{"openagent":{{"daemon":{{"command":"bin/cua-driver.mjs","args":["serve","--embedded"],"capabilities":["desktop-control"],"transport":"socket"}}}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/cua-driver.mjs"), "export {};\n");
+        let enabled = std::collections::BTreeMap::from([("cua-driver".to_string(), true)]);
+
+        let executable = resolve_plugin_executable(
+            &load_installed_plugins(&packages, &data).await,
+            &enabled,
+            "cua-driver",
+            &data,
+        )
+        .expect("the installed package supplies its own launcher");
+
+        assert_eq!(
+            executable.program, "node",
+            "no supported platform executes a .mjs file, so the interpreter is part of the shape"
+        );
+        assert_eq!(executable.args.len(), 1);
+        assert!(executable.args[0].ends_with("cua-driver.mjs"));
+        assert!(Path::new(&executable.args[0]).is_absolute());
+        assert!(
+            Path::new(&executable.data_root).ends_with(Path::new("plugin-data").join("cua-driver")),
+            "the package's writable root is the one every other plugin process uses: {}",
+            executable.data_root
+        );
+
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(temp.path().to_path_buf()),
+            None,
+        );
+        let daemon =
+            resolve_installed_plugin_daemon(&packages, &data, &enabled, &launch, "cua-driver")
+                .await
+                .expect("the reserved daemon resolves through the same launcher");
+        assert_eq!(daemon.command, "node");
+        assert_eq!(
+            daemon.args.len(),
+            3,
+            "the launcher precedes the arguments the package declared: {:?}",
+            daemon.args
+        );
+        assert!(daemon.args[0].ends_with("cua-driver.mjs"));
+        assert_eq!(
+            daemon.args[1..],
+            ["serve".to_string(), "--embedded".to_string()]
+        );
+        assert_eq!(daemon.data_root, executable.data_root);
+    }
+
+    #[tokio::test]
+    async fn a_reserved_capability_without_its_package_names_what_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let enabled = std::collections::BTreeMap::from([("cua-driver".to_string(), true)]);
+
+        let absent = resolve_plugin_executable(
+            &load_installed_plugins(&packages, &data).await,
+            &enabled,
+            "cua-driver",
+            &data,
+        )
+        .expect_err("an uninstalled package resolves to nothing");
+        assert!(absent.contains("cua-driver"), "{absent}");
+        assert!(absent.contains("not installed"), "{absent}");
+
+        let root = packages.join("cua-driver");
+        write(
+            &root.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"cua-driver"}}"#),
+        );
+        let installed = load_installed_plugins(&packages, &data).await;
+        let no_daemon = resolve_plugin_executable(&installed, &enabled, "cua-driver", &data)
+            .expect_err("a package that declares no executable cannot supply one");
+        assert!(
+            no_daemon.contains("does not declare a daemon"),
+            "{no_daemon}"
+        );
+
+        let disabled = std::collections::BTreeMap::from([("cua-driver".to_string(), false)]);
+        let off = resolve_plugin_executable(&installed, &disabled, "cua-driver", &data)
+            .expect_err("a disabled package does not start a reserved capability");
+        assert!(off.contains("not installed or enabled"), "{off}");
     }
 
     #[test]

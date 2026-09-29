@@ -547,7 +547,19 @@ state transition over reconciliation or reconstruction heuristics.
   topology is the one recorded `Unmanaged` exemption, carrying a fixed reason
   constant because a private Windows desktop or Seatbelt's accessibility denial
   removes its only function; never let that exemption become the default for
-  another plugin identity. Product
+  another plugin identity. The exemption names an identity, never a program: a
+  reserved capability's executable is resolved from its installed package when
+  MCP servers are mounted, so its stored `command` is replaced before any spawn
+  and a bare token that only resolved because a host prepended its own directory
+  to `PATH` no longer decides which file runs. Resolution reads the same package
+  snapshot the package's own servers are merged from and reuses the daemon
+  path's canonicalize-and-contain rules, so a reserved client cannot start
+  anything outside its package. An entry whose package, launcher, or daemon
+  declaration is missing is disabled with a named `tracing::error!` instead of
+  being started, and the settings probe applies the identical substitution so a
+  manual test cannot disagree with the mount. The package's writable root is
+  exported to that child as `PLUGIN_DATA`, because a launcher that has to fetch
+  the program it runs must not write into the package it was loaded from. Product
   bootstrap registers `NativeProcessSandbox` on every supported platform. Linux
   requires a trusted `bwrap` outside writable roots and uses a network namespace
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and

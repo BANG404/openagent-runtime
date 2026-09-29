@@ -364,6 +364,42 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch));
 }
 
+/// Point a reserved product capability entry at the executable its installed
+/// package ships.
+///
+/// The entry keeps the product's client topology — the client subcommand and the
+/// endpoint this run's daemon listens on — and never a program: a package
+/// supplies its own launcher, so the stored `command` is replaced by the one the
+/// package declares and can no longer be redirected by configuration. The
+/// package's writable directory is exported to the child as `PLUGIN_DATA` for
+/// the same reason the daemon launch carries it: a launcher that has to fetch the
+/// program it runs must not write into the immutable package it was loaded from.
+fn apply_reserved_plugin_executable(
+    roots: Option<&crate::agent_plugins::AgentPluginRoots>,
+    installed: &[crate::agent_plugins::LoadedAgentPlugin],
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    server: &mut McpServerConfig,
+) -> Result<(), String> {
+    let roots = roots
+        .ok_or_else(|| "no Agent Plugin package root is configured for this runtime".to_string())?;
+    let executable = crate::agent_plugins::resolve_plugin_executable(
+        installed,
+        enabled_plugins,
+        crate::agent_plugins::CUA_DRIVER_ID,
+        &roots.data,
+    )?;
+    server.command = executable.program;
+    server.args = executable
+        .args
+        .into_iter()
+        .chain(std::mem::take(&mut server.args))
+        .collect();
+    server
+        .env
+        .insert("PLUGIN_DATA".to_string(), executable.data_root);
+    Ok(())
+}
+
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
     let mut servers = config.mcp.servers.clone();
     servers.retain(|server| {
@@ -374,23 +410,49 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
                 .and_then(|id| id.split(':').next())
                 .is_none_or(|id| crate::config::agent_plugin_enabled(config, id))
     });
-    if !crate::config::agent_plugin_enabled(config, crate::agent_plugins::CUA_DRIVER_ID) {
+    let reserved_enabled =
+        crate::config::agent_plugin_enabled(config, crate::agent_plugins::CUA_DRIVER_ID);
+    if !reserved_enabled {
         servers.retain(|server| server.id != crate::agent_plugins::CUA_DRIVER_ID);
     }
-    if let Some(roots) = &state.agent_plugin_roots {
-        for plugin in
+    let installed = match &state.agent_plugin_roots {
+        Some(roots) => {
             crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
-        {
-            if !config
-                .agent_plugins_enabled
-                .get(&plugin.summary.id)
-                .copied()
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            servers.extend(plugin.mcp_servers);
         }
+        // Without a package root there is no installed package, so a reserved
+        // entry resolves to nothing rather than to whatever its stored command
+        // happens to name on this machine's `PATH`.
+        None => Vec::new(),
+    };
+    if reserved_enabled {
+        for server in servers
+            .iter_mut()
+            .filter(|server| server.id == crate::agent_plugins::CUA_DRIVER_ID)
+        {
+            if let Err(reason) = apply_reserved_plugin_executable(
+                state.agent_plugin_roots.as_ref(),
+                &installed,
+                &config.agent_plugins_enabled,
+                server,
+            ) {
+                server.enabled = false;
+                tracing::error!(
+                    "[MCP] '{}' will not start, so its tools are unavailable: {reason}",
+                    crate::agent_plugins::CUA_DRIVER_ID
+                );
+            }
+        }
+    }
+    for plugin in installed {
+        if !config
+            .agent_plugins_enabled
+            .get(&plugin.summary.id)
+            .copied()
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        servers.extend(plugin.mcp_servers);
     }
     servers
 }
@@ -414,10 +476,29 @@ pub async fn save_mcp_servers(
 
 pub async fn test_mcp_server(
     state: &AppState,
-    server: McpServerConfig,
+    mut server: McpServerConfig,
 ) -> Result<mcp::McpProbeResult, String> {
-    // Probe through the same confinement the connection will use, so a passing
-    // test cannot be followed by a plugin server that never starts.
+    // Probe through the same resolution and confinement the connection will use,
+    // so a passing test cannot be followed by a plugin server that never starts.
+    // A manual probe carries whatever the settings UI holds, which for a reserved
+    // capability is the client topology rather than a package executable, so the
+    // stored command is replaced here exactly as it is at mount time and an
+    // unresolvable package reports why instead of probing a `PATH` lookup.
+    if server.id == crate::agent_plugins::CUA_DRIVER_ID {
+        let installed = match &state.agent_plugin_roots {
+            Some(roots) => {
+                crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
+            }
+            None => Vec::new(),
+        };
+        let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+        apply_reserved_plugin_executable(
+            state.agent_plugin_roots.as_ref(),
+            &installed,
+            &enabled_plugins,
+            &mut server,
+        )?;
+    }
     let launch = state.plugin_process_launch().await;
     mcp::probe_mcp_server(&server, Some(&launch)).await
 }
@@ -709,8 +790,115 @@ pub(super) async fn list_workspace_files_from_root(
 
 #[cfg(test)]
 mod tests {
-    use super::workspace_media_mime;
+    use super::{apply_reserved_plugin_executable, workspace_media_mime};
+    use crate::agent_plugins::{
+        AgentPluginRoots, LoadedAgentPlugin, CUA_DRIVER_ID, PLUGIN_SCHEMA_1_0,
+    };
+    use crate::config::McpServerConfig;
+    use std::collections::BTreeMap;
     use std::path::Path;
+
+    /// The reserved entry as it is persisted: the product's client topology and a
+    /// bare command token that only ever worked because a host prepended its own
+    /// driver directory to `PATH`.
+    fn persisted_reserved_entry() -> McpServerConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": CUA_DRIVER_ID,
+            "name": "Cua Driver",
+            "transport": "stdio",
+            "command": CUA_DRIVER_ID,
+            "args": ["mcp", "--embedded", "--socket", "\\\\.\\pipe\\openagent-cua"],
+            "plugin_owned": true,
+        }))
+        .expect("the persisted reserved entry deserializes")
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    async fn installed_driver_package(roots: &AgentPluginRoots) -> Vec<LoadedAgentPlugin> {
+        let root = roots.packages.join(CUA_DRIVER_ID);
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"{CUA_DRIVER_ID}","extensions":{{"openagent":{{"daemon":{{"command":"bin/cua-driver.mjs","args":["serve","--embedded"],"capabilities":["desktop-control"],"transport":"socket"}}}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/cua-driver.mjs"), "export {};\n");
+        crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
+    }
+
+    #[tokio::test]
+    async fn a_reserved_entry_runs_the_executable_its_package_ships() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = AgentPluginRoots::under(temp.path());
+        let installed = installed_driver_package(&roots).await;
+        let enabled = BTreeMap::from([(CUA_DRIVER_ID.to_string(), true)]);
+        let mut server = persisted_reserved_entry();
+
+        apply_reserved_plugin_executable(Some(&roots), &installed, &enabled, &mut server)
+            .expect("the installed package supplies the client executable");
+
+        assert_eq!(
+            server.command, "node",
+            "the stored bare command never starts: the package names the program, so a stale or \
+             hostile `command` cannot be reached through this machine's `PATH`"
+        );
+        assert_eq!(server.args.len(), 5);
+        assert!(server.args[0].ends_with("cua-driver.mjs"));
+        assert!(Path::new(&server.args[0]).is_absolute());
+        assert_eq!(
+            server.args[1..],
+            [
+                "mcp".to_string(),
+                "--embedded".to_string(),
+                "--socket".to_string(),
+                "\\\\.\\pipe\\openagent-cua".to_string(),
+            ],
+            "the client topology the entry persists survives after the launcher"
+        );
+        assert_eq!(
+            server.env.get("PLUGIN_DATA"),
+            Some(
+                &std::fs::canonicalize(roots.data.join(CUA_DRIVER_ID))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            "a launcher that has to fetch its program caches it outside the package"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_entry_without_its_package_reports_the_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = AgentPluginRoots::under(temp.path());
+        let enabled = BTreeMap::new();
+
+        let mut server = persisted_reserved_entry();
+        let missing =
+            apply_reserved_plugin_executable(Some(&roots), &[], &enabled, &mut server).unwrap_err();
+        assert!(missing.contains(CUA_DRIVER_ID), "{missing}");
+        assert!(missing.contains("not installed"), "{missing}");
+
+        let mut server = persisted_reserved_entry();
+        let unrooted =
+            apply_reserved_plugin_executable(None, &[], &enabled, &mut server).unwrap_err();
+        assert!(unrooted.contains("package root"), "{unrooted}");
+
+        let installed = installed_driver_package(&roots).await;
+        let mut server = persisted_reserved_entry();
+        apply_reserved_plugin_executable(Some(&roots), &installed, &enabled, &mut server)
+            .expect("a package with no enablement entry of its own is enabled");
+
+        let off = BTreeMap::from([(CUA_DRIVER_ID.to_string(), false)]);
+        let mut server = persisted_reserved_entry();
+        let refused = apply_reserved_plugin_executable(Some(&roots), &installed, &off, &mut server)
+            .unwrap_err();
+        assert!(refused.contains("not installed or enabled"), "{refused}");
+    }
 
     #[test]
     fn identifies_supported_image_and_video_media() {
