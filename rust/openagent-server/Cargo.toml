@@ -10,6 +10,16 @@ publish = false
 name = "openagent-server"
 path = "src/main.rs"
 
+# On Windows and Linux a confined plugin process is started by re-running the
+# spawning executable in a hidden wrapper mode, and that mode has to be
+# dispatched before an async runtime exists. The confinement test must therefore
+# be the process that spawns the child, which a libtest-harnessed binary cannot
+# be; it runs its own `main` instead.
+[[test]]
+name = "plugin_process_confinement"
+path = "tests/plugin_process_confinement.rs"
+harness = false
+
 [dependencies]
 openagent-app = { path = "../openagent-app" }
 openagent-runtime = { path = "../openagent-runtime" }

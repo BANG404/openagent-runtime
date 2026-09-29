@@ -721,6 +721,20 @@ state transition over reconciliation or reconstruction heuristics.
   not show rather than treating it as passing, and treat each arm's leftover
   processes as a measurement hazard: reap every recorded pid before the next arm
   and only ones still running, so a recycled pid is never signalled.
+- The plugin confinement boundary is exercised end to end, not inferred from its
+  parts. `rust/openagent-server/tests/plugin_process_confinement.rs` loads a
+  fixture package whose `mcp.json` starts a Node stdio server, and asserts the
+  MCP handshake and `tools/list` complete through the confined pipe while the
+  child can write its own data root and neither the package nor an outside
+  control file. It is declared with `harness = false` because Windows and Linux
+  start a confined process by re-running the spawning executable in a hidden
+  wrapper mode, and that mode must be dispatched before an async runtime exists.
+  Windows needs no gate — the network-enabled tier is the restricted-token
+  backend, which provisions nothing — while Linux and macOS are gated by
+  `OPENAGENT_BWRAP_INTEGRATION` and `OPENAGENT_SEATBELT_INTEGRATION`. Judge a
+  refused write by what the path holds, not by whether it exists: the outside
+  control file is written by the parent first, so an existence check would fail
+  on a correct run.
 
 ## Attachments and compatibility
 
