@@ -3243,7 +3243,25 @@ fn version_parts(value: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Whether `latest` outranks `current` under SemVer precedence.
+///
+/// Comparing numeric components alone reports a prerelease as newer than the
+/// release it precedes, so `1.0.0-beta.1` would be offered as an update to
+/// `1.0.0` and accepted by the updater. A release outranks its own prerelease,
+/// prerelease identifiers compare numerically then ASCII-lexically, and build
+/// metadata is ignored. `Version`'s own `Ord` compares build metadata, so the
+/// comparison goes through `cmp_precedence` to match the specification.
+///
+/// The plugin format leaves `version` free-form, so a value that is not SemVer
+/// keeps the numeric-component comparison rather than being rejected or
+/// silently treated as older.
 fn version_is_newer(current: &str, latest: &str) -> bool {
+    if let (Ok(current), Ok(latest)) = (
+        semver::Version::parse(current.trim_start_matches(['v', 'V'])),
+        semver::Version::parse(latest.trim_start_matches(['v', 'V'])),
+    ) {
+        return latest.cmp_precedence(&current) == std::cmp::Ordering::Greater;
+    }
     let mut current_parts = version_parts(current);
     let mut latest_parts = version_parts(latest);
     let width = current_parts.len().max(latest_parts.len());
@@ -4853,6 +4871,48 @@ mod tests {
         assert!(version_is_newer("0.28.2", "0.30.1"));
         assert!(!version_is_newer("1.0.0", "v1.0.0"));
         assert!(!version_is_newer("1.2.0", "1.1.9"));
+    }
+
+    #[test]
+    fn release_precedence_follows_semver() {
+        // A release outranks its own prerelease, in both directions.
+        assert!(!version_is_newer("1.0.0", "1.0.0-beta.1"));
+        assert!(!version_is_newer("1.0.0", "1.0.0-beta.1+build.5"));
+        assert!(version_is_newer("1.0.0-beta.1", "1.0.0"));
+        assert!(version_is_newer("1.0.0-beta.1", "v1.0.0"));
+
+        // Build metadata changes no precedence.
+        assert!(!version_is_newer("1.0.0", "1.0.0+build.5"));
+        assert!(!version_is_newer("1.0.0+build.5", "1.0.0+build.6"));
+        assert!(version_is_newer("1.0.0+build.5", "1.0.1"));
+
+        // Numeric identifiers compare as numbers, not as text.
+        assert!(version_is_newer("1.0.0-beta.2", "1.0.0-beta.11"));
+        assert!(version_is_newer("1.0.0-2", "1.0.0-11"));
+
+        // A numeric identifier ranks below an alphanumeric one, and a shorter
+        // prerelease ranks below a longer one that shares its prefix.
+        assert!(version_is_newer("1.0.0-1", "1.0.0-alpha"));
+        assert!(!version_is_newer("1.0.0-alpha", "1.0.0-1"));
+        assert!(version_is_newer("1.0.0-alpha", "1.0.0-alpha.1"));
+        assert!(version_is_newer("1.0.0-alpha", "1.0.0-beta"));
+
+        // A value the format allows but SemVer does not keeps the numeric
+        // comparison instead of panicking or being treated as older.
+        for (current, latest) in [
+            ("", ""),
+            ("nightly", "nightly"),
+            ("1.0", "1.0.0"),
+            ("v1.0.0.0", "1.0.0"),
+            ("1.0.0-01", "1.0.0-01"),
+            ("release-2024", "release-2025"),
+        ] {
+            let _ = version_is_newer(current, latest);
+            let _ = version_is_newer(latest, current);
+        }
+        assert!(!version_is_newer("1.0", "1.0.0"));
+        assert!(version_is_newer("1.0", "1.0.1"));
+        assert!(version_is_newer("release-2024", "release-2025"));
     }
 
     #[test]

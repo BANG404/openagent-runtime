@@ -58,6 +58,9 @@ regex = "1"
 http = "1"
 mime_guess = "2"
 percent-encoding = "2"
+# Release precedence. `Version`'s own `Ord` compares build metadata, so the
+# version comparison must call `cmp_precedence` instead.
+semver = "1"
 chrono = { version = "0.4", features = ["clock"] }
 os_info = { version = "3.15.0", default-features = false }
 diffy = "0.3"
