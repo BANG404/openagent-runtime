@@ -129,6 +129,12 @@ pub struct AgentPluginDaemonLaunch {
     pub plugin_id: String,
     pub root: String,
     pub command: String,
+    /// The launcher's own arguments, which `args` already carries ahead of the
+    /// daemon's: a caller that starts the same package for something other than
+    /// this daemon substitutes its subcommand between these and its own, instead
+    /// of re-deriving the interpreter the kernel resolved. A host that re-derives
+    /// it is how `node` ends up being started as if it were the package file.
+    pub launcher_args: Vec<String>,
     pub args: Vec<String>,
     pub transport: String,
     pub capabilities: Vec<String>,
@@ -3247,6 +3253,7 @@ pub async fn resolve_installed_plugin_daemon(
         plugin_id: resolved.plugin_id,
         root: resolved.executable.root.clone(),
         command: resolved.executable.program.clone(),
+        launcher_args: resolved.executable.args.clone(),
         args: resolved
             .executable
             .args
@@ -5075,6 +5082,11 @@ mod tests {
             daemon.args[1..],
             ["serve".to_string(), "--embedded".to_string()]
         );
+        // A caller that starts the same package for another purpose — the host
+        // stops the daemon through the launcher it started — takes the launcher's
+        // own arguments from the descriptor instead of re-deriving `node` from a
+        // file extension it no longer sees.
+        assert_eq!(daemon.launcher_args, executable.args);
         assert_eq!(daemon.data_root, executable.data_root);
     }
 

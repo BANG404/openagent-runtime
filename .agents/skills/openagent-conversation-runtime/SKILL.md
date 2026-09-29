@@ -566,7 +566,11 @@ state transition over reconciliation or reconstruction heuristics.
   to `PATH` no longer decides which file runs. Resolution reads the same package
   snapshot the package's own servers are merged from and reuses the daemon
   path's canonicalize-and-contain rules, so a reserved client cannot start
-  anything outside its package. An entry whose package, launcher, or daemon
+  anything outside its package. The daemon launch descriptor carries the
+  launcher's own arguments apart from the arguments the package declared for the
+  daemon, so a host that starts the same package for a different subcommand —
+  stopping the daemon it started — takes the resolved interpreter prefix from
+  the kernel instead of re-deriving it from a file extension it no longer sees. An entry whose package, launcher, or daemon
   declaration is missing is disabled with a named `tracing::error!` instead of
   being started, and the settings probe applies the identical substitution so a
   manual test cannot disagree with the mount. The package's writable root is
