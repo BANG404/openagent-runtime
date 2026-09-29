@@ -348,6 +348,14 @@ async fn run_plugin_flow(
             super::goals::emit_goal_run_updated(state, &conv_id, "plugin-flow", flow_state);
         }
 
+        // The step reports completion from the state the previous turn left
+        // behind, so the flow ends here rather than spending a turn on a prompt
+        // that can only wind down. The first iteration always runs: a flow must
+        // produce at least one turn.
+        if step.done && iteration > 1 {
+            break;
+        }
+
         let first = iteration == 1;
         let user_msg_id = if first {
             user_message_id
@@ -414,11 +422,7 @@ async fn run_plugin_flow(
         .await?;
         conv_id = outcome.conv_id.clone();
         last_output = outcome.persisted_response.clone();
-        if step.done
-            || outcome.was_cancelled
-            || outcome.interrupted
-            || outcome.stream_error.is_some()
-        {
+        if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
         parent_checkpoint_id = super::goals::latest_checkpoint_id(state, &conv_id).await;
