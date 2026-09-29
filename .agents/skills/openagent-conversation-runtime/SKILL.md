@@ -687,6 +687,24 @@ state transition over reconciliation or reconstruction heuristics.
   Keep elevated workspace fixtures beneath the checkout rather than
   `RUNNER_TEMP`, whose inherited runner-account-only deny ACEs can override the
   capability allow ACE being tested.
+- Reclamation of a sandboxed child is measured, not assumed.
+  `rust/openagent-server/tests/windows_sandbox_reclamation.rs` (gated by
+  `OPENAGENT_WINDOWS_RECLAMATION_INTEGRATION`, run with `--nocapture`) runs a child that
+  never reads stdin against three teardown arms and reports one
+  `OPENAGENT_RECLAMATION_DIAGNOSTIC` line per arm; keep it a measurement that
+  prints the outcome rather than a test that asserts a chosen one, because the
+  pinned stdio bridge turns stdin EOF into `close_stdin()` and keeps waiting for
+  the child, so which event reclaims the sandbox tree is empirical at each pin.
+  On the restricted-token tier terminating the wrapper reclaims the child while
+  closing its stdin does not end the wrapper, so termination — never EOF — is the
+  reclamation path a host teardown must use. The elevated tier needs provisioned
+  sandbox state and its first launch can raise an elevation prompt, so that arm
+  reports `provisioned=false` and is never the launch that provisions; an
+  operator who has provisioned a state root names it in
+  `OPENAGENT_WINDOWS_RECLAMATION_STATE_ROOT`. Record what an unmeasured tier did
+  not show rather than treating it as passing, and treat each arm's leftover
+  processes as a measurement hazard: reap every recorded pid before the next arm
+  and only ones still running, so a recycled pid is never signalled.
 
 ## Attachments and compatibility
 
