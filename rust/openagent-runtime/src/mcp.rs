@@ -5,6 +5,10 @@ use crate::chat_groups::{
 };
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
+use crate::plugin_process_policy::{
+    reserved_plugin_process_exemption, ManagedPluginProcess, PluginProcessIdentity,
+    PluginProcessLaunch, PluginProcessPolicy,
+};
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::sub_agent::{ChatGroupStartTool, CreateRoleTool, SearchRolesTool};
@@ -27,6 +31,7 @@ use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::ServiceExt;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -430,10 +435,100 @@ fn build_same_origin_http_client() -> Result<reqwest_mcp::Client, String> {
         .map_err(|error| format!("failed to build MCP HTTP client: {error}"))
 }
 
-fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, String> {
+/// Whether this entry belongs to a plugin capability surface.
+fn is_plugin_owned_server(cfg: &McpServerConfig) -> bool {
+    cfg.plugin_owned || cfg.id.starts_with("plugin:")
+}
+
+/// The confinement the kernel will apply to this entry's process.
+struct StdioConfinement<'a> {
+    identity: &'a PluginProcessIdentity,
+    policy: ManagedPluginProcess,
+    sandbox: SharedProcessSandbox,
+}
+
+/// Decide how a plugin-owned stdio server may start.
+///
+/// The identity is stamped only by the trusted package loader, so a plugin-owned
+/// entry without one did not come from a package walk and there is no policy to
+/// enforce; refusing it is what keeps "no plugin process starts unconfined by
+/// omission" true rather than aspirational. User-authored entries and recorded
+/// exemptions still spawn exactly as before.
+fn resolve_stdio_confinement<'a>(
+    cfg: &'a McpServerConfig,
+    launch: Option<&PluginProcessLaunch>,
+) -> Result<Option<StdioConfinement<'a>>, String> {
+    if let Some(reason) = reserved_plugin_process_exemption(&cfg.id) {
+        tracing::info!(
+            "[MCP] '{}' launches outside the process sandbox: {}",
+            cfg.id,
+            reason
+        );
+        return Ok(None);
+    }
+
+    let Some(identity) = cfg.plugin_process.as_ref() else {
+        if is_plugin_owned_server(cfg) {
+            return Err(format!(
+                "plugin-owned MCP server '{}' carries no kernel process identity, \
+                 so its confinement policy cannot be resolved",
+                cfg.id
+            ));
+        }
+        return Ok(None);
+    };
+
+    let Some(launch) = launch else {
+        return Err(format!(
+            "MCP server '{}' from plugin '{}' cannot start: this runtime exposes no process sandbox",
+            cfg.id,
+            identity.plugin_id()
+        ));
+    };
+
+    match launch.resolve(identity) {
+        PluginProcessPolicy::Unmanaged { reason, .. } => {
+            tracing::warn!(
+                "[MCP] '{}' from plugin '{}' launches outside the process sandbox: {}",
+                cfg.id,
+                identity.plugin_id(),
+                reason
+            );
+            Ok(None)
+        }
+        PluginProcessPolicy::Managed(policy) => {
+            let Some(sandbox) = launch.sandbox() else {
+                return Err(format!(
+                    "plugin '{}' MCP server '{}' cannot be confined: this runtime exposes no process sandbox",
+                    identity.plugin_id(),
+                    cfg.id
+                ));
+            };
+            if let Some(reason) = launch.unsupported_reason(&policy) {
+                return Err(format!(
+                    "plugin '{}' MCP server '{}' cannot be confined: {reason}",
+                    identity.plugin_id(),
+                    cfg.id
+                ));
+            }
+            Ok(Some(StdioConfinement {
+                identity,
+                policy,
+                sandbox: sandbox.clone(),
+            }))
+        }
+    }
+}
+
+async fn build_stdio_transport(
+    cfg: &McpServerConfig,
+    launch: Option<&PluginProcessLaunch>,
+) -> Result<TokioChildProcess, String> {
     if cfg.command.trim().is_empty() {
         return Err("command is empty".to_string());
     }
+
+    let confinement = resolve_stdio_confinement(cfg, launch)?;
 
     // Resolve the executable via PATH so Windows .cmd shims work correctly.
     let mut cmd = rmcp::transport::which_command(&cfg.command)
@@ -443,9 +538,43 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
-    if !cfg.cwd.trim().is_empty() {
-        cmd.current_dir(&cfg.cwd);
+    let cwd = resolve_stdio_cwd(cfg, confinement.as_ref());
+    if let Some(cwd) = &cwd {
+        cmd.current_dir(cwd);
     }
+
+    if let Some(confinement) = &confinement {
+        let policy = &confinement.policy;
+        // The managed backends bind no system temp directory, so the child's
+        // scratch space is part of its confinement and must exist first.
+        tokio::fs::create_dir_all(policy.temp_root())
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot create the plugin scratch directory '{}': {error}",
+                    policy.temp_root().display()
+                )
+            })?;
+        cmd = crate::process_sandbox::prepare_managed_process(
+            cmd,
+            cwd.clone()
+                .unwrap_or_else(|| policy.policy_root().to_path_buf()),
+            policy.profile(),
+            policy.policy_root(),
+            &confinement.sandbox,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "plugin '{}' MCP server '{}' could not be confined: {error}",
+                policy.plugin_id(),
+                cfg.id
+            )
+        })?;
+        policy.apply_process_environment(&mut cmd);
+    }
+
+    // The backends replace the command, so this must follow the preparation.
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -453,6 +582,23 @@ fn build_stdio_transport(cfg: &McpServerConfig) -> Result<TokioChildProcess, Str
     }
 
     TokioChildProcess::new(cmd).map_err(|e| format!("Failed to spawn '{}': {e}", cfg.command))
+}
+
+/// Working directory for a stdio server.
+///
+/// Portable manifests declare `cwd` relative to the package, so the package
+/// root is the consistent default for a confined entry: confining a process
+/// that would otherwise inherit the application's working directory, which no
+/// permission entry needs to cover, would make the launch depend on where the
+/// app happened to start. User-authored entries keep inheriting it.
+fn resolve_stdio_cwd(
+    cfg: &McpServerConfig,
+    confinement: Option<&StdioConfinement<'_>>,
+) -> Option<PathBuf> {
+    if !cfg.cwd.trim().is_empty() {
+        return Some(Path::new(&cfg.cwd).to_path_buf());
+    }
+    confinement.map(|confinement| confinement.identity.package_root().to_path_buf())
 }
 
 pub struct McpConnectionHandle {
@@ -823,12 +969,21 @@ pub async fn read_resource_for_server(
         .map_err(|error| format!("failed to serialize MCP resource: {error}"))
 }
 
-pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHandle> {
+/// Connect every enabled server, confining plugin-owned stdio processes.
+///
+/// `launch` carries the launch-time facts a plugin process policy needs; a
+/// caller that has none passes `None` and plugin-owned entries fail closed.
+pub fn connect_mcp_servers(
+    servers: &[McpServerConfig],
+    launch: Option<&PluginProcessLaunch>,
+) -> Vec<McpConnectionHandle> {
+    let launch = launch.cloned();
     servers
         .iter()
         .filter(|s| s.enabled)
         .map(|cfg| {
             let cfg = cfg.clone();
+            let launch = launch.clone();
             let server_id = cfg.id.clone();
             let plugin_owned = cfg.plugin_owned;
             let tool_server = ToolServer::new().run();
@@ -844,6 +999,9 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
+                // A confined plugin server that cannot start has to be as loud as
+                // the missing tools are: the agent silently loses them otherwise.
+                let plugin_server = is_plugin_owned_server(&cfg);
                 let handler = McpClientHandler::new(mcp_apps_client_info(), tool_server);
 
                 let connect = async {
@@ -859,12 +1017,14 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                             );
                             handler.connect(transport).await.map_err(|e| e.to_string())
                         }
-                        McpTransport::Stdio => match build_stdio_transport(&cfg) {
-                            Ok(transport) => {
-                                handler.connect(transport).await.map_err(|e| e.to_string())
+                        McpTransport::Stdio => {
+                            match build_stdio_transport(&cfg, launch.as_ref()).await {
+                                Ok(transport) => {
+                                    handler.connect(transport).await.map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e),
                             }
-                            Err(e) => Err(e),
-                        },
+                        }
                     }
                 };
                 tokio::pin!(connect);
@@ -928,6 +1088,13 @@ pub fn connect_mcp_servers(servers: &[McpServerConfig]) -> Vec<McpConnectionHand
                             }
                         }
                         tracing::info!("[MCP] '{}' disconnected", name);
+                    }
+                    Err(e) if plugin_server => {
+                        tracing::error!(
+                            "[MCP] '{}' plugin server did not start, its tools are unavailable: {}",
+                            name,
+                            e
+                        );
                     }
                     Err(e) => {
                         tracing::warn!("[MCP] '{}' connection failed: {}", name, e);
@@ -1680,7 +1847,12 @@ pub async fn compose_tool_server_for_role_with_embedding(
     composed
 }
 
-pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, String> {
+/// Probe one server through the same launch path the connection uses, so a
+/// reported result cannot disagree with what the runtime will actually start.
+pub async fn probe_mcp_server(
+    cfg: &McpServerConfig,
+    launch: Option<&PluginProcessLaunch>,
+) -> Result<McpProbeResult, String> {
     let service = match cfg.transport {
         McpTransport::Http => {
             if cfg.url.trim().is_empty() {
@@ -1697,7 +1869,7 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
                 .map_err(|e| format!("Connection failed: {e}"))?
         }
         McpTransport::Stdio => {
-            let transport = build_stdio_transport(cfg)?;
+            let transport = build_stdio_transport(cfg, launch).await?;
             mcp_apps_client_info()
                 .serve(transport)
                 .await
@@ -1744,10 +1916,11 @@ pub async fn probe_mcp_server(cfg: &McpServerConfig) -> Result<McpProbeResult, S
 mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
-        discovery_fingerprint, McpConnectionHandle, McpToolSource, EXECUTION_TIMEOUT_PARAMETER,
-        TOOL_LOAD_NAME,
+        discovery_fingerprint, resolve_stdio_confinement, resolve_stdio_cwd, McpConnectionHandle,
+        McpToolSource, EXECUTION_TIMEOUT_PARAMETER, TOOL_LOAD_NAME,
     };
-    use crate::config::Config;
+    use crate::config::{Config, McpServerConfig};
+    use crate::plugin_process_policy::{PluginProcessIdentity, PluginProcessLaunch};
     use crate::state::SharedRuntimeHandle;
     use rig::tool::rmcp::McpClientHandler;
     use rig::tool::server::ToolServer;
@@ -1900,6 +2073,167 @@ mod tests {
                 "Available through both tool servers".to_string(),
                 Arc::new(serde_json::Map::new()),
             )]))
+        }
+    }
+
+    fn stdio_entry(id: &str, plugin_owned: bool) -> McpServerConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": id,
+            "enabled": true,
+            "transport": "stdio",
+            "command": "bun",
+            "plugin_owned": plugin_owned,
+        }))
+        .expect("a minimal stdio entry must deserialize")
+    }
+
+    fn plugin_identity(root: &std::path::Path) -> PluginProcessIdentity {
+        PluginProcessIdentity::new(
+            "example".to_string(),
+            root.join("plugins").join("example"),
+            root.join("plugin-data").join("example"),
+        )
+    }
+
+    fn confinement_error(cfg: &McpServerConfig, launch: Option<&PluginProcessLaunch>) -> String {
+        match resolve_stdio_confinement(cfg, launch) {
+            Ok(_) => panic!("expected the plugin process to be refused"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn a_plugin_identity_is_never_persisted_with_the_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = stdio_entry("plugin:example:tools", true);
+        cfg.plugin_process = Some(plugin_identity(temp.path()));
+
+        let persisted = serde_json::to_value(&cfg).expect("an entry must serialize");
+        assert!(persisted.get("plugin_process").is_none());
+
+        let restored: McpServerConfig =
+            serde_json::from_value(persisted).expect("a persisted entry must deserialize");
+        assert!(
+            restored.plugin_process.is_none(),
+            "identity comes from the package loader, never from stored configuration"
+        );
+    }
+
+    #[test]
+    fn a_plugin_owned_entry_without_an_identity_is_refused() {
+        let cfg = stdio_entry("plugin:example:tools", true);
+
+        let error = confinement_error(&cfg, None);
+
+        assert!(error.contains("no kernel process identity"), "{error}");
+    }
+
+    #[test]
+    fn user_authored_and_reserved_entries_are_left_alone() {
+        let user = stdio_entry("user-server", false);
+        assert!(resolve_stdio_confinement(&user, None)
+            .expect("a user-authored entry is not a plugin process")
+            .is_none());
+
+        // The persisted Cua entry is plugin-owned but reserved, so it must keep
+        // launching exactly as it always has even though it carries no identity.
+        let reserved = stdio_entry("cua-driver", true);
+        assert!(resolve_stdio_confinement(&reserved, None)
+            .expect("the reserved topology is a recorded exemption")
+            .is_none());
+    }
+
+    #[test]
+    fn a_confined_plugin_entry_carries_the_plugin_data_write_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let identity = plugin_identity(temp.path());
+        let mut cfg = stdio_entry("plugin:example:tools", true);
+        cfg.plugin_process = Some(identity.clone());
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(workspace.clone()),
+            Some(Arc::new(RecordingSandbox)),
+        );
+
+        let confinement = resolve_stdio_confinement(&cfg, Some(&launch))
+            .expect("a managed session must confine the plugin process")
+            .expect("a plugin-owned entry is confined rather than exempt");
+
+        assert_eq!(confinement.identity.plugin_id(), "example");
+        assert_eq!(confinement.policy.policy_root(), workspace.as_path());
+        let crate::permissions::PermissionProfile::Managed { file_system, .. } =
+            confinement.policy.profile()
+        else {
+            panic!("a confined policy must have a managed profile");
+        };
+        assert!(file_system.entries.iter().any(|entry| {
+            entry.access == crate::permissions::FileSystemAccess::Write
+                && matches!(&entry.path,
+                    crate::permissions::FileSystemPermissionPath::Absolute { path }
+                        if std::path::Path::new(path) == identity.data_root())
+        }));
+        assert_eq!(
+            resolve_stdio_cwd(&cfg, Some(&confinement)),
+            Some(identity.package_root().to_path_buf()),
+            "a confined plugin server must not inherit the application working directory"
+        );
+    }
+
+    #[test]
+    fn a_disabled_session_profile_records_the_exemption_instead_of_confining() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = stdio_entry("plugin:example:tools", true);
+        cfg.plugin_process = Some(plugin_identity(temp.path()));
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::disabled(),
+            None,
+            None,
+        );
+
+        assert!(resolve_stdio_confinement(&cfg, Some(&launch))
+            .expect("a disabled session profile is a recorded exemption")
+            .is_none());
+    }
+
+    #[test]
+    fn a_runtime_without_a_sandbox_refuses_to_start_a_plugin_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = stdio_entry("plugin:example:tools", true);
+        cfg.plugin_process = Some(plugin_identity(temp.path()));
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(temp.path().to_path_buf()),
+            None,
+        );
+
+        let error = confinement_error(&cfg, Some(&launch));
+
+        assert!(error.contains("no process sandbox"), "{error}");
+    }
+
+    struct RecordingSandbox;
+
+    #[async_trait::async_trait]
+    impl crate::process_sandbox::ProcessSandbox for RecordingSandbox {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn capabilities(&self) -> crate::process_sandbox::ProcessSandboxCapabilities {
+            crate::process_sandbox::ProcessSandboxCapabilities {
+                managed_file_system: true,
+                restricted_network: true,
+            }
+        }
+
+        async fn prepare(
+            &self,
+            request: crate::process_sandbox::ProcessSandboxRequest,
+        ) -> Result<tokio::process::Command, crate::process_sandbox::ProcessSandboxError> {
+            Ok(request.command)
         }
     }
 

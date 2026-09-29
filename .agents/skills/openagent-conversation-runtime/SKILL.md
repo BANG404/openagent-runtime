@@ -499,7 +499,22 @@ state transition over reconciliation or reconstruction heuristics.
   `RuntimeBuilder`. Resolve managed filesystem rules to canonical host paths
   before calling the backend, validate its filesystem and restricted-network
   capabilities, and fail before spawn if a registered backend cannot enforce
-  the request. An approval must never relax the process policy. Product
+  the request. An approval must never relax the process policy. A package
+  cannot widen its own grant either: resolve every Agent Plugin process through
+  `plugin_process_policy`, which inherits the session entries and adds exactly
+  the plugin's own data root as writable with `TMPDIR`/`TEMP`/`TMP` redirected
+  inside it, and downgrades an inherited workspace write to read when no
+  workspace is active so a policy anchored on a package keeps it immutable.
+  Stamp the plugin identity at package load and resolve the policy at the
+  launch, where the current session profile and active workspace are known; the
+  identity is `serde(skip)` on `McpServerConfig` so persisted configuration can
+  never stand in for a package walk. A plugin-owned stdio server without an
+  identity, or one whose resolved policy the registered backend cannot enforce,
+  fails closed rather than spawning unconfined. The reserved Cua driver
+  topology is the one recorded `Unmanaged` exemption, carrying a fixed reason
+  constant because a private Windows desktop or Seatbelt's accessibility denial
+  removes its only function; never let that exemption become the default for
+  another plugin identity. Product
   bootstrap registers `NativeProcessSandbox` on every supported platform. Linux
   requires a trusted `bwrap` outside writable roots and uses a network namespace
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and

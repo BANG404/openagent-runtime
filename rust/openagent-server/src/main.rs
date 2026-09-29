@@ -156,7 +156,9 @@ async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::O
     let state = runtime.state();
     let config = state.config.lock().await.clone();
     let servers = effective_mcp_servers(state, &config).await;
-    *state.mcp_join_handles.lock().await = openagent_runtime::mcp::connect_mcp_servers(&servers);
+    let launch = state.plugin_process_launch().await;
+    *state.mcp_join_handles.lock().await =
+        openagent_runtime::mcp::connect_mcp_servers(&servers, Some(&launch));
 }
 
 fn main() -> Result<(), String> {

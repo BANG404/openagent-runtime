@@ -12,7 +12,9 @@ use crate::permissions::{
     FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
     ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
 };
-use crate::process_sandbox::{unsupported_profile_reason, ProcessSandboxCapabilities};
+use crate::process_sandbox::{
+    unsupported_profile_reason, ProcessSandboxCapabilities, SharedProcessSandbox,
+};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -57,6 +59,11 @@ impl ManagedPluginProcess {
     /// `<OPENAGENT_HOME>/plugin-data/<plugin>`, the plugin's own writable state.
     pub fn data_root(&self) -> &Path {
         &self.data_root
+    }
+
+    /// Scratch directory the confined child must create before it starts.
+    pub fn temp_root(&self) -> &Path {
+        &self.temp_root
     }
 
     pub fn profile(&self) -> &PermissionProfile {
@@ -222,11 +229,118 @@ fn confined_entry(
     )
 }
 
+/// The plugin identity a trusted package walk established for one process.
+///
+/// Resolution is deliberately deferred to the launch. The session profile and
+/// the active workspace are both launch-time facts, and a policy frozen when
+/// the packages were assembled would keep granting writes to whatever workspace
+/// happened to be open then. Carrying the identity instead keeps a spawn site
+/// unable to start a plugin process without asking for its policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginProcessIdentity {
+    plugin_id: String,
+    package_root: PathBuf,
+    data_root: PathBuf,
+}
+
+impl PluginProcessIdentity {
+    pub fn new(plugin_id: String, package_root: PathBuf, data_root: PathBuf) -> Self {
+        Self {
+            plugin_id,
+            package_root,
+            data_root,
+        }
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    /// Canonicalized package root established by the trusted loader.
+    pub fn package_root(&self) -> &Path {
+        &self.package_root
+    }
+
+    /// `<OPENAGENT_HOME>/plugin-data/<plugin>`, the plugin's own writable state.
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    pub fn resolve_policy(
+        &self,
+        session: &PermissionProfile,
+        active_workspace: Option<&Path>,
+    ) -> PluginProcessPolicy {
+        resolve_plugin_process_policy(
+            session,
+            &self.plugin_id,
+            &self.package_root,
+            &self.data_root,
+            active_workspace,
+        )
+    }
+}
+
+/// Launch-time facts a spawn site must have before it may start a plugin process.
+///
+/// The policy is deliberately not derivable from package data alone: the session
+/// posture and the active workspace exist only in the running session. Requiring
+/// this value at the spawn site is what makes "every plugin process carries a
+/// kernel-resolved policy" a property of the call, not of the implementer.
+#[derive(Clone)]
+pub struct PluginProcessLaunch {
+    session: PermissionProfile,
+    active_workspace: Option<PathBuf>,
+    sandbox: Option<SharedProcessSandbox>,
+}
+
+impl PluginProcessLaunch {
+    pub fn new(
+        session: PermissionProfile,
+        active_workspace: Option<PathBuf>,
+        sandbox: Option<SharedProcessSandbox>,
+    ) -> Self {
+        Self {
+            session,
+            active_workspace,
+            sandbox,
+        }
+    }
+
+    pub fn session(&self) -> &PermissionProfile {
+        &self.session
+    }
+
+    pub fn active_workspace(&self) -> Option<&Path> {
+        self.active_workspace.as_deref()
+    }
+
+    pub fn sandbox(&self) -> Option<&SharedProcessSandbox> {
+        self.sandbox.as_ref()
+    }
+
+    pub fn resolve(&self, identity: &PluginProcessIdentity) -> PluginProcessPolicy {
+        identity.resolve_policy(&self.session, self.active_workspace.as_deref())
+    }
+
+    /// Why this launch cannot enforce `policy`, or `None` when it can.
+    ///
+    /// The same answer the backend would return at preparation time, so a
+    /// caller can report the limitation against the plugin that caused it
+    /// instead of leaving a connection to disappear.
+    pub fn unsupported_reason(&self, policy: &ManagedPluginProcess) -> Option<String> {
+        let Some(sandbox) = &self.sandbox else {
+            return Some("this runtime exposes no process sandbox".to_string());
+        };
+        policy.unsupported_reason(sandbox.name(), sandbox.capabilities())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         reserved_plugin_process_exemption, resolve_plugin_process_policy, ManagedPluginProcess,
-        PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
+        PluginProcessIdentity, PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
@@ -420,5 +534,39 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("cannot contain '..'"));
+    }
+
+    #[test]
+    fn a_carried_identity_resolves_against_the_launch_time_session() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let other_workspace = temp.path().join("other-workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other_workspace).unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+        let identity = PluginProcessIdentity::new(
+            "example".to_string(),
+            temp.path().join("plugins").join("example"),
+            data.clone(),
+        );
+
+        let policy = managed(identity.resolve_policy(
+            &PermissionProfile::workspace_write(),
+            Some(&other_workspace),
+        ));
+
+        assert_eq!(identity.plugin_id(), "example");
+        assert_eq!(policy.plugin_id(), "example");
+        assert_eq!(policy.data_root(), data.as_path());
+        assert_eq!(
+            policy.policy_root(),
+            other_workspace.as_path(),
+            "the identity must follow the workspace active at launch, not the one at assembly"
+        );
+        assert_eq!(
+            managed(identity.resolve_policy(&PermissionProfile::workspace_write(), None))
+                .policy_root(),
+            identity.package_root(),
+        );
     }
 }

@@ -358,6 +358,12 @@ pub struct McpServerConfig {
     /// capabilities, such as the Cua Driver plugin.
     #[serde(default)]
     pub plugin_owned: bool,
+    /// Plugin identity stamped by the trusted package loader for entries that
+    /// came from a plugin's `mcp.json`. It is never persisted: the confinement
+    /// policy is resolved from the running session when the process starts, and
+    /// an entry without an identity is not allowed to start as a plugin process.
+    #[serde(skip)]
+    pub plugin_process: Option<crate::plugin_process_policy::PluginProcessIdentity>,
     /// Cached discovery metadata. It contains no URL, token, command, or env.
     #[serde(default)]
     pub catalog: Option<McpServerCatalog>,
@@ -1992,6 +1998,7 @@ network = "restricted"
             cwd: String::new(),
             disabled_tools: vec!["zeta".into(), " alpha ".into(), "alpha".into()],
             plugin_owned: false,
+            plugin_process: None,
             catalog: None,
         }];
 

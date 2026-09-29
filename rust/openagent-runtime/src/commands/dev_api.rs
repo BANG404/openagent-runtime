@@ -495,7 +495,9 @@ async fn mcp_app_conversation_diagnostic(
         "args": [fixture.to_string_lossy()],
     }))
     .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let handles = crate::mcp::connect_mcp_servers(std::slice::from_ref(&cfg));
+    // The diagnostic fixture is a developer-authored server, not a plugin
+    // process, so it spawns exactly as it always has and carries no policy.
+    let handles = crate::mcp::connect_mcp_servers(std::slice::from_ref(&cfg), None);
     let mut arguments = serde_json::json!({ "label": "blackbox" });
     if close {
         arguments["close"] = serde_json::Value::Bool(true);

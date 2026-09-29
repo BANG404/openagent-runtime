@@ -1773,13 +1773,14 @@ pub(crate) async fn refresh_mcp_catalogs(state: &AppState) {
     if !snapshot.flash_agents.mcp_server_category.enabled {
         return;
     }
+    let launch = state.plugin_process_launch().await;
     for server in snapshot
         .mcp
         .servers
         .iter()
         .filter(|server| server.enabled && server.is_configured())
     {
-        let probe = match mcp::probe_mcp_server(server).await {
+        let probe = match mcp::probe_mcp_server(server, Some(&launch)).await {
             Ok(probe) => probe,
             Err(error) => {
                 tracing::debug!(server = %server.id, %error, "MCP catalog probe failed");
@@ -2198,6 +2199,7 @@ pub(crate) async fn run_flash_benchmark_task(
                 cwd: String::new(),
                 disabled_tools: Vec::new(),
                 plugin_owned: false,
+                plugin_process: None,
                 catalog: None,
             };
             let probe = mcp::McpProbeResult {

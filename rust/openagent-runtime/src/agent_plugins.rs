@@ -1,6 +1,7 @@
 use crate::config::{
     AutomationHookAction, AutomationHookConfig, AutomationHookEvent, McpServerConfig, McpTransport,
 };
+use crate::plugin_process_policy::PluginProcessIdentity;
 use crate::skills::SkillMetadata;
 use http::{HeaderName, HeaderValue};
 use openagent_protocol::{CommandArgument, CommandOwner, CommandSpec};
@@ -1998,6 +1999,14 @@ fn parse_mcp_servers(
             return Vec::new();
         }
     };
+    // The identity is stamped here, where the trusted loader has already
+    // canonicalized the package and containment-checked it, so a launch site
+    // never has to derive the package location from package content.
+    let process_identity = PluginProcessIdentity::new(
+        plugin_name.to_string(),
+        root.to_path_buf(),
+        plugin_data.clone(),
+    );
 
     let mut result = Vec::new();
     for (server_name, value) in entries {
@@ -2085,6 +2094,7 @@ fn parse_mcp_servers(
                         cwd: cwd.to_string_lossy().into_owned(),
                         disabled_tools: Vec::new(),
                         plugin_owned: true,
+                        plugin_process: Some(process_identity.clone()),
                         catalog: None,
                     })
                 }
@@ -2151,6 +2161,8 @@ fn parse_mcp_servers(
                         cwd: String::new(),
                         disabled_tools: Vec::new(),
                         plugin_owned: true,
+                        // An HTTP entry starts no process, so it carries no identity.
+                        plugin_process: None,
                         catalog: None,
                     })
                 }

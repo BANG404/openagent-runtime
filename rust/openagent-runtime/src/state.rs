@@ -437,6 +437,21 @@ impl AppState {
             channels: crate::channels::ChannelRegistry::default(),
         }
     }
+
+    /// Launch-time facts a plugin process policy must be resolved against.
+    ///
+    /// Read at the launch rather than cached: the session profile and the active
+    /// workspace are the user's current posture, and a policy resolved earlier
+    /// would keep granting access the user has since withdrawn.
+    pub async fn plugin_process_launch(&self) -> crate::plugin_process_policy::PluginProcessLaunch {
+        let session = self.config.lock().await.permission_profile.clone();
+        let workspace = self.current_workspace.lock().await.clone();
+        crate::plugin_process_policy::PluginProcessLaunch::new(
+            session,
+            workspace.map(std::path::PathBuf::from),
+            self.process_sandbox.clone(),
+        )
+    }
 }
 
 #[cfg(test)]

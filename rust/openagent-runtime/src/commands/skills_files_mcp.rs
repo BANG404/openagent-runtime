@@ -360,7 +360,8 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     *state.tool_server.lock().await = new_server.clone();
     *state.recall_tool_server.lock().await = new_recall_server.clone();
     let servers = effective_mcp_servers(state, config).await;
-    *connection_handles = mcp::connect_mcp_servers(&servers);
+    let launch = state.plugin_process_launch().await;
+    *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch));
 }
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
@@ -411,8 +412,14 @@ pub async fn save_mcp_servers(
     Ok(())
 }
 
-pub async fn test_mcp_server(server: McpServerConfig) -> Result<mcp::McpProbeResult, String> {
-    mcp::probe_mcp_server(&server).await
+pub async fn test_mcp_server(
+    state: &AppState,
+    server: McpServerConfig,
+) -> Result<mcp::McpProbeResult, String> {
+    // Probe through the same confinement the connection will use, so a passing
+    // test cannot be followed by a plugin server that never starts.
+    let launch = state.plugin_process_launch().await;
+    mcp::probe_mcp_server(&server, Some(&launch)).await
 }
 
 pub async fn begin_mcp_oauth(

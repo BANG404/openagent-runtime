@@ -1370,7 +1370,7 @@ async fn desktop_product_operation(
             }
             "test_mcp_server" => {
                 let server = desktop_operation_arg(&request.args, "server")?;
-                desktop_operation_value(super::test_mcp_server(server).await?)
+                desktop_operation_value(super::test_mcp_server(runtime_state, server).await?)
             }
             "begin_mcp_oauth" => {
                 let server = desktop_operation_arg(&request.args, "server")?;
