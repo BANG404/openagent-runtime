@@ -515,7 +515,20 @@ state transition over reconciliation or reconstruction heuristics.
   creation flags afterwards because the backend replaces the command. A
   plugin-owned stdio server without an identity fails closed rather than
   spawning unconfined, and an unenforceable profile must be reported against the
-  plugin instead of letting a connection disappear. Carry the same resolved
+  plugin instead of letting a connection disappear. A confined child must not
+  inherit the host process's credentials: remove credential-shaped names
+  (`*_API_KEY`, `*_ACCESS_KEY`, `*_API_TOKEN`, `*_ACCESS_TOKEN`,
+  `*_SECRET_KEY`, the GitHub/AWS token names, and the whole `OPENAI_`,
+  `ANTHROPIC_`, and `OPENAGENT_` namespaces except `OPENAGENT_HOME`) with a
+  per-key `env_remove`, keeping `PLUGIN_ROOT`, `PLUGIN_DATA`, `OPENAGENT_HOME`,
+  `PATH`, `HOME`, and proxy settings so interpreters and package managers still
+  run. The removal must be per key rather than `env_clear()`, which the Windows
+  command snapshot ignores because it starts from the ambient environment. A
+  value the package declared itself is not a host credential and must survive,
+  and user-authored MCP entries plus the exempt daemon keep the host
+  environment they have always had. This bounds inherited secrets, not reachable
+  ones: a managed profile still grants host-root read by user choice, so a
+  credential store on disk stays readable. Carry the same resolved
   policy on the trusted launches a spawn site consumes — plugin-owned
   `McpServerConfig` entries, `InstalledPluginCommand`, and
   `AgentPluginDaemonLaunch` — so a consumer cannot obtain executable package

@@ -13,6 +13,7 @@ use crate::permissions::{
     ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
 };
 use crate::process_sandbox::SharedProcessSandbox;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -32,6 +33,82 @@ const RESERVED_PLUGIN_PROCESS_EXEMPTIONS: &[(&str, &str)] = &[(
 /// Recorded when the user disabled managed confinement for every agent command.
 pub const SESSION_PROFILE_DISABLED_REASON: &str =
     "the session permission profile is disabled for every agent command";
+
+/// Suffixes that name a credential whichever service it belongs to.
+const HOST_CREDENTIAL_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_ACCESS_KEY",
+    "_API_TOKEN",
+    "_ACCESS_TOKEN",
+    "_SECRET_KEY",
+];
+
+/// Credential names no suffix rule catches.
+const HOST_CREDENTIAL_NAMES: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SESSION_TOKEN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+];
+
+/// Namespaces that hold the host's own provider configuration.
+const HOST_CREDENTIAL_PREFIXES: &[&str] = &["ANTHROPIC_", "OPENAI_", "OPENAGENT_"];
+
+/// Host variables in a credential namespace that are contract, not state.
+const RETAINED_HOST_NAMESPACE: &[&str] = &["OPENAGENT_HOME"];
+
+fn is_host_credential(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    if RETAINED_HOST_NAMESPACE.contains(&key.as_str()) {
+        return false;
+    }
+    HOST_CREDENTIAL_NAMES.contains(&key.as_str())
+        || HOST_CREDENTIAL_SUFFIXES
+            .iter()
+            .any(|suffix| key.ends_with(suffix))
+        || HOST_CREDENTIAL_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Remove the host's credentials from a confined plugin child's environment.
+///
+/// A child inherits the environment of the process that starts it, and that
+/// process holds the credentials the user configured for OpenAgent itself:
+/// provider keys injected from the operating system's keychain, the desktop
+/// runtime token, a harness token. A package the user installed was never
+/// granted them, and an inherited credential is exactly the kind of access that
+/// is spent without anyone noticing.
+///
+/// Only credential-shaped names are removed. Interpreters, package managers,
+/// and language runtimes need `PATH`, `HOME`, `APPDATA`, and proxy settings, so
+/// a whitelist would break the servers this is meant to keep working;
+/// `OPENAGENT_HOME` stays because it is where a package's own state lives
+/// rather than a secret. A key the command already declares is left alone: that
+/// value came from the package's `mcp.json` or the user's configuration, not
+/// from the host environment.
+///
+/// This is a narrow boundary, not a complete one. A managed profile grants the
+/// host root read access by user choice, so a credential store on disk remains
+/// readable; what is removed here is the ambient access that no file records.
+fn remove_host_credentials(
+    command: &mut Command,
+    ambient: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    let declared = command
+        .as_std()
+        .get_envs()
+        .map(|(key, _)| key.to_os_string())
+        .collect::<Vec<_>>();
+    for (key, _) in ambient {
+        let Some(key) = key.to_str() else { continue };
+        if !is_host_credential(key) || declared.iter().any(|declared| declared == key) {
+            continue;
+        }
+        command.env_remove(key);
+    }
+}
 
 /// A plugin process confined by a profile the kernel derived from the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,12 +155,16 @@ impl ManagedPluginProcess {
         )
     }
 
-    /// Point the confined child's scratch directory inside its own data root.
+    /// Environment a confined plugin child gets instead of the host's.
     ///
-    /// The managed backends do not bind a system temp directory, and the only
-    /// writable roots outside the workspace are deliberately narrow, so the temp
-    /// contract is part of the confinement rather than an extra grant.
+    /// Two things change. The host's own credentials are removed — see
+    /// [`remove_host_credentials`]. And the child's scratch directory points
+    /// inside its own data root: the managed backends bind no system temp
+    /// directory and the only writable roots outside the workspace are
+    /// deliberately narrow, so the temp contract is part of the confinement
+    /// rather than an extra grant.
     pub fn apply_process_environment(&self, command: &mut Command) {
+        remove_host_credentials(command, std::env::vars_os());
         let temp_root = self.temp_root.to_string_lossy().into_owned();
         for key in ["TMPDIR", "TEMP", "TMP"] {
             command.env(key, &temp_root);
@@ -347,14 +428,16 @@ impl PluginProcessLaunch {
 #[cfg(test)]
 mod tests {
     use super::{
-        reserved_plugin_process_exemption, resolve_plugin_process_policy, ManagedPluginProcess,
-        PluginProcessIdentity, PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
+        is_host_credential, remove_host_credentials, reserved_plugin_process_exemption,
+        resolve_plugin_process_policy, ManagedPluginProcess, PluginProcessIdentity,
+        PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
         ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
     };
     use crate::process_sandbox::resolve_managed_file_system_policy;
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
     use tokio::process::Command;
@@ -674,6 +757,78 @@ mod tests {
             std::fs::canonicalize(&workspace).unwrap(),
             "permission entries resolve against the canonical workspace root"
         );
+    }
+
+    #[test]
+    fn the_credential_set_excludes_what_a_plugin_child_must_keep() {
+        for key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "GOOGLE_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CI_DEPLOY_ACCESS_TOKEN",
+            "OPENAGENT_HARNESS_TOKEN",
+            "OPENAGENT_DESKTOP_RUNTIME_TOKEN",
+            "openagent_logs_ingest_token",
+        ] {
+            assert!(
+                is_host_credential(key),
+                "{key} must not reach a plugin child"
+            );
+        }
+
+        for key in [
+            "PATH",
+            "HOME",
+            "APPDATA",
+            "HTTPS_PROXY",
+            "NODE_OPTIONS",
+            "AWS_REGION",
+            "AWS_PROFILE",
+            "OPENAGENT_HOME",
+            "PLUGIN_ROOT",
+            "PLUGIN_DATA",
+            "TERM",
+        ] {
+            assert!(!is_host_credential(key), "{key} must reach a plugin child");
+        }
+    }
+
+    #[test]
+    fn ambient_credentials_are_removed_but_declared_values_survive() {
+        let mut command = Command::new("plugin");
+        command.env("PLUGIN_DATA", "/data/example");
+        command.env("SERVICE_API_KEY", "declared-by-the-package");
+
+        remove_host_credentials(
+            &mut command,
+            [
+                ("PATH", "/usr/bin"),
+                ("OPENAI_API_KEY", "sk-host"),
+                ("OPENAGENT_HARNESS_TOKEN", "host-token"),
+                ("SERVICE_API_KEY", "host-value-that-must-not-win"),
+            ]
+            .map(|(key, value)| (OsString::from(key), OsString::from(value))),
+        );
+
+        // A removed variable is recorded as an explicit `None`, which is what
+        // every platform backend reads as "this child does not have it"; the
+        // key is never simply absent from the command.
+        let child_environment = environment(&command);
+        assert!(child_environment.iter().any(|(key, value)| {
+            key == "SERVICE_API_KEY" && value.as_deref() == Some("declared-by-the-package")
+        }));
+        for key in ["OPENAI_API_KEY", "OPENAGENT_HARNESS_TOKEN"] {
+            assert!(
+                child_environment
+                    .iter()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{key} must be explicitly removed from the child environment"
+            );
+        }
     }
 
     #[tokio::test]
