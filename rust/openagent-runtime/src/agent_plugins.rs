@@ -3354,7 +3354,7 @@ fn package_executable(
 /// naming one.
 fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPluginExecutable {
     let command = command.to_string_lossy().into_owned();
-    let scripted = command.ends_with(".mjs") || command.ends_with(".js");
+    let scripted = scripted_entry(Path::new(&command));
     AgentPluginExecutable {
         program: if scripted {
             "node".to_string()
@@ -3364,6 +3364,32 @@ fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPlug
         args: if scripted { vec![command] } else { Vec::new() },
         root: root.to_string_lossy().into_owned(),
         data_root: data_root.to_string_lossy().into_owned(),
+    }
+}
+
+/// Whether a declared entry point is a JavaScript file the user's `node` runs.
+fn scripted_entry(command: &Path) -> bool {
+    let command = command.to_string_lossy();
+    command.ends_with(".mjs") || command.ends_with(".js")
+}
+
+/// The shell command that runs one resolved package file.
+///
+/// A declared path gives no interpreter field, so the same extension heuristic
+/// the daemon launch uses applies to portable commands and flow steps: a
+/// JavaScript entry point runs under the interpreter rule, and the file is run
+/// directly otherwise. Applying it here is what lets one manifest work on every
+/// platform, instead of a package shipping a separate `.cmd` shim for Windows
+/// and `.sh` shim elsewhere and declaring only one of them.
+fn shell_command_for(executable: &Path) -> String {
+    if scripted_entry(executable) {
+        format!(
+            "{} {}",
+            shell_quote_path(Path::new("node")),
+            shell_quote_path(executable)
+        )
+    } else {
+        shell_quote_path(executable)
     }
 }
 
@@ -3525,7 +3551,7 @@ pub async fn resolve_installed_plugin_command(
         plugin_id: plugin.summary.id,
         name: command.summary.name,
         argument: command.summary.argument,
-        command: shell_quote_path(&executable),
+        command: shell_command_for(&executable),
         timeout_secs: command.summary.timeout_secs,
         env: plugin_child_environment(&process_identity),
         process_policy: launch.resolve(&process_identity),
@@ -3602,7 +3628,7 @@ pub async fn resolve_installed_plugin_flow(
         name: flow.summary.name,
         flow_id: flow.summary.id,
         argument: flow.summary.argument,
-        step: shell_quote_path(&step),
+        step: shell_command_for(&step),
         timeout_secs: flow.summary.timeout_secs,
         max_iterations: flow.summary.max_iterations,
         env: plugin_child_environment(&process_identity),
@@ -3903,7 +3929,7 @@ pub fn automation_hooks_from_installed_plugins(
                         matcher: hook.matcher,
                         timeout_secs: hook.timeout_secs,
                         action: AutomationHookAction::Command {
-                            command: shell_quote_path(&executable),
+                            command: shell_command_for(&executable),
                         },
                     })
                 })
@@ -5629,6 +5655,26 @@ mod tests {
                 r"'/plugins/it'\''s/hook.sh'"
             );
         }
+    }
+
+    #[test]
+    fn a_scripted_entry_runs_under_the_interpreter_rule() {
+        assert!(scripted_entry(Path::new("/plugins/demo/bin/goal-step.mjs")));
+        assert!(scripted_entry(Path::new("/plugins/demo/bin/step.js")));
+        assert!(!scripted_entry(Path::new("/plugins/demo/bin/tool.exe")));
+        assert!(!scripted_entry(Path::new("/plugins/demo/bin/step.sh")));
+
+        let scripted = shell_command_for(Path::new("/plugins/demo/bin/goal-step.mjs"));
+        assert!(
+            scripted.contains("node") && scripted.contains("goal-step.mjs"),
+            "a JavaScript entry point must reach the shell through its interpreter: {scripted}"
+        );
+
+        let native = shell_command_for(Path::new("/plugins/demo/bin/tool.exe"));
+        assert!(
+            !native.contains("node"),
+            "a native entry point must not gain an interpreter: {native}"
+        );
     }
 
     #[test]
