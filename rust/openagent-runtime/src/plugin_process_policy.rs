@@ -12,9 +12,7 @@ use crate::permissions::{
     FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
     ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
 };
-use crate::process_sandbox::{
-    unsupported_profile_reason, ProcessSandboxCapabilities, SharedProcessSandbox,
-};
+use crate::process_sandbox::SharedProcessSandbox;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
@@ -92,13 +90,43 @@ impl ManagedPluginProcess {
         }
     }
 
-    /// Why the backend cannot enforce this profile, or `None` when it can.
-    pub fn unsupported_reason(
+    /// Prepare one plugin process under this policy.
+    ///
+    /// This is the single place a confined plugin process is built, so "the
+    /// kernel prepared this process" is a property of the call rather than of
+    /// each spawn site. The backend decides whether the profile is enforceable
+    /// and fails closed, which keeps that decision in one place too.
+    ///
+    /// `cwd` is the confined process's own working directory; permission entries
+    /// still resolve against `policy_root`. Callers apply their platform
+    /// creation flags afterwards, because the backends replace the command.
+    pub async fn confine_command(
         &self,
-        sandbox_name: &str,
-        capabilities: ProcessSandboxCapabilities,
-    ) -> Option<String> {
-        unsupported_profile_reason(&self.profile, sandbox_name, capabilities)
+        command: Command,
+        cwd: PathBuf,
+        sandbox: &SharedProcessSandbox,
+    ) -> Result<Command, String> {
+        // The managed backends bind no system temp directory, so the child's
+        // scratch space is part of its confinement and must exist first.
+        tokio::fs::create_dir_all(&self.temp_root)
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot create the plugin scratch directory '{}': {error}",
+                    self.temp_root.display()
+                )
+            })?;
+        let mut confined = crate::process_sandbox::prepare_managed_process(
+            command,
+            cwd,
+            &self.profile,
+            &self.policy_root,
+            sandbox,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        self.apply_process_environment(&mut confined);
+        Ok(confined)
     }
 }
 
@@ -307,32 +335,12 @@ impl PluginProcessLaunch {
         }
     }
 
-    pub fn session(&self) -> &PermissionProfile {
-        &self.session
-    }
-
-    pub fn active_workspace(&self) -> Option<&Path> {
-        self.active_workspace.as_deref()
-    }
-
     pub fn sandbox(&self) -> Option<&SharedProcessSandbox> {
         self.sandbox.as_ref()
     }
 
     pub fn resolve(&self, identity: &PluginProcessIdentity) -> PluginProcessPolicy {
         identity.resolve_policy(&self.session, self.active_workspace.as_deref())
-    }
-
-    /// Why this launch cannot enforce `policy`, or `None` when it can.
-    ///
-    /// The same answer the backend would return at preparation time, so a
-    /// caller can report the limitation against the plugin that caused it
-    /// instead of leaving a connection to disappear.
-    pub fn unsupported_reason(&self, policy: &ManagedPluginProcess) -> Option<String> {
-        let Some(sandbox) = &self.sandbox else {
-            return Some("this runtime exposes no process sandbox".to_string());
-        };
-        policy.unsupported_reason(sandbox.name(), sandbox.capabilities())
     }
 }
 
@@ -347,8 +355,9 @@ mod tests {
         ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
     };
     use crate::process_sandbox::resolve_managed_file_system_policy;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
+    use tokio::process::Command;
 
     fn managed(policy: PluginProcessPolicy) -> ManagedPluginProcess {
         match policy {
@@ -568,5 +577,130 @@ mod tests {
                 .policy_root(),
             identity.package_root(),
         );
+    }
+
+    /// A backend that records what it was asked to prepare.
+    struct RecordingSandbox {
+        restricted_network: bool,
+        seen: std::sync::Mutex<Option<(PathBuf, PathBuf)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::process_sandbox::ProcessSandbox for RecordingSandbox {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn capabilities(&self) -> crate::process_sandbox::ProcessSandboxCapabilities {
+            crate::process_sandbox::ProcessSandboxCapabilities {
+                managed_file_system: true,
+                restricted_network: self.restricted_network,
+            }
+        }
+
+        async fn prepare(
+            &self,
+            request: crate::process_sandbox::ProcessSandboxRequest,
+        ) -> Result<tokio::process::Command, crate::process_sandbox::ProcessSandboxError> {
+            *self.seen.lock().unwrap() =
+                Some((request.cwd.clone(), request.policy.workspace_root.clone()));
+            Ok(tokio::process::Command::new("plugin"))
+        }
+    }
+
+    fn environment(command: &Command) -> Vec<(String, Option<String>)> {
+        command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn confining_a_command_prepares_the_scratch_root_inside_the_plugin_data_grant() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &data,
+            Some(&workspace),
+        ));
+        let recorder = std::sync::Arc::new(RecordingSandbox {
+            restricted_network: true,
+            seen: std::sync::Mutex::new(None),
+        });
+        let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
+
+        let confined = policy
+            .confine_command(Command::new("plugin"), workspace.clone(), &sandbox)
+            .await
+            .expect("a supported profile must confine the command");
+
+        assert!(
+            policy.temp_root().is_dir(),
+            "the child's scratch directory must exist before it starts"
+        );
+        let temp_root = policy.temp_root().to_string_lossy().into_owned();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert!(
+                environment(&confined)
+                    .iter()
+                    .any(|(name, value)| name == key && value.as_deref() == Some(&temp_root)),
+                "{key} must point inside the plugin's own data root"
+            );
+        }
+        assert!(
+            write_roots(&policy)
+                .iter()
+                .any(|root| policy.temp_root().starts_with(root)),
+            "the child's scratch directory must live inside a root the policy grants write access to"
+        );
+        let (cwd, workspace_root) = recorder.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            cwd, workspace,
+            "the confined command runs in the working directory its launch supplied"
+        );
+        assert_eq!(
+            std::fs::canonicalize(workspace_root).unwrap(),
+            std::fs::canonicalize(&workspace).unwrap(),
+            "permission entries resolve against the canonical workspace root"
+        );
+    }
+
+    #[tokio::test]
+    async fn confining_a_command_fails_closed_when_the_backend_cannot_enforce_the_profile() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &temp.path().join("plugin-data").join("example"),
+            Some(&workspace),
+        ));
+        let recorder = std::sync::Arc::new(RecordingSandbox {
+            restricted_network: false,
+            seen: std::sync::Mutex::new(None),
+        });
+        let sandbox: crate::process_sandbox::SharedProcessSandbox = recorder.clone();
+
+        let error = policy
+            .confine_command(Command::new("plugin"), workspace, &sandbox)
+            .await
+            .map(|_| ())
+            .expect_err("an unenforceable profile must not prepare a confined command");
+
+        assert!(error.contains("restricted network"), "{error}");
+        assert!(recorder.seen.lock().unwrap().is_none());
     }
 }

@@ -81,9 +81,6 @@ pub trait ProcessSandbox: Send + Sync + 'static {
 pub type SharedProcessSandbox = Arc<dyn ProcessSandbox>;
 
 /// Why the backend cannot enforce this profile, or `None` when it can.
-///
-/// Callers that must report the limitation earlier than a spawn — plugin
-/// diagnostics, for example — read the same answer the launch path enforces.
 pub(crate) fn unsupported_profile_reason(
     permission_profile: &PermissionProfile,
     sandbox_name: &str,

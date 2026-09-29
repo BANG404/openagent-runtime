@@ -504,13 +504,6 @@ fn resolve_stdio_confinement<'a>(
                     cfg.id
                 ));
             };
-            if let Some(reason) = launch.unsupported_reason(&policy) {
-                return Err(format!(
-                    "plugin '{}' MCP server '{}' cannot be confined: {reason}",
-                    identity.plugin_id(),
-                    cfg.id
-                ));
-            }
             Ok(Some(StdioConfinement {
                 identity,
                 policy,
@@ -545,33 +538,19 @@ async fn build_stdio_transport(
 
     if let Some(confinement) = &confinement {
         let policy = &confinement.policy;
-        // The managed backends bind no system temp directory, so the child's
-        // scratch space is part of its confinement and must exist first.
-        tokio::fs::create_dir_all(policy.temp_root())
+        let confinement_cwd = cwd
+            .clone()
+            .unwrap_or_else(|| policy.policy_root().to_path_buf());
+        cmd = policy
+            .confine_command(cmd, confinement_cwd, &confinement.sandbox)
             .await
             .map_err(|error| {
                 format!(
-                    "cannot create the plugin scratch directory '{}': {error}",
-                    policy.temp_root().display()
+                    "plugin '{}' MCP server '{}' could not be confined: {error}",
+                    policy.plugin_id(),
+                    cfg.id
                 )
             })?;
-        cmd = crate::process_sandbox::prepare_managed_process(
-            cmd,
-            cwd.clone()
-                .unwrap_or_else(|| policy.policy_root().to_path_buf()),
-            policy.profile(),
-            policy.policy_root(),
-            &confinement.sandbox,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "plugin '{}' MCP server '{}' could not be confined: {error}",
-                policy.plugin_id(),
-                cfg.id
-            )
-        })?;
-        policy.apply_process_environment(&mut cmd);
     }
 
     // The backends replace the command, so this must follow the preparation.

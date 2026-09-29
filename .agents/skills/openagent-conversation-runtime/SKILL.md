@@ -508,9 +508,22 @@ state transition over reconciliation or reconstruction heuristics.
   Stamp the plugin identity at package load and resolve the policy at the
   launch, where the current session profile and active workspace are known; the
   identity is `serde(skip)` on `McpServerConfig` so persisted configuration can
-  never stand in for a package walk. A plugin-owned stdio server without an
-  identity, or one whose resolved policy the registered backend cannot enforce,
-  fails closed rather than spawning unconfined. The reserved Cua driver
+  never stand in for a package walk. Prepare every confined plugin process
+  through `ManagedPluginProcess::confine_command`, which creates the scratch
+  root, applies the backend, redirects temp, and lets the registered backend
+  fail closed on a profile it cannot enforce; callers must apply their platform
+  creation flags afterwards because the backend replaces the command. A
+  plugin-owned stdio server without an identity fails closed rather than
+  spawning unconfined, and an unenforceable profile must be reported against the
+  plugin instead of letting a connection disappear. Carry the same resolved
+  policy on the trusted launches a spawn site consumes — plugin-owned
+  `McpServerConfig` entries, `InstalledPluginCommand`, and
+  `AgentPluginDaemonLaunch` — so a consumer cannot obtain executable package
+  content without the policy that governs it; the carriers are not part of the
+  serialized launch shape. A plugin command itself is confined by that carrier
+  (and therefore still requires an active workspace, because a managed policy
+  anchors on one), while user hook commands and automation hooks keep inheriting
+  the session profile. The reserved Cua driver
   topology is the one recorded `Unmanaged` exemption, carrying a fixed reason
   constant because a private Windows desktop or Seatbelt's accessibility denial
   removes its only function; never let that exemption become the default for

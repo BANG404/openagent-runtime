@@ -106,6 +106,11 @@ async fn execute_hook(
                 &config,
                 &workspace,
                 process_sandbox.as_ref(),
+                // Hook commands are lifecycle configuration, so they keep
+                // inheriting the session profile; only the portable command
+                // catalog and the package daemon carry a resolved plugin
+                // policy.
+                None,
                 command,
                 payload.as_slice(),
                 hook.timeout_secs,

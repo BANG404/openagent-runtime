@@ -39,6 +39,7 @@ pub(super) async fn submit_agent_input_impl(
                 &state.config,
                 &state.current_workspace,
                 state.process_sandbox.as_ref(),
+                Some(&plugin_command.process_policy),
                 &plugin_command.command,
                 &payload,
                 plugin_command.timeout_secs,
@@ -148,6 +149,9 @@ struct ResolvedPluginCommand {
     command: String,
     timeout_secs: u64,
     argument_text: String,
+    /// Resolved by the package loader at launch time; the terminal confines the
+    /// command with this policy instead of the session profile.
+    process_policy: crate::plugin_process_policy::PluginProcessPolicy,
 }
 
 async fn resolve_plugin_command(
@@ -169,10 +173,12 @@ async fn resolve_plugin_command(
         return Ok(None);
     };
     let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let launch = state.plugin_process_launch().await;
     let Some(command) = crate::agent_plugins::resolve_installed_plugin_command(
         &roots.packages,
         &roots.data,
         &enabled_plugins,
+        &launch,
         &name,
     )
     .await
@@ -194,6 +200,7 @@ async fn resolve_plugin_command(
         command: command.command,
         timeout_secs: command.timeout_secs,
         argument_text,
+        process_policy: command.process_policy,
     }))
 }
 

@@ -1,7 +1,9 @@
 use crate::config::{
     AutomationHookAction, AutomationHookConfig, AutomationHookEvent, McpServerConfig, McpTransport,
 };
-use crate::plugin_process_policy::PluginProcessIdentity;
+use crate::plugin_process_policy::{
+    PluginProcessIdentity, PluginProcessLaunch, PluginProcessPolicy,
+};
 use crate::skills::SkillMetadata;
 use http::{HeaderName, HeaderValue};
 use openagent_protocol::{CommandArgument, CommandOwner, CommandSpec};
@@ -102,6 +104,11 @@ pub struct AgentPluginDaemonLaunch {
     pub args: Vec<String>,
     pub transport: String,
     pub capabilities: Vec<String>,
+    /// The kernel policy resolved for this daemon at launch time. Serialization
+    /// deliberately omits it: the policy is a runtime decision, and a consumer
+    /// that only read a serialized launch would not have resolved one.
+    #[serde(skip)]
+    pub process_policy: PluginProcessPolicy,
 }
 
 /// OpenAI install-surface metadata. These fields are presentation-only; the
@@ -166,6 +173,10 @@ pub struct InstalledPluginCommand {
     pub argument: String,
     pub command: String,
     pub timeout_secs: u64,
+    /// The kernel policy resolved for this package at launch time. A command is
+    /// a process the plugin causes to run, so it carries the same policy its
+    /// other processes get rather than re-deriving one at the terminal.
+    pub process_policy: PluginProcessPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1920,6 +1931,37 @@ fn validate_remote_url(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The plugin's own writable state root, `<data_root>/<plugin>`, created and
+/// canonicalized.
+///
+/// `PLUGIN_DATA`, the writable root every derived process policy adds, and the
+/// confined child's scratch directory all resolve from here, so every consumer
+/// resolves one path instead of deriving its own.
+fn plugin_data_root(data_root: &Path, plugin_name: &str) -> Result<PathBuf, String> {
+    let plugin_data = data_root.join(plugin_name);
+    std::fs::create_dir_all(&plugin_data)
+        .map_err(|error| format!("failed to create PLUGIN_DATA ({error})"))?;
+    std::fs::canonicalize(&plugin_data)
+        .map_err(|error| format!("failed to resolve PLUGIN_DATA ({error})"))
+}
+
+/// The identity a trusted package walk establishes for one plugin's processes.
+///
+/// MCP servers, daemons, and portable commands are all processes the same
+/// package causes to run, so they share one identity rather than each deriving
+/// a package root and data root of their own.
+fn plugin_process_identity(
+    plugin_id: &str,
+    package_root: &Path,
+    data_root: &Path,
+) -> Result<PluginProcessIdentity, String> {
+    Ok(PluginProcessIdentity::new(
+        plugin_id.to_string(),
+        package_root.to_path_buf(),
+        plugin_data_root(data_root, plugin_id)?,
+    ))
+}
+
 fn parse_mcp_servers(
     root: &Path,
     data_root: &Path,
@@ -1983,30 +2025,19 @@ fn parse_mcp_servers(
         warnings.push("Disabled MCP: missing object field 'mcpServers'".to_string());
         return Vec::new();
     };
-    let plugin_data = data_root.join(plugin_name);
-    if let Err(error) = std::fs::create_dir_all(&plugin_data) {
-        warnings.push(format!(
-            "Disabled MCP: failed to create PLUGIN_DATA ({error})"
-        ));
-        return Vec::new();
-    }
-    let plugin_data = match std::fs::canonicalize(&plugin_data) {
-        Ok(path) => path,
+    // The identity is stamped here, where the trusted loader has already
+    // canonicalized the package and containment-checked it, so a launch site
+    // never has to derive the package location from package content. The data
+    // root the rest of this file injects as PLUGIN_DATA is the identity's own,
+    // so the contract and the writable grant can never disagree.
+    let process_identity = match plugin_process_identity(plugin_name, root, data_root) {
+        Ok(identity) => identity,
         Err(error) => {
-            warnings.push(format!(
-                "Disabled MCP: failed to resolve PLUGIN_DATA ({error})"
-            ));
+            warnings.push(format!("Disabled MCP: {error}"));
             return Vec::new();
         }
     };
-    // The identity is stamped here, where the trusted loader has already
-    // canonicalized the package and containment-checked it, so a launch site
-    // never has to derive the package location from package content.
-    let process_identity = PluginProcessIdentity::new(
-        plugin_name.to_string(),
-        root.to_path_buf(),
-        plugin_data.clone(),
-    );
+    let plugin_data = process_identity.data_root().to_path_buf();
 
     let mut result = Vec::new();
     for (server_name, value) in entries {
@@ -2910,10 +2941,15 @@ pub async fn install_marketplace_plugin(
 }
 
 /// Resolve one enabled installed plugin daemon for a host supervisor.
+///
+/// The returned launch carries the kernel process policy resolved for the
+/// running session, so a supervisor consumes the decision instead of deciding
+/// whether to confine the process itself.
 pub async fn resolve_installed_plugin_daemon(
     packages_root: &Path,
     data_root: &Path,
     enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    launch: &PluginProcessLaunch,
     plugin_id: &str,
 ) -> Result<AgentPluginDaemonLaunch, String> {
     let plugins = load_installed_plugins(packages_root, data_root).await;
@@ -2940,6 +2976,7 @@ pub async fn resolve_installed_plugin_daemon(
     if !command.starts_with(&root) || !command.is_file() {
         return Err("plugin daemon command escapes the package root or is not a file".to_string());
     }
+    let process_identity = plugin_process_identity(&plugin.summary.id, &root, data_root)?;
     Ok(AgentPluginDaemonLaunch {
         plugin_id: plugin.summary.id,
         root: root.to_string_lossy().into_owned(),
@@ -2947,6 +2984,7 @@ pub async fn resolve_installed_plugin_daemon(
         args: daemon.args,
         transport: daemon.transport,
         capabilities: daemon.capabilities,
+        process_policy: launch.resolve(&process_identity),
     })
 }
 
@@ -2994,10 +3032,16 @@ pub async fn installed_plugin_command_specs(
 /// Resolve one user-facing namespaced command to a contained executable.
 /// Symlinks are canonicalized again at dispatch time so an installed package
 /// cannot redirect command execution outside its package root.
+///
+/// The resolved command carries the kernel process policy for the running
+/// session, exactly as the package's MCP servers and daemon do. A package whose
+/// data root cannot be resolved yields no command: without one there is no
+/// policy to hand the terminal.
 pub async fn resolve_installed_plugin_command(
     packages_root: &Path,
     data_root: &Path,
     enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    launch: &PluginProcessLaunch,
     name: &str,
 ) -> Option<InstalledPluginCommand> {
     let plugins = load_installed_plugins(packages_root, data_root).await;
@@ -3021,12 +3065,25 @@ pub async fn resolve_installed_plugin_command(
     if !executable.starts_with(&root) || !std::fs::metadata(&executable).ok()?.is_file() {
         return None;
     }
+    let Some(process_identity) = plugin_process_identity(&plugin.summary.id, &root, data_root)
+        .map_err(|error| {
+            tracing::warn!(
+                plugin = %plugin.summary.id,
+                %error,
+                "plugin command cannot run because its process policy cannot be resolved"
+            );
+        })
+        .ok()
+    else {
+        return None;
+    };
     Some(InstalledPluginCommand {
         plugin_id: plugin.summary.id,
         name: command.summary.name,
         argument: command.summary.argument,
         command: shell_quote_path(&executable),
         timeout_secs: command.summary.timeout_secs,
+        process_policy: launch.resolve(&process_identity),
     })
 }
 
@@ -4519,10 +4576,18 @@ mod tests {
             .await
             .is_empty());
 
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(workspace.clone()),
+            None,
+        );
         let resolved = resolve_installed_plugin_command(
             &packages,
             &data,
             &enabled,
+            &launch,
             "command-plugin:summarize",
         )
         .await
@@ -4530,6 +4595,85 @@ mod tests {
         assert_eq!(resolved.plugin_id, "command-plugin");
         assert_eq!(resolved.timeout_secs, 12);
         assert!(resolved.command.contains("run.cmd"));
+
+        let policy = resolved
+            .process_policy
+            .managed()
+            .expect("a managed session must confine the plugin command");
+        assert_eq!(policy.plugin_id(), "command-plugin");
+        assert_eq!(
+            policy.data_root(),
+            std::fs::canonicalize(data.join("command-plugin")).unwrap(),
+            "the command must share the package's own data root"
+        );
+        assert_eq!(
+            policy.policy_root(),
+            workspace,
+            "the command is confined under the workspace active at launch"
+        );
+
+        let disabled_session = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::disabled(),
+            None,
+            None,
+        );
+        let resolved = resolve_installed_plugin_command(
+            &packages,
+            &data,
+            &enabled,
+            &disabled_session,
+            "command-plugin:summarize",
+        )
+        .await
+        .expect("a disabled session profile still resolves the command");
+        assert_eq!(resolved.process_policy.managed(), None);
+        assert_eq!(
+            resolved.process_policy.exemption_reason(),
+            Some(crate::plugin_process_policy::SESSION_PROFILE_DISABLED_REASON),
+            "a disabled session profile is an exemption with a recorded reason"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_launch_carries_the_policy_resolved_for_the_running_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("cua-driver");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"cua-driver","extensions":{{"openagent":{{"daemon":{{"command":"bin/driver.cmd","args":[],"capabilities":[],"transport":"stdio"}}}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/driver.cmd"), "@echo off\necho driver\n");
+        let enabled = std::collections::BTreeMap::from([("cua-driver".to_string(), true)]);
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(temp.path().to_path_buf()),
+            None,
+        );
+
+        let resolved =
+            resolve_installed_plugin_daemon(&packages, &data, &enabled, &launch, "cua-driver")
+                .await
+                .expect("the reserved daemon must resolve");
+        assert_eq!(resolved.plugin_id, "cua-driver");
+        assert!(resolved.command.contains("driver.cmd"));
+
+        let reason = resolved
+            .process_policy
+            .exemption_reason()
+            .expect("the reserved desktop topology is a recorded exemption");
+        assert!(reason.contains("fixed product policy"), "{reason}");
+        assert_eq!(resolved.process_policy.managed(), None);
+        assert!(
+            serde_json::to_value(&resolved)
+                .unwrap()
+                .get("process_policy")
+                .is_none(),
+            "a resolved policy is a runtime decision, not part of the launch contract"
+        );
     }
 
     #[test]

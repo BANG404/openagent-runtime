@@ -12,6 +12,7 @@
 //! run; it never changes the process sandbox policy.
 
 use crate::config::{ApprovalMode, Config};
+use crate::plugin_process_policy::PluginProcessPolicy;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::SharedRuntimeHandle;
 use crate::tools::{
@@ -394,16 +395,51 @@ fn configure_terminal_child_for_spawn(command: &mut Command, stdin: Stdio) {
         .stderr(Stdio::piped());
 }
 
+/// Confine an already-built automation command under the session profile.
+///
+/// A plugin command carries the policy its own package launch resolved, so it is
+/// confined by exactly the profile the plugin's MCP servers and daemon get
+/// instead of re-deriving one here. Hook commands are user configuration and
+/// keep inheriting the session profile.
 async fn apply_process_sandbox(
     command: Command,
     cwd: &std::path::Path,
     config: &Arc<Mutex<Config>>,
     workspace: &WorkspaceArc,
     process_sandbox: Option<&SharedProcessSandbox>,
+    plugin_policy: Option<&PluginProcessPolicy>,
 ) -> Result<Command, ToolCallError> {
     let Some(process_sandbox) = process_sandbox else {
         return Ok(command);
     };
+    if let Some(policy) = plugin_policy {
+        return match policy {
+            // A managed plugin policy anchors on the active workspace, so a
+            // plugin command has the same requirement a session-profile command
+            // has: without a workspace there is no root it may run in.
+            PluginProcessPolicy::Managed(policy) => {
+                if workspace.lock().await.is_none() {
+                    return Err(ToolCallError(
+                        "Managed process sandbox requires an active workspace".to_string(),
+                    ));
+                }
+                policy
+                    .confine_command(command, cwd.to_path_buf(), process_sandbox)
+                    .await
+                    .map_err(|error| {
+                        ToolCallError(format!("Process sandbox preparation failed: {error}"))
+                    })
+            }
+            PluginProcessPolicy::Unmanaged { plugin_id, reason } => {
+                tracing::warn!(
+                    plugin = %plugin_id,
+                    exemption = %reason,
+                    "plugin command runs outside the process sandbox"
+                );
+                Ok(command)
+            }
+        };
+    }
     let permission_profile = config.lock().await.permission_profile.clone();
     if !matches!(
         permission_profile,
@@ -661,10 +697,14 @@ pub(crate) struct AutomationCommandOutput {
 /// Execute a user-configured lifecycle command in the active workspace.
 /// Hook commands are already explicitly trusted configuration, so approval is
 /// not requested again; managed filesystem and network policy still applies.
+///
+/// `plugin_policy` is `Some` only for a command an Agent Plugin package
+/// contributed, which supplies the policy the package launch resolved for it.
 pub(crate) async fn run_automation_command(
     config: &Arc<Mutex<Config>>,
     workspace: &WorkspaceArc,
     process_sandbox: Option<&SharedProcessSandbox>,
+    plugin_policy: Option<&PluginProcessPolicy>,
     command: &str,
     input: &[u8],
     timeout_secs: u64,
@@ -672,7 +712,8 @@ pub(crate) async fn run_automation_command(
     let cwd = resolve_cwd(Some("."), workspace).await?;
     let shell = ShellKind::default_for_cwd(&cwd);
     let mut cmd = build_shell_command(shell, command, &cwd, None)?;
-    cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox).await?;
+    cmd =
+        apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox, plugin_policy).await?;
     configure_terminal_child_for_spawn(&mut cmd, Stdio::piped());
 
     let mut child = cmd
@@ -851,6 +892,9 @@ impl Tool for TerminalExecTool {
             &self.config,
             &self.workspace,
             self.process_sandbox.as_ref(),
+            // An agent shell command is not an Agent Plugin process, so it
+            // inherits the session profile.
+            None,
         )
         .await?;
         configure_terminal_child_for_spawn(&mut cmd, Stdio::null());
@@ -1062,7 +1106,9 @@ async fn start_background_session(
     }
 
     let mut cmd = build_shell_command(shell, &command, &cwd, env.as_ref())?;
-    cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox).await?;
+    // A background agent shell command is not an Agent Plugin process, so it
+    // inherits the session profile.
+    cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox, None).await?;
     configure_terminal_child_for_spawn(&mut cmd, Stdio::piped());
 
     let mut child = cmd
