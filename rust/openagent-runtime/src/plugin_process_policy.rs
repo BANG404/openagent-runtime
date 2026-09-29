@@ -26,7 +26,7 @@ use tokio::process::Command;
 /// remove the only thing the daemon does. The exemption is deliberate product
 /// policy, recorded and asserted, not a missing implementation.
 const RESERVED_PLUGIN_PROCESS_EXEMPTIONS: &[(&str, &str)] = &[(
-    "cua-driver",
+    crate::agent_plugins::CUA_DRIVER_ID,
     "the reserved Cua driver topology launches unrestricted desktop control by fixed product policy",
 )];
 

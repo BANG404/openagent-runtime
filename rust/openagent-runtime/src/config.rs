@@ -736,21 +736,16 @@ pub struct Config {
 
 /// Resolve the lifecycle switch for any product or portable plugin. Product
 /// settings remain compatible with older config shapes while the shared map
-/// provides one lookup contract to Runtime component loaders.
+/// provides one lookup contract to Runtime component loaders. Each builtin
+/// registry entry owns the product setting that is its own legacy fallback, so
+/// this function carries no second table of capability names.
 pub fn agent_plugin_enabled(config: &Config, plugin_id: &str) -> bool {
     if let Some(enabled) = config.agent_plugins_enabled.get(plugin_id) {
         return *enabled;
     }
-    match plugin_id {
-        "chat-groups" => config.chat_groups_enabled,
-        "cua-driver" => config
-            .mcp
-            .servers
-            .iter()
-            .find(|server| server.id == "cua-driver")
-            .is_some_and(|server| server.enabled),
-        _ => true,
-    }
+    crate::agent_plugins::builtin_plugin(plugin_id)
+        .map(|plugin| (plugin.legacy_enabled)(config))
+        .unwrap_or(true)
 }
 
 fn default_theme() -> String {
@@ -923,7 +918,10 @@ pub fn normalize_config(config: &mut Config) {
             && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
             && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
     });
-    if let Some(enabled) = config.agent_plugins_enabled.get("chat-groups") {
+    if let Some(enabled) = config
+        .agent_plugins_enabled
+        .get(crate::agent_plugins::CHAT_GROUPS_ID)
+    {
         config.chat_groups_enabled = *enabled;
     }
     for hook in &mut config.automation_hooks {
@@ -1900,6 +1898,45 @@ network = "restricted"
         normalize_config(&mut config);
         assert!(!agent_plugin_enabled(&config, "chat-groups"));
         assert!(!config.chat_groups_enabled);
+    }
+
+    #[test]
+    fn every_builtin_owns_its_legacy_lifecycle_switch() {
+        // A builtin registry entry resolves the product setting that predates
+        // the shared map, and the shared map overrides it.
+        let mut config = Config::default();
+        assert!(agent_plugin_enabled(&config, "goal"));
+        assert!(agent_plugin_enabled(&config, "graph"));
+        assert!(
+            !agent_plugin_enabled(&config, "cua-driver"),
+            "the driver capability follows its reserved MCP client entry"
+        );
+        assert!(
+            agent_plugin_enabled(&config, "unknown-plugin"),
+            "a plugin without product settings is enabled by default"
+        );
+
+        let mut config: Config = toml::from_str(
+            r#"
+            [[mcp.servers]]
+            id = "cua-driver"
+            name = "Cua Driver"
+            enabled = true
+            command = "cua-driver"
+            "#,
+        )
+        .expect("a configuration with the reserved Cua Driver entry");
+        assert!(agent_plugin_enabled(&config, "cua-driver"));
+
+        config.chat_groups_enabled = false;
+        assert!(!agent_plugin_enabled(&config, "chat-groups"));
+        config
+            .agent_plugins_enabled
+            .insert("chat-groups".into(), true);
+        assert!(
+            agent_plugin_enabled(&config, "chat-groups"),
+            "the shared map wins over the product setting"
+        );
     }
 
     #[test]

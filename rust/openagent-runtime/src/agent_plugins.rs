@@ -21,6 +21,14 @@ use walkdir::WalkDir;
 pub const PLUGIN_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 pub const MCP_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 
+/// Product capability ids. Each one names a builtin registry entry, the
+/// `extensions.openagent.runtime` value a package may bind to, and the
+/// published package that may overlay that entry.
+pub const CHAT_GROUPS_ID: &str = "chat-groups";
+pub const GOAL_ID: &str = "goal";
+pub const GRAPH_ID: &str = "graph";
+pub const CUA_DRIVER_ID: &str = "cua-driver";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPluginRoots {
     pub packages: PathBuf,
@@ -213,6 +221,29 @@ pub struct BuiltinAgentPluginRegistration {
     pub message_policies: &'static [BuiltinMessagePolicy],
     pub mcp_server: Option<&'static str>,
     pub runtime: BuiltinPluginRuntime,
+    /// Resolves this capability's lifecycle switch in a configuration that has
+    /// no shared `agent_plugins_enabled` entry. Product settings predate that
+    /// map and remain the fallback, so existing configs keep working.
+    pub legacy_enabled: fn(&crate::config::Config) -> bool,
+}
+
+fn chat_groups_legacy_enabled(config: &crate::config::Config) -> bool {
+    config.chat_groups_enabled
+}
+
+/// The reserved Cua Driver client entry is the lifecycle switch for the driver
+/// capability, so disabling that entry disables the package.
+fn cua_driver_legacy_enabled(config: &crate::config::Config) -> bool {
+    config
+        .mcp
+        .servers
+        .iter()
+        .find(|server| server.id == CUA_DRIVER_ID)
+        .is_some_and(|server| server.enabled)
+}
+
+fn always_enabled(_config: &crate::config::Config) -> bool {
+    true
 }
 
 const CHAT_GROUP_POLICIES: &[BuiltinMessagePolicy] = &[BuiltinMessagePolicy {
@@ -258,11 +289,11 @@ const GRAPH_POLICIES: &[BuiltinMessagePolicy] = &[
 pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
     &[
         BuiltinAgentPluginRegistration {
-            id: "chat-groups",
+            id: CHAT_GROUPS_ID,
             name: "Chat Groups",
             description: "Mention-aware group conversations.",
             repository: "https://github.com/BANG404/openagent-chat-groups",
-            capabilities: &["chat-groups"],
+            capabilities: &[CHAT_GROUPS_ID],
             commands: &[],
             tools: &[
                 "chat_group_start",
@@ -276,9 +307,10 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             message_policies: CHAT_GROUP_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::ChatGroups,
+            legacy_enabled: chat_groups_legacy_enabled,
         },
         BuiltinAgentPluginRegistration {
-            id: "goal",
+            id: GOAL_ID,
             name: "Goal Mode",
             description: "Persistent goal execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-goal",
@@ -288,9 +320,10 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             message_policies: GOAL_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Goal,
+            legacy_enabled: always_enabled,
         },
         BuiltinAgentPluginRegistration {
-            id: "graph",
+            id: GRAPH_ID,
             name: "Graph Mode",
             description: "Dependency graph execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-graph",
@@ -306,9 +339,10 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             message_policies: GRAPH_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Graph,
+            legacy_enabled: always_enabled,
         },
         BuiltinAgentPluginRegistration {
-            id: "cua-driver",
+            id: CUA_DRIVER_ID,
             name: "Cua Driver",
             description: "Desktop control through the Cua Driver MCP server.",
             repository: "https://github.com/BANG404/openagent-cua-driver",
@@ -316,8 +350,9 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             commands: &[],
             tools: &[],
             message_policies: &[],
-            mcp_server: Some("cua-driver"),
+            mcp_server: Some(CUA_DRIVER_ID),
             runtime: BuiltinPluginRuntime::CuaDriver,
+            legacy_enabled: cua_driver_legacy_enabled,
         },
     ]
 }
@@ -660,6 +695,34 @@ fn is_message_tag(value: &str) -> bool {
         && !value.contains("..")
 }
 
+/// Resolve `extensions.openagent.runtime` to a declared product capability.
+///
+/// The registry is the only list of capability names, so a newly registered
+/// builtin becomes bindable without a second table. The returned diagnostic
+/// names the accepted values when the declaration is unusable.
+fn resolve_runtime_binding(value: Option<&Value>) -> (Option<String>, Option<String>) {
+    let Some(value) = value else {
+        return (None, None);
+    };
+    if let Some(value) = value
+        .as_str()
+        .filter(|value| builtin_plugin(value).is_some())
+    {
+        return (Some(value.to_string()), None);
+    }
+    let expected = builtin_plugin_registry()
+        .iter()
+        .map(|plugin| plugin.id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        None,
+        Some(format!(
+            "Ignored plugin runtime binding: expected one of {expected}"
+        )),
+    )
+}
+
 fn parse_openagent_extensions(
     object: &Map<String, Value>,
     plugin_name: &str,
@@ -719,21 +782,10 @@ fn parse_openagent_extensions(
         );
     };
 
-    let runtime = match openagent.get("runtime") {
-        None => None,
-        Some(value) => match value.as_str() {
-            Some(value) if matches!(value, "chat-groups" | "goal" | "graph" | "cua-driver") => {
-                Some(value.to_string())
-            }
-            Some(_) | None => {
-                warnings.push(
-                    "Ignored plugin runtime binding: expected chat-groups, goal, graph, or cua-driver"
-                        .to_string(),
-                );
-                None
-            }
-        },
-    };
+    let (runtime, runtime_warning) = resolve_runtime_binding(openagent.get("runtime"));
+    if let Some(warning) = runtime_warning {
+        warnings.push(warning);
+    }
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
         Ok(values) => values,
@@ -2401,7 +2453,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             automation_hooks: Vec::new(),
             daemon: (plugin.runtime == BuiltinPluginRuntime::CuaDriver).then(|| {
                 AgentPluginDaemonSummary {
-                    command: "cua-driver".to_string(),
+                    command: CUA_DRIVER_ID.to_string(),
                     args: vec!["serve".to_string(), "--embedded".to_string()],
                     transport: "socket".to_string(),
                     capabilities: vec!["desktop-control".to_string()],
@@ -4115,6 +4167,53 @@ pub async fn uninstall_plugin(id: String, packages_root: PathBuf) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_builtin_registration_names_its_own_runtime_binding() {
+        // An installed package claims a builtin card by declaring the same id
+        // and runtime binding, and the manifest validator accepts a runtime
+        // only when the registry declares it. Both rely on the id naming the
+        // capability exactly once.
+        let cards = builtin_agent_plugins();
+        let mut ids = builtin_plugin_registry()
+            .iter()
+            .map(|plugin| plugin.id)
+            .collect::<Vec<_>>();
+        let registered = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), registered, "capability ids are unique");
+
+        for plugin in builtin_plugin_registry() {
+            let card = cards
+                .iter()
+                .find(|card| card.id == plugin.id)
+                .expect("every registration projects a card");
+            assert!(card.builtin);
+            assert_eq!(card.runtime.as_deref(), Some(plugin.id));
+
+            let (runtime, warning) =
+                resolve_runtime_binding(Some(&Value::String(plugin.id.to_string())));
+            assert_eq!(
+                runtime.as_deref(),
+                Some(plugin.id),
+                "a registered capability name is a valid runtime binding"
+            );
+            assert!(warning.is_none());
+        }
+
+        let (runtime, warning) = resolve_runtime_binding(Some(&Value::String("unknown".into())));
+        assert!(runtime.is_none());
+        let warning = warning.expect("an unknown binding is reported");
+        assert!(
+            warning.contains(CHAT_GROUPS_ID) && warning.contains(CUA_DRIVER_ID),
+            "the diagnostic names the registered capabilities: {warning}"
+        );
+        assert_eq!(resolve_runtime_binding(None), (None, None));
+        assert!(resolve_runtime_binding(Some(&Value::Bool(true)))
+            .0
+            .is_none());
+    }
 
     fn write(path: &Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

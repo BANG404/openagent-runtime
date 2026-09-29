@@ -99,7 +99,7 @@ fn ensure_enabled(
     async move {
         let plugin_enabled = {
             let config_guard = config.lock().await;
-            crate::config::agent_plugin_enabled(&config_guard, "chat-groups")
+            crate::config::agent_plugin_enabled(&config_guard, crate::agent_plugins::CHAT_GROUPS_ID)
         };
         if plugin_enabled {
             Ok(())

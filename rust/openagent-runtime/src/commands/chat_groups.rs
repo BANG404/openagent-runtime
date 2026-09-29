@@ -16,7 +16,7 @@ pub async fn list_chat_groups(
 ) -> Result<Vec<ChatGroup>, String> {
     let plugin_enabled = {
         let config = state.config.lock().await;
-        crate::config::agent_plugin_enabled(&config, "chat-groups")
+        crate::config::agent_plugin_enabled(&config, crate::agent_plugins::CHAT_GROUPS_ID)
     };
     if !plugin_enabled {
         return Err("Chat groups are disabled in settings".into());

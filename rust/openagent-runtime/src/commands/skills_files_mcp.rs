@@ -374,8 +374,8 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
                 .and_then(|id| id.split(':').next())
                 .is_none_or(|id| crate::config::agent_plugin_enabled(config, id))
     });
-    if !crate::config::agent_plugin_enabled(config, "cua-driver") {
-        servers.retain(|server| server.id != "cua-driver");
+    if !crate::config::agent_plugin_enabled(config, crate::agent_plugins::CUA_DRIVER_ID) {
+        servers.retain(|server| server.id != crate::agent_plugins::CUA_DRIVER_ID);
     }
     if let Some(roots) = &state.agent_plugin_roots {
         for plugin in
