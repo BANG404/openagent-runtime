@@ -3566,10 +3566,12 @@ pub async fn resolve_installed_plugin_command(
 /// processes are.
 #[derive(Debug, Clone)]
 pub struct InstalledPluginFlow {
+    /// The installed package name, e.g. `goal`.
     pub plugin_id: String,
     /// Namespaced catalog name, e.g. `goal:goal`.
     pub name: String,
-    /// The id the package declared in its own manifest, echoed to the step.
+    /// Namespaced catalog id, e.g. `plugin:goal:goal`; the step receives it back
+    /// as `flow_id` and the UI names the flow by it.
     pub flow_id: String,
     pub argument: String,
     pub step: String,
