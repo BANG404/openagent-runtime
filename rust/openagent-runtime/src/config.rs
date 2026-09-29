@@ -1904,7 +1904,7 @@ network = "restricted"
     fn every_builtin_owns_its_legacy_lifecycle_switch() {
         // A builtin registry entry resolves the product setting that predates
         // the shared map, and the shared map overrides it.
-        let mut config = Config::default();
+        let config = Config::default();
         assert!(agent_plugin_enabled(&config, "goal"));
         assert!(agent_plugin_enabled(&config, "graph"));
         assert!(

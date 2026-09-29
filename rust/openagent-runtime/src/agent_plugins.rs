@@ -143,6 +143,16 @@ pub struct AgentPluginOpenAiSummary {
     pub hooks: Option<String>,
 }
 
+/// Author contact metadata from a portable manifest. Presentation only, like
+/// the OpenAI install-surface fields: it names who published a package and
+/// grants nothing.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginAuthorSummary {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub url: Option<String>,
+}
+
 /// Connector presentation metadata declared by an OpenAI `.app.json` file.
 /// The connector id is resolved by the host; this file does not grant MCP
 /// transport authority or capabilities.
@@ -209,7 +219,10 @@ pub enum BuiltinPluginRuntime {
     CuaDriver,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// No `PartialEq`: a registration holds a function pointer, and Rust does not
+// guarantee that two references to the same function item share an address, so
+// a derived comparison would be unpredictably wrong rather than merely unused.
+#[derive(Debug, Clone, Copy)]
 pub struct BuiltinAgentPluginRegistration {
     pub id: &'static str,
     pub name: &'static str,
@@ -554,6 +567,12 @@ pub struct AgentPluginSummary {
     pub description: Option<String>,
     pub path: String,
     pub repository: Option<String>,
+    /// Package provenance from the validated manifest. The Runtime never treats
+    /// it as authority for capabilities or trust.
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    pub author: Option<AgentPluginAuthorSummary>,
+    pub keywords: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     pub capabilities: Vec<String>,
@@ -585,6 +604,10 @@ struct Manifest {
     version: Option<String>,
     description: Option<String>,
     repository: Option<String>,
+    homepage: Option<String>,
+    license: Option<String>,
+    author: Option<AgentPluginAuthorSummary>,
+    keywords: Vec<String>,
     runtime: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
@@ -613,6 +636,10 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             description: None,
             path: root.to_string_lossy().into_owned(),
             repository: None,
+            homepage: None,
+            license: None,
+            author: None,
+            keywords: Vec::new(),
             runtime: None,
             capabilities: Vec::new(),
             commands: Vec::new(),
@@ -1704,6 +1731,36 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         version: string_field(object, "version")?,
         description: string_field(object, "description")?,
         repository: string_field(object, "repository")?,
+        homepage: string_field(object, "homepage")?,
+        license: string_field(object, "license")?,
+        author: object
+            .get("author")
+            .and_then(Value::as_object)
+            .map(|author| AgentPluginAuthorSummary {
+                name: author
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                email: author
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                url: author
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }),
+        keywords: object
+            .get("keywords")
+            .and_then(Value::as_array)
+            .map(|keywords| {
+                keywords
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
         runtime,
         warnings,
         capabilities,
@@ -2358,6 +2415,10 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         description: manifest.description,
         path: root.to_string_lossy().into_owned(),
         repository: manifest.repository,
+        homepage: manifest.homepage,
+        license: manifest.license,
+        author: manifest.author,
+        keywords: manifest.keywords,
         runtime: manifest.runtime,
         capabilities: manifest.capabilities,
         commands: commands
@@ -2419,6 +2480,13 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             description: Some(plugin.description.to_string()),
             path: format!("builtin://{}", plugin.id),
             repository: Some(plugin.repository.to_string()),
+            // Builtin registrations are product code, not distributed packages:
+            // they carry no manifest provenance of their own. An installed package
+            // that claims the runtime binding supplies it through the merge.
+            homepage: None,
+            license: None,
+            author: None,
+            keywords: Vec::new(),
             runtime: Some(plugin.id.to_string()),
             capabilities: plugin
                 .capabilities

@@ -82,6 +82,10 @@ fn merge_builtin_and_installed_plugins(
             builtin.path = overlay.path;
             builtin.version = overlay.version.or(builtin.version);
             builtin.repository = overlay.repository.or(builtin.repository);
+            builtin.homepage = overlay.homepage.or(builtin.homepage);
+            builtin.license = overlay.license.or(builtin.license);
+            builtin.author = overlay.author.or(builtin.author);
+            builtin.keywords = overlay.keywords;
             builtin.capabilities.extend(overlay.capabilities);
             builtin.commands.extend(overlay.commands);
             builtin.command_specs.extend(overlay.command_specs);
@@ -265,7 +269,15 @@ mod tests {
             version: Some("9.9.9".to_string()),
             description: None,
             path: format!("package://{id}"),
-            repository: None,
+            repository: Some(format!("https://github.com/BANG404/openagent-{id}")),
+            homepage: Some(format!("https://example.invalid/{id}")),
+            license: Some("MIT".to_string()),
+            author: Some(agent_plugins::AgentPluginAuthorSummary {
+                name: Some(format!("{id} maintainers")),
+                email: None,
+                url: None,
+            }),
+            keywords: vec![id.to_string()],
             runtime: runtime.map(str::to_string),
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],
@@ -344,6 +356,34 @@ mod tests {
             cua.mcp_servers.is_empty(),
             "package-owned component lists replace the builtin's"
         );
+    }
+
+    #[test]
+    fn a_claimed_overlay_supplies_the_package_provenance() {
+        // The builtin registration is product code with no manifest of its own,
+        // so an installed overlay is the only source of published provenance:
+        // the card must show the package's homepage, license, author, and
+        // keywords rather than losing them at the merge.
+        let plugins = merged(
+            vec![installed_plugin("goal", Some("goal"))],
+            &Config::default(),
+        );
+        let goal = plugins
+            .iter()
+            .find(|plugin| plugin.id == "goal")
+            .expect("the builtin stays present");
+        assert_eq!(
+            goal.homepage.as_deref(),
+            Some("https://example.invalid/goal")
+        );
+        assert_eq!(goal.license.as_deref(), Some("MIT"));
+        assert_eq!(
+            goal.author
+                .as_ref()
+                .and_then(|author| author.name.as_deref()),
+            Some("goal maintainers")
+        );
+        assert_eq!(goal.keywords, vec!["goal".to_string()]);
     }
 
     #[test]

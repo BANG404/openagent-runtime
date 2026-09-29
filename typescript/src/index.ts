@@ -39,6 +39,7 @@ export type {
 } from "./transport";
 export type {
   AgentPluginAutomationHookSummary,
+  AgentPluginAuthorSummary,
   AgentPluginCommandSummary,
   AgentPluginDaemonSummary,
   AgentPluginAppConnectorSummary,
