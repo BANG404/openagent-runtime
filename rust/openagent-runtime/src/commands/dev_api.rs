@@ -52,6 +52,30 @@ struct GoalRequest {
     parent_checkpoint_id: Option<String>,
 }
 
+/// Package-relative staging directory for the committed MCP Apps fixture. The
+/// black-box runner copies `tests/fixtures/mcp-app-demo/` here before seeding.
+const MCP_APP_FIXTURE_DIR: &str = "mcp-app-fixture";
+const MCP_APP_FIXTURE_SERVER_ID: &str = "mcp-app-fixture";
+const MCP_APP_FIXTURE_TOOL: &str = "render_demo_app";
+
+#[derive(Serialize)]
+struct McpAppConversationDiagnostic {
+    conv_id: String,
+    server_id: String,
+    tool_name: String,
+    resource_uri: String,
+    tool_use_id: String,
+}
+
+/// Optional body for the MCP Apps seeding route. `close` asks the fixture widget
+/// to exercise the app-initiated `ui/request-close` teardown, which the
+/// black-box scenario observes as the host hiding the mounted frame.
+#[derive(Default, Deserialize)]
+struct McpAppConversationRequest {
+    #[serde(default)]
+    close: bool,
+}
+
 const CONTEXT_COMPACTION_TRIGGER_TEXT: &str =
     "Context compaction diagnostic: confirm that this user message was processed after pre-flight context compaction.";
 
@@ -244,6 +268,10 @@ pub fn start_dev_api(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
                 "/v1/diagnostics/chat-group-conversation",
                 post(chat_group_conversation_diagnostic),
             )
+            .route(
+                "/v1/diagnostics/mcp-app-conversation",
+                post(mcp_app_conversation_diagnostic),
+            )
             .route("/v1/interrupts", post(resume_interrupt))
             .route("/v1/conversations/{conv_id}/state", get(conversation_state))
             .route("/v1/conversations/{conv_id}/interrupts", get(interrupts))
@@ -321,7 +349,9 @@ async fn agent_commands(
     headers: HeaderMap,
 ) -> Result<Json<Vec<openagent_protocol::CommandSpec>>, ApiError> {
     authorize(&headers, &state)?;
-    Ok(Json(super::agent_commands_for_state(state.runtime.state()).await))
+    Ok(Json(
+        super::agent_commands_for_state(state.runtime.state()).await,
+    ))
 }
 
 async fn resolve_input_contract(
@@ -421,6 +451,126 @@ async fn chat_group_conversation_diagnostic(
         .await
         .map(Json)
         .map_err(ApiError::bad_request)
+}
+
+/// Seed an isolated conversation whose live stream carries a real MCP Apps tool
+/// invocation. The runtime connects the staged fixture MCP server through the
+/// normal stdio boundary, reads its `ui://` resource, and emits the same
+/// `chat-tool-call`/`chat-tool-result` events a provider round would. A
+/// committed black-box scenario can therefore verify the MCP App iframe
+/// deterministically without a provider or a model turn.
+async fn mcp_app_conversation_diagnostic(
+    AxumState(api): AxumState<DevApiState>,
+    headers: HeaderMap,
+    body: Option<Json<McpAppConversationRequest>>,
+) -> Result<Json<McpAppConversationDiagnostic>, ApiError> {
+    authorize(&headers, &api)?;
+    let state = api.runtime.state();
+    let close = body.map(|Json(request)| request.close).unwrap_or(false);
+
+    let fixture = crate::config::config_dir()
+        .join(MCP_APP_FIXTURE_DIR)
+        .join("server.mjs");
+    if !tokio::fs::try_exists(&fixture).await.unwrap_or(false) {
+        return Err(ApiError::bad_request(format!(
+            "the MCP Apps fixture is not staged at {}",
+            fixture.display()
+        )));
+    }
+
+    let conv_id = uuid::Uuid::new_v4().to_string();
+    let title = if close {
+        "MCP Apps diagnostic close"
+    } else {
+        "MCP Apps diagnostic"
+    };
+    ensure_dev_conversation_branch(&api.runtime, &conv_id, title, None).await?;
+
+    let cfg: crate::config::McpServerConfig = serde_json::from_value(serde_json::json!({
+        "id": MCP_APP_FIXTURE_SERVER_ID,
+        "name": "OpenAgent MCP Apps fixture",
+        "enabled": true,
+        "transport": "stdio",
+        "command": "bun",
+        "args": [fixture.to_string_lossy()],
+    }))
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let handles = crate::mcp::connect_mcp_servers(std::slice::from_ref(&cfg));
+    let mut arguments = serde_json::json!({ "label": "blackbox" });
+    if close {
+        arguments["close"] = serde_json::Value::Bool(true);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut invocation = None;
+    while invocation.is_none() && std::time::Instant::now() < deadline {
+        invocation = crate::mcp::ui_invocation_for_tool(
+            &handles,
+            Some(conv_id.as_str()),
+            MCP_APP_FIXTURE_TOOL,
+            arguments.clone(),
+            Vec::new(),
+            None,
+        )
+        .await;
+        if invocation.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let invocation = invocation.ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "the fixture MCP server at {} never exposed an MCP Apps tool",
+            fixture.display()
+        ))
+    })?;
+
+    // Keep the connection mounted so the widget's own `tools/call` requests
+    // resolve through the same runtime boundary as a live conversation.
+    state.mcp_join_handles.lock().await.extend(handles);
+
+    let resource_uri = invocation.descriptor.resource_uri.clone();
+    let tool_use_id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+    state
+        .events
+        .emit(
+            "chat-response-started",
+            serde_json::json!({ "conv_id": &conv_id }),
+        )
+        .ok();
+    state
+        .events
+        .emit(
+            "chat-tool-call",
+            serde_json::json!({
+                "conv_id": &conv_id,
+                "tool_use_id": &tool_use_id,
+                "name": MCP_APP_FIXTURE_TOOL,
+                "args": &arguments,
+                "mcp_ui": &invocation,
+            }),
+        )
+        .ok();
+    state
+        .events
+        .emit(
+            "chat-tool-result",
+            serde_json::json!({
+                "conv_id": &conv_id,
+                "tool_use_id": &tool_use_id,
+                "name": MCP_APP_FIXTURE_TOOL,
+                "result": "Rendered the OpenAgent MCP Apps demo widget.",
+                "mcp_ui": &invocation,
+            }),
+        )
+        .ok();
+
+    Ok(Json(McpAppConversationDiagnostic {
+        conv_id,
+        server_id: MCP_APP_FIXTURE_SERVER_ID.to_string(),
+        tool_name: MCP_APP_FIXTURE_TOOL.to_string(),
+        resource_uri,
+        tool_use_id,
+    }))
 }
 
 /// Seed a complete, isolated checkpoint at the configured compaction size,
@@ -535,11 +685,11 @@ fn build_context_compaction_seed(threshold_tokens: usize, pending_text: &str) ->
         timestamp: now,
         first_token_at: None,
         completed_at: Some(now),
-            tags: Vec::new(),
-            plugin_tags: Vec::new(),
-            plugin_user_visible: true,
-            plugin_model_visible: true,
-            metadata: None,
+        tags: Vec::new(),
+        plugin_tags: Vec::new(),
+        plugin_user_visible: true,
+        plugin_model_visible: true,
+        metadata: None,
     };
     let mut seed = CheckpointData {
         // plan_compaction requires at least three historical provider messages.

@@ -9,8 +9,8 @@ use base64::Engine;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -41,6 +41,16 @@ pub struct AuthorizationServerMetadata {
     pub code_challenge_methods_supported: Vec<String>,
     #[serde(default, rename = "token_endpoint_auth_methods_supported")]
     pub token_endpoint_auth_methods_supported: Vec<String>,
+    /// RFC 9207: the server returns an `iss` parameter on every authorization
+    /// response, including errors. When advertised, the callback must echo the
+    /// exact metadata issuer or the response is rejected.
+    #[serde(default, rename = "authorization_response_iss_parameter_supported")]
+    pub authorization_response_iss_parameter_supported: bool,
+    /// Advertises Client ID Metadata Documents. OpenAgent does not implement
+    /// CIMD, so this is read only to produce an actionable diagnostic instead
+    /// of a generic registration failure.
+    #[serde(default, rename = "client_id_metadata_document_supported")]
+    pub client_id_metadata_document_supported: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -267,12 +277,64 @@ pub fn authorization_server_metadata_url(issuer: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-pub async fn discover_protected_resource(
+/// Probe an MCP endpoint for an unauthenticated Bearer challenge. Servers
+/// answer an unauthenticated JSON-RPC request with `401` and
+/// `WWW-Authenticate: Bearer resource_metadata="..."`, which is the only way to
+/// learn the metadata location when it does not sit at the derived well-known
+/// path. A reachable endpoint without an auth requirement returns `None`.
+pub async fn probe_bearer_challenge(
+    client: &reqwest::Client,
+    mcp_url: &str,
+) -> Option<BearerChallenge> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "OpenAgent", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let response = client
+        .post(mcp_url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    response
+        .headers()
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(parse_bearer_challenge)
+}
+
+async fn discover_protected_resource(
     client: &reqwest::Client,
     mcp_url: &str,
     resource: Option<&str>,
+    challenge: Option<&BearerChallenge>,
 ) -> Result<ProtectedResourceMetadata, String> {
-    let url = protected_resource_metadata_url(mcp_url, resource)?;
+    let advertised = challenge
+        .and_then(|challenge| challenge.resource_metadata.as_deref())
+        .filter(|value| !value.trim().is_empty());
+    let url = match advertised {
+        Some(advertised) => {
+            let url = Url::parse(advertised)
+                .map_err(|error| format!("invalid challenge resource_metadata URL: {error}"))?;
+            require_secure_endpoint(&url, "challenge resource_metadata")?;
+            url
+        }
+        None => protected_resource_metadata_url(mcp_url, resource)?,
+    };
     client
         .get(url)
         .send()
@@ -283,6 +345,94 @@ pub async fn discover_protected_resource(
         .json()
         .await
         .map_err(|error| format!("invalid MCP protected resource metadata: {error}"))
+}
+
+/// Reject an endpoint that would send a bearer token or authorization code
+/// over cleartext, or that resolves to a non-loopback plain-HTTP host.
+fn require_secure_endpoint(url: &Url, label: &str) -> Result<(), String> {
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let loopback = url.scheme() == "http"
+        && matches!(
+            url.host_str(),
+            Some("127.0.0.1") | Some("[::1]") | Some("localhost")
+        );
+    if loopback {
+        return Ok(());
+    }
+    Err(format!(
+        "OAuth {label} must use HTTPS (loopback HTTP is allowed for local development)"
+    ))
+}
+
+/// The resolved RFC 8707 resource, authorization-server issuer, and scope set
+/// for one MCP endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedOAuthTarget {
+    pub resource: String,
+    pub issuer: String,
+    pub scope: Option<String>,
+}
+
+/// Resolve the audience and issuer boundary for an MCP endpoint. A configured
+/// value is honored, but protected-resource metadata remains authoritative for
+/// the canonical resource: a configured resource that disagrees with the
+/// advertised one is rejected rather than silently minting a token for the
+/// wrong audience.
+pub async fn resolve_oauth_target(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    configured_resource: Option<&str>,
+    configured_issuer: Option<&str>,
+    configured_scope: Option<&str>,
+) -> Result<ResolvedOAuthTarget, String> {
+    let configured_resource = configured_resource.filter(|value| !value.trim().is_empty());
+    let configured_issuer = configured_issuer.filter(|value| !value.trim().is_empty());
+    let challenge = probe_bearer_challenge(client, mcp_url).await;
+    let protected =
+        discover_protected_resource(client, mcp_url, configured_resource, challenge.as_ref())
+            .await?;
+    let advertised = protected
+        .resource
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let resource = match (advertised, configured_resource) {
+        (Some(advertised), Some(configured)) if advertised != configured => {
+            return Err(format!(
+                "MCP protected resource metadata advertises resource '{advertised}' but the connector is configured for '{configured}'"
+            ));
+        }
+        (Some(advertised), _) => advertised.to_string(),
+        (None, Some(configured)) => configured.to_string(),
+        (None, None) => mcp_url.to_string(),
+    };
+    let issuer = match configured_issuer {
+        Some(issuer) => issuer.to_string(),
+        None => protected
+            .authorization_servers
+            .first()
+            .cloned()
+            .ok_or_else(|| {
+                "MCP protected resource metadata did not advertise an authorization server"
+                    .to_string()
+            })?,
+    };
+    let scope = configured_scope
+        .map(str::to_string)
+        .or_else(|| {
+            challenge
+                .as_ref()
+                .and_then(|challenge| challenge.scope.clone())
+        })
+        .or_else(|| {
+            (!protected.scopes_supported.is_empty()).then(|| protected.scopes_supported.join(" "))
+        });
+    Ok(ResolvedOAuthTarget {
+        resource,
+        issuer,
+        scope,
+    })
 }
 
 pub async fn discover_authorization_server(
@@ -300,16 +450,34 @@ pub async fn discover_authorization_server(
         .json()
         .await
         .map_err(|error| format!("invalid OAuth authorization server metadata: {error}"))?;
-    validate_metadata_issuer(&metadata, issuer)?;
-    if !metadata.code_challenge_methods_supported.is_empty()
-        && !metadata
-            .code_challenge_methods_supported
-            .iter()
-            .any(|method| method.eq_ignore_ascii_case("S256"))
-    {
-        return Err("OAuth authorization server does not support PKCE S256".to_string());
-    }
+    validate_authorization_server_metadata(&metadata, issuer)?;
     Ok(metadata)
+}
+
+/// Enforce the issuer, PKCE, and transport boundaries an authorization server
+/// must satisfy before OpenAgent will start or complete a flow against it.
+fn validate_authorization_server_metadata(
+    metadata: &AuthorizationServerMetadata,
+    issuer: &str,
+) -> Result<(), String> {
+    validate_metadata_issuer(metadata, issuer)?;
+    if !metadata
+        .code_challenge_methods_supported
+        .iter()
+        .any(|method| method.eq_ignore_ascii_case("S256"))
+    {
+        return Err(
+            "OAuth authorization server metadata must advertise PKCE S256 in code_challenge_methods_supported"
+                .to_string(),
+        );
+    }
+    let authorization_endpoint = Url::parse(&metadata.authorization_endpoint)
+        .map_err(|error| format!("invalid OAuth authorization endpoint: {error}"))?;
+    require_secure_endpoint(&authorization_endpoint, "authorization_endpoint")?;
+    let token_endpoint = Url::parse(&metadata.token_endpoint)
+        .map_err(|error| format!("invalid OAuth token endpoint: {error}"))?;
+    require_secure_endpoint(&token_endpoint, "token_endpoint")?;
+    Ok(())
 }
 
 fn validate_metadata_issuer(
@@ -328,6 +496,24 @@ fn validate_metadata_issuer(
         return Err("OAuth metadata issuer does not match the discovered issuer".to_string());
     }
     Ok(())
+}
+
+/// RFC 9207: when the authorization server advertises `iss` support, every
+/// authorization response — success or error — must carry the exact metadata
+/// issuer. Comparison is byte-exact; trailing slashes, ports, and casing are
+/// not normalized.
+fn validate_authorization_response_iss(
+    metadata: &AuthorizationServerMetadata,
+    query: &HashMap<std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>>,
+) -> Result<(), &'static str> {
+    if !metadata.authorization_response_iss_parameter_supported {
+        return Ok(());
+    }
+    match query.get("iss").map(|value| value.as_ref()) {
+        Some(iss) if iss == metadata.issuer => Ok(()),
+        Some(_) => Err("OAuth authorization response issuer did not match the metadata issuer"),
+        None => Err("OAuth authorization response omitted the advertised iss parameter"),
+    }
 }
 
 pub fn authorization_url(
@@ -399,13 +585,11 @@ pub async fn refresh_token(
     refresh_token: &str,
     resource: &str,
 ) -> Result<StoredToken, String> {
-    let mut request = client
-        .post(&metadata.token_endpoint)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("resource", resource),
-        ]);
+    let mut request = client.post(&metadata.token_endpoint).form(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("resource", resource),
+    ]);
     if let Some(secret) = client_secret.filter(|value| !value.is_empty()) {
         request = request.basic_auth(client_id, Some(secret));
     } else {
@@ -428,7 +612,14 @@ pub async fn register_public_client(
     let endpoint = metadata
         .registration_endpoint
         .as_deref()
-        .ok_or_else(|| "OAuth authorization server does not support dynamic client registration".to_string())?;
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            if metadata.client_id_metadata_document_supported {
+                "OAuth authorization server requires Client ID Metadata Documents (CIMD), which OpenAgent does not support; configure an OAuth client ID for this connector".to_string()
+            } else {
+                "OAuth authorization server does not support dynamic client registration".to_string()
+            }
+        })?;
     let response = client
         .post(endpoint)
         .json(&serde_json::json!({
@@ -447,7 +638,9 @@ pub async fn register_public_client(
         .await
         .map_err(|error| format!("failed to read OAuth client registration response: {error}"))?;
     if !status.is_success() {
-        return Err(format!("OAuth client registration returned {status}: {body}"));
+        return Err(format!(
+            "OAuth client registration returned {status}: {body}"
+        ));
     }
     serde_json::from_str(&body)
         .map_err(|error| format!("invalid OAuth client registration response: {error}"))
@@ -465,20 +658,10 @@ pub async fn begin_loopback_authorization(
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| format!("failed to build OAuth client: {error}"))?;
-    let resource = resource
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(mcp_url)
-        .to_string();
-    let protected = if let Some(issuer) = authorization_server.filter(|value| !value.trim().is_empty()) {
-        Some(issuer.to_string())
-    } else {
-        let protected = discover_protected_resource(&client, mcp_url, Some(&resource)).await?;
-        protected.authorization_servers.first().cloned()
-    };
-    let issuer = protected.ok_or_else(|| {
-        "MCP protected resource metadata did not advertise an authorization server".to_string()
-    })?;
-    let metadata = discover_authorization_server(&client, &issuer).await?;
+    let target =
+        resolve_oauth_target(&client, mcp_url, resource, authorization_server, scope).await?;
+    let resource = target.resource;
+    let metadata = discover_authorization_server(&client, &target.issuer).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|error| format!("failed to bind OAuth loopback callback: {error}"))?;
@@ -500,7 +683,7 @@ pub async fn begin_loopback_authorization(
         &registration.client_id,
         &redirect_uri,
         &resource,
-        scope,
+        target.scope.as_deref(),
         &state,
         &pkce,
     )?;
@@ -585,6 +768,10 @@ async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAutho
             let query = callback.query_pairs().collect::<HashMap<_, _>>();
             if query.get("state").map(|value| value.as_ref()) != Some(pending.state.as_str()) {
                 (400, "OAuth state validation failed")
+            } else if let Err(message) =
+                validate_authorization_response_iss(&pending.metadata, &query)
+            {
+                (400, message)
             } else if let Some(error) = query.get("error") {
                 tracing::warn!(server_id = %pending.server_id, %error, "MCP OAuth authorization denied");
                 (400, "MCP authorization was denied")
@@ -605,8 +792,13 @@ async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAutho
                     Ok(mut token) => {
                         token.client_id = Some(pending.client_id.clone());
                         token.client_secret = pending.client_secret.clone();
-                        match save_token(&crate::config::config_dir(), &pending.server_id, &token).await {
-                            Ok(()) => (200, "MCP authorization completed. You may close this window."),
+                        match save_token(&crate::config::config_dir(), &pending.server_id, &token)
+                            .await
+                        {
+                            Ok(()) => (
+                                200,
+                                "MCP authorization completed. You may close this window.",
+                            ),
                             Err(error) => {
                                 tracing::warn!(%error, "failed to persist MCP OAuth token");
                                 (500, "MCP authorization completed but token storage failed")
@@ -680,8 +872,7 @@ async fn token_response(response: reqwest::Response) -> Result<StoredToken, Stri
 
 pub fn token_path(root: &Path, server_id: &str) -> PathBuf {
     let digest = Sha256::digest(server_id.as_bytes());
-    root.join("mcp-oauth")
-        .join(format!("{:x}.json", digest))
+    root.join("mcp-oauth").join(format!("{:x}.json", digest))
 }
 
 pub async fn load_token(root: &Path, server_id: &str) -> Result<Option<StoredToken>, String> {
@@ -750,6 +941,72 @@ mod tests {
     #[test]
     fn rejects_non_bearer_challenges() {
         assert!(parse_bearer_challenge("Basic realm=demo").is_none());
+    }
+
+    fn metadata_fixture() -> AuthorizationServerMetadata {
+        AuthorizationServerMetadata {
+            issuer: "https://auth.example.com".to_string(),
+            authorization_endpoint: "https://auth.example.com/authorize".to_string(),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            registration_endpoint: None,
+            code_challenge_methods_supported: vec!["S256".to_string()],
+            token_endpoint_auth_methods_supported: vec!["none".to_string()],
+            authorization_response_iss_parameter_supported: false,
+            client_id_metadata_document_supported: false,
+        }
+    }
+
+    #[test]
+    fn rejects_metadata_without_pkce_s256() {
+        let mut missing = metadata_fixture();
+        missing.code_challenge_methods_supported.clear();
+        assert!(
+            validate_authorization_server_metadata(&missing, "https://auth.example.com").is_err()
+        );
+
+        let mut plain = metadata_fixture();
+        plain.code_challenge_methods_supported = vec!["plain".to_string()];
+        assert!(
+            validate_authorization_server_metadata(&plain, "https://auth.example.com").is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_plaintext_oauth_endpoints_but_allows_loopback() {
+        let mut cleartext = metadata_fixture();
+        cleartext.token_endpoint = "http://auth.example.com/token".to_string();
+        assert!(
+            validate_authorization_server_metadata(&cleartext, "https://auth.example.com").is_err()
+        );
+
+        let mut loopback = metadata_fixture();
+        loopback.authorization_endpoint = "http://127.0.0.1:8080/authorize".to_string();
+        assert!(
+            validate_authorization_server_metadata(&loopback, "https://auth.example.com").is_ok()
+        );
+    }
+
+    #[test]
+    fn validates_rfc9207_iss_only_when_advertised() {
+        let mut metadata = metadata_fixture();
+        let mut query = HashMap::new();
+        query.insert(
+            std::borrow::Cow::Borrowed("iss"),
+            std::borrow::Cow::Borrowed("https://evil.example.com"),
+        );
+        assert!(validate_authorization_response_iss(&metadata, &query).is_ok());
+
+        metadata.authorization_response_iss_parameter_supported = true;
+        assert!(validate_authorization_response_iss(&metadata, &query).is_err());
+
+        query.insert(
+            std::borrow::Cow::Borrowed("iss"),
+            std::borrow::Cow::Borrowed("https://auth.example.com"),
+        );
+        assert!(validate_authorization_response_iss(&metadata, &query).is_ok());
+
+        query.remove("iss");
+        assert!(validate_authorization_response_iss(&metadata, &query).is_err());
     }
 
     #[test]

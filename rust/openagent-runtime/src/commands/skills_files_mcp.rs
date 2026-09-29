@@ -570,11 +570,10 @@ pub async fn update_mcp_app_model_context(
     if context.is_empty() {
         return Err("MCP App model context cannot be empty".to_string());
     }
-    state
-        .mcp_app_model_context
-        .lock()
-        .await
-        .insert(conversation_id.clone(), serde_json::Value::Object(context.clone()));
+    state.mcp_app_model_context.lock().await.insert(
+        conversation_id.clone(),
+        serde_json::Value::Object(context.clone()),
+    );
     if let Some(memory) = state.conversation_memory.lock().await.as_ref() {
         memory
             .set_mcp_app_model_context(conversation_id, serde_json::Value::Object(context))

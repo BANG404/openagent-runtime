@@ -297,6 +297,24 @@ fn build_http_transport_config(cfg: &McpServerConfig) -> StreamableHttpClientTra
     transport_cfg
 }
 
+/// Name the discovered protected resource in an authorization-required error so
+/// the settings surface can point the user at the right connector.
+fn oauth_authorization_required_message(
+    cfg: &McpServerConfig,
+    challenge: &crate::mcp_oauth::BearerChallenge,
+) -> String {
+    match challenge.resource_metadata.as_deref() {
+        Some(metadata) => format!(
+            "MCP server '{}' requires OAuth authorization (protected resource metadata: {metadata}); authorize the connector before connecting",
+            cfg.name
+        ),
+        None => format!(
+            "MCP server '{}' requires OAuth authorization; authorize the connector before connecting",
+            cfg.name
+        ),
+    }
+}
+
 async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerConfig, String> {
     if cfg.transport != McpTransport::Http {
         return Ok(cfg.clone());
@@ -313,7 +331,21 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
                 prepared.bearer_token = token.access_token.clone();
                 return Ok(prepared);
             }
-            None => return Ok(cfg.clone()),
+            None => {
+                // A 401 on the unauthenticated handshake means an anonymous
+                // connect cannot succeed, so report the discovered protected
+                // resource instead of an opaque transport failure.
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .build()
+                    .map_err(|error| format!("failed to build OAuth discovery client: {error}"))?;
+                if let Some(challenge) =
+                    crate::mcp_oauth::probe_bearer_challenge(&client, &cfg.url).await
+                {
+                    return Err(oauth_authorization_required_message(cfg, &challenge));
+                }
+                return Ok(cfg.clone());
+            }
             Some(_) => {}
         }
     }
@@ -321,35 +353,15 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(|error| format!("failed to build OAuth discovery client: {error}"))?;
-    let resource = if cfg.oauth_resource.trim().is_empty() {
-        cfg.url.clone()
-    } else {
-        cfg.oauth_resource.clone()
-    };
-    let protected = if cfg.oauth_authorization_server.trim().is_empty() {
-        Some(
-            crate::mcp_oauth::discover_protected_resource(
-                &client,
-                &cfg.url,
-                Some(resource.as_str()),
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let issuer = if !cfg.oauth_authorization_server.trim().is_empty() {
-        cfg.oauth_authorization_server.clone()
-    } else {
-        protected
-            .as_ref()
-            .and_then(|metadata| metadata.authorization_servers.first())
-            .cloned()
-            .ok_or_else(|| {
-                "MCP OAuth metadata did not advertise an authorization server".to_string()
-            })?
-    };
-    let metadata = crate::mcp_oauth::discover_authorization_server(&client, &issuer).await?;
+    let target = crate::mcp_oauth::resolve_oauth_target(
+        &client,
+        &cfg.url,
+        Some(cfg.oauth_resource.as_str()),
+        Some(cfg.oauth_authorization_server.as_str()),
+        Some(cfg.oauth_scope.as_str()),
+    )
+    .await?;
+    let metadata = crate::mcp_oauth::discover_authorization_server(&client, &target.issuer).await?;
     let token = match stored_token {
         Some(token) if token.valid_for(crate::mcp_oauth::unix_now()) => token,
         Some(token)
@@ -371,7 +383,7 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
                 client_id,
                 token.client_secret.as_deref(),
                 token.refresh_token.as_deref().unwrap_or_default(),
-                &resource,
+                &target.resource,
             )
             .await?;
             if refreshed.refresh_token.is_none() {
@@ -384,8 +396,8 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
         }
         _ => {
             return Err(format!(
-                "MCP server '{}' requires OAuth authorization; authorize the connector before connecting",
-                cfg.name
+                "MCP server '{}' requires OAuth authorization at {}; authorize the connector before connecting",
+                cfg.name, target.issuer
             ));
         }
     };
@@ -741,8 +753,7 @@ pub async fn get_prompt_for_server(
         .get_prompt(params)
         .await
         .map_err(|error| format!("failed to get MCP prompt: {error}"))?;
-    serde_json::to_value(result)
-        .map_err(|error| format!("failed to serialize MCP prompt: {error}"))
+    serde_json::to_value(result).map_err(|error| format!("failed to serialize MCP prompt: {error}"))
 }
 
 pub async fn list_resources_for_server(
@@ -2122,6 +2133,66 @@ mod tests {
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
         assert_eq!(names, vec![TOOL_LOAD_NAME]);
+    }
+
+    #[tokio::test]
+    async fn model_only_mcp_ui_tools_are_not_app_callable() {
+        fn handle(tool_name: &str, visibility: &[&str]) -> McpConnectionHandle {
+            let ui_tools = Arc::new(Mutex::new(HashMap::from([(
+                tool_name.to_string(),
+                super::McpUiToolEntry {
+                    descriptor: super::McpUiToolDescriptor {
+                        server_id: "ui-server".to_string(),
+                        tool_name: tool_name.to_string(),
+                        resource_uri: "ui://widget/render.html".to_string(),
+                        visibility: visibility.iter().map(|value| value.to_string()).collect(),
+                        meta: None,
+                    },
+                    peer: Arc::new(Mutex::new(None)),
+                },
+            )])));
+            McpConnectionHandle {
+                server_id: "ui-server".into(),
+                plugin_owned: false,
+                tool_source: McpToolSource {
+                    tool_server: ToolServer::new().run(),
+                    disabled_tools: HashSet::new(),
+                },
+                ui_tools,
+                peer: Arc::new(Mutex::new(None)),
+                shutdown_tx: None,
+                task: tokio::spawn(async {}),
+            }
+        }
+
+        let model_only = handle("model_only_tool", &["model"]);
+        assert_eq!(
+            super::call_ui_tool(
+                &[model_only],
+                "ui-server",
+                "model_only_tool",
+                serde_json::json!({})
+            )
+            .await
+            .expect_err("a model-only app tool must not be app-callable"),
+            "tool is not app-callable"
+        );
+
+        // An app-visible tool clears the visibility boundary and only then
+        // reaches the connection check, so the fixture cannot mask a regression
+        // in the guard above.
+        let app_visible = handle("app_tool", &["app"]);
+        assert_eq!(
+            super::call_ui_tool(
+                &[app_visible],
+                "ui-server",
+                "app_tool",
+                serde_json::json!({})
+            )
+            .await
+            .expect_err("an app tool without a live connection cannot be called"),
+            "MCP server is not connected"
+        );
     }
 
     #[tokio::test]
