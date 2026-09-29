@@ -1,0 +1,413 @@
+//! Kernel policy for every process an Agent Plugin package causes to run.
+//!
+//! Package content never decides its own permissions. Sandbox policy is
+//! client-owned behavior, so portable manifests carry no permission field and a
+//! plugin cannot widen its own grant by declaring one. A plugin process is
+//! therefore either confined by a profile this module derived from the user's
+//! session posture, or exempt with a recorded reason. There is no third state,
+//! which is what makes an unconfined plugin process a decision rather than an
+//! omission.
+
+use crate::permissions::{
+    FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
+    ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
+};
+use crate::process_sandbox::{unsupported_profile_reason, ProcessSandboxCapabilities};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+/// Plugin identities whose process topology is fixed product policy.
+///
+/// The Cua driver daemon exists to drive the interactive desktop. The managed
+/// Windows backend always runs a child on a private desktop and provisions an
+/// offline account for restricted network access, and the macOS Seatbelt policy
+/// denies the accessibility services the daemon needs, so confinement would
+/// remove the only thing the daemon does. The exemption is deliberate product
+/// policy, recorded and asserted, not a missing implementation.
+const RESERVED_PLUGIN_PROCESS_EXEMPTIONS: &[(&str, &str)] = &[(
+    "cua-driver",
+    "the reserved Cua driver topology launches unrestricted desktop control by fixed product policy",
+)];
+
+/// Recorded when the user disabled managed confinement for every agent command.
+pub const SESSION_PROFILE_DISABLED_REASON: &str =
+    "the session permission profile is disabled for every agent command";
+
+/// A plugin process confined by a profile the kernel derived from the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedPluginProcess {
+    plugin_id: String,
+    policy_root: PathBuf,
+    data_root: PathBuf,
+    temp_root: PathBuf,
+    profile: PermissionProfile,
+}
+
+impl ManagedPluginProcess {
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    /// Root that relative `Workspace` permission entries resolve against. It is
+    /// the active workspace when one exists, and the package root otherwise.
+    pub fn policy_root(&self) -> &Path {
+        &self.policy_root
+    }
+
+    /// `<OPENAGENT_HOME>/plugin-data/<plugin>`, the plugin's own writable state.
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    pub fn profile(&self) -> &PermissionProfile {
+        &self.profile
+    }
+
+    pub fn network_restricted(&self) -> bool {
+        matches!(
+            &self.profile,
+            PermissionProfile::Managed {
+                network: NetworkAccess::Restricted,
+                ..
+            }
+        )
+    }
+
+    /// Point the confined child's scratch directory inside its own data root.
+    ///
+    /// The managed backends do not bind a system temp directory, and the only
+    /// writable roots outside the workspace are deliberately narrow, so the temp
+    /// contract is part of the confinement rather than an extra grant.
+    pub fn apply_process_environment(&self, command: &mut Command) {
+        let temp_root = self.temp_root.to_string_lossy().into_owned();
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            command.env(key, &temp_root);
+        }
+    }
+
+    /// Why the backend cannot enforce this profile, or `None` when it can.
+    pub fn unsupported_reason(
+        &self,
+        sandbox_name: &str,
+        capabilities: ProcessSandboxCapabilities,
+    ) -> Option<String> {
+        unsupported_profile_reason(&self.profile, sandbox_name, capabilities)
+    }
+}
+
+/// The policy every plugin process launch must carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginProcessPolicy {
+    /// The kernel confines the process to `ManagedPluginProcess`.
+    Managed(ManagedPluginProcess),
+    /// Deliberately unconfined. `reason` is a fixed product statement so the
+    /// exemption is visible in diagnostics and asserted by tests.
+    Unmanaged {
+        plugin_id: String,
+        reason: &'static str,
+    },
+}
+
+impl PluginProcessPolicy {
+    pub fn plugin_id(&self) -> &str {
+        match self {
+            Self::Managed(policy) => policy.plugin_id(),
+            Self::Unmanaged { plugin_id, .. } => plugin_id,
+        }
+    }
+
+    pub fn managed(&self) -> Option<&ManagedPluginProcess> {
+        match self {
+            Self::Managed(policy) => Some(policy),
+            Self::Unmanaged { .. } => None,
+        }
+    }
+
+    /// The recorded exemption reason, or `None` for a confined process.
+    pub fn exemption_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Managed(_) => None,
+            Self::Unmanaged { reason, .. } => Some(reason),
+        }
+    }
+}
+
+/// Fixed product exemption for a reserved plugin identity, if any.
+pub fn reserved_plugin_process_exemption(plugin_id: &str) -> Option<&'static str> {
+    RESERVED_PLUGIN_PROCESS_EXEMPTIONS
+        .iter()
+        .find(|(reserved, _)| *reserved == plugin_id)
+        .map(|(_, reason)| *reason)
+}
+
+/// Resolve the policy applied to every process this plugin package starts.
+///
+/// The session profile is inherited rather than replaced: a user who confined
+/// agent commands confined plugin commands too, and the one existing permission
+/// setting stays the single knob. Two grants are added because plugin state
+/// lives outside the workspace: the plugin's own data root becomes writable, and
+/// its scratch directory moves inside that root. Nothing here can widen a
+/// restricted network profile.
+///
+/// `plugin_root` anchors the policy only when no workspace is active. A package
+/// is immutable — package containment depends on it — so in that case the
+/// inherited workspace write grant is downgraded to read.
+pub fn resolve_plugin_process_policy(
+    session: &PermissionProfile,
+    plugin_id: &str,
+    plugin_root: &Path,
+    plugin_data_root: &Path,
+    active_workspace: Option<&Path>,
+) -> PluginProcessPolicy {
+    if let Some(reason) = reserved_plugin_process_exemption(plugin_id) {
+        return PluginProcessPolicy::Unmanaged {
+            plugin_id: plugin_id.to_string(),
+            reason,
+        };
+    }
+
+    let PermissionProfile::Managed { file_system, network } = session else {
+        return PluginProcessPolicy::Unmanaged {
+            plugin_id: plugin_id.to_string(),
+            reason: SESSION_PROFILE_DISABLED_REASON,
+        };
+    };
+
+    let has_active_workspace = active_workspace.is_some();
+    let mut entries = file_system
+        .entries
+        .iter()
+        .map(|entry| confined_entry(entry, has_active_workspace))
+        .collect::<Vec<_>>();
+    if !entries.iter().any(|entry| {
+        entry.access == FileSystemAccess::Write
+            && matches!(&entry.path, FileSystemPermissionPath::Absolute { path }
+                if Path::new(path) == plugin_data_root)
+    }) {
+        entries.push(FileSystemPermissionEntry::new(
+            FileSystemPermissionPath::absolute(plugin_data_root.to_string_lossy()),
+            FileSystemAccess::Write,
+        ));
+    }
+
+    PluginProcessPolicy::Managed(ManagedPluginProcess {
+        plugin_id: plugin_id.to_string(),
+        policy_root: active_workspace.unwrap_or(plugin_root).to_path_buf(),
+        data_root: plugin_data_root.to_path_buf(),
+        temp_root: plugin_data_root.join("tmp"),
+        profile: PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions { entries },
+            network: *network,
+        },
+    })
+}
+
+fn confined_entry(
+    entry: &FileSystemPermissionEntry,
+    has_active_workspace: bool,
+) -> FileSystemPermissionEntry {
+    if has_active_workspace || !matches!(&entry.path, FileSystemPermissionPath::Workspace { .. }) {
+        return entry.clone();
+    }
+    FileSystemPermissionEntry::new(
+        entry.path.clone(),
+        match entry.access {
+            FileSystemAccess::Write => FileSystemAccess::Read,
+            access => access,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        resolve_plugin_process_policy, reserved_plugin_process_exemption, ManagedPluginProcess,
+        PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
+    };
+    use crate::permissions::{
+        FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
+        ManagedFileSystemPermissions, NetworkAccess, PermissionProfile,
+    };
+    use crate::process_sandbox::resolve_managed_file_system_policy;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    fn managed(policy: PluginProcessPolicy) -> ManagedPluginProcess {
+        match policy {
+            PluginProcessPolicy::Managed(policy) => policy,
+            PluginProcessPolicy::Unmanaged { reason, .. } => {
+                panic!("expected a confined policy, got exemption: {reason}")
+            }
+        }
+    }
+
+    fn entries(policy: &ManagedPluginProcess) -> &[FileSystemPermissionEntry] {
+        let PermissionProfile::Managed { file_system, .. } = policy.profile() else {
+            panic!("a confined policy must have a managed profile");
+        };
+        &file_system.entries
+    }
+
+    fn write_roots(policy: &ManagedPluginProcess) -> Vec<&Path> {
+        entries(policy)
+            .iter()
+            .filter(|entry| entry.access == FileSystemAccess::Write)
+            .filter_map(|entry| match &entry.path {
+                FileSystemPermissionPath::Absolute { path } => Some(Path::new(path)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_session_workspace_grant_survives_with_a_workspace_active() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &data,
+            Some(&workspace),
+        ));
+
+        assert_eq!(policy.policy_root(), workspace);
+        assert!(policy.network_restricted());
+        assert_eq!(write_roots(&policy), vec![data.as_path()]);
+        assert!(entries(&policy).iter().any(|entry| matches!(
+            &entry.path,
+            FileSystemPermissionPath::Workspace { subpath: None }
+        ) && entry.access == FileSystemAccess::Write));
+        assert_eq!(policy.temp_root, data.join("tmp"));
+    }
+
+    #[test]
+    fn without_a_workspace_the_package_root_is_read_only() {
+        let temp = tempdir().unwrap();
+        let plugin_root = temp.path().join("plugins").join("example");
+        std::fs::create_dir_all(&plugin_root).unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+
+        let policy = managed(resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "example",
+            &plugin_root,
+            &data,
+            None,
+        ));
+
+        assert_eq!(policy.policy_root(), plugin_root.as_path());
+        assert_eq!(
+            write_roots(&policy),
+            vec![data.as_path()],
+            "a package must stay immutable when it anchors the policy"
+        );
+        assert!(entries(&policy).iter().all(|entry| {
+            !matches!(&entry.path, FileSystemPermissionPath::Workspace { .. })
+                || entry.access == FileSystemAccess::Read
+        }));
+    }
+
+    #[test]
+    fn an_existing_plugin_data_write_grant_is_not_duplicated() {
+        let temp = tempdir().unwrap();
+        let data = temp.path().join("plugin-data").join("example");
+        let session = PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions {
+                entries: vec![
+                    FileSystemPermissionEntry::new(
+                        FileSystemPermissionPath::workspace(),
+                        FileSystemAccess::Write,
+                    ),
+                    FileSystemPermissionEntry::new(
+                        FileSystemPermissionPath::absolute(data.to_string_lossy()),
+                        FileSystemAccess::Write,
+                    ),
+                ],
+            },
+            network: NetworkAccess::Enabled,
+        };
+
+        let policy = managed(resolve_plugin_process_policy(
+            &session,
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &data,
+            Some(temp.path()),
+        ));
+
+        assert_eq!(write_roots(&policy), vec![data.as_path()]);
+        assert!(!policy.network_restricted());
+    }
+
+    #[test]
+    fn a_disabled_session_profile_is_a_recorded_exemption() {
+        let temp = tempdir().unwrap();
+        let policy = resolve_plugin_process_policy(
+            &PermissionProfile::disabled(),
+            "example",
+            temp.path(),
+            temp.path(),
+            Some(temp.path()),
+        );
+
+        assert_eq!(policy.managed(), None);
+        assert_eq!(policy.exemption_reason(), Some(SESSION_PROFILE_DISABLED_REASON));
+        assert_eq!(policy.plugin_id(), "example");
+    }
+
+    #[test]
+    fn the_reserved_topology_is_exempt_by_product_policy() {
+        let reason = reserved_plugin_process_exemption("cua-driver")
+            .expect("the reserved Cua topology must carry a recorded reason");
+        assert!(reason.contains("fixed product policy"));
+        assert_eq!(reserved_plugin_process_exemption("example"), None);
+
+        let temp = tempdir().unwrap();
+        let policy = resolve_plugin_process_policy(
+            &PermissionProfile::workspace_write(),
+            "cua-driver",
+            temp.path(),
+            temp.path(),
+            Some(temp.path()),
+        );
+        assert_eq!(policy.managed(), None);
+        assert_eq!(policy.exemption_reason(), Some(reason));
+    }
+
+    #[tokio::test]
+    async fn an_escaping_workspace_subpath_is_rejected_by_the_shared_resolver() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let session = PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions {
+                entries: vec![FileSystemPermissionEntry::new(
+                    FileSystemPermissionPath::workspace_subpath("../outside"),
+                    FileSystemAccess::Write,
+                )],
+            },
+            network: NetworkAccess::Restricted,
+        };
+
+        let policy = managed(resolve_plugin_process_policy(
+            &session,
+            "example",
+            &temp.path().join("plugins").join("example"),
+            &temp.path().join("plugin-data").join("example"),
+            Some(&workspace),
+        ));
+        let PermissionProfile::Managed { file_system, network } = policy.profile() else {
+            panic!("a confined policy must have a managed profile");
+        };
+
+        let error = resolve_managed_file_system_policy(file_system, policy.policy_root(), *network)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("cannot contain '..'"));
+    }
+}

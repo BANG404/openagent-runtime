@@ -116,9 +116,7 @@ pub(super) async fn submit_agent_input_impl(
                         )
                     })
                     .map(|plugin| plugin.id.to_string())
-                    .ok_or_else(|| {
-                        format!("No builtin plugin owns the command {command_name}")
-                    })?;
+                    .ok_or_else(|| format!("No builtin plugin owns the command {command_name}"))?;
                 start_goal_or_graph_loop(
                     runtime,
                     state,

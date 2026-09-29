@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
 pub mod permissions;
+pub mod plugin_process_policy;
 pub mod process_sandbox;
 pub mod skills;
 pub mod state;

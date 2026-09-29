@@ -1,5 +1,5 @@
-use crate::config::{AutomationHookAction, AutomationHookConfig, AutomationHookEvent, Config};
 use crate::agent_plugins::AgentPluginRoots;
+use crate::config::{AutomationHookAction, AutomationHookConfig, AutomationHookEvent, Config};
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::tools::WorkspaceArc;
 use futures::future::join_all;
@@ -161,9 +161,15 @@ async fn execute_hook(
                 model_visible: true,
             });
         };
-        let Some(plugin_id) = hook.id.strip_prefix("plugin:").and_then(|id| id.split(':').next())
+        let Some(plugin_id) = hook
+            .id
+            .strip_prefix("plugin:")
+            .and_then(|id| id.split(':').next())
         else {
-            tracing::warn!(hook_id = hook.id, "untrusted hook cannot emit a plugin message tag");
+            tracing::warn!(
+                hook_id = hook.id,
+                "untrusted hook cannot emit a plugin message tag"
+            );
             return None;
         };
         let namespaced_tag = if raw_tag.starts_with("plugin:") {
@@ -172,7 +178,10 @@ async fn execute_hook(
             format!("plugin:{plugin_id}:{}", raw_tag.trim())
         };
         let Some(roots) = plugin_roots else {
-            tracing::warn!(hook_id = hook.id, "plugin message tag rejected without plugin roots");
+            tracing::warn!(
+                hook_id = hook.id,
+                "plugin message tag rejected without plugin roots"
+            );
             return None;
         };
         let Some(policy) = crate::agent_plugins::installed_plugin_message_policy(
@@ -181,7 +190,11 @@ async fn execute_hook(
             plugin_id,
             &namespaced_tag,
         ) else {
-            tracing::warn!(hook_id = hook.id, tag = namespaced_tag, "plugin message tag has no declared policy");
+            tracing::warn!(
+                hook_id = hook.id,
+                tag = namespaced_tag,
+                "plugin message tag has no declared policy"
+            );
             return None;
         };
         (
@@ -206,12 +219,12 @@ async fn execute_hook(
 }
 
 fn format_hook_context(hook: &AutomationHookConfig, context: &str) -> String {
-        let label = if hook.name.is_empty() {
-            &hook.id
-        } else {
-            &hook.name
-        };
-        truncate_context(format!("[Automation hook: {label}]\n{context}"))
+    let label = if hook.name.is_empty() {
+        &hook.id
+    } else {
+        &hook.name
+    };
+    truncate_context(format!("[Automation hook: {label}]\n{context}"))
 }
 
 pub(crate) async fn run_automation_hook_messages(

@@ -80,6 +80,31 @@ pub trait ProcessSandbox: Send + Sync + 'static {
 
 pub type SharedProcessSandbox = Arc<dyn ProcessSandbox>;
 
+/// Why the backend cannot enforce this profile, or `None` when it can.
+///
+/// Callers that must report the limitation earlier than a spawn — plugin
+/// diagnostics, for example — read the same answer the launch path enforces.
+pub(crate) fn unsupported_profile_reason(
+    permission_profile: &PermissionProfile,
+    sandbox_name: &str,
+    capabilities: ProcessSandboxCapabilities,
+) -> Option<String> {
+    let PermissionProfile::Managed { network, .. } = permission_profile else {
+        return None;
+    };
+    if !capabilities.managed_file_system {
+        return Some(format!(
+            "Process sandbox '{sandbox_name}' cannot enforce managed filesystem permissions"
+        ));
+    }
+    if *network == NetworkAccess::Restricted && !capabilities.restricted_network {
+        return Some(format!(
+            "Process sandbox '{sandbox_name}' cannot enforce restricted network access"
+        ));
+    }
+    None
+}
+
 pub(crate) async fn prepare_managed_process(
     command: Command,
     cwd: PathBuf,
@@ -95,18 +120,10 @@ pub(crate) async fn prepare_managed_process(
         return Ok(command);
     };
 
-    let capabilities = sandbox.capabilities();
-    if !capabilities.managed_file_system {
-        return Err(ProcessSandboxError::new(format!(
-            "Process sandbox '{}' cannot enforce managed filesystem permissions",
-            sandbox.name()
-        )));
-    }
-    if *network == NetworkAccess::Restricted && !capabilities.restricted_network {
-        return Err(ProcessSandboxError::new(format!(
-            "Process sandbox '{}' cannot enforce restricted network access",
-            sandbox.name()
-        )));
+    if let Some(message) =
+        unsupported_profile_reason(permission_profile, sandbox.name(), sandbox.capabilities())
+    {
+        return Err(ProcessSandboxError::new(message));
     }
 
     let policy = resolve_managed_file_system_policy(file_system, workspace_root, *network).await?;
