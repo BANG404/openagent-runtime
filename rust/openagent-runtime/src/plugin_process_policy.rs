@@ -110,6 +110,15 @@ fn remove_host_credentials(
     }
 }
 
+/// Capability token a package uses to announce that its processes reach the
+/// network.
+///
+/// The token carries no authority — the session profile owns the network tier —
+/// but a package that declares it and then runs under a restricted profile has
+/// asked for something it will not get, and the mismatch is reported when its
+/// process starts rather than when a socket fails.
+pub const DECLARED_NETWORK_CAPABILITY: &str = "network";
+
 /// A plugin process confined by a profile the kernel derived from the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedPluginProcess {
@@ -118,6 +127,7 @@ pub struct ManagedPluginProcess {
     data_root: PathBuf,
     temp_root: PathBuf,
     profile: PermissionProfile,
+    declared_capabilities: Vec<String>,
 }
 
 impl ManagedPluginProcess {
@@ -153,6 +163,31 @@ impl ManagedPluginProcess {
                 ..
             }
         )
+    }
+
+    /// Diagnostic for a package whose declaration contradicts its policy.
+    ///
+    /// A package `capabilities` declaration is a signal, never an authorization:
+    /// the session profile decides the network tier and nothing in the package
+    /// can widen it. The signal is still worth reading, because a server that
+    /// needs the network would otherwise fail at its first socket instead of at
+    /// the declaration that announced the need. `None` means the declaration and
+    /// the policy agree, which is the ordinary case.
+    pub fn network_declaration_warning(&self) -> Option<String> {
+        if !self.network_restricted() {
+            return None;
+        }
+        if !self
+            .declared_capabilities
+            .iter()
+            .any(|capability| capability.eq_ignore_ascii_case(DECLARED_NETWORK_CAPABILITY))
+        {
+            return None;
+        }
+        Some(format!(
+            "plugin '{}' declares the '{DECLARED_NETWORK_CAPABILITY}' capability, but the session permission profile restricts network access for its processes; the declaration grants nothing",
+            self.plugin_id
+        ))
     }
 
     /// Environment a confined plugin child gets instead of the host's.
@@ -207,6 +242,12 @@ impl ManagedPluginProcess {
         .await
         .map_err(|error| error.to_string())?;
         self.apply_process_environment(&mut confined);
+        // Recorded after the backend accepted the process, so the diagnostic
+        // describes a child that is really starting rather than a launch that
+        // failed for the profile's own reason.
+        if let Some(warning) = self.network_declaration_warning() {
+            tracing::warn!(plugin = %self.plugin_id, "{warning}");
+        }
         Ok(confined)
     }
 }
@@ -245,6 +286,20 @@ impl PluginProcessPolicy {
             Self::Managed(_) => None,
             Self::Unmanaged { reason, .. } => Some(reason),
         }
+    }
+
+    /// Attach the package's declared capabilities for diagnostics.
+    ///
+    /// An exempt process keeps none: it has no resolved tier a declaration could
+    /// contradict, and its exemption is already the recorded explanation.
+    pub fn with_declared_capabilities(
+        mut self,
+        declared: impl IntoIterator<Item = String>,
+    ) -> Self {
+        if let Self::Managed(policy) = &mut self {
+            policy.declared_capabilities = declared.into_iter().collect();
+        }
+        self
     }
 }
 
@@ -319,6 +374,10 @@ pub fn resolve_plugin_process_policy(
             file_system: ManagedFileSystemPermissions { entries },
             network: *network,
         },
+        // The resolution never reads declarations; callers attach them
+        // afterwards through `with_declared_capabilities` so the two facts stay
+        // separable.
+        declared_capabilities: Vec::new(),
     })
 }
 
@@ -350,6 +409,7 @@ pub struct PluginProcessIdentity {
     plugin_id: String,
     package_root: PathBuf,
     data_root: PathBuf,
+    declared_capabilities: Vec<String>,
 }
 
 impl PluginProcessIdentity {
@@ -358,7 +418,20 @@ impl PluginProcessIdentity {
             plugin_id,
             package_root,
             data_root,
+            declared_capabilities: Vec::new(),
         }
+    }
+
+    /// Carry the package's own `capabilities` declarations into the resolution.
+    ///
+    /// They are diagnostics input only: the resolved policy never reads them, so
+    /// a declaration can explain a failure but never avoid one.
+    pub fn with_declared_capabilities(
+        mut self,
+        declared: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.declared_capabilities = declared.into_iter().collect();
+        self
     }
 
     pub fn plugin_id(&self) -> &str {
@@ -387,6 +460,7 @@ impl PluginProcessIdentity {
             &self.data_root,
             active_workspace,
         )
+        .with_declared_capabilities(self.declared_capabilities.iter().cloned())
     }
 }
 
@@ -430,7 +504,7 @@ mod tests {
     use super::{
         is_host_credential, remove_host_credentials, reserved_plugin_process_exemption,
         resolve_plugin_process_policy, ManagedPluginProcess, PluginProcessIdentity,
-        PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
+        PluginProcessLaunch, PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
@@ -589,6 +663,88 @@ mod tests {
         );
         assert_eq!(policy.managed(), None);
         assert_eq!(policy.exemption_reason(), Some(reason));
+    }
+
+    #[test]
+    fn a_declared_network_capability_under_a_restricted_profile_is_reported() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let identity = PluginProcessIdentity::new(
+            "example".to_string(),
+            temp.path().join("plugins").join("example"),
+            temp.path().join("plugin-data").join("example"),
+        )
+        .with_declared_capabilities(["network".to_string()]);
+        let launch =
+            PluginProcessLaunch::new(PermissionProfile::workspace_write(), Some(workspace), None);
+
+        let policy = managed(launch.resolve(&identity));
+        let warning = policy
+            .network_declaration_warning()
+            .expect("a declaration the profile cannot honour must be reported");
+
+        assert!(warning.contains("example"));
+        assert!(warning.contains("network"));
+        // The report is the whole effect: the declaration is not an input to the
+        // resolution, so the restricted tier the session chose still stands.
+        assert!(policy.network_restricted());
+        let PermissionProfile::Managed { network, .. } = policy.profile() else {
+            panic!("a confined policy must have a managed profile");
+        };
+        assert_eq!(*network, NetworkAccess::Restricted);
+    }
+
+    #[test]
+    fn a_declared_network_capability_matching_the_profile_is_not_reported() {
+        let temp = tempdir().unwrap();
+        let identity = PluginProcessIdentity::new(
+            "example".to_string(),
+            temp.path().join("plugins").join("example"),
+            temp.path().join("plugin-data").join("example"),
+        )
+        .with_declared_capabilities(["sidebar".to_string(), "Network".to_string()]);
+        let session = PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions {
+                entries: vec![FileSystemPermissionEntry::new(
+                    FileSystemPermissionPath::workspace(),
+                    FileSystemAccess::Write,
+                )],
+            },
+            network: NetworkAccess::Enabled,
+        };
+
+        let policy = managed(PluginProcessLaunch::new(session, None, None).resolve(&identity));
+
+        assert!(!policy.network_restricted());
+        assert_eq!(policy.network_declaration_warning(), None);
+    }
+
+    #[test]
+    fn an_exempt_process_reports_no_declaration_mismatch() {
+        let temp = tempdir().unwrap();
+        let identity = PluginProcessIdentity::new(
+            "cua-driver".to_string(),
+            temp.path().join("plugins").join("cua-driver"),
+            temp.path().join("plugin-data").join("cua-driver"),
+        )
+        .with_declared_capabilities(["network".to_string()]);
+
+        let policy = PluginProcessLaunch::new(
+            PermissionProfile::workspace_write(),
+            Some(temp.path().to_path_buf()),
+            None,
+        )
+        .resolve(&identity);
+
+        // An exempt process has no resolved tier a declaration could contradict,
+        // and the exemption reason is already the recorded explanation, so the
+        // declaration travels without being reported.
+        assert_eq!(policy.managed(), None);
+        assert_eq!(
+            policy.exemption_reason(),
+            reserved_plugin_process_exemption("cua-driver")
+        );
     }
 
     #[tokio::test]

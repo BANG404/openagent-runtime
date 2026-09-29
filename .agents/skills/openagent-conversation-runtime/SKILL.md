@@ -528,7 +528,14 @@ state transition over reconciliation or reconstruction heuristics.
   and user-authored MCP entries plus the exempt daemon keep the host
   environment they have always had. This bounds inherited secrets, not reachable
   ones: a managed profile still grants host-root read by user choice, so a
-  credential store on disk stays readable. Carry the same resolved
+  credential store on disk stays readable. A package `capabilities` declaration
+  is a signal and never an input to the resolution: attach it to the identity
+  with `with_declared_capabilities`, and let `confine_command` report a declared
+  `network` capability that the resolved tier restricts while the tier itself
+  stays exactly what the session chose. The report belongs on the process side
+  because the profile is a launch-time fact — no load-time diagnostic can say
+  whether a declaration was honoured, and an exempt process never has a tier to
+  contradict. Carry the same resolved
   policy on the trusted launches a spawn site consumes — plugin-owned
   `McpServerConfig` entries, `InstalledPluginCommand`, and
   `AgentPluginDaemonLaunch` — so a consumer cannot obtain executable package

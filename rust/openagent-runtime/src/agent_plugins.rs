@@ -1949,23 +1949,28 @@ fn plugin_data_root(data_root: &Path, plugin_name: &str) -> Result<PathBuf, Stri
 ///
 /// MCP servers, daemons, and portable commands are all processes the same
 /// package causes to run, so they share one identity rather than each deriving
-/// a package root and data root of their own.
+/// a package root and data root of their own. The package's own capability
+/// declarations travel with it so the resolved policy can report a declaration
+/// it cannot honour; they never take part in the resolution itself.
 fn plugin_process_identity(
     plugin_id: &str,
     package_root: &Path,
     data_root: &Path,
+    declared_capabilities: &[String],
 ) -> Result<PluginProcessIdentity, String> {
     Ok(PluginProcessIdentity::new(
         plugin_id.to_string(),
         package_root.to_path_buf(),
         plugin_data_root(data_root, plugin_id)?,
-    ))
+    )
+    .with_declared_capabilities(declared_capabilities.iter().cloned()))
 }
 
 fn parse_mcp_servers(
     root: &Path,
     data_root: &Path,
     plugin_name: &str,
+    declared_capabilities: &[String],
     mcp_file: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Vec<McpServerConfig> {
@@ -2030,13 +2035,14 @@ fn parse_mcp_servers(
     // never has to derive the package location from package content. The data
     // root the rest of this file injects as PLUGIN_DATA is the identity's own,
     // so the contract and the writable grant can never disagree.
-    let process_identity = match plugin_process_identity(plugin_name, root, data_root) {
-        Ok(identity) => identity,
-        Err(error) => {
-            warnings.push(format!("Disabled MCP: {error}"));
-            return Vec::new();
-        }
-    };
+    let process_identity =
+        match plugin_process_identity(plugin_name, root, data_root, declared_capabilities) {
+            Ok(identity) => identity,
+            Err(error) => {
+                warnings.push(format!("Disabled MCP: {error}"));
+                return Vec::new();
+            }
+        };
     let plugin_data = process_identity.data_root().to_path_buf();
 
     let mut result = Vec::new();
@@ -2226,6 +2232,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         &root,
         data_root,
         &manifest.name,
+        &manifest.capabilities,
         manifest.mcp_file.as_deref(),
         &mut warnings,
     );
@@ -2976,7 +2983,12 @@ pub async fn resolve_installed_plugin_daemon(
     if !command.starts_with(&root) || !command.is_file() {
         return Err("plugin daemon command escapes the package root or is not a file".to_string());
     }
-    let process_identity = plugin_process_identity(&plugin.summary.id, &root, data_root)?;
+    let process_identity = plugin_process_identity(
+        &plugin.summary.id,
+        &root,
+        data_root,
+        &plugin.summary.capabilities,
+    )?;
     Ok(AgentPluginDaemonLaunch {
         plugin_id: plugin.summary.id,
         root: root.to_string_lossy().into_owned(),
@@ -3065,16 +3077,20 @@ pub async fn resolve_installed_plugin_command(
     if !executable.starts_with(&root) || !std::fs::metadata(&executable).ok()?.is_file() {
         return None;
     }
-    let Some(process_identity) = plugin_process_identity(&plugin.summary.id, &root, data_root)
-        .map_err(|error| {
-            tracing::warn!(
-                plugin = %plugin.summary.id,
-                %error,
-                "plugin command cannot run because its process policy cannot be resolved"
-            );
-        })
-        .ok()
-    else {
+    let Some(process_identity) = plugin_process_identity(
+        &plugin.summary.id,
+        &root,
+        data_root,
+        &plugin.summary.capabilities,
+    )
+    .map_err(|error| {
+        tracing::warn!(
+            plugin = %plugin.summary.id,
+            %error,
+            "plugin command cannot run because its process policy cannot be resolved"
+        );
+    })
+    .ok() else {
         return None;
     };
     Some(InstalledPluginCommand {
