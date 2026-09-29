@@ -166,7 +166,11 @@ pub fn resolve_plugin_process_policy(
         };
     }
 
-    let PermissionProfile::Managed { file_system, network } = session else {
+    let PermissionProfile::Managed {
+        file_system,
+        network,
+    } = session
+    else {
         return PluginProcessPolicy::Unmanaged {
             plugin_id: plugin_id.to_string(),
             reason: SESSION_PROFILE_DISABLED_REASON,
@@ -221,7 +225,7 @@ fn confined_entry(
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_plugin_process_policy, reserved_plugin_process_exemption, ManagedPluginProcess,
+        reserved_plugin_process_exemption, resolve_plugin_process_policy, ManagedPluginProcess,
         PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
@@ -355,7 +359,10 @@ mod tests {
         );
 
         assert_eq!(policy.managed(), None);
-        assert_eq!(policy.exemption_reason(), Some(SESSION_PROFILE_DISABLED_REASON));
+        assert_eq!(
+            policy.exemption_reason(),
+            Some(SESSION_PROFILE_DISABLED_REASON)
+        );
         assert_eq!(policy.plugin_id(), "example");
     }
 
@@ -400,7 +407,11 @@ mod tests {
             &temp.path().join("plugin-data").join("example"),
             Some(&workspace),
         ));
-        let PermissionProfile::Managed { file_system, network } = policy.profile() else {
+        let PermissionProfile::Managed {
+            file_system,
+            network,
+        } = policy.profile()
+        else {
             panic!("a confined policy must have a managed profile");
         };
 
