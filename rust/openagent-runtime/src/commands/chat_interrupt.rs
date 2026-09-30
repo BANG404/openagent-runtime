@@ -621,7 +621,21 @@ pub(super) async fn resume_interrupted_chat_impl(
         flag.reset();
         flag.clone()
     };
-    let system_prompt = build_system_prompt(
+    let is_subagent = {
+        let mem = state.conversation_memory.lock().await;
+        match mem.as_ref() {
+            Some(memory) => memory
+                .get_conversation(conv_id.clone())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|conversation| {
+                    conversation.flow_kind.as_deref() == Some("subagent_v2")
+                }),
+            None => false,
+        }
+    };
+    let mut system_prompt = build_system_prompt(
         workspace.as_deref(),
         &config,
         conversation_recall_enabled,
@@ -630,6 +644,13 @@ pub(super) async fn resume_interrupted_chat_impl(
         active_role.as_ref(),
     )
     .await;
+    if config.multi_agent_v2.enabled {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(crate::multi_agent_v2::usage_hint(
+            config.language.as_str(),
+            is_subagent,
+        ));
+    }
     {
         let span = tracing::Span::current();
         span.record("gen_ai.request.model", chat_agent.model.as_str());

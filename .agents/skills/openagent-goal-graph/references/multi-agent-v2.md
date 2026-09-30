@@ -9,6 +9,13 @@ metadata and branch records after restart; terminal flow status is persisted
 when a turn completes, errors, or is interrupted. This is a built-in Runtime
 capability; it is not an installable or user-manageable Agent Plugin.
 
+The enablement switch is `multi_agent_v2.enabled` in Runtime configuration.
+It is independent of `agent_plugins_enabled`; Runtime normalization removes the
+old `multi-agent-v2` map entry so a stale plugin setting cannot hide the tools.
+The provider prompt advertises this capability on root, child, follow-up, and
+interrupt-resume turns. Roles remain optional configuration and are not a
+precondition for `spawn_agent`.
+
 The V2 tool surface is `spawn_agent`, `list_agents`, `wait_agent`,
 `interrupt_agent`, `send_message`, and `followup_task`. Every child has a
 canonical path such as `/root/research/parser`; targets may use a direct task

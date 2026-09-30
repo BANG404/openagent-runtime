@@ -1396,6 +1396,14 @@ impl Tool for FollowupTaskTool {
         let agent_id = target.0.agent_id.clone();
         let branch_id = target.2.clone();
         let cancellation = flag.clone();
+        let role_instructions = self
+            .0
+            .config
+            .lock()
+            .await
+            .multi_agent_v2
+            .subagent_developer_instructions
+            .clone();
         registry.update(&target.0.agent_id, "running", None).await;
         tokio::spawn(async move {
             let result = send_chat_message_inner_with_profile(
@@ -1417,7 +1425,8 @@ impl Tool for FollowupTaskTool {
                 None,
                 None,
                 ChatRunProfile {
-                    system_prompt_suffix: None,
+                    system_prompt_suffix: (!role_instructions.trim().is_empty())
+                        .then_some(role_instructions),
                     tool_server: None,
                     schedule_flash_agents: false,
                     cancel_on_start: false,
