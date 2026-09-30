@@ -236,14 +236,14 @@ pub fn plan_forced_compaction(messages: &[SerializableMessage]) -> Option<Compac
     Some(CompactionPlan { transcript })
 }
 
-pub fn build_summary_task(transcript: &str, language: &str, extra_prompt: &str) -> String {
+pub fn build_summary_instruction(language: &str, extra_prompt: &str) -> String {
     let base = if language == "en" {
         format!(
-            "Summarize the earlier conversation below for another coding agent. Return compact Markdown in the `summary` field with exactly these sections in this order:\n\n## Current progress\nState the active goal and scope, completed and in-progress work, verified outcomes, and blockers. Tie each active goal to its latest concrete execution status or evidence.\n\n## Key decisions\nRecord decisions and only the rationale explicitly stated in the conversation. Pair each still-relevant decision with the recent implementation or verification it affects.\n\n## Constraints and user preferences\nPreserve explicit requirements, restrictions, user preferences, environment details, file paths, commands, errors, tool outcomes, and exact identifiers that still matter.\n\n## Next steps\nList concrete remaining actions in priority order; write `None` if no action remains.\n\nExtract useful continuation information rather than narrating the transcript. Use short bullets, merge duplicates, and omit obsolete, incidental, or purely chronological detail. Keep the summary concise but sufficient to resume the task without rereading the transcript. Use only facts visible in the conversation; do not invent facts or hidden reasoning.\n\n{transcript}"
+            "Summarize the conversation history above for another coding agent. Return only compact Markdown with exactly these sections in this order:\n\n## Current progress\nState the active goal and scope, completed and in-progress work, verified outcomes, and blockers. Tie each active goal to its latest concrete execution status or evidence.\n\n## Key decisions\nRecord decisions and only the rationale explicitly stated in the conversation. Pair each still-relevant decision with the recent implementation or verification it affects.\n\n## Constraints and user preferences\nPreserve explicit requirements, restrictions, user preferences, environment details, file paths, commands, errors, tool outcomes, and exact identifiers that still matter.\n\n## Next steps\nList concrete remaining actions in priority order; write `None` if no action remains.\n\nExtract useful continuation information rather than narrating the conversation. Use short bullets, merge duplicates, and omit obsolete, incidental, or purely chronological detail. Keep the summary concise but sufficient to resume the task without rereading the history. Use only facts visible in the conversation; do not invent facts or hidden reasoning."
         )
     } else {
         format!(
-            "请为另一个编程 Agent 总结以下较早的对话。将精简的 Markdown 放入 `summary` 字段，并严格按以下顺序组织：\n\n## 当前进展\n说明当前目标和范围、已完成和进行中的工作、已验证结果及阻塞项。将每个当前目标与最近的具体执行状态或证据对应起来。\n\n## 关键决策\n记录已做决定，以及对话中明确给出的依据。将仍有效的决定与它影响的近期实现或验证对应起来。\n\n## 约束和用户偏好\n保留仍然有效的明确要求、限制、用户偏好、环境信息、文件路径、命令、错误、工具结果和精确标识符。\n\n## 下一步\n按优先级列出具体的剩余行动；若没有后续行动则写“无”。\n\n提取对继续任务有用的信息，而不是复述时间顺序。使用简短要点，合并重复内容，省略已失效、偶发或仅按时间罗列的细节。摘要应简洁，但要足以在不重读原对话的情况下继续任务。只使用对话中可见的事实，不要编造事实或隐藏推理。\n\n{transcript}"
+            "请为另一个编程 Agent 总结上面的对话历史。只返回精简的 Markdown，并严格按以下顺序组织：\n\n## 当前进展\n说明当前目标和范围、已完成和进行中的工作、已验证结果及阻塞项。将每个当前目标与最近的具体执行状态或证据对应起来。\n\n## 关键决策\n记录已做决定，以及对话中明确给出的依据。将仍有效的决定与它影响的近期实现或验证对应起来。\n\n## 约束和用户偏好\n保留仍然有效的明确要求、限制、用户偏好、环境信息、文件路径、命令、错误、工具结果和精确标识符。\n\n## 下一步\n按优先级列出具体的剩余行动；若没有后续行动则写“无”。\n\n提取对继续任务有用的信息，而不是复述时间顺序。使用简短要点，合并重复内容，省略已失效、偶发或仅按时间罗列的细节。摘要应简洁，但要足以在不重读历史的情况下继续任务。只使用对话中可见的事实，不要编造事实或隐藏推理。"
         )
     };
     let extra_prompt = extra_prompt.trim();
@@ -254,6 +254,13 @@ pub fn build_summary_task(transcript: &str, language: &str, extra_prompt: &str) 
     } else {
         format!("{base}\n\n本次压缩任务的用户补充规则：\n{extra_prompt}")
     }
+}
+
+pub fn build_summary_task(transcript: &str, language: &str, extra_prompt: &str) -> String {
+    format!(
+        "{}\n\nConversation history to summarize:\n{transcript}",
+        build_summary_instruction(language, extra_prompt)
+    )
 }
 
 pub fn parse_summary_response(raw: &str) -> Option<String> {
@@ -671,6 +678,15 @@ mod tests {
         assert!(chinese.contains("省略已失效、偶发或仅按时间罗列的细节"));
         assert!(chinese.contains("将每个当前目标与最近的具体执行状态"));
         assert!(chinese.contains("将仍有效的决定与它影响的近期实现"));
+    }
+
+    #[test]
+    fn chat_summary_instruction_keeps_history_out_of_the_instruction() {
+        let instruction = build_summary_instruction("en", "Preserve exact paths.");
+        assert!(instruction.contains("conversation history above"));
+        assert!(instruction.contains("Preserve exact paths."));
+        assert!(!instruction.contains("Conversation history to summarize:"));
+        assert!(!instruction.contains("Fix the bug"));
     }
 
     #[test]
