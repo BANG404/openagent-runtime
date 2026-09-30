@@ -1459,6 +1459,7 @@ pub(crate) struct ChatRunProfile {
     pub(crate) cancel_on_start: bool,
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
     pub(crate) parent_conv_id: Option<String>,
+    pub(crate) reasoning_effort_override: Option<crate::config::ReasoningEffort>,
 }
 
 impl Default for ChatRunProfile {
@@ -1470,6 +1471,7 @@ impl Default for ChatRunProfile {
             cancel_on_start: false,
             cancellation: None,
             parent_conv_id: None,
+            reasoning_effort_override: None,
         }
     }
 }

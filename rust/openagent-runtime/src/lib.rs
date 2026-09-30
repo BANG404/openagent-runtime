@@ -15,6 +15,7 @@ pub mod goal;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
+pub mod multi_agent_v2;
 pub mod permissions;
 pub mod plugin_process_policy;
 pub mod process_sandbox;

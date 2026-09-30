@@ -27,6 +27,7 @@ pub const MCP_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.sc
 pub const CHAT_GROUPS_ID: &str = "chat-groups";
 pub const GOAL_ID: &str = "goal";
 pub const GRAPH_ID: &str = "graph";
+pub const MULTI_AGENT_V2_ID: &str = "multi-agent-v2";
 pub const CUA_DRIVER_ID: &str = "cua-driver";
 
 /// The largest autonomous turn count a package flow may declare. Validation
@@ -293,6 +294,7 @@ pub enum BuiltinPluginRuntime {
     ChatGroups,
     Goal,
     Graph,
+    MultiAgentV2,
     CuaDriver,
 }
 
@@ -319,6 +321,10 @@ pub struct BuiltinAgentPluginRegistration {
 
 fn chat_groups_legacy_enabled(config: &crate::config::Config) -> bool {
     config.chat_groups_enabled
+}
+
+fn multi_agent_v2_legacy_enabled(config: &crate::config::Config) -> bool {
+    config.multi_agent_v2.enabled
 }
 
 /// The reserved Cua Driver client entry is the lifecycle switch for the driver
@@ -430,6 +436,26 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Graph,
             legacy_enabled: always_enabled,
+        },
+        BuiltinAgentPluginRegistration {
+            id: MULTI_AGENT_V2_ID,
+            name: "Multi-Agent V2",
+            description: "Codex V2 child-agent delegation and coordination.",
+            repository: "https://github.com/openai/codex",
+            capabilities: &["multi-agent"],
+            commands: &[],
+            tools: &[
+                "spawn_agent",
+                "list_agents",
+                "wait_agent",
+                "interrupt_agent",
+                "send_message",
+                "followup_task",
+            ],
+            message_policies: &[],
+            mcp_server: None,
+            runtime: BuiltinPluginRuntime::MultiAgentV2,
+            legacy_enabled: multi_agent_v2_legacy_enabled,
         },
         BuiltinAgentPluginRegistration {
             id: CUA_DRIVER_ID,
@@ -5047,7 +5073,13 @@ mod tests {
                 .iter()
                 .map(|plugin| plugin.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["chat-groups", "goal", "graph", "cua-driver"]
+            vec![
+                "chat-groups",
+                "goal",
+                "graph",
+                "multi-agent-v2",
+                "cua-driver",
+            ]
         );
         assert!(plugins.iter().all(|plugin| plugin.builtin));
         assert_eq!(
@@ -5059,6 +5091,7 @@ mod tests {
                 Some("https://github.com/BANG404/openagent-chat-groups"),
                 Some("https://github.com/BANG404/openagent-goal"),
                 Some("https://github.com/BANG404/openagent-graph"),
+                Some("https://github.com/openai/codex"),
                 Some("https://github.com/BANG404/openagent-cua-driver"),
             ]
         );
@@ -5070,7 +5103,7 @@ mod tests {
             .message_policies
             .iter()
             .any(|policy| policy.tag == "graph_node_continuation" && !policy.user_visible));
-        assert_eq!(plugins[3].mcp_servers[0].name, "cua-driver");
+        assert_eq!(plugins[4].mcp_servers[0].name, "cua-driver");
         assert_eq!(
             builtin_plugin_for_command("/goal").map(|plugin| plugin.id),
             Some("goal")
@@ -5087,6 +5120,10 @@ mod tests {
             builtin_plugin_for_tool("chat_group_send_message").map(|plugin| plugin.id),
             Some("chat-groups")
         );
+        assert_eq!(
+            builtin_plugin_for_tool("spawn_agent").map(|plugin| plugin.id),
+            Some("multi-agent-v2")
+        );
         let mut config = crate::config::Config::default();
         config
             .agent_plugins_enabled
@@ -5094,6 +5131,8 @@ mod tests {
         assert!(!builtin_tool_enabled(&config, "create_goal"));
         assert!(builtin_tool_enabled(&config, "chat_group_send_message"));
         assert!(builtin_tool_enabled(&config, "exec_command"));
+        config.multi_agent_v2.enabled = false;
+        assert!(!builtin_tool_enabled(&config, "spawn_agent"));
         assert!(builtin_plugin("missing").is_none());
         assert_eq!(
             builtin_message_policy("goal_continuation"),

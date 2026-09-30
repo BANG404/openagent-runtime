@@ -300,9 +300,15 @@ mod tests {
 
     #[test]
     fn every_runtime_bound_builtin_claims_its_overlay_once() {
-        // Each of the four product capabilities ships a published package. The
-        // merge must claim all four overlays, not just the first.
-        let ids = ["chat-groups", "goal", "graph", "cua-driver"];
+        // Each product capability ships a published package. The merge must
+        // claim every overlay, not just the first.
+        let ids = [
+            "chat-groups",
+            "goal",
+            "graph",
+            "multi-agent-v2",
+            "cua-driver",
+        ];
         let overlays = ids
             .iter()
             .map(|id| installed_plugin(id, Some(id)))
@@ -475,7 +481,16 @@ mod tests {
             .iter()
             .map(|plugin| plugin.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(&ids[..4], &["chat-groups", "goal", "graph", "cua-driver"]);
-        assert_eq!(&ids[4..], &["alpha", "zeta"]);
+        assert_eq!(
+            &ids[..5],
+            &[
+                "chat-groups",
+                "goal",
+                "graph",
+                "multi-agent-v2",
+                "cua-driver"
+            ]
+        );
+        assert_eq!(&ids[5..], &["alpha", "zeta"]);
     }
 }

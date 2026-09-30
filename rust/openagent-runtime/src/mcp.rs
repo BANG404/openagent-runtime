@@ -5,6 +5,10 @@ use crate::chat_groups::{
 };
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
+use crate::multi_agent_v2::{
+    FollowupTaskTool, InterruptAgentTool, ListAgentsTool, MultiAgentV2ToolContext, SendMessageTool,
+    SpawnAgentTool, WaitAgentTool,
+};
 use crate::plugin_process_policy::{
     reserved_plugin_process_exemption, ManagedPluginProcess, PluginProcessIdentity,
     PluginProcessLaunch, PluginProcessPolicy,
@@ -175,6 +179,13 @@ pub fn build_base_tool_server(
             workspace: workspace.clone(),
             plugin_roots: agent_plugin_roots.clone(),
         });
+    let multi_agent_context = MultiAgentV2ToolContext {
+        config: config.clone(),
+        workspace: workspace.clone(),
+        runtime_handle: runtime_handle.clone(),
+        conversation_memory: conversation_memory.clone(),
+        cancel_flags: _cancel_flags.clone(),
+    };
     let server = server
         .tool(RenderMermaidTool {
             runtime_handle: runtime_handle.clone(),
@@ -202,6 +213,12 @@ pub fn build_base_tool_server(
             conversation_memory: conversation_memory.clone(),
             embedding_model: embedding_model.clone(),
         })
+        .tool(SpawnAgentTool(multi_agent_context.clone()))
+        .tool(ListAgentsTool(multi_agent_context.clone()))
+        .tool(WaitAgentTool(multi_agent_context.clone()))
+        .tool(InterruptAgentTool(multi_agent_context.clone()))
+        .tool(SendMessageTool(multi_agent_context.clone()))
+        .tool(FollowupTaskTool(multi_agent_context))
         .tool(CreateGoalTool {
             runtime_handle: runtime_handle.clone(),
         })
