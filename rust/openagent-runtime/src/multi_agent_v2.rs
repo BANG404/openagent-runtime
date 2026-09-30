@@ -1249,14 +1249,19 @@ impl Tool for SendMessageTool {
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
         let target = resolve_target(&self.0, &runtime, &parent, &args.target).await?;
-        let flag = self
+        let flag = if let Some(flag) = self
             .0
             .cancel_flags
             .lock()
             .await
             .get(&target.0.agent_id)
             .cloned()
-            .ok_or_else(|| ToolCallError("Target agent is not active".to_string()))?;
+        {
+            flag
+        } else {
+            register_child_cancellation(&self.0.cancel_flags, Some(&parent), &target.0.agent_id)
+                .await
+        };
         if runtime
             .state()
             .conversation_run_locks
