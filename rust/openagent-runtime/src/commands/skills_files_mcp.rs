@@ -495,7 +495,7 @@ pub async fn save_mcp_servers(
 pub async fn test_mcp_server(
     state: &AppState,
     mut server: McpServerConfig,
-) -> Result<mcp::McpProbeResult, String> {
+) -> Result<mcp::McpProbeOutcome, String> {
     // Probe through the same resolution and confinement the connection will use,
     // so a passing test cannot be followed by a plugin server that never starts.
     // A manual probe carries whatever the settings UI holds, which for a reserved
@@ -518,7 +518,7 @@ pub async fn test_mcp_server(
         )?;
     }
     let launch = state.plugin_process_launch().await;
-    mcp::probe_mcp_server(&server, Some(&launch)).await
+    Ok(mcp::probe_mcp_server_outcome(&server, Some(&launch)).await)
 }
 
 pub async fn begin_mcp_oauth(

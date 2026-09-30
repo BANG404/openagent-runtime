@@ -123,6 +123,41 @@ pub struct OAuthAuthorizationStatus {
     pub error: Option<String>,
 }
 
+/// Whether OAuth is usable for an MCP endpoint, as established by the
+/// connection probe.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOAuthCapability {
+    /// The transport is not HTTP, so OAuth does not apply.
+    NotApplicable,
+    /// The endpoint accepts a connection without credentials.
+    NotRequired,
+    /// The endpoint demands OAuth and publishes usable metadata.
+    Required,
+    /// The endpoint demands credentials but does not offer usable OAuth.
+    Unsupported,
+    /// The requirement could not be established, so callers keep the
+    /// pre-existing behavior of offering authorization.
+    #[default]
+    Unknown,
+}
+
+/// What an unauthenticated MCP handshake revealed about the endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpAuthProbe {
+    /// The endpoint answered without credentials.
+    AnonymousOk,
+    /// The endpoint answered `401` with a parseable Bearer challenge.
+    BearerChallenge(BearerChallenge),
+    /// The endpoint answered `401` without a usable Bearer challenge, which is
+    /// how a plain API-key server responds.
+    Unauthorized,
+    /// The endpoint answered something else, which proves nothing either way.
+    Other,
+    /// The endpoint could not be reached.
+    Unreachable,
+}
+
 #[derive(Clone, Debug)]
 struct PendingAuthorization {
     server_id: String,
@@ -296,10 +331,33 @@ pub fn authorization_server_metadata_urls(issuer: &str) -> Result<Vec<Url>, Stri
 /// `WWW-Authenticate: Bearer resource_metadata="..."`, which is the only way to
 /// learn the metadata location when it does not sit at the derived well-known
 /// path. A reachable endpoint without an auth requirement returns `None`.
-pub async fn probe_bearer_challenge(
-    client: &reqwest::Client,
-    mcp_url: &str,
-) -> Option<BearerChallenge> {
+/// Classify what an unauthenticated MCP handshake response demands.
+fn classify_auth_probe(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> McpAuthProbe {
+    if status != reqwest::StatusCode::UNAUTHORIZED {
+        // Only a full success proves the endpoint needs no credentials; any
+        // other status leaves the requirement unknown rather than settled.
+        return if status.is_success() {
+            McpAuthProbe::AnonymousOk
+        } else {
+            McpAuthProbe::Other
+        };
+    }
+    match headers
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(parse_bearer_challenge)
+    {
+        Some(challenge) => McpAuthProbe::BearerChallenge(challenge),
+        None => McpAuthProbe::Unauthorized,
+    }
+}
+
+/// Send one unauthenticated `initialize` and report what the endpoint demands.
+pub async fn probe_mcp_auth_requirement(client: &reqwest::Client, mcp_url: &str) -> McpAuthProbe {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 0,
@@ -310,7 +368,7 @@ pub async fn probe_bearer_challenge(
             "clientInfo": { "name": "OpenAgent", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let response = client
+    match client
         .post(mcp_url)
         .header(
             reqwest::header::ACCEPT,
@@ -319,16 +377,59 @@ pub async fn probe_bearer_challenge(
         .json(&body)
         .send()
         .await
-        .ok()?;
-    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
-        return None;
+    {
+        Ok(response) => classify_auth_probe(response.status(), response.headers()),
+        Err(_) => McpAuthProbe::Unreachable,
     }
-    response
-        .headers()
-        .get_all(reqwest::header::WWW_AUTHENTICATE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(parse_bearer_challenge)
+}
+
+/// Probe an MCP endpoint for an unauthenticated Bearer challenge. Servers
+/// answer an unauthenticated JSON-RPC request with `401` and
+/// `WWW-Authenticate: Bearer resource_metadata="..."`, which is the only way to
+/// learn the metadata location when it does not sit at the derived well-known
+/// path. A reachable endpoint without an auth requirement returns `None`.
+pub async fn probe_bearer_challenge(
+    client: &reqwest::Client,
+    mcp_url: &str,
+) -> Option<BearerChallenge> {
+    match probe_mcp_auth_requirement(client, mcp_url).await {
+        McpAuthProbe::BearerChallenge(challenge) => Some(challenge),
+        _ => None,
+    }
+}
+
+/// Decide whether offering OAuth authorization makes sense for an endpoint.
+///
+/// A challenge is only actionable when protected-resource metadata is actually
+/// served, so a `401` whose advertised metadata is unreachable is reported as
+/// unsupported instead of sending the user into a browser flow that cannot
+/// complete. The detail string is diagnostic only and carries no credentials.
+pub async fn detect_mcp_oauth_capability(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    resource: Option<&str>,
+) -> (McpOAuthCapability, Option<String>) {
+    match probe_mcp_auth_requirement(client, mcp_url).await {
+        McpAuthProbe::BearerChallenge(challenge) => {
+            match discover_protected_resource(client, mcp_url, resource, Some(&challenge)).await {
+                Ok(_) => (McpOAuthCapability::Required, None),
+                Err(error) => (McpOAuthCapability::Unsupported, Some(error)),
+            }
+        }
+        McpAuthProbe::Unauthorized => (
+            McpOAuthCapability::Unsupported,
+            Some("endpoint requires credentials but sends no Bearer challenge".to_string()),
+        ),
+        McpAuthProbe::AnonymousOk => (McpOAuthCapability::NotRequired, None),
+        McpAuthProbe::Other => (
+            McpOAuthCapability::Unknown,
+            Some("unauthenticated handshake neither succeeded nor returned 401".to_string()),
+        ),
+        McpAuthProbe::Unreachable => (
+            McpOAuthCapability::Unknown,
+            Some("endpoint could not be reached".to_string()),
+        ),
+    }
 }
 
 async fn fetch_protected_resource(
@@ -1056,6 +1157,78 @@ mod tests {
                 "https://auth.example.com/.well-known/oauth-authorization-server/tenant/a",
                 "https://auth.example.com/tenant/a/.well-known/oauth-authorization-server",
             ]
+        );
+    }
+
+    fn bearer_headers(value: &'static str) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::WWW_AUTHENTICATE,
+            reqwest::header::HeaderValue::from_static(value),
+        );
+        headers
+    }
+
+    #[test]
+    fn classifies_the_authentication_requirement_of_a_probe_response() {
+        let empty = reqwest::header::HeaderMap::new();
+
+        let challenge = classify_auth_probe(
+            reqwest::StatusCode::UNAUTHORIZED,
+            &bearer_headers(
+                r#"Bearer realm="mcp", resource_metadata="https://auth.example/.well-known/oauth-protected-resource""#,
+            ),
+        );
+        assert!(matches!(challenge, McpAuthProbe::BearerChallenge(_)));
+
+        // A bare Bearer header still identifies OAuth even without a metadata
+        // URL, because the derived well-known path can stand in for it.
+        let bare =
+            classify_auth_probe(reqwest::StatusCode::UNAUTHORIZED, &bearer_headers("Bearer"));
+        assert_eq!(
+            bare,
+            McpAuthProbe::BearerChallenge(BearerChallenge {
+                resource_metadata: None,
+                resource: None,
+                scope: None,
+                error: None,
+            })
+        );
+
+        // A plain API-key server answers 401 with no Bearer challenge at all.
+        assert_eq!(
+            classify_auth_probe(
+                reqwest::StatusCode::UNAUTHORIZED,
+                &bearer_headers("Basic realm=demo")
+            ),
+            McpAuthProbe::Unauthorized
+        );
+        assert_eq!(
+            classify_auth_probe(reqwest::StatusCode::UNAUTHORIZED, &empty),
+            McpAuthProbe::Unauthorized
+        );
+        assert_eq!(
+            classify_auth_probe(reqwest::StatusCode::OK, &empty),
+            McpAuthProbe::AnonymousOk
+        );
+        // Anything ambiguous must stay unknown so the caller keeps offering
+        // authorization rather than hiding a working entry point.
+        assert_eq!(
+            classify_auth_probe(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &empty),
+            McpAuthProbe::Other
+        );
+        assert_eq!(
+            classify_auth_probe(reqwest::StatusCode::FOUND, &empty),
+            McpAuthProbe::Other
+        );
+    }
+
+    #[test]
+    fn oauth_capability_defaults_to_unknown_and_serializes_snake_case() {
+        assert_eq!(McpOAuthCapability::default(), McpOAuthCapability::Unknown);
+        assert_eq!(
+            serde_json::to_string(&McpOAuthCapability::NotRequired).expect("serialize"),
+            "\"not_required\""
         );
     }
 

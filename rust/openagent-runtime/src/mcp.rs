@@ -1,6 +1,7 @@
 use crate::agent_plugins::AgentPluginRoots;
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
+use crate::mcp_oauth::McpOAuthCapability;
 use crate::multi_agent_v2::{
     FollowupTaskTool, InterruptAgentTool, ListAgentsTool, MultiAgentV2ToolContext, SendMessageTool,
     SpawnAgentTool, WaitAgentTool,
@@ -51,6 +52,26 @@ pub struct McpProbeResult {
     pub tools: Vec<String>,
     pub resources: Vec<String>,
     pub fingerprint: String,
+}
+
+/// The outcome of probing one server: the connected probe when it succeeded,
+/// the failure message when it did not, and the OAuth capability the attempt
+/// revealed either way.
+///
+/// A connector that needs authorization cannot describe itself through
+/// [`McpProbeResult`] alone, because [`probe_mcp_server`] fails outright in
+/// that case. Pairing the message with its capability is what lets the settings
+/// surface offer authorization only where it can actually complete.
+#[derive(serde::Serialize)]
+pub struct McpProbeOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<McpProbeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub oauth: McpOAuthCapability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_detail: Option<String>,
 }
 
 const MCP_UI_MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -273,6 +294,15 @@ fn oauth_authorization_required_message(
     }
 }
 
+/// A client for OAuth discovery requests, which must follow the same bounded
+/// redirect policy everywhere discovery happens.
+fn build_oauth_discovery_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|error| format!("failed to build OAuth discovery client: {error}"))
+}
+
 async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerConfig, String> {
     if cfg.transport != McpTransport::Http {
         return Ok(cfg.clone());
@@ -293,10 +323,7 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
                 // A 401 on the unauthenticated handshake means an anonymous
                 // connect cannot succeed, so report the discovered protected
                 // resource instead of an opaque transport failure.
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::limited(5))
-                    .build()
-                    .map_err(|error| format!("failed to build OAuth discovery client: {error}"))?;
+                let client = build_oauth_discovery_client()?;
                 if let Some(challenge) =
                     crate::mcp_oauth::probe_bearer_challenge(&client, &cfg.url).await
                 {
@@ -307,10 +334,7 @@ async fn prepare_oauth_http_config(cfg: &McpServerConfig) -> Result<McpServerCon
             Some(_) => {}
         }
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|error| format!("failed to build OAuth discovery client: {error}"))?;
+    let client = build_oauth_discovery_client()?;
     let target = crate::mcp_oauth::resolve_oauth_target(
         &client,
         &cfg.url,
@@ -1932,14 +1956,85 @@ pub async fn probe_mcp_server(
     })
 }
 
+/// Whether an OAuth credential would already reach this connector, mirroring
+/// the precedence [`prepare_oauth_http_config`] applies. Keep the two in step:
+/// this decides whether the settings surface offers authorization, so a
+/// disagreement would either hide a working entry point or offer a dead one.
+async fn oauth_is_engaged(cfg: &McpServerConfig) -> bool {
+    let configured = !cfg.oauth_resource.trim().is_empty()
+        || !cfg.oauth_authorization_server.trim().is_empty()
+        || !cfg.oauth_client_id.trim().is_empty();
+    if configured {
+        return true;
+    }
+    matches!(
+        crate::mcp_oauth::load_token(&crate::config::config_dir(), &cfg.id).await,
+        Ok(Some(token)) if token.valid_for(crate::mcp_oauth::unix_now())
+    )
+}
+
+/// Classify the capability behind a connection attempt that already failed.
+async fn failed_oauth_capability(cfg: &McpServerConfig) -> (McpOAuthCapability, Option<String>) {
+    if cfg.transport != McpTransport::Http {
+        return (McpOAuthCapability::NotApplicable, None);
+    }
+    // Configured OAuth that could not complete is an authorization problem,
+    // not a missing capability, so it must keep the entry point visible.
+    if oauth_is_engaged(cfg).await {
+        return (McpOAuthCapability::Required, None);
+    }
+    let client = match build_oauth_discovery_client() {
+        Ok(client) => client,
+        Err(error) => return (McpOAuthCapability::Unknown, Some(error)),
+    };
+    let resource = (!cfg.oauth_resource.trim().is_empty()).then_some(cfg.oauth_resource.as_str());
+    crate::mcp_oauth::detect_mcp_oauth_capability(&client, &cfg.url, resource).await
+}
+
+/// Probe one server and report the OAuth capability the attempt revealed.
+///
+/// Classification happens here rather than inside the connection path, so tool
+/// mounting and the authorization-required message stay byte-identical for
+/// every existing caller of [`probe_mcp_server`].
+pub async fn probe_mcp_server_outcome(
+    cfg: &McpServerConfig,
+    launch: Option<&PluginProcessLaunch>,
+) -> McpProbeOutcome {
+    match probe_mcp_server(cfg, launch).await {
+        Ok(probe) => McpProbeOutcome {
+            probe: Some(probe),
+            error: None,
+            oauth: if oauth_is_engaged(cfg).await {
+                McpOAuthCapability::Required
+            } else {
+                // An anonymous handshake that completed is proof that this
+                // endpoint needs no OAuth, which is the keyless case.
+                McpOAuthCapability::NotRequired
+            },
+            oauth_detail: None,
+        },
+        Err(error) => {
+            let (oauth, oauth_detail) = failed_oauth_capability(cfg).await;
+            McpProbeOutcome {
+                probe: None,
+                error: Some(error),
+                oauth,
+                oauth_detail,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
         discovery_fingerprint, resolve_stdio_confinement, resolve_stdio_cwd, McpConnectionHandle,
-        McpToolSource, EXECUTION_TIMEOUT_PARAMETER, TOOL_LOAD_NAME,
+        McpProbeOutcome, McpProbeResult, McpToolSource, EXECUTION_TIMEOUT_PARAMETER,
+        TOOL_LOAD_NAME,
     };
     use crate::config::{Config, McpServerConfig};
+    use crate::mcp_oauth::McpOAuthCapability;
     use crate::plugin_process_policy::{PluginProcessIdentity, PluginProcessLaunch};
     use crate::state::SharedRuntimeHandle;
     use rig::tool::rmcp::McpClientHandler;
@@ -1964,6 +2059,37 @@ mod tests {
                 &["resource://a".to_string(), "resource://z".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn a_probe_outcome_omits_absent_fields_and_carries_the_capability() {
+        let connected = serde_json::to_value(McpProbeOutcome {
+            probe: Some(McpProbeResult {
+                tools: vec!["search".to_string()],
+                resources: Vec::new(),
+                fingerprint: "abc".to_string(),
+            }),
+            error: None,
+            oauth: McpOAuthCapability::NotRequired,
+            oauth_detail: None,
+        })
+        .expect("serialize a successful probe");
+        assert_eq!(connected["oauth"], "not_required");
+        assert_eq!(connected["probe"]["tools"][0], "search");
+        assert!(connected.get("error").is_none());
+        assert!(connected.get("oauth_detail").is_none());
+
+        let failed = serde_json::to_value(McpProbeOutcome {
+            probe: None,
+            error: Some("Connection failed".to_string()),
+            oauth: McpOAuthCapability::Unsupported,
+            oauth_detail: Some("no metadata".to_string()),
+        })
+        .expect("serialize a failed probe");
+        assert_eq!(failed["oauth"], "unsupported");
+        assert_eq!(failed["error"], "Connection failed");
+        assert_eq!(failed["oauth_detail"], "no metadata");
+        assert!(failed.get("probe").is_none());
     }
 
     #[test]
