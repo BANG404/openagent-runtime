@@ -4736,16 +4736,25 @@ fn extract_plugin_archive(
     for entry_result in entries {
         let mut entry =
             entry_result.map_err(|error| format!("failed to read plugin tar entry: {error}"))?;
+        let entry_type = entry.header().entry_type();
+        // `git archive` — and so GitHub's source tarballs — opens every archive
+        // with a `pax_global_header` member carrying the commit id, which makes
+        // it the first member of a perfectly valid package. tar-rs consumes
+        // local pax extensions and GNU long names itself, but hands global ones
+        // to the caller, so this metadata member is dropped here instead of
+        // being reported as an unsupported entry.
+        if entry_type.is_pax_global_extensions() {
+            continue;
+        }
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err("plugin archives cannot contain links".to_string());
+        }
         let relative = archive_relative_path(
             &entry
                 .path()
                 .map_err(|error| format!("invalid plugin tar path: {error}"))?,
         )?;
         let target = destination.join(relative);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
-            return Err("plugin archives cannot contain links".to_string());
-        }
         if entry_type.is_dir() {
             std::fs::create_dir_all(&target)
                 .map_err(|error| format!("failed to create extracted directory: {error}"))?;
@@ -7192,5 +7201,74 @@ mod tests {
             .expect_err("traversal entry must be rejected");
         assert!(error.contains("escapes package root"), "{error}");
         assert!(!temp.path().join("escaped.txt").exists());
+    }
+
+    /// The member `git archive` writes before the first real entry of every
+    /// tarball, which is how the published plugin packages are built.
+    const PAX_GLOBAL_HEADER: &[u8] = b"52 comment=0000000000000000000000000000000000000000\n";
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn append_tar_entry(
+        builder: &mut tar::Builder<Vec<u8>>,
+        entry_type: tar::EntryType,
+        name: &str,
+        data: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_size(data.len() as u64);
+        builder.append_data(&mut header, name, data).unwrap();
+    }
+
+    #[test]
+    fn extracts_git_archive_tarballs_with_a_global_pax_header() {
+        // A package built from a repository checkout opens with
+        // `pax_global_header`, so rejecting that metadata member would reject
+        // every such release.
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tar_entry(
+            &mut builder,
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header",
+            PAX_GLOBAL_HEADER,
+        );
+        append_tar_entry(
+            &mut builder,
+            tar::EntryType::Regular,
+            "plugin.json",
+            &b"{}"[..],
+        );
+        let archive = gzip(&builder.into_inner().unwrap());
+
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("extracted");
+        extract_plugin_archive(&archive, "plugin-1.2.3.tar.gz", &destination)
+            .expect("a git archive tarball must extract");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("plugin.json")).unwrap(),
+            "{}"
+        );
+        assert!(!destination.join("pax_global_header").exists());
+    }
+
+    #[test]
+    fn rejects_tar_entries_that_are_neither_files_nor_directories() {
+        // Skipping the pax metadata member must not open the archive to
+        // device, FIFO, or sparse members.
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut builder, tar::EntryType::Fifo, "pipe", &b""[..]);
+        let archive = gzip(&builder.into_inner().unwrap());
+
+        let temp = tempfile::tempdir().unwrap();
+        let error = extract_plugin_archive(&archive, "plugin.tar.gz", &temp.path().join("out"))
+            .expect_err("a FIFO member must be rejected");
+        assert!(error.contains("only files and directories"), "{error}");
     }
 }
