@@ -450,13 +450,20 @@ impl AppState {
     /// workspace are the user's current posture, and a policy resolved earlier
     /// would keep granting access the user has since withdrawn.
     pub async fn plugin_process_launch(&self) -> crate::plugin_process_policy::PluginProcessLaunch {
-        let session = self.config.lock().await.permission_profile.clone();
+        let config = self.config.lock().await.clone();
+        let session = config.permission_profile.clone();
         let workspace = self.current_workspace.lock().await.clone();
         let bridge = self.plugin_bridge.ensure_started(self.runtime_handle.get());
         crate::plugin_process_policy::PluginProcessLaunch::new(
             session,
             workspace.map(std::path::PathBuf::from),
             self.process_sandbox.clone(),
+        )
+        .with_host_access_plugins(
+            config
+                .agent_plugins_host_access
+                .into_iter()
+                .filter_map(|(plugin, granted)| granted.then_some(plugin)),
         )
         .plugin_bridge(bridge)
     }

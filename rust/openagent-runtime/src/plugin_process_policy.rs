@@ -17,19 +17,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// Plugin identities whose process topology is fixed product policy.
-///
-/// The Cua driver daemon exists to drive the interactive desktop. The managed
-/// Windows backend always runs a child on a private desktop and provisions an
-/// offline account for restricted network access, and the macOS Seatbelt policy
-/// denies the accessibility services the daemon needs, so confinement would
-/// remove the only thing the daemon does. The exemption is deliberate product
-/// policy, recorded and asserted, not a missing implementation.
-const RESERVED_PLUGIN_PROCESS_EXEMPTIONS: &[(&str, &str)] = &[(
-    crate::agent_plugins::CUA_DRIVER_ID,
-    "the reserved Cua driver topology launches unrestricted desktop control by fixed product policy",
-)];
-
 /// Recorded when the user disabled managed confinement for every agent command.
 pub const SESSION_PROFILE_DISABLED_REASON: &str =
     "the session permission profile is disabled for every agent command";
@@ -333,12 +320,7 @@ impl PluginProcessPolicy {
 }
 
 /// Fixed product exemption for a reserved plugin identity, if any.
-pub fn reserved_plugin_process_exemption(plugin_id: &str) -> Option<&'static str> {
-    RESERVED_PLUGIN_PROCESS_EXEMPTIONS
-        .iter()
-        .find(|(reserved, _)| *reserved == plugin_id)
-        .map(|(_, reason)| *reason)
-}
+pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> { None }
 
 /// Resolve the policy applied to every process this plugin package starts.
 ///
@@ -359,13 +341,6 @@ pub fn resolve_plugin_process_policy(
     plugin_data_root: &Path,
     active_workspace: Option<&Path>,
 ) -> PluginProcessPolicy {
-    if let Some(reason) = reserved_plugin_process_exemption(plugin_id) {
-        return PluginProcessPolicy::Unmanaged {
-            plugin_id: plugin_id.to_string(),
-            reason,
-        };
-    }
-
     let PermissionProfile::Managed {
         file_system,
         network,
@@ -505,6 +480,7 @@ pub struct PluginProcessLaunch {
     active_workspace: Option<PathBuf>,
     sandbox: Option<SharedProcessSandbox>,
     plugin_bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
+    host_access_plugins: std::collections::BTreeSet<String>,
 }
 
 impl PluginProcessLaunch {
@@ -518,6 +494,7 @@ impl PluginProcessLaunch {
             active_workspace,
             sandbox,
             plugin_bridge: None,
+            host_access_plugins: std::collections::BTreeSet::new(),
         }
     }
 
@@ -533,11 +510,28 @@ impl PluginProcessLaunch {
         self.plugin_bridge.as_ref()
     }
 
+    /// Authorizations explicitly granted by the user for plugin processes that
+    /// need the real desktop environment. This is a per-plugin grant; package
+    /// declarations can request it but cannot create it.
+    pub fn with_host_access_plugins(
+        mut self,
+        plugins: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.host_access_plugins = plugins.into_iter().collect();
+        self
+    }
+
     pub fn sandbox(&self) -> Option<&SharedProcessSandbox> {
         self.sandbox.as_ref()
     }
 
     pub fn resolve(&self, identity: &PluginProcessIdentity) -> PluginProcessPolicy {
+        if self.host_access_plugins.contains(identity.plugin_id()) {
+            return PluginProcessPolicy::Unmanaged {
+                plugin_id: identity.plugin_id().to_string(),
+                reason: "the user explicitly authorized this plugin to use the real computer environment",
+            };
+        }
         identity.resolve_policy(&self.session, self.active_workspace.as_deref())
     }
 }
@@ -690,10 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reserved_topology_is_exempt_by_product_policy() {
-        let reason = reserved_plugin_process_exemption("cua-driver")
-            .expect("the reserved Cua topology must carry a recorded reason");
-        assert!(reason.contains("fixed product policy"));
+    fn the_reserved_topology_uses_the_standard_managed_policy() {
         assert_eq!(reserved_plugin_process_exemption("example"), None);
 
         let temp = tempdir().unwrap();
@@ -704,8 +695,29 @@ mod tests {
             temp.path(),
             Some(temp.path()),
         );
-        assert_eq!(policy.managed(), None);
-        assert_eq!(policy.exemption_reason(), Some(reason));
+        assert!(policy.managed().is_some());
+        assert_eq!(policy.exemption_reason(), None);
+    }
+
+    #[test]
+    fn host_access_requires_an_explicit_per_plugin_grant() {
+        let temp = tempdir().unwrap();
+        let identity = PluginProcessIdentity::new(
+            "desktop-plugin".to_string(),
+            temp.path().join("plugins").join("desktop-plugin"),
+            temp.path().join("plugin-data").join("desktop-plugin"),
+        );
+        let launch = PluginProcessLaunch::new(
+            PermissionProfile::workspace_write(),
+            Some(temp.path().to_path_buf()),
+            None,
+        );
+        assert!(launch.resolve(&identity).managed().is_some());
+        assert!(launch
+            .with_host_access_plugins(["desktop-plugin".to_string()])
+            .resolve(&identity)
+            .managed()
+            .is_none());
     }
 
     #[test]
@@ -780,14 +792,8 @@ mod tests {
         )
         .resolve(&identity);
 
-        // An exempt process has no resolved tier a declaration could contradict,
-        // and the exemption reason is already the recorded explanation, so the
-        // declaration travels without being reported.
-        assert_eq!(policy.managed(), None);
-        assert_eq!(
-            policy.exemption_reason(),
-            reserved_plugin_process_exemption("cua-driver")
-        );
+        assert!(policy.managed().is_some());
+        assert_eq!(policy.exemption_reason(), None);
     }
 
     #[tokio::test]

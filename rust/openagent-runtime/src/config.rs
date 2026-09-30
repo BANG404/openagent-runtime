@@ -679,6 +679,9 @@ pub struct Config {
     /// so existing configurations retain their behavior after normalization.
     #[serde(default)]
     pub agent_plugins_enabled: BTreeMap<String, bool>,
+    /// Per-plugin grants to use the real host environment. Missing entries are denied.
+    #[serde(default)]
+    pub agent_plugins_host_access: BTreeMap<String, bool>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -1226,6 +1229,7 @@ impl Default for Config {
             chat_groups_enabled: true,
             multi_agent_v2: MultiAgentV2Config::default(),
             agent_plugins_enabled: BTreeMap::new(),
+            agent_plugins_host_access: BTreeMap::new(),
             theme: "system".to_string(),
             language: "zh".to_string(),
             removed_web_search: None,
