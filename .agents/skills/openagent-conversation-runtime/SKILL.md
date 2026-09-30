@@ -402,6 +402,13 @@ state transition over reconciliation or reconstruction heuristics.
   only response messages after its exact request boundary.
 - Do not immediately recompact a fresh boundary merely because its summary is
   large; require new post-boundary tool-result context.
+- Generate automatic and forced summaries with the selected Chat model as an
+  internal, non-rendered turn. Send the complete provider history as the stable
+  cached prefix and put only the compaction instruction in the final user
+  message. Register no tools, persist neither internal turn message, and keep
+  the existing tagged boundary as the sole durable compaction result. A failed
+  or cancelled internal turn must leave the original checkpoint projection
+  unchanged.
 - Fail projection when a legacy system boundary is not immediately followed by
   its textual replay. A new inline user boundary is itself the replay; never
   select a protocol ToolResult as a compaction prompt.
