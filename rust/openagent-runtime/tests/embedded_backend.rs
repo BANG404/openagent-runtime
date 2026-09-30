@@ -700,8 +700,12 @@ async fn context_limit_failure_compacts_and_replays_without_delayed_retry() {
         .expect("model turn");
 
     assert_eq!(outcome, SubmissionOutcome::RunCompleted);
-    assert_eq!(stream_requests.load(Ordering::SeqCst), 2);
-    assert_eq!(compaction_requests.load(Ordering::SeqCst), 1);
+    // Chat-model compaction is itself a streamed request between the failed
+    // turn and its replay.
+    assert_eq!(stream_requests.load(Ordering::SeqCst), 3);
+    // The compaction path now uses the chat model directly instead of the
+    // legacy submit_compaction_summary tool.
+    assert_eq!(compaction_requests.load(Ordering::SeqCst), 0);
 
     let conversation = facade
         .renderable_checkpoints("context-limit-recovery".to_string())

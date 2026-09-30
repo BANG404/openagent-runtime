@@ -80,7 +80,6 @@ pub struct SubAgentPersistedConfig {
     pub model_binding: Option<String>,
     pub reasoning_effort: Option<String>,
 }
-
 const CURRENT_SCHEMA_VERSION: i64 = 9;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -376,50 +375,6 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
     require_columns(conn, "agent_roles", &["skill_ids", "mcp_server_ids"])?;
     require_columns(
         conn,
-        "chat_groups",
-        &["id", "workspace", "title", "created_at", "updated_at"],
-    )?;
-    require_columns(
-        conn,
-        "chat_group_members",
-        &[
-            "id",
-            "group_id",
-            "conversation_id",
-            "branch_id",
-            "role_id",
-            "role_name",
-            "joined_at",
-        ],
-    )?;
-    require_columns(
-        conn,
-        "chat_group_roles",
-        &[
-            "id",
-            "group_id",
-            "role_id",
-            "role_name",
-            "position",
-            "created_at",
-        ],
-    )?;
-    require_columns(
-        conn,
-        "chat_group_messages",
-        &[
-            "id",
-            "group_id",
-            "seq",
-            "sender_type",
-            "sender_id",
-            "content",
-            "mentions",
-            "created_at",
-        ],
-    )?;
-    require_columns(
-        conn,
         "mcp_app_state",
         &[
             "state_key",
@@ -429,14 +384,6 @@ fn validate_current_schema(conn: &Connection) -> Result<()> {
             "updated_at",
         ],
     )?;
-    for index in [
-        "idx_chat_groups_workspace",
-        "idx_chat_group_members_group",
-        "idx_chat_group_roles_group",
-        "idx_chat_group_messages_group_seq",
-    ] {
-        require_schema_object(conn, "index", index)?;
-    }
     Ok(())
 }
 
@@ -994,52 +941,7 @@ impl ConversationMemory {
             )?;
             transaction
                 .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS chat_groups (
-                     id TEXT PRIMARY KEY,
-                     workspace TEXT NOT NULL,
-                     title TEXT NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     updated_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_chat_groups_workspace
-                     ON chat_groups(workspace, updated_at DESC, id DESC);
-                 CREATE TABLE IF NOT EXISTS chat_group_members (
-                     id TEXT PRIMARY KEY,
-                     group_id TEXT NOT NULL,
-                     conversation_id TEXT NOT NULL,
-                     branch_id TEXT,
-                     role_id TEXT,
-                     role_name TEXT NOT NULL,
-                     joined_at INTEGER NOT NULL,
-                     UNIQUE(group_id, conversation_id)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
-                     ON chat_group_members(group_id, joined_at, id);
-                 CREATE TABLE IF NOT EXISTS chat_group_roles (
-                     id TEXT PRIMARY KEY,
-                     group_id TEXT NOT NULL,
-                     role_id TEXT NOT NULL,
-                     role_name TEXT NOT NULL,
-                     position INTEGER NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     UNIQUE(group_id, role_id)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_chat_group_roles_group
-                     ON chat_group_roles(group_id, position, id);
-                 CREATE TABLE IF NOT EXISTS chat_group_messages (
-                     id TEXT PRIMARY KEY,
-                     group_id TEXT NOT NULL,
-                     seq INTEGER NOT NULL,
-                     sender_type TEXT NOT NULL,
-                     sender_id TEXT,
-                     content TEXT NOT NULL,
-                     mentions TEXT NOT NULL DEFAULT '[]',
-                     created_at INTEGER NOT NULL,
-                     UNIQUE(group_id, seq)
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_chat_group_messages_group_seq
-                     ON chat_group_messages(group_id, seq);
-                 CREATE TABLE IF NOT EXISTS mcp_app_state (
+                    "CREATE TABLE IF NOT EXISTS mcp_app_state (
                      state_key       TEXT PRIMARY KEY,
                      conversation_id TEXT,
                      widget_state    TEXT,
@@ -1055,8 +957,7 @@ impl ConversationMemory {
                      reasoning_effort TEXT
                  );",
                 )
-                .context("Failed to migrate chat groups")?;
-            add_column_if_missing(&transaction, "chat_group_members", "branch_id", "TEXT")?;
+                .context("Failed to migrate MCP app state")?;
             add_column_if_missing(&transaction, "subagent_configs", "task_name", "TEXT")?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
@@ -1152,54 +1053,6 @@ impl ConversationMemory {
                  INSERT INTO agent_roles_fts(rowid, name, description)
                  VALUES(new.rowid, new.name, new.description);
              END;
-
-             -- Optional chat-group collaboration log. This is separate from
-             -- conversation checkpoints and only stores explicit group sends.
-             CREATE TABLE IF NOT EXISTS chat_groups (
-                 id TEXT PRIMARY KEY,
-                 workspace TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_chat_groups_workspace
-                 ON chat_groups(workspace, updated_at DESC, id DESC);
-             CREATE TABLE IF NOT EXISTS chat_group_members (
-                 id TEXT PRIMARY KEY,
-                 group_id TEXT NOT NULL,
-                 conversation_id TEXT NOT NULL,
-                 branch_id TEXT,
-                 role_id TEXT,
-                 role_name TEXT NOT NULL,
-                 joined_at INTEGER NOT NULL,
-                 UNIQUE(group_id, conversation_id)
-             );
-             CREATE INDEX IF NOT EXISTS idx_chat_group_members_group
-                 ON chat_group_members(group_id, joined_at, id);
-             CREATE TABLE IF NOT EXISTS chat_group_roles (
-                 id TEXT PRIMARY KEY,
-                 group_id TEXT NOT NULL,
-                 role_id TEXT NOT NULL,
-                 role_name TEXT NOT NULL,
-                 position INTEGER NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 UNIQUE(group_id, role_id)
-             );
-             CREATE INDEX IF NOT EXISTS idx_chat_group_roles_group
-                 ON chat_group_roles(group_id, position, id);
-             CREATE TABLE IF NOT EXISTS chat_group_messages (
-                 id TEXT PRIMARY KEY,
-                 group_id TEXT NOT NULL,
-                 seq INTEGER NOT NULL,
-                 sender_type TEXT NOT NULL,
-                 sender_id TEXT,
-                 content TEXT NOT NULL,
-                 mentions TEXT NOT NULL DEFAULT '[]',
-                 created_at INTEGER NOT NULL,
-                 UNIQUE(group_id, seq)
-             );
-             CREATE INDEX IF NOT EXISTS idx_chat_group_messages_group_seq
-                 ON chat_group_messages(group_id, seq);
 
              -- Conversation metadata (replaces localStorage conversation list)
              CREATE TABLE IF NOT EXISTS conversations (
@@ -4446,13 +4299,15 @@ mod tests {
         assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
         validate_current_schema(&conn).unwrap();
         assert!(!migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
+        assert!(!schema_object_exists(&conn, "table", "chat_groups").unwrap());
+        assert!(!schema_object_exists(&conn, "table", "chat_group_messages").unwrap());
 
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn schema_v6_migration_creates_chat_group_roles() {
+    fn schema_v6_migration_does_not_create_plugin_owned_chat_group_tables() {
         let dir = std::env::temp_dir().join(format!(
             "openagent-schema-v6-chat-group-roles-{}",
             uuid::Uuid::new_v4()
@@ -4462,30 +4317,14 @@ mod tests {
         drop(memory);
 
         let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE chat_group_roles;
-             PRAGMA user_version = 6;",
-        )
-        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
         drop(conn);
 
         let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
         let conn = Connection::open(&migrated.db_path).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
-        require_columns(
-            &conn,
-            "chat_group_roles",
-            &[
-                "id",
-                "group_id",
-                "role_id",
-                "role_name",
-                "position",
-                "created_at",
-            ],
-        )
-        .unwrap();
-        require_schema_object(&conn, "index", "idx_chat_group_roles_group").unwrap();
+        assert!(!schema_object_exists(&conn, "table", "chat_groups").unwrap());
+        assert!(!schema_object_exists(&conn, "table", "chat_group_roles").unwrap());
         assert!(migration_backup_path(&migrated.db_path, CURRENT_SCHEMA_VERSION).exists());
 
         drop(conn);
