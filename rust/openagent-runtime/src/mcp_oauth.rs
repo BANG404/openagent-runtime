@@ -1232,6 +1232,87 @@ mod tests {
         );
     }
 
+    /// Serve an MCP endpoint whose metadata placement differs per route, and
+    /// return the base URL.
+    ///
+    /// `/canonical` publishes metadata only at the standardized location, which
+    /// inserts the well-known segment before the path. `/appended` publishes it
+    /// only at the appended location that older deployments use. `/absent`
+    /// publishes none, which is how a keyless or API-key endpoint answers.
+    async fn serve_metadata_placement_fixture() -> String {
+        use axum::http::{header, StatusCode};
+        use axum::routing::{get, post};
+
+        let challenge = || async {
+            (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+            )
+        };
+        let metadata = || async { axum::Json(serde_json::json!({ "authorization_servers": [] })) };
+        let router = axum::Router::new()
+            .route("/canonical", post(challenge))
+            .route("/appended", post(challenge))
+            .route("/absent", post(challenge))
+            .route(
+                "/.well-known/oauth-protected-resource/canonical",
+                get(metadata),
+            )
+            .route(
+                "/appended/.well-known/oauth-protected-resource",
+                get(metadata),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the metadata fixture");
+        let base = format!("http://{}", listener.local_addr().expect("fixture address"));
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve the fixture");
+        });
+        base
+    }
+
+    /// The capability probe against a live endpoint. This is the only coverage
+    /// that proves which well-known placement discovery actually reaches: a URL
+    /// builder test can show the candidate order but not that a server is found.
+    #[tokio::test]
+    async fn oauth_capability_follows_the_metadata_a_live_endpoint_serves() {
+        let base = serve_metadata_placement_fixture().await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            detect_mcp_oauth_capability(&client, &format!("{base}/canonical"), None)
+                .await
+                .0,
+            McpOAuthCapability::Required
+        );
+        // Deployments that append the segment to the full URL keep working.
+        assert_eq!(
+            detect_mcp_oauth_capability(&client, &format!("{base}/appended"), None)
+                .await
+                .0,
+            McpOAuthCapability::Required
+        );
+
+        // An endpoint that demands credentials but serves no metadata must
+        // report that OAuth is unavailable rather than send the user to a
+        // browser flow that cannot complete.
+        let (capability, detail) =
+            detect_mcp_oauth_capability(&client, &format!("{base}/absent"), None).await;
+        assert_eq!(capability, McpOAuthCapability::Unsupported);
+        let detail = detail.expect("a rejected discovery explains itself");
+        assert!(
+            detail.contains("/.well-known/oauth-protected-resource/absent"),
+            "the canonical candidate is missing from {detail}"
+        );
+        assert!(
+            detail.contains("/absent/.well-known/oauth-protected-resource"),
+            "the appended candidate is missing from {detail}"
+        );
+    }
+
     fn metadata_fixture() -> AuthorizationServerMetadata {
         AuthorizationServerMetadata {
             issuer: "https://auth.example.com".to_string(),
