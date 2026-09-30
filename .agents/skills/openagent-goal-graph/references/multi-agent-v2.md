@@ -1,17 +1,21 @@
 # Multi-Agent V2
 
-Codex V2 child agents are durable child conversations coordinated by an
-ephemeral runtime registry. `spawn_agent` allocates the child conversation and
-branch, registers inherited cancellation before emitting `subagent-started`,
-and starts the child turn in a background task. The registry is only a live
-coordination index; checkpoints and conversation metadata remain authoritative
-for restore.
+Codex V2 child agents are durable child conversations coordinated by a live
+runtime registry. `spawn_agent` allocates the child conversation and branch,
+persists `flow_kind = subagent_v2` with its running status, registers inherited
+cancellation before emitting `subagent-started`, and starts the child turn in a
+background task. The registry hydrates unloaded children from conversation
+metadata and branch records after restart; terminal flow status is persisted
+when a turn completes, errors, or is interrupted.
 
 The V2 tool surface is `spawn_agent`, `list_agents`, `wait_agent`,
 `interrupt_agent`, `send_message`, and `followup_task`. `send_message` queues
 input for the next model boundary; `followup_task` queues while a child is
 running and starts a new turn when it is idle. `wait_agent` waits for a live
-registry update and never returns child transcript content. Message Board
+registry update and never returns child transcript content. A follow-up to an
+unloaded child recreates its cancellation handle and resumes its existing
+branch. Model and reasoning overrides are retained for follow-ups while the
+runtime is live. Message Board
 channels and post operations are separate and are intentionally not part of
 this contract.
 

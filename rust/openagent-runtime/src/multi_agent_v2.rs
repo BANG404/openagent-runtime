@@ -10,7 +10,7 @@ use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
 };
 use crate::config::{Config, ReasoningEffort};
-use crate::conversation_memory::{AgentRole, ConversationMemory};
+use crate::conversation_memory::{AgentRole, ConversationMemory, SubAgentPersistedConfig};
 use crate::state::{ChatCancellation, OpenAgentRuntime, SharedRuntimeHandle};
 use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
 use openagent_protocol::ChatModelBinding;
@@ -42,10 +42,12 @@ struct SubAgentRecord {
     snapshot: SubAgentSnapshot,
     output: String,
     branch_id: String,
+    model_binding: Option<ChatModelBinding>,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
-/// Ephemeral coordination state. ConversationMemory remains authoritative for
-/// transcript restoration; this registry exists only while the process lives.
+/// Live coordination state. ConversationMemory remains authoritative for
+/// transcript restoration; unloaded child conversations are hydrated on demand.
 #[derive(Default)]
 pub struct SubAgentRegistry {
     records: Mutex<HashMap<String, SubAgentRecord>>,
@@ -53,13 +55,21 @@ pub struct SubAgentRegistry {
 }
 
 impl SubAgentRegistry {
-    async fn insert(&self, snapshot: SubAgentSnapshot, branch_id: String) {
+    async fn insert(
+        &self,
+        snapshot: SubAgentSnapshot,
+        branch_id: String,
+        model_binding: Option<ChatModelBinding>,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) {
         self.records.lock().await.insert(
             snapshot.agent_id.clone(),
             SubAgentRecord {
                 snapshot,
                 output: String::new(),
                 branch_id,
+                model_binding,
+                reasoning_effort,
             },
         );
         self.notify.notify_waiters();
@@ -76,14 +86,100 @@ impl SubAgentRegistry {
         self.notify.notify_waiters();
     }
 
-    async fn get(&self, agent_id: &str) -> Option<(SubAgentSnapshot, String, String)> {
+    async fn get(
+        &self,
+        agent_id: &str,
+    ) -> Option<(
+        SubAgentSnapshot,
+        String,
+        String,
+        Option<ChatModelBinding>,
+        Option<ReasoningEffort>,
+    )> {
         self.records.lock().await.get(agent_id).map(|record| {
             (
                 record.snapshot.clone(),
                 record.output.clone(),
                 record.branch_id.clone(),
+                record.model_binding.clone(),
+                record.reasoning_effort,
             )
         })
+    }
+
+    async fn hydrate(
+        &self,
+        memory: &ConversationMemory,
+        parent_conv_id: &str,
+        workspace: Option<String>,
+    ) -> anyhow::Result<()> {
+        let conversations = memory
+            .get_child_conversations(parent_conv_id.to_string(), workspace)
+            .await?;
+        let mut hydrated = Vec::new();
+        for conversation in conversations {
+            if conversation.flow_kind.as_deref() != Some("subagent_v2") {
+                continue;
+            }
+            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
+            let task_name = persisted_config
+                .as_ref()
+                .and_then(|config| config.task_name.clone())
+                .unwrap_or_else(|| {
+                    conversation
+                        .title
+                        .split_once(" · ")
+                        .map_or_else(|| conversation.title.clone(), |(name, _)| name.to_string())
+                });
+            let branch_id = memory
+                .get_branches(conversation.id.clone())
+                .await?
+                .into_iter()
+                .next()
+                .map(|branch| branch.id)
+                .unwrap_or_else(|| conversation.id.clone());
+            let model_binding = persisted_config
+                .as_ref()
+                .and_then(|config| config.model_binding.as_deref())
+                .and_then(|value| serde_json::from_str(value).ok());
+            let reasoning_effort = persisted_config
+                .as_ref()
+                .and_then(|config| config.reasoning_effort.as_deref())
+                .and_then(|value| serde_json::from_str(value).ok());
+            let status = match conversation.flow_status.as_deref() {
+                Some("completed") => "completed",
+                Some("errored") => "errored",
+                Some("interrupted") => "interrupted",
+                _ => "unloaded",
+            };
+            hydrated.push((
+                SubAgentSnapshot {
+                    agent_id: conversation.id,
+                    task_name,
+                    status: status.to_string(),
+                    parent_conv_id: conversation.parent_conv_id,
+                    last_message: None,
+                },
+                branch_id,
+                model_binding,
+                reasoning_effort,
+            ));
+        }
+        let mut records = self.records.lock().await;
+        for (snapshot, branch_id, model_binding, reasoning_effort) in hydrated {
+            records
+                .entry(snapshot.agent_id.clone())
+                .or_insert_with(|| SubAgentRecord {
+                    snapshot,
+                    output: String::new(),
+                    branch_id,
+                    model_binding,
+                    reasoning_effort,
+                });
+        }
+        drop(records);
+        self.notify.notify_waiters();
+        Ok(())
     }
 
     async fn list(&self, parent_conv_id: &str, path_prefix: Option<&str>) -> Vec<SubAgentSnapshot> {
@@ -148,6 +244,24 @@ impl MultiAgentV2ToolContext {
         ACTIVE_CONV_ID
             .try_with(Clone::clone)
             .map_err(|_| ToolCallError("The tool has no owning conversation".to_string()))
+    }
+
+    async fn hydrate_registry(&self, parent_conv_id: &str) -> Result<(), ToolCallError> {
+        let memory = self
+            .conversation_memory
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| ToolCallError("Conversation storage is unavailable".to_string()))?;
+        let workspace = self.workspace.lock().await.clone();
+        self.runtime()
+            .await?
+            .state()
+            .subagent_registry
+            .hydrate(&memory, parent_conv_id, workspace)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))
     }
 }
 
@@ -333,6 +447,18 @@ fn resolve_model_binding(
     }))
 }
 
+async fn set_durable_flow_status(context: &MultiAgentV2ToolContext, agent_id: &str, status: &str) {
+    let memory = context.conversation_memory.lock().await.as_ref().cloned();
+    if let Some(memory) = memory {
+        if let Err(error) = memory
+            .set_conversation_flow_status(agent_id.to_string(), Some(status.to_string()))
+            .await
+        {
+            tracing::warn!(agent_id, %error, "failed to persist sub-agent flow status");
+        }
+    }
+}
+
 async fn spawn_agent(
     context: &MultiAgentV2ToolContext,
     args: SpawnAgentArgs,
@@ -361,6 +487,7 @@ async fn spawn_agent(
         (config, binding)
     };
     let registry = &runtime.state().subagent_registry;
+    context.hydrate_registry(&parent_conv_id).await?;
     if registry.active_count(&parent_conv_id).await
         >= config.multi_agent_v2.max_concurrent_threads_per_session
     {
@@ -481,6 +608,30 @@ async fn spawn_agent(
                 .map_err(|error| ToolCallError(error.to_string()))?;
         }
     }
+    {
+        let memory = context.conversation_memory.lock().await;
+        if let Some(store) = memory.as_ref() {
+            store
+                .set_subagent_config(
+                    sub_conv_id.clone(),
+                    SubAgentPersistedConfig {
+                        task_name: Some(task_name.clone()),
+                        model_binding: model_binding
+                            .as_ref()
+                            .and_then(|value| serde_json::to_string(value).ok()),
+                        reasoning_effort: args
+                            .reasoning_effort
+                            .and_then(|value| serde_json::to_string(&value).ok()),
+                    },
+                )
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?;
+            store
+                .set_conversation_flow_status(sub_conv_id.clone(), Some("running".to_string()))
+                .await
+                .map_err(|error| ToolCallError(error.to_string()))?;
+        }
+    }
     let child_cancellation =
         register_child_cancellation(&context.cancel_flags, Some(&parent_conv_id), &sub_conv_id)
             .await;
@@ -515,6 +666,8 @@ async fn spawn_agent(
                 last_message: None,
             },
             branch_id.clone(),
+            model_binding.clone(),
+            args.reasoning_effort,
         )
         .await;
 
@@ -541,8 +694,10 @@ async fn spawn_agent(
         .multi_agent_v2
         .subagent_developer_instructions
         .clone();
+    let reasoning_effort = args.reasoning_effort;
     let task_agent_id = sub_conv_id.clone();
     let task_conv_id = sub_conv_id.clone();
+    let event_branch_id = branch_id.clone();
     tokio::spawn(async move {
         let outcome = send_chat_message_inner_with_profile(
             runtime_for_task.clone(),
@@ -570,10 +725,16 @@ async fn spawn_agent(
                 cancel_on_start: false,
                 cancellation: Some(child_cancellation),
                 parent_conv_id: None,
-                reasoning_effort_override: args.reasoning_effort,
+                reasoning_effort_override: reasoning_effort,
             },
         )
         .await;
+        let status = match &outcome {
+            Ok(result) if result.was_cancelled => "interrupted",
+            Ok(result) if result.stream_error.is_some() => "errored",
+            Ok(_) => "completed",
+            Err(_) => "errored",
+        };
         match outcome {
             Ok(outcome) if outcome.was_cancelled => {
                 registry_for_task
@@ -583,6 +744,7 @@ async fn spawn_agent(
                         Some(outcome.persisted_response),
                     )
                     .await;
+                set_durable_flow_status(&context_for_task, &task_agent_id, "interrupted").await;
             }
             Ok(outcome) => {
                 let status = if outcome.stream_error.is_some() {
@@ -593,11 +755,13 @@ async fn spawn_agent(
                 registry_for_task
                     .update(&task_agent_id, status, Some(outcome.persisted_response))
                     .await;
+                set_durable_flow_status(&context_for_task, &task_agent_id, status).await;
             }
             Err(error) => {
                 registry_for_task
                     .update(&task_agent_id, "errored", Some(error))
                     .await;
+                set_durable_flow_status(&context_for_task, &task_agent_id, "errored").await;
             }
         }
         runtime_for_task
@@ -605,10 +769,13 @@ async fn spawn_agent(
             .events
             .emit(
                 "subagent-stopped",
-                serde_json::json!({ "agent_id": task_agent_id }),
+                serde_json::json!({
+                    "agent_id": task_agent_id,
+                    "status": status,
+                    "branch_id": event_branch_id,
+                }),
             )
             .ok();
-        let _ = context_for_task;
     });
     Ok(SpawnAgentResult {
         agent_id: sub_conv_id,
@@ -652,6 +819,7 @@ impl Tool for ListAgentsTool {
     ) -> Result<Vec<SubAgentSnapshot>, ToolCallError> {
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
+        self.0.hydrate_registry(&parent).await?;
         Ok(runtime
             .state()
             .subagent_registry
@@ -701,6 +869,7 @@ impl Tool for WaitAgentTool {
     ) -> Result<WaitAgentResult, ToolCallError> {
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
+        self.0.hydrate_registry(&parent).await?;
         let config = self.0.config.lock().await.clone();
         let requested = args.timeout_ms;
         let max = config.multi_agent_v2.max_wait_timeout_ms as i64;
@@ -769,7 +938,7 @@ impl Tool for InterruptAgentTool {
     ) -> Result<InterruptAgentResult, ToolCallError> {
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
-        let target = resolve_target(&runtime, &parent, &args.target).await?;
+        let target = resolve_target(&self.0, &runtime, &parent, &args.target).await?;
         let previous_status = target.0.status.clone();
         if let Some(flag) = self
             .0
@@ -787,6 +956,7 @@ impl Tool for InterruptAgentTool {
             .subagent_registry
             .update(&target.0.agent_id, "interrupted", None)
             .await;
+        set_durable_flow_status(&self.0, &target.0.agent_id, "interrupted").await;
         runtime
             .state()
             .events
@@ -848,17 +1018,24 @@ impl Tool for FollowupTaskTool {
         }
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
-        let target = resolve_target(&runtime, &parent, &args.target).await?;
-        let flag = self
+        let target = resolve_target(&self.0, &runtime, &parent, &args.target).await?;
+        let flag = if let Some(flag) = self
             .0
             .cancel_flags
             .lock()
             .await
             .get(&target.0.agent_id)
             .cloned()
-            .ok_or_else(|| ToolCallError("Target agent is not active".to_string()))?;
+        {
+            flag
+        } else {
+            register_child_cancellation(&self.0.cancel_flags, Some(&parent), &target.0.agent_id)
+                .await
+        };
         if flag.is_model_request_active() || flag.has_queued_message_pending() {
-            flag.enqueue_user_message(message).await;
+            if !flag.enqueue_user_message(message).await {
+                return Err(ToolCallError("Target agent is interrupted".to_string()));
+            }
             return Ok(FollowupTaskResult {
                 agent_id: target.0.agent_id,
                 queued: true,
@@ -898,9 +1075,11 @@ impl Tool for FollowupTaskTool {
             plugin_tags: Vec::new(),
         };
         let runtime_for_task = runtime.clone();
+        let context_for_task = self.0.clone();
         let registry = runtime.state().subagent_registry.clone();
         let registry_for_task = registry.clone();
         let agent_id = target.0.agent_id.clone();
+        let branch_id = target.2.clone();
         let cancellation = flag.clone();
         tokio::spawn(async move {
             let result = send_chat_message_inner_with_profile(
@@ -913,7 +1092,7 @@ impl Tool for FollowupTaskTool {
                 Some(target.2.clone()),
                 Vec::new(),
                 Vec::new(),
-                None,
+                target.3.clone(),
                 BackendChatMessagePersistence {
                     user_msg: Some(record),
                     assistant_msg_id: Some(asst_msg_id),
@@ -928,10 +1107,16 @@ impl Tool for FollowupTaskTool {
                     cancel_on_start: false,
                     cancellation: Some(cancellation),
                     parent_conv_id: None,
-                    reasoning_effort_override: None,
+                    reasoning_effort_override: target.4,
                 },
             )
             .await;
+            let status = match &result {
+                Ok(outcome) if outcome.was_cancelled => "interrupted",
+                Ok(outcome) if outcome.stream_error.is_some() => "errored",
+                Ok(_) => "completed",
+                Err(_) => "errored",
+            };
             match result {
                 Ok(outcome) if outcome.was_cancelled => {
                     registry_for_task
@@ -957,6 +1142,19 @@ impl Tool for FollowupTaskTool {
                         .await
                 }
             }
+            set_durable_flow_status(&context_for_task, &agent_id, status).await;
+            runtime_for_task
+                .state()
+                .events
+                .emit(
+                    "subagent-stopped",
+                    serde_json::json!({
+                        "agent_id": agent_id,
+                        "status": status,
+                        "branch_id": branch_id,
+                    }),
+                )
+                .ok();
         });
         registry.update(&target.0.agent_id, "running", None).await;
         Ok(FollowupTaskResult {
@@ -1002,7 +1200,7 @@ impl Tool for SendMessageTool {
         }
         let parent = MultiAgentV2ToolContext::parent_conv_id()?;
         let runtime = self.0.runtime().await?;
-        let target = resolve_target(&runtime, &parent, &args.target).await?;
+        let target = resolve_target(&self.0, &runtime, &parent, &args.target).await?;
         let flag = self
             .0
             .cancel_flags
@@ -1011,7 +1209,9 @@ impl Tool for SendMessageTool {
             .get(&target.0.agent_id)
             .cloned()
             .ok_or_else(|| ToolCallError("Target agent is not active".to_string()))?;
-        flag.enqueue_user_message(message).await;
+        if !flag.enqueue_user_message(message).await {
+            return Err(ToolCallError("Target agent is interrupted".to_string()));
+        }
         Ok(FollowupTaskResult {
             agent_id: target.0.agent_id,
             queued: true,
@@ -1020,14 +1220,25 @@ impl Tool for SendMessageTool {
 }
 
 async fn resolve_target(
+    context: &MultiAgentV2ToolContext,
     runtime: &Arc<OpenAgentRuntime>,
     parent_conv_id: &str,
     target: &str,
-) -> Result<(SubAgentSnapshot, String, String), ToolCallError> {
+) -> Result<
+    (
+        SubAgentSnapshot,
+        String,
+        String,
+        Option<ChatModelBinding>,
+        Option<ReasoningEffort>,
+    ),
+    ToolCallError,
+> {
     let target = target.trim();
     if target.is_empty() {
         return Err(ToolCallError("target is empty".to_string()));
     }
+    context.hydrate_registry(parent_conv_id).await?;
     let agents = runtime
         .state()
         .subagent_registry
@@ -1048,6 +1259,7 @@ async fn resolve_target(
 #[cfg(test)]
 mod tests {
     use super::validate_fork_turns;
+    use crate::config::MultiAgentV2Config;
 
     #[test]
     fn v2_fork_turns_accepts_codex_values() {
@@ -1056,5 +1268,13 @@ mod tests {
         assert!(validate_fork_turns(Some("2")).is_ok());
         assert!(validate_fork_turns(Some("0")).is_err());
         assert!(validate_fork_turns(Some("bad")).is_err());
+    }
+
+    #[test]
+    fn v2_wait_defaults_to_codex_timeout() {
+        assert_eq!(
+            MultiAgentV2Config::default().default_wait_timeout_ms,
+            30_000
+        );
     }
 }

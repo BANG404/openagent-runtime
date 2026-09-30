@@ -74,7 +74,14 @@ pub struct ConversationMemory {
     pub db_path: PathBuf,
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 8;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubAgentPersistedConfig {
+    pub task_name: Option<String>,
+    pub model_binding: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+const CURRENT_SCHEMA_VERSION: i64 = 9;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -360,6 +367,12 @@ fn validate_schema(
 
 fn validate_current_schema(conn: &Connection) -> Result<()> {
     validate_schema(conn, true, true)?;
+    require_columns(
+        conn,
+        "subagent_configs",
+        &["conv_id", "task_name", "model_binding", "reasoning_effort"],
+    )?;
+    require_schema_object(conn, "table", "subagent_configs")?;
     require_columns(conn, "agent_roles", &["skill_ids", "mcp_server_ids"])?;
     require_columns(
         conn,
@@ -934,7 +947,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=7).contains(&version) {
+        if (1..=8).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -1034,10 +1047,17 @@ impl ConversationMemory {
                      updated_at      INTEGER NOT NULL
                  );
                  CREATE INDEX IF NOT EXISTS idx_mcp_app_state_conversation
-                     ON mcp_app_state(conversation_id, updated_at DESC);",
+                     ON mcp_app_state(conversation_id, updated_at DESC);
+                 CREATE TABLE IF NOT EXISTS subagent_configs (
+                     conv_id TEXT PRIMARY KEY,
+                     task_name TEXT,
+                     model_binding TEXT,
+                     reasoning_effort TEXT
+                 );",
                 )
                 .context("Failed to migrate chat groups")?;
             add_column_if_missing(&transaction, "chat_group_members", "branch_id", "TEXT")?;
+            add_column_if_missing(&transaction, "subagent_configs", "task_name", "TEXT")?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
@@ -1200,6 +1220,13 @@ impl ConversationMemory {
              );
              CREATE INDEX IF NOT EXISTS idx_conversations_workspace_page
                  ON conversations(workspace, pinned DESC, updated_at DESC, id DESC);
+
+             CREATE TABLE IF NOT EXISTS subagent_configs (
+                 conv_id TEXT PRIMARY KEY,
+                 task_name TEXT,
+                 model_binding TEXT,
+                 reasoning_effort TEXT
+             );
 
              -- User-visible paths are explicit. Checkpoints are recovery
              -- snapshots and can be created many times while a branch stays
@@ -1679,14 +1706,16 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
             conn.execute(
-                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, parent_conv_id, compacted_from_conv_id, role_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, parent_conv_id, compacted_from_conv_id, flow_kind, flow_status, role_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     meta.id, meta.title, meta.workspace,
                     meta.created_at, meta.updated_at,
                     meta.pinned as i64,
                     meta.parent_conv_id,
                     meta.compacted_from_conv_id,
+                    meta.flow_kind,
+                    meta.flow_status,
                     meta.role_id,
                 ],
             )?;
@@ -1706,8 +1735,8 @@ impl ConversationMemory {
                 params![meta.workspace],
             )?;
             transaction.execute(
-                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, is_last_active, parent_conv_id, compacted_from_conv_id, role_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9)",
+                "INSERT OR IGNORE INTO conversations (id, title, workspace, created_at, updated_at, pinned, is_last_active, parent_conv_id, compacted_from_conv_id, flow_kind, flow_status, role_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     meta.id,
                     meta.title,
@@ -1717,6 +1746,8 @@ impl ConversationMemory {
                     meta.pinned as i64,
                     meta.parent_conv_id,
                     meta.compacted_from_conv_id,
+                    meta.flow_kind,
+                    meta.flow_status,
                     meta.role_id,
                 ],
             )?;
@@ -1780,6 +1811,76 @@ impl ConversationMemory {
         Ok(())
     }
 
+    pub async fn set_conversation_flow_status(
+        &self,
+        conv_id: String,
+        flow_status: Option<String>,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE conversations SET flow_status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![flow_status, now_secs(), conv_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn set_subagent_config(
+        &self,
+        conv_id: String,
+        config: SubAgentPersistedConfig,
+    ) -> Result<()> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO subagent_configs (conv_id, task_name, model_binding, reasoning_effort)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(conv_id) DO UPDATE SET
+                   task_name = excluded.task_name,
+                   model_binding = excluded.model_binding,
+                   reasoning_effort = excluded.reasoning_effort",
+                params![
+                    conv_id,
+                    config.task_name,
+                    config.model_binding,
+                    config.reasoning_effort
+                ],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn get_subagent_config(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<SubAgentPersistedConfig>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&db_path)?;
+            conn.query_row(
+                "SELECT task_name, model_binding, reasoning_effort FROM subagent_configs WHERE conv_id = ?1",
+                params![conv_id],
+                |row| {
+                    Ok(SubAgentPersistedConfig {
+                        task_name: row.get(0)?,
+                        model_binding: row.get(1)?,
+                        reasoning_effort: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await?
+    }
+
     pub async fn set_conversation_role(
         &self,
         conv_id: String,
@@ -1834,6 +1935,10 @@ impl ConversationMemory {
             )?;
             transaction.execute(
                 "DELETE FROM follow_up_suggestions WHERE conv_id = ?1",
+                params![conv_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM subagent_configs WHERE conv_id = ?1",
                 params![conv_id],
             )?;
             transaction.commit()?;
@@ -3619,6 +3724,31 @@ mod tests {
             usage,
             created_at,
         }
+    }
+
+    #[tokio::test]
+    async fn subagent_config_round_trips_through_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-subagent-config-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let expected = SubAgentPersistedConfig {
+            task_name: Some("worker".into()),
+            model_binding: Some(r#"{"providerId":"provider","model":"model"}"#.into()),
+            reasoning_effort: Some(r#""high""#.into()),
+        };
+
+        memory
+            .set_subagent_config("child".into(), expected.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            memory.get_subagent_config("child".into()).await.unwrap(),
+            Some(expected)
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

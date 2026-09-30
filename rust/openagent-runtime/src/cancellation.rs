@@ -124,13 +124,14 @@ impl ChatCancellation {
         self.queued_message_pending.load(Ordering::SeqCst)
     }
 
-    pub async fn enqueue_user_message(&self, message: String) {
+    pub async fn enqueue_user_message(&self, message: String) -> bool {
         let mut queue = self.queued_messages.lock().await;
         if self.is_cancelled() {
-            return;
+            return false;
         }
         queue.push_back(message);
         self.set_queued_message_pending(true);
+        true
     }
 
     pub async fn clear_queued_user_messages(&self) {
@@ -308,6 +309,15 @@ mod tests {
             Some("first")
         );
         assert!(!cancellation.has_queued_message_pending());
+    }
+
+    #[tokio::test]
+    async fn cancelled_cancellation_rejects_queued_user_messages() {
+        let cancellation = ChatCancellation::new();
+        cancellation.cancel();
+
+        assert!(!cancellation.enqueue_user_message("dropped".into()).await);
+        assert!(!cancellation.has_queued_user_messages().await);
     }
 
     #[tokio::test]

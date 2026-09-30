@@ -901,7 +901,7 @@ fn default_multi_agent_max_concurrent() -> usize {
 }
 
 fn default_multi_agent_wait_timeout_ms() -> u64 {
-    10_000
+    30_000
 }
 
 fn default_multi_agent_min_wait_timeout_ms() -> u64 {
