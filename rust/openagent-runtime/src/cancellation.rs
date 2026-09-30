@@ -151,6 +151,14 @@ impl ChatCancellation {
         message
     }
 
+    pub async fn take_user_messages(&self) -> Vec<String> {
+        let mut queue = self.queued_messages.lock().await;
+        let messages = queue.drain(..).collect::<Vec<_>>();
+        drop(queue);
+        self.set_queued_message_pending(false);
+        messages
+    }
+
     pub async fn take_queued_user_message(&self, expected: &str) -> Option<String> {
         let mut queue = self.queued_messages.lock().await;
         let index = queue.iter().position(|message| message == expected)?;
@@ -307,6 +315,19 @@ mod tests {
         assert_eq!(
             cancellation.take_user_message().await.as_deref(),
             Some("first")
+        );
+        assert!(!cancellation.has_queued_message_pending());
+    }
+
+    #[tokio::test]
+    async fn draining_user_messages_returns_all_pending_messages_in_order() {
+        let cancellation = ChatCancellation::new();
+        cancellation.enqueue_user_message("first".into()).await;
+        cancellation.enqueue_user_message("second".into()).await;
+
+        assert_eq!(
+            cancellation.take_user_messages().await,
+            vec!["first".to_string(), "second".to_string()]
         );
         assert!(!cancellation.has_queued_message_pending());
     }

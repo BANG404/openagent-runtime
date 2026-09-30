@@ -14,8 +14,8 @@ input for the next model boundary; `followup_task` queues while a child is
 running and starts a new turn when it is idle. `wait_agent` waits for a live
 registry update and never returns child transcript content. A follow-up to an
 unloaded child recreates its cancellation handle and resumes its existing
-branch. Model and reasoning overrides are retained for follow-ups while the
-runtime is live. Message Board
+branch. Model and reasoning overrides are persisted with the child config and
+are retained across restart and follow-ups. Message Board
 channels and post operations are separate and are intentionally not part of
 this contract.
 

@@ -624,6 +624,7 @@ impl Tool for DispatchRoleTool {
                     cancellation: Some(child_cancellation),
                     parent_conv_id: None,
                     reasoning_effort_override: None,
+                    run_guard: None,
                 },
             )
             .await

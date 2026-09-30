@@ -303,6 +303,10 @@ impl ConversationRunLocks {
         active.sort();
         active
     }
+
+    pub async fn is_active(&self, conv_id: &str) -> bool {
+        self.lock_for(conv_id).await.try_lock().is_err()
+    }
 }
 
 #[derive(Clone)]

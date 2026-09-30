@@ -1468,6 +1468,7 @@ pub(crate) struct ChatRunProfile {
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
     pub(crate) parent_conv_id: Option<String>,
     pub(crate) reasoning_effort_override: Option<crate::config::ReasoningEffort>,
+    pub(crate) run_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl Default for ChatRunProfile {
@@ -1480,6 +1481,7 @@ impl Default for ChatRunProfile {
             cancellation: None,
             parent_conv_id: None,
             reasoning_effort_override: None,
+            run_guard: None,
         }
     }
 }

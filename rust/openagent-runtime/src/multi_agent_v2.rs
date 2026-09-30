@@ -51,6 +51,7 @@ struct SubAgentRecord {
 #[derive(Default)]
 pub struct SubAgentRegistry {
     records: Mutex<HashMap<String, SubAgentRecord>>,
+    spawn_lock: Mutex<()>,
     notify: Notify,
 }
 
@@ -118,10 +119,12 @@ impl SubAgentRegistry {
             .await?;
         let mut hydrated = Vec::new();
         for conversation in conversations {
-            if conversation.flow_kind.as_deref() != Some("subagent_v2") {
+            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
+            if conversation.flow_kind.as_deref() != Some("subagent_v2")
+                && persisted_config.is_none()
+            {
                 continue;
             }
-            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
             let task_name = persisted_config
                 .as_ref()
                 .and_then(|config| config.task_name.clone())
@@ -131,21 +134,36 @@ impl SubAgentRegistry {
                         .split_once(" · ")
                         .map_or_else(|| conversation.title.clone(), |(name, _)| name.to_string())
                 });
-            let branch_id = memory
-                .get_branches(conversation.id.clone())
-                .await?
-                .into_iter()
-                .next()
-                .map(|branch| branch.id)
+            let branches = memory.get_branches(conversation.id.clone()).await?;
+            let active_tip = memory
+                .get_active_branch_tip(conversation.id.clone())
+                .await?;
+            let branch_id = active_tip
+                .as_deref()
+                .and_then(|tip| {
+                    branches
+                        .iter()
+                        .find(|branch| branch.head_checkpoint_id.as_deref() == Some(tip))
+                })
+                .or_else(|| branches.first())
+                .map(|branch| branch.id.clone())
                 .unwrap_or_else(|| conversation.id.clone());
             let model_binding = persisted_config
                 .as_ref()
                 .and_then(|config| config.model_binding.as_deref())
-                .and_then(|value| serde_json::from_str(value).ok());
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| {
+                    anyhow::anyhow!("invalid persisted child model binding: {error}")
+                })?;
             let reasoning_effort = persisted_config
                 .as_ref()
                 .and_then(|config| config.reasoning_effort.as_deref())
-                .and_then(|value| serde_json::from_str(value).ok());
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| {
+                    anyhow::anyhow!("invalid persisted child reasoning effort: {error}")
+                })?;
             let status = match conversation.flow_status.as_deref() {
                 Some("completed") => "completed",
                 Some("errored") => "errored",
@@ -210,16 +228,19 @@ impl SubAgentRegistry {
 
     async fn wait_for_update(&self, parent_conv_id: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut notified = Box::pin(self.notify.notified());
         let before = self.list(parent_conv_id, None).await;
         loop {
-            let changed = tokio::time::timeout_at(deadline, self.notify.notified()).await;
+            let changed = tokio::time::timeout_at(deadline, &mut notified).await;
             if changed.is_err() {
                 return false;
             }
+            let next_notification = Box::pin(self.notify.notified());
             let after = self.list(parent_conv_id, None).await;
             if after != before {
                 return true;
             }
+            notified = next_notification;
         }
     }
 }
@@ -487,6 +508,7 @@ async fn spawn_agent(
         (config, binding)
     };
     let registry = &runtime.state().subagent_registry;
+    let _spawn_guard = registry.spawn_lock.lock().await;
     context.hydrate_registry(&parent_conv_id).await?;
     if registry.active_count(&parent_conv_id).await
         >= config.multi_agent_v2.max_concurrent_threads_per_session
@@ -726,6 +748,7 @@ async fn spawn_agent(
                 cancellation: Some(child_cancellation),
                 parent_conv_id: None,
                 reasoning_effort_override: reasoning_effort,
+                run_guard: None,
             },
         )
         .await;
@@ -1032,16 +1055,34 @@ impl Tool for FollowupTaskTool {
             register_child_cancellation(&self.0.cancel_flags, Some(&parent), &target.0.agent_id)
                 .await
         };
-        if flag.is_model_request_active() || flag.has_queued_message_pending() {
-            if !flag.enqueue_user_message(message).await {
-                return Err(ToolCallError("Target agent is interrupted".to_string()));
+        let run_guard = match runtime
+            .state()
+            .conversation_run_locks
+            .try_acquire(&target.0.agent_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(()) => {
+                if !flag.enqueue_user_message(message).await {
+                    return Err(ToolCallError("Target agent is interrupted".to_string()));
+                }
+                return Ok(FollowupTaskResult {
+                    agent_id: target.0.agent_id,
+                    queued: true,
+                });
             }
-            return Ok(FollowupTaskResult {
-                agent_id: target.0.agent_id,
-                queued: true,
-            });
+        };
+        if self
+            .0
+            .cancel_flags
+            .lock()
+            .await
+            .get(&parent)
+            .is_some_and(|parent_flag| parent_flag.is_cancelled())
+        {
+            return Err(ToolCallError("Target agent is interrupted".to_string()));
         }
-        // Reuse the child cancellation handle, but clear the completed
+        // Reuse the child cancellation handle, but clear a completed
         // interruption before starting its next turn.
         flag.reset();
         let memory = self
@@ -1056,6 +1097,12 @@ impl Tool for FollowupTaskTool {
             .get_active_branch_tip(target.0.agent_id.clone())
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
+        let queued_messages = flag.take_user_messages().await;
+        let message = queued_messages
+            .into_iter()
+            .chain(std::iter::once(message))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let task_msg_id = uuid::Uuid::new_v4().to_string();
         let asst_msg_id = uuid::Uuid::new_v4().to_string();
         let record = ChatMessageRecord {
@@ -1081,6 +1128,7 @@ impl Tool for FollowupTaskTool {
         let agent_id = target.0.agent_id.clone();
         let branch_id = target.2.clone();
         let cancellation = flag.clone();
+        registry.update(&target.0.agent_id, "running", None).await;
         tokio::spawn(async move {
             let result = send_chat_message_inner_with_profile(
                 runtime_for_task.clone(),
@@ -1108,6 +1156,7 @@ impl Tool for FollowupTaskTool {
                     cancellation: Some(cancellation),
                     parent_conv_id: None,
                     reasoning_effort_override: target.4,
+                    run_guard: Some(run_guard),
                 },
             )
             .await;
@@ -1156,7 +1205,6 @@ impl Tool for FollowupTaskTool {
                 )
                 .ok();
         });
-        registry.update(&target.0.agent_id, "running", None).await;
         Ok(FollowupTaskResult {
             agent_id: target.0.agent_id,
             queued: false,
@@ -1209,13 +1257,29 @@ impl Tool for SendMessageTool {
             .get(&target.0.agent_id)
             .cloned()
             .ok_or_else(|| ToolCallError("Target agent is not active".to_string()))?;
-        if !flag.enqueue_user_message(message).await {
-            return Err(ToolCallError("Target agent is interrupted".to_string()));
+        if runtime
+            .state()
+            .conversation_run_locks
+            .is_active(&target.0.agent_id)
+            .await
+        {
+            if !flag.enqueue_user_message(message).await {
+                return Err(ToolCallError("Target agent is interrupted".to_string()));
+            }
+            return Ok(FollowupTaskResult {
+                agent_id: target.0.agent_id,
+                queued: true,
+            });
         }
-        Ok(FollowupTaskResult {
-            agent_id: target.0.agent_id,
-            queued: true,
-        })
+        FollowupTaskTool(self.0.clone())
+            .call(
+                _context,
+                FollowupTaskArgs {
+                    target: args.target,
+                    message,
+                },
+            )
+            .await
     }
 }
 

@@ -1315,7 +1315,16 @@ impl ConversationMemory {
                 };
                 let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
                 transaction.execute(
-                    "UPDATE conversations SET flow_kind = ?1, flow_status = ?2 WHERE id = ?3",
+                    "UPDATE conversations
+                     SET flow_kind = CASE
+                           WHEN ?1 IS NULL AND flow_kind = 'subagent_v2' THEN flow_kind
+                           ELSE ?1
+                         END,
+                         flow_status = CASE
+                           WHEN ?2 IS NULL AND flow_kind = 'subagent_v2' THEN flow_status
+                           ELSE ?2
+                         END
+                     WHERE id = ?3",
                     params![flow_kind, flow_status, conv_id],
                 )?;
             }
@@ -1860,7 +1869,15 @@ impl ConversationMemory {
             let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
             conn.execute(
                 "UPDATE conversations
-                 SET active_tip_checkpoint_id = ?1, flow_kind = ?2, flow_status = ?3
+                 SET active_tip_checkpoint_id = ?1,
+                     flow_kind = CASE
+                       WHEN ?2 IS NULL AND flow_kind = 'subagent_v2' THEN flow_kind
+                       ELSE ?2
+                     END,
+                     flow_status = CASE
+                       WHEN ?3 IS NULL AND flow_kind = 'subagent_v2' THEN flow_status
+                       ELSE ?3
+                     END
                  WHERE id = ?4",
                 params![checkpoint_id, flow_kind, flow_status, conv_id],
             )?;
@@ -3601,6 +3618,118 @@ mod tests {
             memory.get_subagent_config("child".into()).await.unwrap(),
             Some(expected)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_flow_identity_survives_plain_checkpoint_selection_and_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("openagent-subagent-flow-{}", uuid::Uuid::new_v4()));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "parent".into(),
+                title: "Parent".into(),
+                workspace: "workspace".into(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: None,
+                compacted_from_conv_id: None,
+                flow_kind: None,
+                flow_status: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        memory
+            .create_conversation(ConversationMeta {
+                id: "child".into(),
+                title: "worker".into(),
+                workspace: "workspace".into(),
+                created_at: 1,
+                updated_at: 1,
+                pinned: false,
+                is_last_active: false,
+                parent_conv_id: Some("parent".into()),
+                compacted_from_conv_id: None,
+                flow_kind: Some("subagent_v2".into()),
+                flow_status: Some("completed".into()),
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        memory
+            .set_subagent_config(
+                "child".into(),
+                SubAgentPersistedConfig {
+                    task_name: Some("worker".into()),
+                    model_binding: None,
+                    reasoning_effort: None,
+                },
+            )
+            .await
+            .unwrap();
+        memory
+            .create_branch(BranchMeta {
+                id: "child-branch".into(),
+                conv_id: "child".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: Some("child-checkpoint".into()),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        memory
+            .create_checkpoint(
+                "child".into(),
+                "child-checkpoint".into(),
+                None,
+                "{}".into(),
+                &CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
+                    flow: None,
+                },
+            )
+            .await
+            .unwrap();
+        memory
+            .set_active_branch_tip("child".into(), "child-checkpoint".into())
+            .await
+            .unwrap();
+
+        let selected = memory
+            .get_conversation("child".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.flow_kind.as_deref(), Some("subagent_v2"));
+        assert_eq!(selected.flow_status.as_deref(), Some("completed"));
+
+        drop(memory);
+        let reopened = ConversationMemory::try_new(dir.clone()).unwrap();
+        let restored = reopened
+            .get_child_conversations("parent".into(), Some("workspace".into()))
+            .await
+            .unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].flow_kind.as_deref(), Some("subagent_v2"));
+        assert_eq!(
+            reopened.get_subagent_config("child".into()).await.unwrap(),
+            Some(SubAgentPersistedConfig {
+                task_name: Some("worker".into()),
+                model_binding: None,
+                reasoning_effort: None,
+            })
+        );
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
     }
 

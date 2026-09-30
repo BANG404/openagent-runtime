@@ -233,16 +233,20 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     _user_message_id: Option<String>,
     flow_override: Option<FlowState>,
     tool_choice: Option<ToolChoice>,
-    run_profile: ChatRunProfile,
+    mut run_profile: ChatRunProfile,
 ) -> Result<ChatTurnOutcome, String> {
     let conv_id = conv_id;
     let parent_checkpoint_id = parent_checkpoint_id;
     let branch_id = branch_id;
-    let _run_guard = state
-        .conversation_run_locks
-        .try_acquire(&conv_id)
-        .await
-        .map_err(|_| "A chat run is already active for this conversation".to_string())?;
+    let _run_guard = if let Some(guard) = run_profile.run_guard.take() {
+        guard
+    } else {
+        state
+            .conversation_run_locks
+            .try_acquire(&conv_id)
+            .await
+            .map_err(|_| "A chat run is already active for this conversation".to_string())?
+    };
     // Register this turn's cancellation immediately after acquiring its run
     // guard. Stop can arrive as soon as submit_agent_input is dispatched; no
     // configuration, role, storage, or provider preflight may open a race in
