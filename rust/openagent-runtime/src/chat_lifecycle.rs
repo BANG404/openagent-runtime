@@ -2047,16 +2047,12 @@ impl AgentHook for ChatLifecycleHook {
                 .map(|tools| tools.to_vec())
                 .unwrap_or_default();
             let allow_view_image = names.iter().any(|name| name == "view_image");
-            let allow_create_goal = names.iter().any(|name| name == "create_goal");
             if let Ok(definitions) = tool_server.get_tool_defs(None).await {
                 crate::agent_plugins::extend_advertised_tool_names(
                     &config,
                     &mut names,
                     definitions.into_iter().map(|definition| definition.name),
-                    |name| {
-                        !(name == "view_image" && !allow_view_image)
-                            && !(name == "create_goal" && !allow_create_goal)
-                    },
+                    |name| !(name == "view_image" && !allow_view_image),
                 );
             }
             Some(names)
@@ -2628,9 +2624,12 @@ mod tests {
                 messages: Vec::new(),
                 file_change_ids: Vec::new(),
                 phase: None,
-                flow: Some(crate::goal::FlowState::Graph(crate::goal::GraphState::new(
+                flow: Some(crate::plugin_flow::plugin_state(
+                    "graph",
+                    "plugin:graph:graph",
                     "run graph",
-                ))),
+                    "running",
+                )),
             },
         )])));
         let writer = PromptCheckpointWriter::new(

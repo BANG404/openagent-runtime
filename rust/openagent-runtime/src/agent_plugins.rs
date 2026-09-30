@@ -385,15 +385,9 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             repository: "https://github.com/BANG404/openagent-chat-groups",
             capabilities: &[CHAT_GROUPS_ID],
             commands: &[],
-            tools: &[
-                "chat_group_start",
-                "chat_group_create",
-                "chat_group_add_member",
-                "chat_group_list_members",
-                "chat_group_send_message",
-                "chat_group_read_messages",
-                "chat_send_message",
-            ],
+            // Chat Groups owns these tools in its MCP server. The host only
+            // keeps this entry as trusted package identity/lifecycle metadata.
+            tools: &[],
             message_policies: CHAT_GROUP_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::ChatGroups,
@@ -406,7 +400,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             repository: "https://github.com/BANG404/openagent-goal",
             capabilities: &["command", "checkpoint"],
             commands: &["/goal"],
-            tools: &["create_goal", "update_goal"],
+            tools: &[],
             message_policies: GOAL_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Goal,
@@ -419,13 +413,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             repository: "https://github.com/BANG404/openagent-graph",
             capabilities: &["command", "checkpoint"],
             commands: &["/graph"],
-            tools: &[
-                "update_goal_graph",
-                "create_goal_graph",
-                "cancel_goal_graph",
-                "delete_goal_graph",
-                "graph_read",
-            ],
+            tools: &[],
             message_policies: GRAPH_POLICIES,
             mcp_server: None,
             runtime: BuiltinPluginRuntime::Graph,
@@ -2206,8 +2194,11 @@ fn plugin_process_identity(
 /// command or flow step is launched from a bare path, so the Runtime supplies
 /// the same two names. Both values come from the trusted walk's identity, so a
 /// package cannot influence either.
-pub(crate) fn plugin_child_environment(identity: &PluginProcessIdentity) -> Vec<(String, String)> {
-    vec![
+pub(crate) fn plugin_child_environment(
+    identity: &PluginProcessIdentity,
+    bridge: Option<&crate::plugin_bridge::PluginBridgeConfig>,
+) -> Vec<(String, String)> {
+    let mut environment = vec![
         (
             "PLUGIN_ROOT".to_string(),
             identity.package_root().to_string_lossy().into_owned(),
@@ -2216,7 +2207,9 @@ pub(crate) fn plugin_child_environment(identity: &PluginProcessIdentity) -> Vec<
             "PLUGIN_DATA".to_string(),
             identity.data_root().to_string_lossy().into_owned(),
         ),
-    ]
+    ];
+    crate::plugin_bridge::append_environment(&mut environment, identity.plugin_id(), bridge);
+    environment
 }
 
 fn parse_mcp_servers(
@@ -3553,7 +3546,7 @@ pub async fn resolve_installed_plugin_command(
         argument: command.summary.argument,
         command: shell_command_for(&executable),
         timeout_secs: command.summary.timeout_secs,
-        env: plugin_child_environment(&process_identity),
+        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
 }
@@ -3633,7 +3626,7 @@ pub async fn resolve_installed_plugin_flow(
         step: shell_command_for(&step),
         timeout_secs: flow.summary.timeout_secs,
         max_iterations: flow.summary.max_iterations,
-        env: plugin_child_environment(&process_identity),
+        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
 }
@@ -5079,19 +5072,13 @@ mod tests {
             builtin_plugin_for_command("/graph").map(|plugin| plugin.id),
             Some("graph")
         );
-        assert_eq!(
-            builtin_plugin_for_tool("create_goal").map(|plugin| plugin.id),
-            Some("goal")
-        );
-        assert_eq!(
-            builtin_plugin_for_tool("chat_group_send_message").map(|plugin| plugin.id),
-            Some("chat-groups")
-        );
+        assert!(builtin_plugin_for_tool("create_goal").is_none());
+        assert!(builtin_plugin_for_tool("chat_group_send_message").is_none());
         let mut config = crate::config::Config::default();
         config
             .agent_plugins_enabled
             .insert("goal".to_string(), false);
-        assert!(!builtin_tool_enabled(&config, "create_goal"));
+        assert!(builtin_tool_enabled(&config, "create_goal"));
         assert!(builtin_tool_enabled(&config, "chat_group_send_message"));
         assert!(builtin_tool_enabled(&config, "exec_command"));
         assert!(builtin_plugin("missing").is_none());
@@ -5142,7 +5129,7 @@ mod tests {
     }
 
     #[test]
-    fn advertised_tool_projection_skips_disabled_builtins() {
+    fn advertised_tool_projection_does_not_claim_plugin_tools() {
         let mut config = crate::config::Config::default();
         config
             .agent_plugins_enabled
@@ -5161,7 +5148,10 @@ mod tests {
             .map(str::to_string),
             |_| true,
         );
-        assert_eq!(names, vec!["exec_command", "graph_read"]);
+        assert_eq!(
+            names,
+            vec!["exec_command", "update_goal", "create_goal", "graph_read"]
+        );
 
         // Consumer-specific narrowing stays in the caller's predicate.
         let mut narrowed = vec!["exec_command".to_string()];

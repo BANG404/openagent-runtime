@@ -193,6 +193,21 @@ export class OpenAgentClient {
     return this.transport.request("gateway.list_commands", {});
   }
 
+  /** Invoke a tool owned by an installed Agent Plugin through the generic
+   * application/plugin boundary. The package's MCP result envelope is
+   * returned unchanged so each package keeps its own result schema. */
+  callAgentPluginTool(
+    pluginId: string,
+    toolName: string,
+    arguments_: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    return this.invokeProduct("call_agent_plugin_tool", {
+      plugin_id: pluginId,
+      tool_name: toolName,
+      arguments: arguments_,
+    });
+  }
+
   listAgentPlugins(): Promise<import("./types").AgentPluginSummary[]> {
     return this.invokeProduct("list_agent_plugins", {});
   }

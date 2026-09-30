@@ -2,7 +2,6 @@ use crate::agent_plugins::AgentPluginRoots;
 use crate::checkpoint::{CheckpointData, SerializableMessage};
 use crate::config::Config;
 use crate::conversation_memory::ConversationMemory;
-use crate::goal::GraphRuns;
 use crate::model::SharedModelBackend;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::terminal::{TerminalApprovalGrants, TerminalSessions};
@@ -363,6 +362,8 @@ pub struct AppState {
     /// Product-selected roots for installed portable Agent Plugins and their
     /// persistent writable data. Embedders opt in explicitly through the builder.
     pub agent_plugin_roots: Option<AgentPluginRoots>,
+    /// Lazily started loopback bridge for trusted runtime-bound Agent Plugins.
+    pub plugin_bridge: Arc<crate::plugin_bridge::PluginBridge>,
     /// Per-request oneshot channels for frontend-assisted tools.
     pub interrupt_channels: InterruptChannels,
     /// Results submitted by the frontend before a Mermaid tool invocation has
@@ -372,9 +373,6 @@ pub struct AppState {
     pub runtime_handle: SharedRuntimeHandle,
     /// Background terminal sessions started via `terminal_start`.
     pub terminal_sessions: TerminalSessions,
-    /// Ephemeral observers for Graph executions. Checkpoint flow remains the
-    /// durable authority; these sessions only provide incremental polling.
-    pub graph_runs: GraphRuns,
     pub terminal_approval_grants: TerminalApprovalGrants,
     pub process_sandbox: Option<SharedProcessSandbox>,
     pub scheduled_chat_hooks: Arc<Mutex<HashMap<String, ScheduledChatHookState>>>,
@@ -426,11 +424,11 @@ impl AppState {
             mcp_app_states: Arc::new(Mutex::new(HashMap::new())),
             mcp_app_model_context: Arc::new(Mutex::new(HashMap::new())),
             agent_plugin_roots,
+            plugin_bridge: Arc::new(crate::plugin_bridge::PluginBridge::default()),
             interrupt_channels,
             frontend_tool_results: Arc::new(Mutex::new(HashMap::new())),
             runtime_handle,
             terminal_sessions,
-            graph_runs: Arc::new(Mutex::new(HashMap::new())),
             terminal_approval_grants,
             process_sandbox,
             scheduled_chat_hooks: Arc::new(Mutex::new(HashMap::new())),
@@ -446,11 +444,13 @@ impl AppState {
     pub async fn plugin_process_launch(&self) -> crate::plugin_process_policy::PluginProcessLaunch {
         let session = self.config.lock().await.permission_profile.clone();
         let workspace = self.current_workspace.lock().await.clone();
+        let bridge = self.plugin_bridge.ensure_started(self.runtime_handle.get());
         crate::plugin_process_policy::PluginProcessLaunch::new(
             session,
             workspace.map(std::path::PathBuf::from),
             self.process_sandbox.clone(),
         )
+        .plugin_bridge(bridge)
     }
 }
 

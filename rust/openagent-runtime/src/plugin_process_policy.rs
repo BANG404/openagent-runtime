@@ -504,6 +504,7 @@ pub struct PluginProcessLaunch {
     session: PermissionProfile,
     active_workspace: Option<PathBuf>,
     sandbox: Option<SharedProcessSandbox>,
+    plugin_bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
 }
 
 impl PluginProcessLaunch {
@@ -516,7 +517,20 @@ impl PluginProcessLaunch {
             session,
             active_workspace,
             sandbox,
+            plugin_bridge: None,
         }
+    }
+
+    pub fn plugin_bridge(
+        mut self,
+        bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
+    ) -> Self {
+        self.plugin_bridge = bridge;
+        self
+    }
+
+    pub fn plugin_bridge_config(&self) -> Option<&crate::plugin_bridge::PluginBridgeConfig> {
+        self.plugin_bridge.as_ref()
     }
 
     pub fn sandbox(&self) -> Option<&SharedProcessSandbox> {

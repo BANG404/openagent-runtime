@@ -130,12 +130,9 @@ pub(super) async fn submit_agent_input_impl(
                     AgentCommand::Graph => "/graph",
                     AgentCommand::Compact => unreachable!(),
                 };
-                // A published product package owns the capability whenever its
-                // runtime-bound flow is installed. The standard package gets
-                // the same short product command for compatibility, while the
-                // Runtime only supplies the generic flow loop and checkpoint
-                // mechanics. The local implementation remains a migration
-                // fallback until the corresponding package is available.
+                // A published product package owns the capability. The Runtime
+                // only supplies the generic Flow loop and checkpoint mechanics;
+                // an absent package is an installation/configuration error.
                 let builtin_id = command_name.trim_start_matches('/');
                 if let Some(flow) =
                     resolve_installed_builtin_flow_invocation(state, builtin_id, &argument).await?
@@ -157,33 +154,9 @@ pub(super) async fn submit_agent_input_impl(
                     .await
                     .map(|_| SubmissionOutcome::RunCompleted);
                 }
-                let kind = crate::agent_plugins::builtin_plugin_for_command(command_name)
-                    .filter(|plugin| {
-                        matches!(
-                            plugin.runtime,
-                            crate::agent_plugins::BuiltinPluginRuntime::Goal
-                                | crate::agent_plugins::BuiltinPluginRuntime::Graph
-                        )
-                    })
-                    .map(|plugin| plugin.id.to_string())
-                    .ok_or_else(|| format!("No builtin plugin owns the command {command_name}"))?;
-                start_goal_or_graph_loop(
-                    runtime,
-                    state,
-                    conv_id,
-                    kind,
-                    argument,
-                    Some(original_text),
-                    parent_checkpoint_id,
-                    branch_id,
-                    attachment_paths,
-                    contexts,
-                    model_binding,
-                    user_message_id,
-                    assistant_message_id,
-                )
-                .await
-                .map(|_| SubmissionOutcome::RunCompleted)
+                Err(format!(
+                    "The standard Agent Plugin for {command_name} is not installed or enabled"
+                ))
             }
         },
         ResolvedInput::ClientAction { action, .. } => Err(format!(
@@ -324,7 +297,7 @@ struct PluginFlowStep {
     #[serde(default)]
     done: bool,
     #[serde(default)]
-    state: Option<crate::goal::PluginFlowState>,
+    state: Option<crate::plugin_flow::PluginFlowState>,
 }
 
 /// Run a package-declared flow. The Runtime owns the loop: it asks the step
@@ -397,10 +370,10 @@ async fn run_plugin_flow(
         let flow_override = step.state.clone().map(|mut plugin_state| {
             plugin_state.plugin_id = flow.plugin_id.clone();
             plugin_state.flow_id = flow.flow_id.clone();
-            crate::goal::FlowState::Plugin(plugin_state)
+            crate::plugin_flow::FlowState::Plugin(plugin_state)
         });
         if let Some(flow_state) = flow_override.clone() {
-            super::goals::emit_goal_run_updated(state, &conv_id, "plugin-flow", flow_state);
+            super::emit_plugin_flow_updated(state, &conv_id, &flow.flow_id, flow_state);
         }
 
         // The step reports completion from the state the previous turn left
@@ -419,10 +392,8 @@ async fn run_plugin_flow(
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        let assistant_msg_id = super::goals::flow_iteration_assistant_message_id(
-            first,
-            assistant_message_id.as_deref(),
-        );
+        let assistant_msg_id =
+            super::flow_iteration_assistant_message_id(first, assistant_message_id.as_deref());
         let display_user_msg = first.then(|| ChatMessageRecord {
             id: user_msg_id.clone(),
             conv_id: conv_id.clone(),
@@ -440,10 +411,10 @@ async fn run_plugin_flow(
             plugin_tags: Vec::new(),
         });
         if !first {
-            super::goals::emit_goal_iteration_started(
+            super::emit_plugin_flow_iteration_started(
                 state,
                 &conv_id,
-                "plugin-flow",
+                &flow.flow_id,
                 iteration,
                 &prompt,
                 &user_msg_id,
@@ -480,7 +451,7 @@ async fn run_plugin_flow(
         if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
             break;
         }
-        parent_checkpoint_id = super::goals::latest_checkpoint_id(state, &conv_id).await;
+        parent_checkpoint_id = super::latest_checkpoint_id(state, &conv_id).await;
     }
     Ok(())
 }
@@ -567,7 +538,6 @@ async fn run_chat_input(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
 ) -> Result<(), String> {
-    let continuation_conv_id = conv_id.clone();
     let user_msg_id = user_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let user_msg = ChatMessageRecord {
         id: user_msg_id.clone(),
@@ -601,7 +571,7 @@ async fn run_chat_input(
         ChatRunProfile::default()
     };
 
-    let outcome = send_chat_message_inner_with_profile(
+    send_chat_message_inner_with_profile(
         runtime.clone(),
         state,
         conv_id,
@@ -623,16 +593,8 @@ async fn run_chat_input(
         None,
         run_profile,
     )
-    .await?;
-
-    // Continue a Goal created by ordinary chat after the current run guard is released.
-    crate::commands::continue_running_goal_after_chat(
-        runtime,
-        state,
-        continuation_conv_id,
-        outcome.persisted_response,
-    )
     .await
+    .map(|_| ())
 }
 
 async fn group_wake_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
@@ -783,22 +745,13 @@ pub async fn create_chat_group_conversation_diagnostic(
     let group_message =
         "Deterministic first message recorded by the chat-group diagnostic.".to_string();
 
-    let started = crate::sub_agent::ChatGroupStartTool {
-        config: state.config.clone(),
-        workspace: state.current_workspace.clone(),
-        runtime_handle: state.runtime_handle.clone(),
-        conversation_memory: state.conversation_memory.clone(),
-    }
-    .call(
-        &mut rig::tool::ToolContext::new(),
-        crate::sub_agent::ChatGroupStartArgs {
-            title: group_title.clone(),
-            roles: Vec::new(),
-            content: group_message.clone(),
-        },
+    let started = super::start_chat_group(
+        state,
+        group_title.clone(),
+        Vec::new(),
+        group_message.clone(),
     )
-    .await
-    .map_err(|error| error.to_string())?;
+    .await?;
     let group_id = started.group.id.clone();
     let tool_result = serde_json::to_string(&started).map_err(|error| error.to_string())?;
 

@@ -10,7 +10,7 @@ diagnostics, and runtime invariants in this repository.
 | Change area | Required skill |
 | --- | --- |
 | Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime` |
-| `/goal`, `/graph`, Goal/Graph persistence, hidden continuation turns, graph reducers, child conversations, or subagent events | `openagent-goal-graph` |
+| `/goal`, `/graph`, plugin Flow integration, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
 | Debugging conversation/checkpoint records | `inspect-conversation-checkpoints` |
 | Driving or diagnosing the running debug app/API | `openagent-dev-chat` |
 
@@ -27,8 +27,11 @@ touches the host application's transcript UI, read the host repository's
 - `rust/openagent-runtime/` owns the reusable Rust execution engine: chat and
   flash agents, Rig integrations, configuration types, prompt context,
   persistence, checkpoints, interrupts, tools, terminal sessions, MCP, skills,
-  roles, Goal/Graph, compaction, tracing, the development API, and remote
-  gateway. It must remain Tauri-independent. `RuntimeBuilder` must not inspect
+  roles, compaction, tracing, the development API, and remote gateway. Goal,
+  Graph, and Chat Groups domain state and tools live in standard Agent Plugin
+  packages; Runtime only hosts their generic Flow/MCP bridge, checkpoints,
+  cancellation, permissions, and events. It must remain Tauri-independent.
+  `RuntimeBuilder` must not inspect
   process environment, choose application directories, install defaults, start
   transports, or otherwise apply OpenAgent product policy.
 - `rust/openagent-app/` is the thin OpenAgent product composition. It owns

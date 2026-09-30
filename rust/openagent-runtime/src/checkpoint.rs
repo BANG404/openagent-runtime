@@ -336,7 +336,7 @@ pub struct CheckpointData {
     /// Branch-local autonomous flow state. This snapshot field is the sole
     /// authority for Goal and Graph progress; provider prompts and UI badges
     /// are projections of it.
-    pub flow: Option<crate::goal::FlowState>,
+    pub flow: Option<crate::plugin_flow::FlowState>,
 }
 
 /// Convert a complete recovery snapshot into the canonical cancelled terminal
@@ -380,7 +380,7 @@ impl Serialize for CheckpointData {
             file_change_ids: &'a [String],
             phase: &'a Option<CheckpointPhase>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            flow: &'a Option<crate::goal::FlowState>,
+            flow: &'a Option<crate::plugin_flow::FlowState>,
         }
 
         VersionedCheckpointData {
@@ -408,7 +408,7 @@ impl<'de> Deserialize<'de> for CheckpointData {
             #[serde(default)]
             phase: Option<CheckpointPhase>,
             #[serde(default)]
-            flow: Option<crate::goal::FlowState>,
+            flow: Option<crate::plugin_flow::FlowState>,
         }
 
         let raw = RawCheckpointData::deserialize(deserializer)?;
@@ -649,6 +649,8 @@ pub enum AgentMessageTag {
     ContextCompaction,
     ChatGroupMention,
     TerminalPoll,
+    PluginFlowBootstrap,
+    PluginFlowContinuation,
     GoalBootstrap,
     GraphBootstrap,
     GoalContinuation,
@@ -683,6 +685,7 @@ impl AgentMessageTag {
                 model_visible: true,
             },
             Self::ChatGroupMention
+            | Self::PluginFlowContinuation
             | Self::GoalContinuation
             | Self::GraphContinuation
             | Self::GraphNodeBootstrap
@@ -691,10 +694,12 @@ impl AgentMessageTag {
                 user_visible: false,
                 model_visible: true,
             },
-            Self::GoalBootstrap | Self::GraphBootstrap => AgentMessageVisibility {
-                user_visible: true,
-                model_visible: true,
-            },
+            Self::PluginFlowBootstrap | Self::GoalBootstrap | Self::GraphBootstrap => {
+                AgentMessageVisibility {
+                    user_visible: true,
+                    model_visible: true,
+                }
+            }
         }
     }
 
@@ -703,6 +708,8 @@ impl AgentMessageTag {
             Self::ContextCompaction => "context_compaction",
             Self::ChatGroupMention => "chat_group_mention",
             Self::TerminalPoll => "terminal_poll",
+            Self::PluginFlowBootstrap => "plugin_flow_bootstrap",
+            Self::PluginFlowContinuation => "plugin_flow_continuation",
             Self::GoalBootstrap => "goal_bootstrap",
             Self::GraphBootstrap => "graph_bootstrap",
             Self::GoalContinuation => "goal_continuation",
@@ -1260,7 +1267,9 @@ pub fn unify_checkpoint_messages(
                 && message.tags.iter().any(|tag| {
                     matches!(
                         tag,
-                        AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap
+                        AgentMessageTag::PluginFlowBootstrap
+                            | AgentMessageTag::GoalBootstrap
+                            | AgentMessageTag::GraphBootstrap
                     )
                 })
         });
@@ -1433,37 +1442,7 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();
-            let mut content = match tag {
-                Some(AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap) => {
-                    let text = message
-                        .content
-                        .iter()
-                        .find_map(|content| match content {
-                            SerializableContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let objective = flow_command_objective(text, tag).unwrap_or(text);
-                    let prompt = match tag {
-                        Some(AgentMessageTag::GoalBootstrap) => {
-                            crate::goal::build_goal_prompt(&objective, None)
-                        }
-                        Some(AgentMessageTag::GraphBootstrap) => {
-                            crate::goal::build_graph_planning_prompt(&objective)
-                        }
-                        _ => unreachable!(),
-                    };
-                    let mut content = message.content.clone();
-                    if let Some(first_text) = content
-                        .iter_mut()
-                        .find(|content| matches!(content, SerializableContent::Text { .. }))
-                    {
-                        *first_text = SerializableContent::Text { text: prompt };
-                    }
-                    content
-                }
-                _ => message.content.clone(),
-            };
+            let mut content = message.content.clone();
             if message.role == "user" {
                 if let Some(metadata) = message.metadata.clone() {
                     content.insert(0, SerializableContent::ProviderMetadata { metadata });
@@ -1898,74 +1877,8 @@ fn project_role_mentions(
         .collect()
 }
 
-fn flow_command_objective(text: &str, tag: Option<AgentMessageTag>) -> Option<&str> {
-    let expected = match tag {
-        Some(AgentMessageTag::GoalBootstrap) => "goal",
-        Some(AgentMessageTag::GraphBootstrap) => "graph",
-        _ => return None,
-    };
-    let trimmed = text.trim();
-    let command = trimmed.strip_prefix('/')?;
-    let split_at = command.find(char::is_whitespace).unwrap_or(command.len());
-    let (name, objective) = command.split_at(split_at);
-    name.eq_ignore_ascii_case(expected)
-        .then(|| objective.trim())
-}
-
 fn project_flow_command_prompts(messages: &[SerializableMessage]) -> Vec<SerializableMessage> {
-    messages
-        .iter()
-        .cloned()
-        .map(|mut message| {
-            let SerializableMessage::User { content, tag } = &mut message else {
-                return message;
-            };
-            let inferred_tag = content.iter().find_map(|item| {
-                let SerializableContent::Text { text } = item else {
-                    return None;
-                };
-                if text
-                    .get(..5)
-                    .is_some_and(|value| value.eq_ignore_ascii_case("/goal"))
-                {
-                    Some(AgentMessageTag::GoalBootstrap)
-                } else if text
-                    .get(..6)
-                    .is_some_and(|value| value.eq_ignore_ascii_case("/graph"))
-                {
-                    Some(AgentMessageTag::GraphBootstrap)
-                } else {
-                    None
-                }
-            });
-            let flow_tag = match tag.or(inferred_tag) {
-                Some(tag @ (AgentMessageTag::GoalBootstrap | AgentMessageTag::GraphBootstrap)) => {
-                    tag
-                }
-                _ => return message,
-            };
-            for item in content {
-                let SerializableContent::Text { text } = item else {
-                    continue;
-                };
-                let Some(objective) = flow_command_objective(text, Some(flow_tag)) else {
-                    continue;
-                };
-                *text = match flow_tag {
-                    AgentMessageTag::GoalBootstrap => {
-                        crate::goal::build_goal_prompt(objective, None)
-                    }
-                    AgentMessageTag::GraphBootstrap => {
-                        crate::goal::build_graph_planning_prompt(objective)
-                    }
-                    _ => unreachable!(),
-                };
-                *tag = Some(flow_tag);
-                break;
-            }
-            message
-        })
-        .collect()
+    messages.to_vec()
 }
 
 fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
@@ -2577,9 +2490,12 @@ mod checkpoint_message_tests {
             messages: Vec::new(),
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::BeforeCompletion),
-            flow: Some(crate::goal::FlowState::Goal(crate::goal::GoalState::new(
+            flow: Some(crate::plugin_flow::plugin_state(
+                "goal",
+                "plugin:goal:goal",
                 "finish the migration",
-            ))),
+                "running",
+            )),
         };
 
         let encoded = serde_json::to_string(&checkpoint).expect("serialize checkpoint");
@@ -2588,10 +2504,10 @@ mod checkpoint_message_tests {
 
         assert!(matches!(
             decoded.flow,
-            Some(crate::goal::FlowState::Goal(crate::goal::GoalState {
-                objective,
+            Some(crate::plugin_flow::FlowState::Plugin(crate::plugin_flow::PluginFlowState {
+                title,
                 ..
-            })) if objective == "finish the migration"
+            })) if title == "finish the migration"
         ));
     }
 
@@ -2637,7 +2553,7 @@ mod checkpoint_message_tests {
     }
 
     #[test]
-    fn bootstrap_display_record_replaces_expanded_prompt_in_the_single_message() {
+    fn bootstrap_display_record_keeps_plugin_owned_prompt_opaque() {
         let provider = vec![SerializableMessage::User {
             content: vec![
                 SerializableContent::Text {
@@ -2685,13 +2601,11 @@ mod checkpoint_message_tests {
         };
         assert_eq!(content.len(), 2);
         assert!(matches!(content[1], SerializableContent::Attachment { .. }));
-        assert!(checkpoint_message_text(content).contains("OpenAgent /goal mode"));
-        assert!(checkpoint_message_text(content).contains("Original user goal:\nship it"));
-        assert!(!checkpoint_message_text(content).contains("Original user goal:\n/goal"));
+        assert_eq!(checkpoint_message_text(content), "/goal ship it");
     }
 
     #[test]
-    fn provider_request_projects_prefixed_goal_without_mutating_checkpoint_message() {
+    fn provider_request_preserves_prefixed_goal_without_host_projection() {
         let source = user_message("/goal ship it", None);
 
         let (_, prompt) = request_for_provider_from_serializable(std::slice::from_ref(&source))
@@ -2702,8 +2616,7 @@ mod checkpoint_message_tests {
             panic!("expected projected user prompt");
         };
         let text = checkpoint_message_text(&content);
-        assert!(text.contains("OpenAgent /goal mode"));
-        assert!(text.contains("Original user goal:\nship it"));
+        assert_eq!(text, "/goal ship it");
         assert_eq!(tag, None, "application tags do not cross the Rig boundary");
         assert_eq!(
             checkpoint_message_text(match &source {
@@ -2729,7 +2642,7 @@ mod checkpoint_message_tests {
     }
 
     #[test]
-    fn provider_history_projects_prefixed_graph_and_preserves_other_content() {
+    fn provider_history_preserves_prefixed_graph_and_other_content() {
         let source = vec![
             user_message("/graph plan and execute", None),
             SerializableMessage::Assistant {
@@ -2744,9 +2657,7 @@ mod checkpoint_message_tests {
         let SerializableMessage::User { content, .. } = &projected[0] else {
             panic!("expected projected user prompt");
         };
-        assert!(checkpoint_message_text(content).contains("OpenAgent /graph planning mode"));
-        assert!(checkpoint_message_text(content)
-            .contains("Original user instruction:\nplan and execute"));
+        assert_eq!(checkpoint_message_text(content), "/graph plan and execute");
         assert_eq!(
             checkpoint_message_text(match &source[0] {
                 SerializableMessage::User { content, .. } => content,

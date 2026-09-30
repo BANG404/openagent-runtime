@@ -1,8 +1,4 @@
 use crate::agent_plugins::AgentPluginRoots;
-use crate::chat_groups::{
-    ChatGroupAddMemberTool, ChatGroupListMembersTool, ChatGroupReadTool, ChatGroupSendTool,
-    ChatSendMessageTool,
-};
 use crate::config::{Config, McpServerConfig, McpTransport};
 use crate::conversation_memory::ConversationMemory;
 use crate::plugin_process_policy::{
@@ -11,13 +7,12 @@ use crate::plugin_process_policy::{
 };
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
-use crate::sub_agent::{ChatGroupStartTool, CreateRoleTool, SearchRolesTool};
+use crate::sub_agent::{CreateRoleTool, SearchRolesTool};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    ApplyPatchTool, AskUserTool, CancelGoalGraphTool, CreateGoalGraphTool, CreateGoalTool,
-    DeleteGoalGraphTool, GetSkillDescriptionsTool, GraphReadTool, RenderMermaidTool,
-    ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
-    UpdateAgentMemoryTool, UpdateGoalGraphTool, UpdateGoalTool, ViewImageTool, WorkspaceArc,
+    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, RenderMermaidTool, ScheduleChatHookTool,
+    SearchAgentMemoryTool, SearchConversationMessagesTool, UpdateAgentMemoryTool, ViewImageTool,
+    WorkspaceArc,
 };
 use base64::Engine;
 use http::{HeaderName, HeaderValue};
@@ -202,27 +197,6 @@ pub fn build_base_tool_server(
             conversation_memory: conversation_memory.clone(),
             embedding_model: embedding_model.clone(),
         })
-        .tool(CreateGoalTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(UpdateGoalTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(UpdateGoalGraphTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(CreateGoalGraphTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(CancelGoalGraphTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(DeleteGoalGraphTool {
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(GraphReadTool {
-            runtime_handle: runtime_handle.clone(),
-        })
         .tool(AskUserTool {
             runtime_handle: runtime_handle.clone(),
             interrupt_channels: interrupt_channels.clone(),
@@ -237,44 +211,6 @@ pub fn build_base_tool_server(
         })
         .tool(WriteStdinTool {
             sessions: terminal_sessions.clone(),
-        })
-        .tool(ChatGroupStartTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            runtime_handle: runtime_handle.clone(),
-            conversation_memory: conversation_memory.clone(),
-        });
-    // Keep the descriptors registered so a settings toggle can take effect
-    // without rebuilding the Runtime tool server. Each tool checks the live
-    // plugin flag before touching durable group state.
-    let server = server
-        .tool(ChatSendMessageTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(ChatGroupAddMemberTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(ChatGroupListMembersTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
-        })
-        .tool(ChatGroupSendTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
-            runtime_handle: runtime_handle.clone(),
-        })
-        .tool(ChatGroupReadTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            conversation_memory: conversation_memory.clone(),
         });
     if conversation_recall_enabled {
         server
@@ -806,6 +742,44 @@ pub async fn call_ui_tool(
         .map_err(|error| format!("failed to serialize MCP Apps result: {error}"))
 }
 
+/// Call a tool supplied by an installed Agent Plugin. This is the generic
+/// application/plugin boundary; unlike `call_ui_tool` it does not require an
+/// MCP Apps resource declaration, so a native frontend panel can use the same
+/// package-owned tools as the model.
+pub async fn call_tool_for_server(
+    connections: &[McpConnectionHandle],
+    server_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let connection = connections
+        .iter()
+        .find(|connection| connection.server_id == server_id)
+        .ok_or_else(|| "unknown MCP server".to_string())?;
+    if !connection.plugin_owned && !server_id.starts_with("plugin:") {
+        return Err("application plugin calls require a plugin-owned MCP server".to_string());
+    }
+    let peer = connection
+        .peer
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    let arguments = arguments
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "plugin tool arguments must be an object".to_string())?;
+    let result = peer
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new(tool_name.to_string())
+                .with_arguments(arguments),
+        )
+        .await
+        .map_err(|error| format!("plugin tool call failed: {error}"))?;
+    serde_json::to_value(result)
+        .map_err(|error| format!("failed to serialize plugin result: {error}"))
+}
+
 pub async fn read_ui_resource_for_server(
     connections: &[McpConnectionHandle],
     server_id: &str,
@@ -1098,12 +1072,7 @@ fn tool_uses_runtime_execution_timeout(name: &str) -> bool {
     !name.starts_with("terminal_")
         && !matches!(
             name,
-            "ask_user"
-                | "render_mermaid"
-                | "create_goal_graph"
-                | "graph_read"
-                | "exec_command"
-                | "write_stdin"
+            "ask_user" | "render_mermaid" | "exec_command" | "write_stdin"
         )
 }
 
@@ -1193,6 +1162,27 @@ fn proxy_tool_with_source_name(
             Box::pin(async move {
                 if validate_arguments {
                     validate_tool_arguments(&parameters, &arguments)?;
+                }
+                // MCP servers are shared across conversations, while the
+                // Runtime's task-local execution identity is per turn. Pass
+                // that identity in a reserved envelope after provider
+                // validation so a standard plugin can scope its own state
+                // without learning any Runtime-internal task locals.
+                if let Some(object) = arguments.as_object_mut() {
+                    let conversation_id = crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok();
+                    let branch_id = crate::tools::ACTIVE_BRANCH_ID
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten();
+                    if conversation_id.is_some() || branch_id.is_some() {
+                        object.insert(
+                            "_openagent".to_string(),
+                            serde_json::json!({
+                                "conversation_id": conversation_id,
+                                "branch_id": branch_id,
+                            }),
+                        );
+                    }
                 }
                 let timeout = uses_runtime_timeout
                     .then(|| take_execution_timeout(&mut arguments))
@@ -2438,16 +2428,16 @@ mod tests {
     async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
         let base = ToolServer::new()
             .dynamic_tool(DynamicTool::new(
-                "update_goal",
-                "Legacy Goal tool",
+                "legacy_tool",
+                "Legacy plugin tool",
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("legacy")) }),
             ))
             .run();
         let plugin_tools = ToolServer::new()
             .dynamic_tool(DynamicTool::new(
-                "update_goal",
-                "Package Goal tool",
+                "legacy_tool",
+                "Package plugin tool",
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("package")) }),
             ))
@@ -2473,13 +2463,13 @@ mod tests {
         assert_eq!(
             definitions
                 .iter()
-                .filter(|definition| definition.name == "update_goal")
+                .filter(|definition| definition.name == "legacy_tool")
                 .count(),
             1,
             "the package owns the name without a disambiguated legacy copy"
         );
         let result = composed
-            .execute("update_goal", "{}", &mut ToolContext::new())
+            .execute("legacy_tool", "{}", &mut ToolContext::new())
             .await;
         assert!(result.is_success());
         assert_eq!(result.output().render(), "package");
@@ -2754,8 +2744,6 @@ mod tests {
             "exec_command",
             "write_stdin",
             "terminal_read",
-            "create_goal_graph",
-            "graph_read",
         ] {
             server = server.dynamic_tool(DynamicTool::new(
                 name,
@@ -2825,12 +2813,12 @@ mod tests {
             assert!(names.contains(name), "new tool is not exposed: {name}");
         }
         assert!(
-            names.contains("chat_group_start"),
-            "chat_group_start must remain exposed"
+            !names.contains("chat_group_start"),
+            "Chat Groups tools must come from the plugin MCP server"
         );
         assert!(
             !names.contains("chat_group_create"),
-            "chat_group_create must be folded into chat_group_start"
+            "Chat Groups tools must not be registered by Runtime"
         );
 
         let gemini = rig::providers::gemini::completion::gemini_api_types::Tool::try_from(

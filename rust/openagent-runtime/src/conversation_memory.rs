@@ -697,12 +697,8 @@ fn follow_up_suggestions_for_conversation(
 
 fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, Option<String>) {
     let kind = data.flow.as_ref().map(|flow| match flow {
-        crate::goal::FlowState::Goal(goal) if goal.graph_node_id.is_some() => {
-            "graph-node".to_string()
-        }
-        crate::goal::FlowState::Goal(_) => "goal".to_string(),
-        crate::goal::FlowState::Graph(_) => "graph".to_string(),
-        crate::goal::FlowState::Plugin(_) => "plugin".to_string(),
+        crate::plugin_flow::FlowState::Plugin(plugin) => plugin.plugin_id.clone(),
+        crate::plugin_flow::FlowState::Legacy { kind, .. } => format!("legacy:{kind}"),
     });
     let status = data
         .flow
@@ -5490,9 +5486,12 @@ mod tests {
             messages: Vec::new(),
             file_change_ids: Vec::new(),
             phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
-            flow: Some(crate::goal::FlowState::Goal(crate::goal::GoalState::new(
+            flow: Some(crate::plugin_flow::plugin_state(
+                "goal",
+                "plugin:goal:goal",
                 "project me",
-            ))),
+                "running",
+            )),
         };
         memory
             .create_checkpoint(

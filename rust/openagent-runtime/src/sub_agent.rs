@@ -1,9 +1,4 @@
 use crate::cancellation::register_child_cancellation;
-use crate::chat_groups::{
-    store, ChatGroup, ChatGroupCreateArgs, ChatGroupCreateTool, ChatGroupListMembersArgs,
-    ChatGroupListMembersTool, ChatGroupMember, ChatGroupMessage, ChatGroupReadTool,
-    ChatGroupSendArgs, ChatGroupSendTool, ChatSendMessageTool,
-};
 use crate::checkpoint::{BranchMeta, ChatMessageRecord, ConversationMeta};
 use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
@@ -543,12 +538,6 @@ impl Tool for DispatchRoleTool {
                     plugin_roots: tool.agent_plugin_roots.clone(),
                 });
             let tool_server = sub_tools
-                .tool(ChatSendMessageTool {
-                    config: tool.config.clone(),
-                    workspace: tool.workspace.clone(),
-                    conversation_memory: tool.conversation_memory.clone(),
-                    runtime_handle: tool.runtime_handle.clone(),
-                })
                 .tool(RenderMermaidTool {
                     runtime_handle: tool.runtime_handle.clone(),
                     interrupt_channels: tool.interrupt_channels.clone(),
@@ -581,22 +570,6 @@ impl Tool for DispatchRoleTool {
                 .tool(WriteStdinTool {
                     sessions: tool.terminal_sessions.clone(),
                 })
-                .tool(ChatGroupListMembersTool {
-                    config: tool.config.clone(),
-                    workspace: tool.workspace.clone(),
-                    conversation_memory: tool.conversation_memory.clone(),
-                })
-                .tool(ChatGroupReadTool {
-                    config: tool.config.clone(),
-                    workspace: tool.workspace.clone(),
-                    conversation_memory: tool.conversation_memory.clone(),
-                })
-                .tool(ChatGroupSendTool {
-                    config: tool.config.clone(),
-                    workspace: tool.workspace.clone(),
-                    conversation_memory: tool.conversation_memory.clone(),
-                    runtime_handle: tool.runtime_handle.clone(),
-                })
                 .run();
             let state = run_app.state();
             // Delegated roles run with their own turn-scoped tool registry, but
@@ -604,7 +577,20 @@ impl Tool for DispatchRoleTool {
             // normal conversation. The role's MCP server list is an allowlist;
             // an empty one means the role has no MCP servers of its own.
             let connections = state.mcp_join_handles.lock().await;
-            let allowed_mcp = Some(role.mcp_server_ids.as_slice());
+            let mut allowed_mcp_ids = role.mcp_server_ids.clone();
+            let chat_groups_enabled = tool
+                .config
+                .lock()
+                .await
+                .agent_plugins_enabled
+                .get(crate::agent_plugins::CHAT_GROUPS_ID)
+                .copied()
+                .unwrap_or(true);
+            let chat_groups_server = "plugin:chat-groups:chat-groups";
+            if chat_groups_enabled && !allowed_mcp_ids.iter().any(|id| id == chat_groups_server) {
+                allowed_mcp_ids.push(chat_groups_server.to_string());
+            }
+            let allowed_mcp = Some(allowed_mcp_ids.as_slice());
             let tool_server = compose_tool_server_for_role_with_embedding(
                 tool_server,
                 &connections,
@@ -691,176 +677,6 @@ impl Tool for DispatchRoleTool {
                 String::new(),
             ))
         }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChatGroupStartArgs {
-    pub title: String,
-    #[serde(default)]
-    pub roles: Vec<String>,
-    pub content: String,
-}
-
-#[derive(serde::Serialize)]
-pub struct ChatGroupStartResult {
-    pub group: ChatGroup,
-    pub members: Vec<ChatGroupMember>,
-    pub message: ChatGroupMessage,
-}
-
-#[derive(Clone)]
-pub struct ChatGroupStartTool {
-    pub config: Arc<Mutex<Config>>,
-    pub workspace: WorkspaceArc,
-    pub runtime_handle: SharedRuntimeHandle,
-    pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
-}
-
-impl Tool for ChatGroupStartTool {
-    const NAME: &'static str = "chat_group_start";
-    type Error = ToolCallError;
-    type Args = ChatGroupStartArgs;
-    type Output = ChatGroupStartResult;
-
-    fn description(&self) -> String {
-        "Create a collaboration group and send its first message. Any saved roles listed in roles are stored as a wake roster; the first message is recorded only. A later chat_group_send_message call creates and wakes selected role conversations through its mentions parameter.".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "title": {"type": "string"},
-                "roles": {"type": "array", "items": {"type": "string"}, "description": "Saved role names to keep in the group's wake roster. They are created and joined only when a later chat_group_send_message selects them, including with 'all'."},
-                "content": {"type": "string"}
-            },
-            "required": ["title", "content"]
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: ChatGroupStartArgs,
-    ) -> Result<ChatGroupStartResult, ToolCallError> {
-        let plugin_enabled = {
-            let config_guard = self.config.lock().await;
-            crate::config::agent_plugin_enabled(&config_guard, crate::agent_plugins::CHAT_GROUPS_ID)
-        };
-        if !plugin_enabled {
-            return Err(ToolCallError("Chat groups are disabled in settings".into()));
-        }
-        let title = args.title.trim().to_string();
-        let content = args.content.trim().to_string();
-        if title.is_empty() || content.is_empty() {
-            return Err(ToolCallError("title and content are required".into()));
-        }
-        let mut role_names = Vec::new();
-        for role_name in args.roles {
-            let role_name = role_name.trim().to_string();
-            if role_name.is_empty()
-                || role_names
-                    .iter()
-                    .any(|known: &String| known.eq_ignore_ascii_case(&role_name))
-            {
-                continue;
-            }
-            role_names.push(role_name);
-        }
-        let memory = store(&self.conversation_memory).await?;
-        let available_roles = memory
-            .list_agent_roles(&visible_role_scopes())
-            .await
-            .map_err(|error| ToolCallError(error.to_string()))?;
-        for role_name in &role_names {
-            if !available_roles
-                .iter()
-                .any(|role| role.name.eq_ignore_ascii_case(role_name))
-            {
-                return Err(ToolCallError(format!(
-                    "Unknown role '{role_name}'. Create or search the role before starting the group."
-                )));
-            }
-        }
-        let group = ChatGroupCreateTool {
-            config: self.config.clone(),
-            workspace: self.workspace.clone(),
-            conversation_memory: self.conversation_memory.clone(),
-            runtime_handle: self.runtime_handle.clone(),
-        }
-        .call(
-            &mut rig::tool::ToolContext::new(),
-            ChatGroupCreateArgs {
-                title: title.clone(),
-            },
-        )
-        .await?;
-        let role_roster = role_names
-            .iter()
-            .filter_map(|role_name| {
-                available_roles
-                    .iter()
-                    .find(|role| role.name.eq_ignore_ascii_case(role_name))
-                    .map(|role| (role.id.clone(), role.name.clone()))
-            })
-            .collect::<Vec<_>>();
-        memory
-            .replace_chat_group_roles(group.id.clone(), role_roster)
-            .await
-            .map_err(|error| ToolCallError(error.to_string()))?;
-        let message = match (ChatGroupSendTool {
-            config: self.config.clone(),
-            workspace: self.workspace.clone(),
-            conversation_memory: self.conversation_memory.clone(),
-            runtime_handle: self.runtime_handle.clone(),
-        })
-        .call(
-            &mut rig::tool::ToolContext::new(),
-            ChatGroupSendArgs {
-                group_id: group.id.clone(),
-                content,
-                mentions: Vec::new(),
-            },
-        )
-        .await
-        {
-            Ok(message) => message,
-            Err(error) => {
-                if let Ok(memory) = crate::chat_groups::store(&self.conversation_memory).await {
-                    let _ = memory.delete_chat_group(group.id.clone()).await;
-                }
-                return Err(error);
-            }
-        };
-        let members = match (ChatGroupListMembersTool {
-            config: self.config.clone(),
-            workspace: self.workspace.clone(),
-            conversation_memory: self.conversation_memory.clone(),
-        })
-        .call(
-            &mut rig::tool::ToolContext::new(),
-            ChatGroupListMembersArgs {
-                group_id: group.id.clone(),
-            },
-        )
-        .await
-        {
-            Ok(members) => members,
-            Err(error) => {
-                if let Ok(memory) = crate::chat_groups::store(&self.conversation_memory).await {
-                    let _ = memory.delete_chat_group(group.id.clone()).await;
-                }
-                return Err(error);
-            }
-        };
-        Ok(ChatGroupStartResult {
-            group,
-            members,
-            message,
-        })
     }
 }
 
@@ -958,106 +774,5 @@ mod tests {
             ["global:shared", "global:code", "global:review"]
         );
         assert_eq!(merged.mcp_server_ids, ["shared", "browser", "docs"]);
-    }
-
-    #[tokio::test]
-    async fn chat_group_start_registers_roles_for_all_wake() {
-        let root = tempfile::tempdir().expect("temporary store");
-        let memory = ConversationMemory::try_new(root.path().to_path_buf()).expect("schema");
-        for (name, description) in [
-            ("Reviewer", "Reviews group messages"),
-            ("Planner", "Plans group work"),
-        ] {
-            memory
-                .save_agent_role(
-                    None,
-                    "global".into(),
-                    name.into(),
-                    description.into(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
-                .expect("role");
-        }
-        let config = Arc::new(Mutex::new(Config {
-            chat_groups_enabled: true,
-            ..Config::default()
-        }));
-        let workspace = Arc::new(Mutex::new(Some("/workspace".into())));
-        let conversation_memory = Arc::new(Mutex::new(Some(memory)));
-        let runtime_handle = SharedRuntimeHandle::default();
-        let start = ChatGroupStartTool {
-            config: config.clone(),
-            workspace: workspace.clone(),
-            runtime_handle: runtime_handle.clone(),
-            conversation_memory: conversation_memory.clone(),
-        };
-
-        let started = start
-            .call(
-                &mut rig::tool::ToolContext::new(),
-                ChatGroupStartArgs {
-                    title: "Review room".into(),
-                    roles: vec!["Reviewer".into(), "Planner".into(), "reviewer".into()],
-                    content: "Opening message".into(),
-                },
-            )
-            .await
-            .expect("group start");
-        assert!(started.members.iter().all(|member| !["Reviewer", "Planner"]
-            .iter()
-            .any(|name| member.role_name.eq_ignore_ascii_case(name))));
-        {
-            let guard = conversation_memory.lock().await;
-            let memory = guard.as_ref().expect("memory");
-            assert_eq!(
-                memory
-                    .list_chat_group_roles(started.group.id.clone())
-                    .await
-                    .unwrap()
-                    .len(),
-                2
-            );
-            assert!(memory
-                .list_chat_group_members(started.group.id.clone())
-                .await
-                .unwrap()
-                .iter()
-                .all(|member| !["Reviewer", "Planner"]
-                    .iter()
-                    .any(|name| member.role_name.eq_ignore_ascii_case(name))));
-        }
-
-        let send = ChatGroupSendTool {
-            config,
-            workspace,
-            conversation_memory: conversation_memory.clone(),
-            runtime_handle,
-        };
-        let message = send
-            .call(
-                &mut rig::tool::ToolContext::new(),
-                ChatGroupSendArgs {
-                    group_id: started.group.id,
-                    content: "Please begin".into(),
-                    mentions: vec!["all".into()],
-                },
-            )
-            .await
-            .expect("group send");
-        assert_eq!(message.mentions.len(), 2);
-        let guard = conversation_memory.lock().await;
-        let memory = guard.as_ref().expect("memory");
-        let members = memory
-            .list_chat_group_members(message.group_id.clone())
-            .await
-            .unwrap();
-        assert_eq!(members.len(), 2);
-        assert!(message
-            .mentions
-            .iter()
-            .all(|mention| members.iter().any(|member| &member.id == mention)));
     }
 }

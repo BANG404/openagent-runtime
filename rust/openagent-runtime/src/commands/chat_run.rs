@@ -11,8 +11,8 @@ struct ChatAttemptFailure {
 }
 
 fn tool_available_for_run(run_kind: &str, tool_name: &str, supports_vision: bool) -> bool {
-    (run_kind != "goal" || tool_name != "create_goal")
-        && (supports_vision || tool_name != "view_image")
+    let _ = run_kind;
+    supports_vision || tool_name != "view_image"
 }
 
 fn is_context_window_error(error: &str) -> bool {
@@ -890,24 +890,21 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         if !restoring_checkpoint && !request_restored_from_compaction {
             if let Some(prompt) = request_messages.last().cloned() {
                 prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
-                let flow_tag = match (run_kind, backend_persistence.user_msg.is_some()) {
-                    ("goal", true) => Some(AgentMessageTag::GoalBootstrap),
-                    ("goal", false) => Some(AgentMessageTag::GoalContinuation),
-                    ("graph", true) => Some(AgentMessageTag::GraphBootstrap),
-                    ("graph", false) => Some(AgentMessageTag::GraphContinuation),
-                    ("graph-node", true) => Some(AgentMessageTag::GraphNodeBootstrap),
-                    ("graph-node", false) => Some(AgentMessageTag::GraphNodeContinuation),
-                    _ => None,
-                };
+                let flow_tag = (run_kind == "plugin-flow").then_some(
+                    if backend_persistence.user_msg.is_some() {
+                        AgentMessageTag::PluginFlowBootstrap
+                    } else {
+                        AgentMessageTag::PluginFlowContinuation
+                    },
+                );
                 if let Some(tag) = flow_tag {
                     prompt_checkpoint_writer.tag_latest_text_user(tag).await;
                 }
             }
         }
         // Re-project from the canonical checkpoint snapshot after applying
-        // flow tags. Goal/Graph bootstrap tags expand the durable slash
-        // command into the host instruction without mutating the stored
-        // user-authored message.
+        // generic plugin-flow tags. Package prompts stay in the package step;
+        // the host never rewrites the stored user-authored command.
         let checkpoint_request_messages = state
             .conversation_snapshots
             .lock()
@@ -1743,11 +1740,22 @@ mod retry_delay_tests {
     }
 
     #[test]
-    fn goal_runs_hide_the_redundant_goal_creation_tool() {
-        assert!(!tool_available_for_run("goal", "create_goal", false));
-        assert!(tool_available_for_run("goal", "update_goal", false));
-        assert!(tool_available_for_run("graph", "create_goal", false));
-        assert!(tool_available_for_run("chat", "create_goal", false));
+    fn plugin_flows_do_not_hide_package_tools() {
+        assert!(tool_available_for_run(
+            "plugin-flow",
+            "plugin:goal:update",
+            false
+        ));
+        assert!(tool_available_for_run(
+            "plugin-flow",
+            "plugin:graph:read",
+            false
+        ));
+        assert!(tool_available_for_run(
+            "chat",
+            "plugin:chat-groups:send",
+            false
+        ));
         assert!(!tool_available_for_run("chat", "view_image", false));
         assert!(tool_available_for_run("chat", "view_image", true));
     }

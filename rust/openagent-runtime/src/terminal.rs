@@ -1405,10 +1405,7 @@ pub(crate) fn is_temporary_terminal_result(content: &[ToolResultContent]) -> boo
             .and_then(|metadata| metadata.get("kind"))
             .and_then(serde_json::Value::as_str);
         value.get("temporary").and_then(serde_json::Value::as_bool) == Some(true)
-            && matches!(
-                metadata_kind,
-                Some(TERMINAL_POLL_METADATA_KIND | "graph_poll")
-            )
+            && metadata_kind == Some(TERMINAL_POLL_METADATA_KIND)
     })
 }
 
@@ -1449,7 +1446,7 @@ fn projected_terminal_poll_call(
         || calls.iter().any(|call| {
             !matches!(
                 call.function.name.as_str(),
-                "exec_command" | "write_stdin" | "terminal_read" | "terminal_write" | "graph_read"
+                "exec_command" | "write_stdin" | "terminal_read" | "terminal_write"
             ) || !result_ids.contains(call.id.as_str())
         })
     {
@@ -2337,24 +2334,6 @@ mod tests {
         }
     }
 
-    fn graph_poll_result(id: &str, temporary: bool) -> Message {
-        Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: id.to_string(),
-                call_id: None,
-                content: OneOrMany::one(ToolResultContent::json(serde_json::json!({
-                    "updates": [],
-                    "status": if temporary { "running" } else { "completed" },
-                    "temporary": temporary,
-                    "metadata": {
-                        "kind": "graph_poll",
-                        "run_id": "run-1"
-                    }
-                }))),
-            })),
-        }
-    }
-
     #[test]
     fn temporary_terminal_poll_keeps_only_the_latest_observation_in_provider_history() {
         let original_prompt = Message::User {
@@ -2376,27 +2355,6 @@ mod tests {
         assert_eq!(projected.len(), 2);
         assert_eq!(projected[0], original_prompt);
         assert_eq!(projected[1], terminal_poll_call("poll-3"));
-    }
-
-    #[test]
-    fn temporary_graph_poll_uses_the_same_required_follow_up_projection() {
-        let original_prompt = Message::User {
-            content: OneOrMany::one(UserContent::Text(Text::new("run the graph"))),
-        };
-        let history = vec![
-            original_prompt.clone(),
-            terminal_call("graph-1", "graph_read"),
-            graph_poll_result("graph-1", true),
-            terminal_call_with_text("graph-2", "graph_read"),
-        ];
-
-        let projected =
-            cache_stable_terminal_poll_history(&history, &graph_poll_result("graph-2", true))
-                .expect("temporary graph prompt");
-
-        assert_eq!(projected.len(), 2);
-        assert_eq!(projected[0], original_prompt);
-        assert_eq!(projected[1], terminal_call("graph-2", "graph_read"));
     }
 
     #[test]

@@ -290,18 +290,7 @@ fn require_all(
 }
 
 fn bypasses_approval(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "ask_user"
-            | "render_mermaid"
-            | "create_goal"
-            | "update_goal"
-            | "create_goal_graph"
-            | "update_goal_graph"
-            | "cancel_goal_graph"
-            | "delete_goal_graph"
-            | "graph_read"
-    )
+    matches!(tool_name, "ask_user" | "render_mermaid")
 }
 
 fn has_missing_required_arguments(tool_name: &str, args: &str) -> bool {

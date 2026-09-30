@@ -42,7 +42,6 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
         flag.clear_queued_user_messages().await;
     }
 
-    super::cancel_active_goal_graph(state, &conv_id).await?;
     cancel_descendant_chat_messages(state, &conv_id).await
 }
 

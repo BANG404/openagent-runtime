@@ -1392,6 +1392,15 @@ async fn desktop_product_operation(
                     super::call_mcp_ui_tool(runtime_state, server_id, tool_name, arguments).await?,
                 )
             }
+            "call_agent_plugin_tool" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                let tool_name = desktop_operation_arg(&request.args, "tool_name")?;
+                let arguments = desktop_operation_arg(&request.args, "arguments")?;
+                desktop_operation_value(
+                    super::call_agent_plugin_tool(runtime_state, plugin_id, tool_name, arguments)
+                        .await?,
+                )
+            }
             "read_mcp_resource" => {
                 let server_id = desktop_operation_arg(&request.args, "server_id")?;
                 let uri = desktop_operation_arg(&request.args, "uri")?;

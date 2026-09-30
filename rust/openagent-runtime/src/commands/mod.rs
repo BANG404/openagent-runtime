@@ -28,8 +28,8 @@ use crate::conversation_memory::{
     AgentMemorySaveOutcome, AgentRole, ConversationMemory, ConversationPage,
     ConversationPageCursor,
 };
-use crate::goal::{graph_levels, parse_graph_config, FlowState, GoalState, GraphState, RunStatus};
 use crate::mcp;
+use crate::plugin_flow::FlowState;
 use crate::skills::{self, SkillMetadata};
 use crate::state::{
     AppState, EmbeddingModel, OpenAgentRuntime, PendingFlashAgentRun, ScheduledChatHookDefinition,
@@ -84,8 +84,8 @@ mod agent_facade;
 pub use agent_facade::*;
 mod agent_plugins;
 pub use agent_plugins::*;
-mod goals;
-pub(crate) use goals::*;
+mod plugin_flows;
+pub(crate) use plugin_flows::*;
 mod chat_run;
 pub use chat_run::*;
 mod memory_drafts_agents;

@@ -443,7 +443,10 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
             }
         }
     }
-    for plugin in installed {
+    let bridge = state
+        .plugin_bridge
+        .ensure_started(state.runtime_handle.get());
+    for mut plugin in installed {
         if !config
             .agent_plugins_enabled
             .get(&plugin.summary.id)
@@ -451,6 +454,21 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
             .unwrap_or(true)
         {
             continue;
+        }
+        for server in &mut plugin.mcp_servers {
+            if let Some(bridge) = bridge.as_ref() {
+                let mut environment = server
+                    .env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Vec<_>>();
+                crate::plugin_bridge::append_environment(
+                    &mut environment,
+                    &plugin.summary.id,
+                    Some(bridge),
+                );
+                server.env = environment.into_iter().collect();
+            }
         }
         servers.extend(plugin.mcp_servers);
     }
@@ -535,6 +553,32 @@ pub async fn call_mcp_ui_tool(
 ) -> Result<serde_json::Value, String> {
     let connections = state.mcp_join_handles.lock().await;
     mcp::call_ui_tool(&connections, &server_id, &tool_name, arguments).await
+}
+
+pub async fn call_agent_plugin_tool(
+    state: &AppState,
+    plugin_id: String,
+    tool_name: String,
+    mut arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let config = state.config.lock().await.clone();
+    if !crate::config::agent_plugin_enabled(&config, &plugin_id) {
+        return Err(format!("Agent Plugin '{plugin_id}' is disabled"));
+    }
+    if let Some(object) = arguments.as_object_mut() {
+        let workspace = state.current_workspace.lock().await.clone();
+        let context = object
+            .entry("_openagent".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(context) = context.as_object_mut() {
+            context
+                .entry("workspace".to_string())
+                .or_insert_with(|| serde_json::Value::String(workspace.unwrap_or_default()));
+        }
+    }
+    let server_id = format!("plugin:{plugin_id}:{plugin_id}");
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::call_tool_for_server(&connections, &server_id, &tool_name, arguments).await
 }
 
 pub async fn read_mcp_ui_resource(

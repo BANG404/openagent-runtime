@@ -529,6 +529,10 @@ export interface DesktopProductCommandMap {
     request: { server_id: string; tool_name: string; arguments: unknown };
     response: unknown;
   };
+  call_agent_plugin_tool: {
+    request: { plugin_id: string; tool_name: string; arguments: unknown };
+    response: unknown;
+  };
   read_mcp_resource: {
     request: { server_id: string; uri: string };
     response: unknown;
@@ -700,6 +704,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_mcp_oauth_status",
   "refresh_mcp_servers",
   "call_mcp_tool",
+  "call_agent_plugin_tool",
   "read_mcp_resource",
   "list_mcp_prompts",
   "get_mcp_prompt",
