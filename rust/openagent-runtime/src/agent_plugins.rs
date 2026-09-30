@@ -2720,6 +2720,17 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
         .collect()
 }
 
+/// Return only builtins that are exposed as user-manageable Agent Plugins.
+/// Runtime-owned capabilities such as Multi-Agent V2 still remain in
+/// `builtin_plugin_registry` for tool ownership and admission, but they are
+/// not installable packages and must not appear in the plugin catalog.
+pub fn builtin_agent_plugin_catalog() -> Vec<AgentPluginSummary> {
+    builtin_agent_plugins()
+        .into_iter()
+        .filter(|plugin| plugin.id != MULTI_AGENT_V2_ID)
+        .collect()
+}
+
 fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentPlugin> {
     recover_plugin_transactions(packages_root);
     let entries = match std::fs::read_dir(packages_root) {
@@ -3850,8 +3861,11 @@ pub async fn check_plugin_updates(
     data_root: PathBuf,
 ) -> Vec<AgentPluginUpdateSummary> {
     let installed = load_installed_plugins(&packages_root, &data_root).await;
-    let mut plugins = builtin_agent_plugins().into_iter().collect::<Vec<_>>();
+    let mut plugins = builtin_agent_plugin_catalog();
     for plugin in installed {
+        if plugin.summary.id == MULTI_AGENT_V2_ID {
+            continue;
+        }
         if let Some(index) = plugins
             .iter()
             .position(|builtin| builtin.id == plugin.summary.id)
@@ -4539,6 +4553,11 @@ pub async fn update_plugin(
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
     }
+    if id == MULTI_AGENT_V2_ID {
+        return Err(
+            "Multi-Agent V2 is a built-in Runtime capability, not an Agent Plugin".to_string(),
+        );
+    }
     let installed = load_installed_plugins(&packages_root, &data_root)
         .await
         .into_iter()
@@ -4707,6 +4726,11 @@ pub async fn install_plugin(
 }
 
 pub async fn uninstall_plugin(id: String, packages_root: PathBuf) -> Result<(), String> {
+    if id == MULTI_AGENT_V2_ID {
+        return Err(
+            "Multi-Agent V2 is a built-in Runtime capability, not an Agent Plugin".to_string(),
+        );
+    }
     tokio::task::spawn_blocking(move || {
         if !is_plugin_name(&id) {
             return Err("invalid Agent Plugin id".to_string());
@@ -5126,6 +5150,16 @@ mod tests {
             Some((false, true))
         );
         assert_eq!(builtin_message_policy("unknown"), None);
+    }
+
+    #[test]
+    fn runtime_owned_multi_agent_capability_is_not_a_plugin_catalog_entry() {
+        let catalog = builtin_agent_plugin_catalog();
+        assert!(!catalog.iter().any(|plugin| plugin.id == MULTI_AGENT_V2_ID));
+        assert_eq!(
+            builtin_plugin_for_tool("spawn_agent").map(|plugin| plugin.id),
+            Some(MULTI_AGENT_V2_ID)
+        );
     }
 
     #[test]

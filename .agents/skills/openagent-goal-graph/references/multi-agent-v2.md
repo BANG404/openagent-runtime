@@ -6,7 +6,8 @@ persists `flow_kind = subagent_v2` with its running status, registers inherited
 cancellation before emitting `subagent-started`, and starts the child turn in a
 background task. The registry hydrates unloaded children from conversation
 metadata and branch records after restart; terminal flow status is persisted
-when a turn completes, errors, or is interrupted.
+when a turn completes, errors, or is interrupted. This is a built-in Runtime
+capability; it is not an installable or user-manageable Agent Plugin.
 
 The V2 tool surface is `spawn_agent`, `list_agents`, `wait_agent`,
 `interrupt_agent`, `send_message`, and `followup_task`. Every child has a

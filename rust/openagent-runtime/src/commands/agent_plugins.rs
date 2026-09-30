@@ -32,11 +32,12 @@ pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<
 pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSummary>, String> {
     let roots = roots(state)?;
     let config = state.config.lock().await.clone();
-    let builtins = agent_plugins::builtin_agent_plugins();
+    let builtins = agent_plugins::builtin_agent_plugin_catalog();
     let installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
         .await
         .into_iter()
         .map(|plugin| plugin.summary)
+        .filter(|plugin| plugin.id != agent_plugins::MULTI_AGENT_V2_ID)
         .collect::<Vec<_>>();
     Ok(merge_builtin_and_installed_plugins(
         builtins, installed, &config,
