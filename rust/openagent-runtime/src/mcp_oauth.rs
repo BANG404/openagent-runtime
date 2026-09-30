@@ -244,37 +244,51 @@ fn unquote(value: &str) -> String {
     }
 }
 
-pub fn protected_resource_metadata_url(
-    mcp_url: &str,
-    resource: Option<&str>,
-) -> Result<Url, String> {
-    if let Some(resource) = resource.filter(|value| !value.trim().is_empty()) {
-        let mut url =
-            Url::parse(resource).map_err(|error| format!("invalid OAuth resource URL: {error}"))?;
-        url.set_path(&format!(
-            "{}/.well-known/oauth-protected-resource",
-            url.path().trim_end_matches('/')
-        ));
+/// Well-known metadata locations for one base URL, in discovery order.
+///
+/// RFC 9728 and RFC 8414 both insert the well-known segment between the
+/// authority and the path, so `https://host/v2/mcp` is described at
+/// `https://host/.well-known/oauth-protected-resource/v2/mcp`. Deployments
+/// that instead append the segment to the full URL remain common, so the
+/// canonical placement is returned first and the appended placement second.
+/// A pathless base collapses to a single candidate.
+fn well_known_candidates(base: &Url, segment: &str) -> Vec<Url> {
+    let path = base.path().trim_end_matches('/');
+    let mut candidates = Vec::with_capacity(2);
+    for candidate_path in [
+        format!("/.well-known/{segment}{path}"),
+        format!("{path}/.well-known/{segment}"),
+    ] {
+        let mut url = base.clone();
+        url.set_path(&candidate_path);
         url.set_query(None);
         url.set_fragment(None);
-        return Ok(url);
+        if !candidates.contains(&url) {
+            candidates.push(url);
+        }
     }
-    let mut url = Url::parse(mcp_url).map_err(|error| format!("invalid MCP URL: {error}"))?;
-    let path = url.path().trim_end_matches('/');
-    url.set_path(&format!("{path}/.well-known/oauth-protected-resource"));
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url)
+    candidates
 }
 
-pub fn authorization_server_metadata_url(issuer: &str) -> Result<Url, String> {
-    let mut url =
-        Url::parse(issuer).map_err(|error| format!("invalid OAuth issuer URL: {error}"))?;
-    let path = url.path().trim_end_matches('/');
-    url.set_path(&format!("{path}/.well-known/oauth-authorization-server"));
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url)
+/// Every protected-resource metadata location to try for an MCP endpoint. A
+/// configured resource stays the base, so it outranks the MCP URL.
+pub fn protected_resource_metadata_urls(
+    mcp_url: &str,
+    resource: Option<&str>,
+) -> Result<Vec<Url>, String> {
+    let base = match resource.filter(|value| !value.trim().is_empty()) {
+        Some(resource) => {
+            Url::parse(resource).map_err(|error| format!("invalid OAuth resource URL: {error}"))?
+        }
+        None => Url::parse(mcp_url).map_err(|error| format!("invalid MCP URL: {error}"))?,
+    };
+    Ok(well_known_candidates(&base, "oauth-protected-resource"))
+}
+
+/// Every authorization-server metadata location to try for an issuer.
+pub fn authorization_server_metadata_urls(issuer: &str) -> Result<Vec<Url>, String> {
+    let base = Url::parse(issuer).map_err(|error| format!("invalid OAuth issuer URL: {error}"))?;
+    Ok(well_known_candidates(&base, "oauth-authorization-server"))
 }
 
 /// Probe an MCP endpoint for an unauthenticated Bearer challenge. Servers
@@ -317,6 +331,22 @@ pub async fn probe_bearer_challenge(
         .find_map(parse_bearer_challenge)
 }
 
+async fn fetch_protected_resource(
+    client: &reqwest::Client,
+    url: &Url,
+) -> Result<ProtectedResourceMetadata, String> {
+    client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
+        .json()
+        .await
+        .map_err(|error| format!("invalid MCP protected resource metadata: {error}"))
+}
+
 async fn discover_protected_resource(
     client: &reqwest::Client,
     mcp_url: &str,
@@ -326,25 +356,34 @@ async fn discover_protected_resource(
     let advertised = challenge
         .and_then(|challenge| challenge.resource_metadata.as_deref())
         .filter(|value| !value.trim().is_empty());
-    let url = match advertised {
-        Some(advertised) => {
-            let url = Url::parse(advertised)
-                .map_err(|error| format!("invalid challenge resource_metadata URL: {error}"))?;
-            require_secure_endpoint(&url, "challenge resource_metadata")?;
-            url
+    let mut candidates: Vec<Url> = Vec::new();
+    if let Some(advertised) = advertised {
+        let url = Url::parse(advertised)
+            .map_err(|error| format!("invalid challenge resource_metadata URL: {error}"))?;
+        require_secure_endpoint(&url, "challenge resource_metadata")?;
+        candidates.push(url);
+    }
+    // A server-advertised location stays authoritative, but a stale one must
+    // not hide metadata that the derived well-known path does serve.
+    for url in protected_resource_metadata_urls(mcp_url, resource)? {
+        if !candidates.contains(&url) {
+            candidates.push(url);
         }
-        None => protected_resource_metadata_url(mcp_url, resource)?,
-    };
-    client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("MCP protected resource discovery failed: {error}"))?
-        .json()
-        .await
-        .map_err(|error| format!("invalid MCP protected resource metadata: {error}"))
+    }
+    let mut attempted = Vec::with_capacity(candidates.len());
+    for url in candidates {
+        attempted.push(url.to_string());
+        match fetch_protected_resource(client, &url).await {
+            Ok(metadata) => return Ok(metadata),
+            Err(error) => {
+                tracing::debug!(%url, %error, "protected resource metadata candidate rejected")
+            }
+        }
+    }
+    Err(format!(
+        "MCP protected resource discovery failed for every candidate URL: {}",
+        attempted.join(", ")
+    ))
 }
 
 /// Reject an endpoint that would send a bearer token or authorization code
@@ -435,13 +474,12 @@ pub async fn resolve_oauth_target(
     })
 }
 
-pub async fn discover_authorization_server(
+async fn fetch_authorization_server(
     client: &reqwest::Client,
-    issuer: &str,
+    url: &Url,
 ) -> Result<AuthorizationServerMetadata, String> {
-    let url = authorization_server_metadata_url(issuer)?;
-    let metadata: AuthorizationServerMetadata = client
-        .get(url)
+    client
+        .get(url.clone())
         .send()
         .await
         .map_err(|error| format!("OAuth authorization server discovery failed: {error}"))?
@@ -449,9 +487,33 @@ pub async fn discover_authorization_server(
         .map_err(|error| format!("OAuth authorization server discovery failed: {error}"))?
         .json()
         .await
-        .map_err(|error| format!("invalid OAuth authorization server metadata: {error}"))?;
-    validate_authorization_server_metadata(&metadata, issuer)?;
-    Ok(metadata)
+        .map_err(|error| format!("invalid OAuth authorization server metadata: {error}"))
+}
+
+pub async fn discover_authorization_server(
+    client: &reqwest::Client,
+    issuer: &str,
+) -> Result<AuthorizationServerMetadata, String> {
+    let mut attempted = Vec::new();
+    for url in authorization_server_metadata_urls(issuer)? {
+        attempted.push(url.to_string());
+        // Metadata that parses but violates the issuer, PKCE, or transport
+        // boundary is a configuration error worth surfacing, so validation
+        // failures abort instead of falling through to the next candidate.
+        match fetch_authorization_server(client, &url).await {
+            Ok(metadata) => {
+                validate_authorization_server_metadata(&metadata, issuer)?;
+                return Ok(metadata);
+            }
+            Err(error) => {
+                tracing::debug!(%url, %error, "authorization server metadata candidate rejected")
+            }
+        }
+    }
+    Err(format!(
+        "OAuth authorization server discovery failed for every candidate URL: {}",
+        attempted.join(", ")
+    ))
 }
 
 /// Enforce the issuer, PKCE, and transport boundaries an authorization server
@@ -941,6 +1003,60 @@ mod tests {
     #[test]
     fn rejects_non_bearer_challenges() {
         assert!(parse_bearer_challenge("Basic realm=demo").is_none());
+    }
+
+    #[test]
+    fn protected_resource_metadata_prefers_the_canonical_well_known_path() {
+        let urls = protected_resource_metadata_urls("https://mcp.example.com/v2/mcp", None)
+            .expect("candidates");
+        assert_eq!(
+            urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+            vec![
+                "https://mcp.example.com/.well-known/oauth-protected-resource/v2/mcp",
+                "https://mcp.example.com/v2/mcp/.well-known/oauth-protected-resource",
+            ]
+        );
+    }
+
+    #[test]
+    fn protected_resource_metadata_collapses_a_pathless_base_to_one_candidate() {
+        for base in ["https://mcp.example.com", "https://mcp.example.com/"] {
+            let urls = protected_resource_metadata_urls(base, None).expect("candidates");
+            assert_eq!(
+                urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+                vec!["https://mcp.example.com/.well-known/oauth-protected-resource"],
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_resource_metadata_strips_query_and_prefers_a_configured_resource() {
+        let urls = protected_resource_metadata_urls(
+            "https://mcp.example.com/v2/mcp?token=1#frag",
+            Some("https://resource.example.com/api"),
+        )
+        .expect("candidates");
+        assert_eq!(
+            urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+            vec![
+                "https://resource.example.com/.well-known/oauth-protected-resource/api",
+                "https://resource.example.com/api/.well-known/oauth-protected-resource",
+            ]
+        );
+    }
+
+    #[test]
+    fn authorization_server_metadata_prefers_the_canonical_well_known_path() {
+        let urls = authorization_server_metadata_urls("https://auth.example.com/tenant/a")
+            .expect("candidates");
+        assert_eq!(
+            urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+            vec![
+                "https://auth.example.com/.well-known/oauth-authorization-server/tenant/a",
+                "https://auth.example.com/tenant/a/.well-known/oauth-authorization-server",
+            ]
+        );
     }
 
     fn metadata_fixture() -> AuthorizationServerMetadata {
