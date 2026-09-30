@@ -544,8 +544,8 @@ state transition over reconciliation or reconstruction heuristics.
   run. The removal must be per key rather than `env_clear()`, which the Windows
   command snapshot ignores because it starts from the ambient environment. A
   value the package declared itself is not a host credential and must survive,
-  and user-authored MCP entries plus the exempt daemon keep the host
-  environment they have always had. This bounds inherited secrets, not reachable
+  and user-authored MCP entries plus an explicitly host-authorized plugin may
+  use the host environment by user choice. This bounds inherited secrets, not reachable
   ones: a managed profile still grants host-root read by user choice, so a
   credential store on disk stays readable. A package `capabilities` declaration
   is a signal and never an input to the resolution: attach it to the identity
@@ -562,12 +562,13 @@ state transition over reconciliation or reconstruction heuristics.
   serialized launch shape. A plugin command itself is confined by that carrier
   (and therefore still requires an active workspace, because a managed policy
   anchors on one), while user hook commands and automation hooks keep inheriting
-  the session profile. The reserved Cua driver
-  topology is the one recorded `Unmanaged` exemption, carrying a fixed reason
-  constant because a private Windows desktop or Seatbelt's accessibility denial
-  removes its only function; never let that exemption become the default for
-  another plugin identity. The exemption names an identity, never a program: a
-  reserved capability's executable is resolved from its installed package when
+  the session profile. A plugin may declare `desktop-control`, `host-access`, or
+  `computer-use` to request the real computer environment. The Runtime keeps
+  that request separate from authorization: only the user's persisted
+  per-plugin host-access grant resolves the plugin to `Unmanaged`, with a
+  recorded reason naming the explicit user authorization. Without that grant,
+  Cua Driver and every other plugin use the standard managed policy. A
+  plugin's executable is resolved from its installed package when
   MCP servers are mounted, so its stored `command` is replaced before any spawn
   and a bare token that only resolved because a host prepended its own directory
   to `PATH` no longer decides which file runs. Resolution reads the same package
