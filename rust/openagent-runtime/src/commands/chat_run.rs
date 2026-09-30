@@ -286,7 +286,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     )
     .await;
 
-    let chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
+    let mut chat_agent = selected_chat_agent(&config, model_binding.as_ref())?;
+    if let Some(reasoning_effort) = run_profile.reasoning_effort_override {
+        chat_agent.reasoning_effort = Some(reasoning_effort);
+        chat_agent.supports_reasoning_effort = true;
+    }
     let context_compaction_threshold =
         selected_chat_compaction_threshold(&config, model_binding.as_ref());
     tracing::info!(

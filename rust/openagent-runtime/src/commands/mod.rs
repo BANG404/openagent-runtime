@@ -20,8 +20,7 @@ use crate::context::{
     build_title_agent_task, get_git_branch,
 };
 use crate::context_compaction::{
-    build_compacted_history, build_summary_task, parse_summary_response, plan_compaction,
-    plan_forced_compaction, CompactionSummaryResponse,
+    build_compacted_history, parse_summary_response, plan_compaction, plan_forced_compaction,
 };
 use crate::conversation_memory::{
     normalize_agent_memory_content, AgentMemoryEntry, AgentMemoryImportEntry,

@@ -92,3 +92,6 @@ plugin host bridge.
 Run focused Goal/Graph tests, then the relevant Rust/frontend checks. Inspect an
 affected conversation with `inspect-conversation-checkpoints`; verify parent
 and child tips, hidden control messages, and flow projection.
+
+For Codex V2 child-agent semantics, read
+`references/multi-agent-v2.md`.

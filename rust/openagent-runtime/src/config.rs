@@ -672,6 +672,9 @@ pub struct Config {
     /// Enables the optional persisted chat-group collaboration tools and UI.
     #[serde(default = "default_enabled")]
     pub chat_groups_enabled: bool,
+    /// Codex V2-style child-agent collaboration tools.
+    #[serde(default)]
+    pub multi_agent_v2: MultiAgentV2Config,
     /// Per-plugin lifecycle switches. Missing entries are enabled by default
     /// so existing configurations retain their behavior after normalization.
     #[serde(default)]
@@ -732,6 +735,35 @@ pub struct Config {
     pub remote_gateway: RemoteGatewayConfig,
     #[serde(default)]
     pub channels: ChannelConfig,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MultiAgentV2Config {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_multi_agent_max_concurrent")]
+    pub max_concurrent_threads_per_session: usize,
+    #[serde(default = "default_multi_agent_wait_timeout_ms")]
+    pub default_wait_timeout_ms: u64,
+    #[serde(default = "default_multi_agent_min_wait_timeout_ms")]
+    pub min_wait_timeout_ms: u64,
+    #[serde(default = "default_multi_agent_max_wait_timeout_ms")]
+    pub max_wait_timeout_ms: u64,
+    #[serde(default)]
+    pub subagent_developer_instructions: String,
+}
+
+impl Default for MultiAgentV2Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent_threads_per_session: default_multi_agent_max_concurrent(),
+            default_wait_timeout_ms: default_multi_agent_wait_timeout_ms(),
+            min_wait_timeout_ms: default_multi_agent_min_wait_timeout_ms(),
+            max_wait_timeout_ms: default_multi_agent_max_wait_timeout_ms(),
+            subagent_developer_instructions: String::new(),
+        }
+    }
 }
 
 /// Resolve the lifecycle switch for any product or portable plugin. Product
@@ -864,6 +896,22 @@ fn default_agent_max_turns() -> usize {
     10
 }
 
+fn default_multi_agent_max_concurrent() -> usize {
+    8
+}
+
+fn default_multi_agent_wait_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_multi_agent_min_wait_timeout_ms() -> u64 {
+    1_000
+}
+
+fn default_multi_agent_max_wait_timeout_ms() -> u64 {
+    30_000
+}
+
 pub fn configured_agent_max_turns(config: &Config) -> usize {
     if config.agent_turn_limit_enabled {
         config.agent_max_turns
@@ -949,6 +997,21 @@ pub fn normalize_config(config: &mut Config) {
         config.agent_max_turns = default_agent_max_turns();
     }
     config.agent_max_turns = config.agent_max_turns.min(1000);
+    config.multi_agent_v2.max_concurrent_threads_per_session = config
+        .multi_agent_v2
+        .max_concurrent_threads_per_session
+        .clamp(1, 64);
+    config.multi_agent_v2.max_wait_timeout_ms =
+        config.multi_agent_v2.max_wait_timeout_ms.clamp(1, 300_000);
+    config.multi_agent_v2.min_wait_timeout_ms = config
+        .multi_agent_v2
+        .min_wait_timeout_ms
+        .min(config.multi_agent_v2.max_wait_timeout_ms);
+    config.multi_agent_v2.default_wait_timeout_ms =
+        config.multi_agent_v2.default_wait_timeout_ms.clamp(
+            config.multi_agent_v2.min_wait_timeout_ms,
+            config.multi_agent_v2.max_wait_timeout_ms,
+        );
     if config.context_compaction_threshold == 0 {
         config.context_compaction_threshold = default_context_compaction_threshold();
     }
@@ -1147,6 +1210,7 @@ impl Default for Config {
             permission_profile: PermissionProfile::default(),
             mcp: McpSettings::default(),
             chat_groups_enabled: true,
+            multi_agent_v2: MultiAgentV2Config::default(),
             agent_plugins_enabled: BTreeMap::new(),
             theme: "system".to_string(),
             language: "zh".to_string(),

@@ -226,7 +226,7 @@ pub(super) async fn compact_history_middleware(
     } else {
         plan_compaction(&provider_messages, pending_text, threshold)
     };
-    let Some(plan) = plan else {
+    let Some(_plan) = plan else {
         if force {
             emit_compaction_progress(events, conv_id, "skipped", None);
         }
@@ -236,8 +236,7 @@ pub(super) async fn compact_history_middleware(
         emit_compaction_progress(events, conv_id, "checking", None);
     }
 
-    let summary_agent =
-        effective_flash_agent_config(config).unwrap_or_else(|_| fallback_agent.clone());
+    let summary_agent = fallback_agent.clone();
     if !crate::model::model_credentials_available(&summary_agent) {
         emit_compaction_progress(
             events,
@@ -267,36 +266,45 @@ pub(super) async fn compact_history_middleware(
         return (provider_history, false, false, Some(error.to_string()));
     }
     let task = format!(
-        "{}\n\nMaximum summary size: {summary_budget} estimated tokens.",
-        build_summary_task(
-            &plan.transcript,
+        "{}\n\nMaximum summary size: {summary_budget} estimated tokens.\nReturn the summary directly as Markdown; do not call tools or add commentary.",
+        crate::context_compaction::build_summary_instruction(
             &config.language,
             &config.context_compaction_prompt,
         )
     );
-    let preamble = crate::context_compaction::build_summary_preamble(&config.language);
-    let compaction_request = async {
-        let request = request_flash_structured_tool_output::<CompactionSummaryResponse, _>(
-            config,
+    let attempts = config.model_retry.retry_count.saturating_add(1).max(1);
+    let mut result = CompactionRequestOutcome::Completed(Err(String::new()));
+    for attempt in 0..attempts {
+        let request = crate::commands::request_chat_compaction_summary(
             &summary_agent,
-            preamble,
+            system_prompt,
+            &provider_history,
             &task,
-            crate::context_compaction::SubmitCompactionSummaryTool {
-                max_summary_tokens: summary_budget,
-            },
-            crate::context_compaction::SubmitCompactionSummaryTool::NAME,
-            crate::context_compaction::validate_compaction_summary_response,
         );
-        match conv_id {
-            Some(conv_id) => {
-                crate::tools::ACTIVE_CONV_ID
-                    .scope(conv_id.to_string(), request)
-                    .await
+        let request = async move {
+            match conv_id {
+                Some(conv_id) => {
+                    crate::tools::ACTIVE_CONV_ID
+                        .scope(conv_id.to_string(), request)
+                        .await
+                }
+                None => request.await,
             }
-            None => request.await,
+        };
+        result = await_compaction_request(request, cancellation.as_ref()).await;
+        if matches!(result, CompactionRequestOutcome::Cancelled) {
+            break;
         }
-    };
-    let result = await_compaction_request(compaction_request, cancellation.as_ref()).await;
+        if matches!(&result, CompactionRequestOutcome::Completed(Ok(_))) {
+            break;
+        }
+        if attempt + 1 < attempts && config.model_retry.retry_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                config.model_retry.retry_delay_ms,
+            ))
+            .await;
+        }
+    }
 
     match result {
         CompactionRequestOutcome::Cancelled => {
@@ -304,7 +312,7 @@ pub(super) async fn compact_history_middleware(
             (provider_history, false, true, None)
         }
         CompactionRequestOutcome::Completed(Ok(response)) => {
-            match parse_summary_response(&response.summary) {
+            match parse_summary_response(&response) {
                 Some(summary) => (
                     messages_from_serializable(&build_compacted_history(summary, recent_timeline)),
                     true,
@@ -1459,6 +1467,7 @@ pub(crate) struct ChatRunProfile {
     pub(crate) cancel_on_start: bool,
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
     pub(crate) parent_conv_id: Option<String>,
+    pub(crate) reasoning_effort_override: Option<crate::config::ReasoningEffort>,
 }
 
 impl Default for ChatRunProfile {
@@ -1470,6 +1479,7 @@ impl Default for ChatRunProfile {
             cancel_on_start: false,
             cancellation: None,
             parent_conv_id: None,
+            reasoning_effort_override: None,
         }
     }
 }

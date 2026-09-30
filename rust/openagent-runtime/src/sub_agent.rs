@@ -623,6 +623,7 @@ impl Tool for DispatchRoleTool {
                     cancel_on_start: false,
                     cancellation: Some(child_cancellation),
                     parent_conv_id: None,
+                    reasoning_effort_override: None,
                 },
             )
             .await

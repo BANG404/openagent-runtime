@@ -348,6 +348,9 @@ pub struct AppState {
     pub title_tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub conversation_memory: Arc<Mutex<Option<ConversationMemory>>>,
     pub cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
+    /// Live Codex V2 child-agent handles. Durable child transcripts remain in
+    /// ConversationMemory; this registry only coordinates active tool calls.
+    pub subagent_registry: Arc<crate::multi_agent_v2::SubAgentRegistry>,
     pub embedding_model: EmbeddingModel,
     pub tool_server: Arc<Mutex<ToolServerHandle>>,
     pub recall_tool_server: Arc<Mutex<ToolServerHandle>>,
@@ -417,6 +420,7 @@ impl AppState {
             title_tasks: Arc::new(Mutex::new(HashMap::new())),
             conversation_memory,
             cancel_flags,
+            subagent_registry: Arc::new(crate::multi_agent_v2::SubAgentRegistry::default()),
             embedding_model,
             tool_server: Arc::new(Mutex::new(tool_server)),
             recall_tool_server: Arc::new(Mutex::new(recall_tool_server)),

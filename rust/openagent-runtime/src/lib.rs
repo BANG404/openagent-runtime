@@ -13,6 +13,7 @@ pub mod embedding;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
+pub mod multi_agent_v2;
 pub mod permissions;
 pub(crate) mod plugin_bridge;
 pub mod plugin_flow;
