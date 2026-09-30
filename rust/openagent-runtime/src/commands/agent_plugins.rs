@@ -174,9 +174,10 @@ pub async fn install_marketplace_agent_plugin(
 
 pub async fn check_agent_plugin_updates(
     state: &AppState,
-) -> Result<Vec<agent_plugins::AgentPluginUpdateSummary>, String> {
+) -> Result<agent_plugins::AgentPluginUpdateReport, String> {
     let roots = roots(state)?;
-    Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data).await)
+    let token = agent_plugins::github_token(&state.config.lock().await.github_token);
+    Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data, roots.cache, token).await)
 }
 
 pub async fn update_agent_plugin(
@@ -184,7 +185,9 @@ pub async fn update_agent_plugin(
     id: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
-    let summary = agent_plugins::update_plugin(id, roots.packages, roots.data).await?;
+    let token = agent_plugins::github_token(&state.config.lock().await.github_token);
+    let summary =
+        agent_plugins::update_plugin(id, roots.packages, roots.data, roots.cache, token).await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)

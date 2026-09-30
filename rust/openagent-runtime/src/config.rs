@@ -735,6 +735,15 @@ pub struct Config {
     pub remote_gateway: RemoteGatewayConfig,
     #[serde(default)]
     pub channels: ChannelConfig,
+    /// Optional GitHub token sent as `Authorization: Bearer` on Agent Plugin
+    /// release-metadata requests. Anonymous GitHub requests share a 60-per-hour
+    /// quota counted against the machine's IP address, so a shared or proxied
+    /// egress address can exhaust it through unrelated traffic; an
+    /// authenticated request allows 5000 per hour. Empty means unauthenticated.
+    /// Like every other credential in this file it is local plaintext, and it
+    /// is never placed in a plugin child's environment.
+    #[serde(default)]
+    pub github_token: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -959,6 +968,7 @@ pub fn normalize_config(config: &mut Config) {
     ) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
+    config.github_token = config.github_token.trim().to_string();
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
     config.agent_plugins_enabled.retain(|id, _| {
         let bytes = id.as_bytes();
@@ -1234,6 +1244,7 @@ impl Default for Config {
             recent_workspaces: Vec::new(),
             remote_gateway: RemoteGatewayConfig::default(),
             channels: ChannelConfig::default(),
+            github_token: String::new(),
         };
         normalize_config(&mut config);
         config
@@ -1484,7 +1495,11 @@ pub fn update_config<R>(
     Ok((config, result))
 }
 
-fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+/// Replace `path` with `content` so a concurrent reader observes either the
+/// whole previous or the whole new file, never a partial one. Shared with the
+/// Agent Plugin update cache, which needs the same guarantee across the
+/// processes of a multi-window desktop session.
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("configuration path has no parent: {}", path.display()))?;
@@ -1528,6 +1543,28 @@ mod tests {
     fn default_config_root_follows_the_user_home() {
         let home = dirs::home_dir().expect("user home directory");
         assert_eq!(default_config_dir(), home.join(".openagent"));
+    }
+
+    /// The token is additive: `Config` denies unknown fields, so a configuration
+    /// written before the field existed must still parse, and the field must
+    /// survive a round trip without moving the compatibility version.
+    #[test]
+    fn github_token_is_optional_additive_configuration() {
+        let legacy: Config =
+            toml::from_str("theme = \"dark\"\n").expect("parse configuration without a token");
+        assert_eq!(legacy.github_token, "");
+        assert_eq!(legacy.config_version, 0);
+
+        let mut config = Config::default();
+        config.github_token = "  ghp_example  ".to_string();
+        normalize_config(&mut config);
+        assert_eq!(config.github_token, "ghp_example");
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+
+        let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
+        assert!(serialized.contains("github_token = \"ghp_example\""));
+        let parsed: Config = toml::from_str(&serialized).expect("parse serialized config");
+        assert_eq!(parsed.github_token, "ghp_example");
     }
 
     #[test]

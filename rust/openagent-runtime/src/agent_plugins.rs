@@ -5,12 +5,13 @@ use crate::plugin_process_policy::{
     PluginProcessIdentity, PluginProcessLaunch, PluginProcessPolicy,
 };
 use crate::skills::SkillMetadata;
+use fs2::FileExt;
 use http::{HeaderName, HeaderValue};
 use openagent_protocol::{CommandArgument, CommandOwner, CommandSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -40,6 +41,10 @@ pub const MAX_FLOW_ITERATIONS: u32 = 100;
 pub struct AgentPluginRoots {
     pub packages: PathBuf,
     pub data: PathBuf,
+    /// GitHub release metadata remembered between checks. This is a derived
+    /// cache rather than durable state: every value in it is one request away
+    /// from being rebuilt, so it is never migrated and may always be deleted.
+    pub cache: PathBuf,
 }
 
 impl AgentPluginRoots {
@@ -48,6 +53,7 @@ impl AgentPluginRoots {
         Self {
             packages: root.join("plugins"),
             data: root.join("plugin-data"),
+            cache: root.join("plugin-update-cache.json"),
         }
     }
 }
@@ -609,6 +615,65 @@ pub struct AgentPluginUpdateSummary {
     pub asset_digest: Option<String>,
     pub update_available: bool,
     pub error: Option<String>,
+    /// Why this plugin has no release metadata, so the surface can show the
+    /// reason instead of counting every failure as a broken plugin.
+    pub error_kind: Option<AgentPluginUpdateErrorKind>,
+    /// True only when a refresh attempt failed and the metadata shown is the
+    /// last successfully fetched value. A freshness-window cache hit is not
+    /// stale: no request was made, so nothing failed.
+    pub stale: bool,
+}
+
+/// Why one plugin produced no release metadata. GitHub reports a rate limit and
+/// a rejected token as ordinary HTTP responses, so the transport has to keep
+/// those apart from a repository that genuinely has no readable release.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPluginUpdateErrorKind {
+    /// The machine's IP address exhausted its GitHub request quota.
+    RateLimited,
+    /// GitHub rejected the configured token.
+    Unauthorized,
+    /// Transport, DNS, timeout, or an unexpected status.
+    NetworkFailed,
+    /// The manifest repository is not an HTTPS `github.com/owner/repo` URL.
+    RepositoryUnsupported,
+    /// The repository or its latest release could not be read.
+    ReleaseUnavailable,
+}
+
+/// The outcome of the check as a whole. A rate limit belongs to the machine
+/// rather than to any one plugin, so it is reported once here instead of being
+/// inferred by counting per-plugin failures.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPluginUpdateCheckStatus {
+    Ok,
+    /// Some plugins could not be read; the rest were checked.
+    Partial,
+    RateLimited,
+    Unauthorized,
+    NetworkFailed,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginUpdateCheck {
+    pub status: AgentPluginUpdateCheckStatus,
+    /// Plugins whose metadata came from GitHub on this run.
+    pub checked: usize,
+    /// Plugins answered from the local freshness cache without any request.
+    pub cached: usize,
+    /// Whether a token was supplied, so the surface can point at the setting
+    /// that lifts the anonymous quota.
+    pub token_configured: bool,
+    /// Unix seconds at which the GitHub quota resets, when GitHub said so.
+    pub rate_limit_reset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AgentPluginUpdateReport {
+    pub updates: Vec<AgentPluginUpdateSummary>,
+    pub check: AgentPluginUpdateCheck,
 }
 
 /// A local or repository marketplace catalog discovered from the standard
@@ -3717,14 +3782,16 @@ pub async fn resolve_installed_builtin_flow(
     .await
 }
 
-#[derive(Debug, Deserialize)]
+/// A GitHub release as the update path reads it. Serialized into the update
+/// cache, so the shape doubles as the cache's persisted release record.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct GitHubLatestRelease {
     tag_name: String,
     html_url: String,
     assets: Vec<GitHubReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct GitHubReleaseAsset {
     name: String,
     browser_download_url: String,
@@ -3740,6 +3807,30 @@ struct SelectedPluginAsset {
 
 const MAX_PLUGIN_ASSET_BYTES: usize = 50 * 1024 * 1024;
 const MAX_PLUGIN_EXTRACTED_BYTES: u64 = 100 * 1024 * 1024;
+
+const GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_USER_AGENT: &str = "OpenAgent-AgentPlugin/1.0";
+const PLUGIN_UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a fetched release is trusted without asking GitHub again. This is
+/// what keeps repeated checks from spending the anonymous 60-per-hour quota:
+/// inside the window no request is made at all, for authenticated and
+/// anonymous callers alike.
+const PLUGIN_UPDATE_FRESH_TTL: Duration = Duration::from_secs(600);
+/// How long a remembered release may still stand in for one that could not be
+/// refreshed. Past this the metadata is dropped rather than shown as current.
+const PLUGIN_UPDATE_STALE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Bumped only to invalidate the derived cache when its shape changes.
+const PLUGIN_UPDATE_CACHE_VERSION: u32 = 1;
+
+/// Serializes concurrent checks inside one Runtime so overlapping triggers
+/// perform one round of requests, and — through the cache file lock — so the
+/// window processes of one desktop session merge instead of clobbering.
+static PLUGIN_UPDATE_FETCH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn plugin_update_fetch_lock() -> &'static tokio::sync::Mutex<()> {
+    PLUGIN_UPDATE_FETCH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 fn select_plugin_asset(release: &GitHubLatestRelease) -> Option<SelectedPluginAsset> {
     release
@@ -3765,21 +3856,135 @@ fn select_plugin_asset(release: &GitHubLatestRelease) -> Option<SelectedPluginAs
         })
 }
 
+/// Outcome of one release-metadata request. `NotModified` means the caller's
+/// cached release is still current and its bytes are reused unchanged.
+enum ReleaseFetch {
+    Modified {
+        release: GitHubLatestRelease,
+        etag: Option<String>,
+    },
+    NotModified,
+}
+
+/// A failed release-metadata request, classified so the surface can tell a
+/// machine-wide condition apart from one unreadable repository.
+struct ReleaseFetchError {
+    kind: AgentPluginUpdateErrorKind,
+    message: String,
+    rate_limit_reset: Option<u64>,
+}
+
+impl ReleaseFetchError {
+    fn new(kind: AgentPluginUpdateErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            rate_limit_reset: None,
+        }
+    }
+}
+
+/// Classify a non-success response. GitHub reports both a rate limit and a
+/// rejected token as ordinary responses, so the status and the rate-limit
+/// headers — not the body text — decide the category.
+fn classify_github_failure(
+    status: reqwest::StatusCode,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    retry_after: Option<&str>,
+) -> ReleaseFetchError {
+    let rate_limit_reset = reset.and_then(|value| value.trim().parse::<u64>().ok());
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return ReleaseFetchError::new(
+            AgentPluginUpdateErrorKind::Unauthorized,
+            "GitHub rejected the configured token (401 Unauthorized)",
+        );
+    }
+    let exhausted = remaining.is_some_and(|value| value.trim() == "0");
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN && (exhausted || retry_after.is_some()))
+    {
+        let mut error = ReleaseFetchError::new(
+            AgentPluginUpdateErrorKind::RateLimited,
+            "GitHub rate limit reached (anonymous requests allow 60 per hour per IP address)",
+        );
+        error.rate_limit_reset = rate_limit_reset;
+        return error;
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return ReleaseFetchError::new(
+            AgentPluginUpdateErrorKind::ReleaseUnavailable,
+            "GitHub has no readable release for this repository (404 Not Found)",
+        );
+    }
+    ReleaseFetchError::new(
+        AgentPluginUpdateErrorKind::NetworkFailed,
+        format!("GitHub update check failed: HTTP {status}"),
+    )
+}
+
+/// Read the release metadata for one repository.
+///
+/// `etag` is the validator remembered from the previous successful fetch, so an
+/// unchanged repository answers `304 Not Modified` and its stored bytes are
+/// reused. The token is attached here and nowhere else: asset downloads go to
+/// `github.com` rather than the API and follow redirects, so a token must never
+/// travel with them. If the base URL ever becomes configurable it must be
+/// allowlisted to a known GitHub host first, or a token would be sent to
+/// whatever host the configuration named.
 async fn fetch_latest_release(
     client: &reqwest::Client,
+    api_base: &str,
     repository_path: &str,
-) -> Result<GitHubLatestRelease, String> {
-    let endpoint = format!("https://api.github.com/repos/{repository_path}/releases/latest");
-    client
+    token: Option<&str>,
+    etag: Option<&str>,
+) -> Result<ReleaseFetch, ReleaseFetchError> {
+    let endpoint = format!("{api_base}/repos/{repository_path}/releases/latest");
+    let mut request = client
         .get(endpoint)
-        .header(reqwest::header::USER_AGENT, "OpenAgent-AgentPlugin/1.0")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| format!("GitHub update check failed: {error}"))?
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if let Some(token) = token {
+        request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request.send().await.map_err(|error| {
+        ReleaseFetchError::new(
+            AgentPluginUpdateErrorKind::NetworkFailed,
+            format!("GitHub update check failed: {error}"),
+        )
+    })?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(ReleaseFetch::NotModified);
+    }
+    if !status.is_success() {
+        let headers = response.headers();
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        return Err(classify_github_failure(
+            status,
+            header("x-ratelimit-remaining"),
+            header("x-ratelimit-reset"),
+            header("retry-after"),
+        ));
+    }
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let release = response
         .json::<GitHubLatestRelease>()
         .await
-        .map_err(|error| format!("invalid GitHub release response: {error}"))
+        .map_err(|error| {
+            ReleaseFetchError::new(
+                AgentPluginUpdateErrorKind::NetworkFailed,
+                format!("invalid GitHub release response: {error}"),
+            )
+        })?;
+    Ok(ReleaseFetch::Modified { release, etag })
 }
 
 fn github_repository_path(repository: &str) -> Option<String> {
@@ -3864,10 +4069,328 @@ fn shell_quote_path(path: &Path) -> String {
     }
 }
 
+/// Wall-clock seconds for cache freshness. A clock before the epoch reads as
+/// zero, which makes every entry look old and simply refetches.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Release metadata remembered between checks, keyed by `owner/repo`.
+///
+/// This is a derived cache, not durable state: every value in it is one request
+/// away from being rebuilt, it holds no user-authored content, and deleting it
+/// costs exactly one extra check. It therefore carries a version only so that an
+/// unrecognized future shape is discarded instead of misread — never a
+/// migration, backup, or compatibility path.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PluginUpdateCacheFile {
+    version: u32,
+    entries: BTreeMap<String, PluginUpdateCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PluginUpdateCacheEntry {
+    etag: Option<String>,
+    fetched_at: u64,
+    release: GitHubLatestRelease,
+}
+
+/// Reading the cache is a total function. A missing, unreadable, malformed, or
+/// unknown-version file is simply an empty cache: a miss costs one request, and
+/// it must never surface to the user as an error.
+fn load_update_cache(path: &Path) -> PluginUpdateCacheFile {
+    let Ok(bytes) = std::fs::read(path) else {
+        return PluginUpdateCacheFile::default();
+    };
+    let Ok(cache) = serde_json::from_slice::<PluginUpdateCacheFile>(&bytes) else {
+        return PluginUpdateCacheFile::default();
+    };
+    if cache.version != PLUGIN_UPDATE_CACHE_VERSION {
+        return PluginUpdateCacheFile::default();
+    }
+    cache
+}
+
+/// Merge refreshed entries into the cache file under its own lock, so the
+/// window processes of one desktop session combine their findings instead of
+/// overwriting one another, and prune repositories that are no longer
+/// installed. The lock is a synchronization inode only.
+fn store_update_cache(
+    path: &Path,
+    refreshed: HashMap<String, PluginUpdateCacheEntry>,
+    live: &BTreeSet<String>,
+) -> Result<(), String> {
+    if refreshed.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        // Opening the lock must not mutate bytes another process still holds.
+        .truncate(false)
+        .open(path.with_extension("json.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock_exclusive().map_err(|error| error.to_string())?;
+
+    let mut cache = load_update_cache(path);
+    cache.version = PLUGIN_UPDATE_CACHE_VERSION;
+    for (repository_path, entry) in refreshed {
+        cache.entries.insert(repository_path, entry);
+    }
+    cache.entries.retain(|key, _| live.contains(key));
+
+    let content = serde_json::to_vec_pretty(&cache).map_err(|error| error.to_string())?;
+    let written = crate::config::atomic_write(path, &content).map_err(|error| error.to_string());
+    let _ = FileExt::unlock(&lock);
+    written
+}
+
+/// Release metadata for one repository, with the reason it could not be
+/// refreshed when that happened.
+struct ResolvedRelease {
+    release: Option<GitHubLatestRelease>,
+    /// The entry to merge back into the cache, when this run talked to GitHub.
+    refreshed: Option<PluginUpdateCacheEntry>,
+    /// Answered without any request because the remembered value is still fresh.
+    from_cache: bool,
+    /// Metadata that could not be refreshed and is standing in.
+    stale: bool,
+    failure: Option<ReleaseFetchError>,
+}
+
+/// The single path both the check and the updater use to read release metadata,
+/// so a rate limit is classified once and neither caller can bypass the cache.
+async fn resolve_release(
+    client: &reqwest::Client,
+    api_base: &str,
+    repository_path: &str,
+    token: Option<&str>,
+    remembered: Option<&PluginUpdateCacheEntry>,
+    fresh_ttl: Duration,
+) -> ResolvedRelease {
+    let now = unix_now();
+    if let Some(entry) = remembered {
+        // Inside the freshness window no request is made at all. That is what
+        // protects the anonymous quota, and it is not a stale fallback: nothing
+        // was attempted, so nothing failed.
+        if now.saturating_sub(entry.fetched_at) < fresh_ttl.as_secs() {
+            return ResolvedRelease {
+                release: Some(entry.release.clone()),
+                refreshed: None,
+                from_cache: true,
+                stale: false,
+                failure: None,
+            };
+        }
+    }
+    match fetch_latest_release(
+        client,
+        api_base,
+        repository_path,
+        token,
+        remembered.and_then(|entry| entry.etag.as_deref()),
+    )
+    .await
+    {
+        Ok(ReleaseFetch::Modified { release, etag }) => ResolvedRelease {
+            refreshed: Some(PluginUpdateCacheEntry {
+                etag,
+                fetched_at: now,
+                release: release.clone(),
+            }),
+            release: Some(release),
+            from_cache: false,
+            stale: false,
+            failure: None,
+        },
+        Ok(ReleaseFetch::NotModified) => {
+            // The remembered bytes are still current, so the freshness window
+            // restarts from this confirmation.
+            let refreshed = remembered.map(|entry| PluginUpdateCacheEntry {
+                etag: entry.etag.clone(),
+                fetched_at: now,
+                release: entry.release.clone(),
+            });
+            ResolvedRelease {
+                release: refreshed.as_ref().map(|entry| entry.release.clone()),
+                refreshed,
+                from_cache: false,
+                stale: false,
+                failure: None,
+            }
+        }
+        Err(failure) => {
+            // A remembered release may stand in, but only with its failure
+            // still attached and only within the bounded window, so a withdrawn
+            // release cannot be offered indefinitely.
+            let usable = remembered.filter(|entry| {
+                now.saturating_sub(entry.fetched_at) <= PLUGIN_UPDATE_STALE_MAX_AGE.as_secs()
+            });
+            ResolvedRelease {
+                release: usable.map(|entry| entry.release.clone()),
+                refreshed: None,
+                from_cache: false,
+                stale: usable.is_some(),
+                failure: Some(failure),
+            }
+        }
+    }
+}
+
+fn empty_update_summary(id: String, current_version: Option<String>) -> AgentPluginUpdateSummary {
+    AgentPluginUpdateSummary {
+        id,
+        current_version,
+        latest_version: None,
+        release_url: None,
+        asset_name: None,
+        asset_url: None,
+        asset_digest: None,
+        update_available: false,
+        error: None,
+        error_kind: None,
+        stale: false,
+    }
+}
+
+fn failed_update_summary(
+    id: String,
+    current_version: Option<String>,
+    message: impl Into<String>,
+    kind: AgentPluginUpdateErrorKind,
+) -> AgentPluginUpdateSummary {
+    AgentPluginUpdateSummary {
+        error: Some(message.into()),
+        error_kind: Some(kind),
+        ..empty_update_summary(id, current_version)
+    }
+}
+
+fn update_summary(
+    id: String,
+    current_version: Option<String>,
+    resolved: &ResolvedRelease,
+) -> AgentPluginUpdateSummary {
+    let Some(release) = resolved.release.as_ref() else {
+        let Some(failure) = resolved.failure.as_ref() else {
+            return empty_update_summary(id, current_version);
+        };
+        return failed_update_summary(id, current_version, failure.message.clone(), failure.kind);
+    };
+    let asset = select_plugin_asset(release);
+    let update_available = current_version
+        .as_deref()
+        .is_some_and(|current| version_is_newer(current, &release.tag_name));
+    // "The release cannot be installed" is its own reason even though metadata
+    // was read successfully, and a failed refresh keeps its reason so the
+    // surface can say the value may be out of date.
+    let unavailable = update_available && asset.is_none();
+    let (error, error_kind) = match (resolved.failure.as_ref(), unavailable) {
+        (Some(failure), _) => (Some(failure.message.clone()), Some(failure.kind)),
+        (None, true) => (
+            Some("latest release has no verified .zip or .tar.gz asset".to_string()),
+            Some(AgentPluginUpdateErrorKind::ReleaseUnavailable),
+        ),
+        (None, false) => (None, None),
+    };
+    AgentPluginUpdateSummary {
+        id,
+        current_version,
+        latest_version: Some(release.tag_name.clone()),
+        release_url: Some(release.html_url.clone()),
+        asset_name: asset.as_ref().map(|value| value.name.clone()),
+        asset_url: asset.as_ref().map(|value| value.url.clone()),
+        asset_digest: asset.as_ref().map(|value| value.digest.clone()),
+        update_available,
+        error,
+        error_kind,
+        stale: resolved.stale,
+    }
+}
+
+/// Machine-wide conditions outrank one unreadable plugin, and a rejected token
+/// outranks a rate limit because every request fails before quota matters.
+fn update_check_rank(status: AgentPluginUpdateCheckStatus) -> u8 {
+    match status {
+        AgentPluginUpdateCheckStatus::Unauthorized => 4,
+        AgentPluginUpdateCheckStatus::RateLimited => 3,
+        AgentPluginUpdateCheckStatus::NetworkFailed => 2,
+        AgentPluginUpdateCheckStatus::Partial => 1,
+        AgentPluginUpdateCheckStatus::Ok => 0,
+    }
+}
+
+fn worse_update_check_status(
+    left: AgentPluginUpdateCheckStatus,
+    right: AgentPluginUpdateCheckStatus,
+) -> AgentPluginUpdateCheckStatus {
+    if update_check_rank(left) >= update_check_rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn update_check_status_for(kind: AgentPluginUpdateErrorKind) -> AgentPluginUpdateCheckStatus {
+    match kind {
+        AgentPluginUpdateErrorKind::Unauthorized => AgentPluginUpdateCheckStatus::Unauthorized,
+        AgentPluginUpdateErrorKind::RateLimited => AgentPluginUpdateCheckStatus::RateLimited,
+        AgentPluginUpdateErrorKind::NetworkFailed => AgentPluginUpdateCheckStatus::NetworkFailed,
+        AgentPluginUpdateErrorKind::RepositoryUnsupported
+        | AgentPluginUpdateErrorKind::ReleaseUnavailable => AgentPluginUpdateCheckStatus::Partial,
+    }
+}
+
+/// Resolve the trim-or-none form of a configured token. An empty or whitespace
+/// value means anonymous requests, which is the pre-existing behavior.
+pub fn github_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub async fn check_plugin_updates(
     packages_root: PathBuf,
     data_root: PathBuf,
-) -> Vec<AgentPluginUpdateSummary> {
+    cache_path: PathBuf,
+    token: Option<String>,
+) -> AgentPluginUpdateReport {
+    check_plugin_updates_at(
+        packages_root,
+        data_root,
+        cache_path,
+        token,
+        GITHUB_API_BASE,
+        PLUGIN_UPDATE_FRESH_TTL,
+    )
+    .await
+}
+
+/// The check with its base URL and freshness window injected, so tests can aim
+/// it at a loopback server and control the window. Classification, caching,
+/// locking, and staleness all stay on the production path.
+async fn check_plugin_updates_at(
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    cache_path: PathBuf,
+    token: Option<String>,
+    api_base: &str,
+    fresh_ttl: Duration,
+) -> AgentPluginUpdateReport {
+    // One round of requests per Runtime, so overlapping triggers and the
+    // window processes of one session do not each spend the same quota.
+    let _fetch_guard = plugin_update_fetch_lock().lock().await;
     let installed = load_installed_plugins(&packages_root, &data_root).await;
     let mut plugins = builtin_agent_plugin_catalog();
     for plugin in installed {
@@ -3890,96 +4413,107 @@ pub async fn check_plugin_updates(
         }
         plugins.push(plugin.summary);
     }
+    let token_configured = token.is_some();
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(PLUGIN_UPDATE_REQUEST_TIMEOUT)
         .build()
     {
         Ok(client) => client,
         Err(error) => {
-            return plugins
-                .into_iter()
-                .map(|plugin| AgentPluginUpdateSummary {
-                    id: plugin.id,
-                    current_version: plugin.version,
-                    latest_version: None,
-                    release_url: None,
-                    asset_name: None,
-                    asset_url: None,
-                    asset_digest: None,
-                    update_available: false,
-                    error: Some(error.to_string()),
-                })
-                .collect();
+            let message = error.to_string();
+            return AgentPluginUpdateReport {
+                updates: plugins
+                    .into_iter()
+                    .map(|plugin| {
+                        failed_update_summary(
+                            plugin.id,
+                            plugin.version,
+                            message.clone(),
+                            AgentPluginUpdateErrorKind::NetworkFailed,
+                        )
+                    })
+                    .collect(),
+                check: AgentPluginUpdateCheck {
+                    status: AgentPluginUpdateCheckStatus::NetworkFailed,
+                    checked: 0,
+                    cached: 0,
+                    token_configured,
+                    rate_limit_reset: None,
+                },
+            };
         }
     };
 
-    let mut results = Vec::new();
+    let remembered = load_update_cache(&cache_path);
+    // Repositories still worth remembering, so the cache does not accumulate
+    // entries for plugins the user has removed.
+    let live: BTreeSet<String> = plugins
+        .iter()
+        .filter_map(|plugin| plugin.repository.as_deref())
+        .filter_map(github_repository_path)
+        .collect();
+    let token = token.as_deref();
+
+    let mut results = Vec::with_capacity(plugins.len());
+    let mut refreshed = HashMap::new();
+    let mut status = AgentPluginUpdateCheckStatus::Ok;
+    let mut checked = 0usize;
+    let mut cached = 0usize;
+    let mut rate_limit_reset = None;
     for plugin in plugins {
-        let current_version = plugin.version.clone();
+        let id = plugin.id;
+        let current_version = plugin.version;
         let Some(repository) = plugin.repository.as_deref() else {
-            results.push(AgentPluginUpdateSummary {
-                id: plugin.id,
-                current_version,
-                latest_version: None,
-                release_url: None,
-                asset_name: None,
-                asset_url: None,
-                asset_digest: None,
-                update_available: false,
-                error: None,
-            });
+            results.push(empty_update_summary(id, current_version));
             continue;
         };
         let Some(repository_path) = github_repository_path(repository) else {
-            results.push(AgentPluginUpdateSummary {
-                id: plugin.id,
+            // A malformed URL is a defect of this one plugin, so it is Partial
+            // rather than a machine-wide condition.
+            status = worse_update_check_status(status, AgentPluginUpdateCheckStatus::Partial);
+            results.push(failed_update_summary(
+                id,
                 current_version,
-                latest_version: None,
-                release_url: None,
-                asset_name: None,
-                asset_url: None,
-                asset_digest: None,
-                update_available: false,
-                error: Some("repository is not a supported GitHub URL".to_string()),
-            });
+                "repository is not a supported GitHub URL",
+                AgentPluginUpdateErrorKind::RepositoryUnsupported,
+            ));
             continue;
         };
-        match fetch_latest_release(&client, &repository_path).await {
-            Ok(release) => {
-                let asset = select_plugin_asset(&release);
-                let update_available = current_version
-                    .as_deref()
-                    .is_some_and(|current| version_is_newer(current, &release.tag_name));
-                results.push(AgentPluginUpdateSummary {
-                    id: plugin.id,
-                    current_version,
-                    latest_version: Some(release.tag_name),
-                    release_url: Some(release.html_url),
-                    asset_name: asset.as_ref().map(|value| value.name.clone()),
-                    asset_url: asset.as_ref().map(|value| value.url.clone()),
-                    asset_digest: asset.as_ref().map(|value| value.digest.clone()),
-                    update_available,
-                    error: if update_available && asset.is_none() {
-                        Some("latest release has no verified .zip or .tar.gz asset".to_string())
-                    } else {
-                        None
-                    },
-                });
-            }
-            Err(error) => results.push(AgentPluginUpdateSummary {
-                id: plugin.id,
-                current_version,
-                latest_version: None,
-                release_url: None,
-                asset_name: None,
-                asset_url: None,
-                asset_digest: None,
-                update_available: false,
-                error: Some(error),
-            }),
+        let resolved = resolve_release(
+            &client,
+            api_base,
+            &repository_path,
+            token,
+            remembered.entries.get(&repository_path),
+            fresh_ttl,
+        )
+        .await;
+        checked += 1;
+        if resolved.from_cache {
+            cached += 1;
         }
+        if let Some(entry) = resolved.refreshed.clone() {
+            refreshed.insert(repository_path, entry);
+        }
+        if let Some(failure) = resolved.failure.as_ref() {
+            rate_limit_reset = rate_limit_reset.or(failure.rate_limit_reset);
+            status = worse_update_check_status(status, update_check_status_for(failure.kind));
+        }
+        results.push(update_summary(id, current_version, &resolved));
     }
-    results
+    // A cache write failure costs one extra request next time and is never a
+    // reason to report a failed check.
+    let _ = store_update_cache(&cache_path, refreshed, &live);
+    AgentPluginUpdateReport {
+        updates: results,
+        check: AgentPluginUpdateCheck {
+            status,
+            checked,
+            cached,
+            token_configured,
+            rate_limit_reset,
+        },
+    }
 }
 
 pub fn automation_hooks_from_installed_plugins(
@@ -4557,6 +5091,8 @@ pub async fn update_plugin(
     id: String,
     packages_root: PathBuf,
     data_root: PathBuf,
+    cache_path: PathBuf,
+    token: Option<String>,
 ) -> Result<AgentPluginSummary, String> {
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
@@ -4589,11 +5125,40 @@ pub async fn update_plugin(
         .ok_or_else(|| "Agent Plugin does not declare a GitHub repository".to_string())?;
     let repository_path = github_repository_path(repository)
         .ok_or_else(|| "repository is not a supported GitHub URL".to_string())?;
+    // Metadata goes through the same cached, classified path as the check, so
+    // installing an update cannot bypass the freshness window, spend quota the
+    // check just saved, or misreport a rate limit as a broken plugin.
+    let metadata_client = reqwest::Client::builder()
+        .timeout(PLUGIN_UPDATE_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let remembered = load_update_cache(&cache_path);
+    let resolved = resolve_release(
+        &metadata_client,
+        GITHUB_API_BASE,
+        &repository_path,
+        token.as_deref(),
+        remembered.entries.get(&repository_path),
+        PLUGIN_UPDATE_FRESH_TTL,
+    )
+    .await;
+    let ResolvedRelease {
+        release,
+        stale,
+        failure,
+        ..
+    } = resolved;
+    // Installing requires metadata known to be current: a release withdrawn
+    // since the last successful check must not be offered out of the cache.
+    let Some(release) = release.filter(|_| !stale) else {
+        return Err(failure
+            .map(|failure| failure.message)
+            .unwrap_or_else(|| "latest release is unavailable".to_string()));
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
-    let release = fetch_latest_release(&client, &repository_path).await?;
     let current_version = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.version.as_deref())
@@ -5750,6 +6315,566 @@ mod tests {
             ..release
         })
         .is_none());
+    }
+
+    /// One scripted answer from the loopback release source.
+    #[derive(Clone)]
+    enum ScriptedResponse {
+        Release {
+            tag: String,
+            etag: Option<String>,
+        },
+        NotModified,
+        Status {
+            code: u16,
+            headers: Vec<(&'static str, String)>,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        repository: String,
+        authorization: Option<String>,
+        if_none_match: Option<String>,
+    }
+
+    fn release_body(repository: &str, tag: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/{repository}/releases/tag/{tag}","assets":[{{"name":"package.zip","browser_download_url":"https://github.com/{repository}/releases/download/{tag}/package.zip","digest":"sha256:{}"}}]}}"#,
+            "a".repeat(64)
+        )
+    }
+
+    /// The `owner/repo` an update request addresses.
+    fn requested_repository(path: &str) -> String {
+        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        let _repos = segments.next();
+        match (segments.next(), segments.next()) {
+            (Some(owner), Some(repository)) => format!("{owner}/{repository}"),
+            _ => String::new(),
+        }
+    }
+
+    /// Serve scripted GitHub release responses over loopback and record what
+    /// each request carried, so the freshness window, the validator, and the
+    /// token header are all observable without reaching the network.
+    ///
+    /// Answers are keyed by repository because one check also covers the
+    /// built-in catalog, whose entries belong to real repositories: a fixture
+    /// must be able to script its own repository without the others exhausting
+    /// the script. Any unscripted repository answers with a fresh release, which
+    /// is what keeps the built-in entries out of a fixture's assertions.
+    async fn serve_release_sources(
+        scripts: Vec<(&'static str, Vec<ScriptedResponse>)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let scripted = std::sync::Arc::new(std::sync::Mutex::new(
+            scripts
+                .into_iter()
+                .map(|(repository, responses)| {
+                    (
+                        repository.to_string(),
+                        std::collections::VecDeque::from(responses),
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+        ));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let scripted = scripted.clone();
+            let recorded = recorded.clone();
+            async move {
+                let header = |name: &str| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string)
+                };
+                let repository = requested_repository(request.uri().path());
+                recorded.lock().unwrap().push(RecordedRequest {
+                    repository: repository.clone(),
+                    authorization: header("authorization"),
+                    if_none_match: header("if-none-match"),
+                });
+                let answer = scripted
+                    .lock()
+                    .unwrap()
+                    .get_mut(&repository)
+                    .and_then(std::collections::VecDeque::pop_front)
+                    .unwrap_or(ScriptedResponse::Release {
+                        tag: "v9.9.9".to_string(),
+                        etag: None,
+                    });
+                let (status, headers, body) = match answer {
+                    ScriptedResponse::Release { tag, etag } => (
+                        200,
+                        etag.map(|etag| vec![("etag", etag)]).unwrap_or_default(),
+                        release_body(&repository, &tag),
+                    ),
+                    ScriptedResponse::NotModified => (304, Vec::new(), String::new()),
+                    ScriptedResponse::Status { code, headers } => (code, headers, String::new()),
+                };
+                let mut response = axum::response::Response::new(axum::body::Body::from(body));
+                *response.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+                for (name, value) in headers {
+                    response.headers_mut().insert(
+                        axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        axum::http::HeaderValue::from_str(&value).unwrap(),
+                    );
+                }
+                response
+            }
+        });
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (api_base, requests)
+    }
+
+    const DEMO_REPOSITORY: &str = "example/demo-plugin";
+
+    /// What a plugin without a repository or with a foreign one contributes to
+    /// `checked` is measured against the catalog, so a fixture assertion stays
+    /// independent of how many built-in entries declare a repository.
+    fn builtin_repository_count() -> usize {
+        builtin_agent_plugin_catalog()
+            .iter()
+            .filter(|plugin| {
+                plugin
+                    .repository
+                    .as_deref()
+                    .and_then(github_repository_path)
+                    .is_some()
+            })
+            .count()
+    }
+
+    fn requests_for(
+        requests: &std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>,
+    ) -> Vec<RecordedRequest> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.repository == DEMO_REPOSITORY)
+            .cloned()
+            .collect()
+    }
+
+    /// A temporary application-data root with the plugin paths the update path
+    /// reads and writes.
+    struct PluginRoots {
+        temp: tempfile::TempDir,
+    }
+
+    impl PluginRoots {
+        fn new() -> Self {
+            Self {
+                temp: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn packages(&self) -> PathBuf {
+            self.temp.path().join("plugins")
+        }
+
+        fn data(&self) -> PathBuf {
+            self.temp.path().join("plugin-data")
+        }
+
+        fn cache(&self) -> PathBuf {
+            self.temp.path().join("plugin-update-cache.json")
+        }
+
+        async fn check(
+            &self,
+            api_base: &str,
+            fresh_ttl: Duration,
+            token: Option<&str>,
+        ) -> AgentPluginUpdateReport {
+            check_plugin_updates_at(
+                self.packages(),
+                self.data(),
+                self.cache(),
+                token.map(str::to_string),
+                api_base,
+                fresh_ttl,
+            )
+            .await
+        }
+    }
+
+    /// Install a package that declares a repository, which is what makes the
+    /// update path resolve release metadata at all.
+    fn write_installed_plugin(packages: &Path, version: &str, repository: Option<&str>) {
+        let repository = repository
+            .map(|value| format!(r#","repository":"{value}""#))
+            .unwrap_or_default();
+        write(
+            &packages.join("demo-plugin").join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-plugin","version":"{version}"{repository}}}"#
+            ),
+        );
+    }
+
+    fn update_cache_bytes(cache: &Path) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(cache).unwrap()).unwrap()
+    }
+
+    fn demo_summary(report: &AgentPluginUpdateReport) -> &AgentPluginUpdateSummary {
+        report
+            .updates
+            .iter()
+            .find(|update| update.id == "demo-plugin")
+            .expect("the fixture plugin is reported")
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_entry_answers_without_spending_quota() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, requests) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![ScriptedResponse::Release {
+                tag: "v1.1.0".to_string(),
+                etag: Some("\"one\"".to_string()),
+            }],
+        )])
+        .await;
+
+        let first = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(first.check.status, AgentPluginUpdateCheckStatus::Ok);
+        assert!(first.check.checked > 0);
+        assert_eq!(
+            first.check.cached, 0,
+            "the first check has nothing to reuse"
+        );
+        let summary = demo_summary(&first);
+        assert!(summary.update_available);
+        assert!(summary.error.is_none());
+        assert_eq!(requests_for(&requests).len(), 1);
+
+        let second = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(
+            requests_for(&requests).len(),
+            1,
+            "an entry inside the freshness window must not be refetched"
+        );
+        assert_eq!(
+            second.check.cached, second.check.checked,
+            "a second check inside the window is answered entirely from the cache"
+        );
+        assert_eq!(
+            demo_summary(&second).latest_version.as_deref(),
+            Some("v1.1.0")
+        );
+        assert_eq!(
+            demo_summary(&second).asset_name.as_deref(),
+            Some("package.zip")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_revalidates_with_its_validator() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, requests) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![
+                ScriptedResponse::Release {
+                    tag: "v1.1.0".to_string(),
+                    etag: Some("\"one\"".to_string()),
+                },
+                ScriptedResponse::NotModified,
+            ],
+        )])
+        .await;
+
+        roots.check(&api_base, Duration::ZERO, None).await;
+        let second = roots.check(&api_base, Duration::ZERO, None).await;
+
+        let recorded = requests_for(&requests);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].if_none_match, None);
+        assert_eq!(recorded[1].if_none_match.as_deref(), Some("\"one\""));
+        assert_eq!(
+            second.check.cached, 0,
+            "a revalidated entry spent a request"
+        );
+        assert!(
+            demo_summary(&second).update_available,
+            "304 Not Modified keeps the stored release"
+        );
+        assert!(demo_summary(&second).error.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_quota_is_reported_as_a_machine_condition() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, _) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![ScriptedResponse::Status {
+                code: 403,
+                headers: vec![
+                    ("x-ratelimit-remaining", "0".to_string()),
+                    ("x-ratelimit-reset", "1800000000".to_string()),
+                ],
+            }],
+        )])
+        .await;
+
+        let report = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(
+            report.check.status,
+            AgentPluginUpdateCheckStatus::RateLimited
+        );
+        assert_eq!(report.check.rate_limit_reset, Some(1_800_000_000));
+        assert!(!report.check.token_configured);
+        let summary = demo_summary(&report);
+        assert_eq!(
+            summary.error_kind,
+            Some(AgentPluginUpdateErrorKind::RateLimited)
+        );
+        assert!(!summary.update_available);
+    }
+
+    #[tokio::test]
+    async fn a_missing_release_stays_local_to_its_plugin() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, _) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![ScriptedResponse::Status {
+                code: 404,
+                headers: Vec::new(),
+            }],
+        )])
+        .await;
+
+        let report = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(report.check.status, AgentPluginUpdateCheckStatus::Partial);
+        let summary = demo_summary(&report);
+        assert_eq!(
+            summary.error_kind,
+            Some(AgentPluginUpdateErrorKind::ReleaseUnavailable)
+        );
+        assert!(summary.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_outranks_every_other_failure() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, requests) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![ScriptedResponse::Status {
+                code: 401,
+                headers: Vec::new(),
+            }],
+        )])
+        .await;
+
+        let report = roots
+            .check(&api_base, Duration::from_secs(600), Some("secret-token"))
+            .await;
+        assert_eq!(
+            report.check.status,
+            AgentPluginUpdateCheckStatus::Unauthorized
+        );
+        assert!(report.check.token_configured);
+        assert_eq!(
+            requests_for(&requests)[0].authorization.as_deref(),
+            Some("Bearer secret-token")
+        );
+        assert_eq!(
+            demo_summary(&report).error_kind,
+            Some(AgentPluginUpdateErrorKind::Unauthorized)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_check_sends_no_credential_and_persists_none() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let scripted = || {
+            vec![ScriptedResponse::Release {
+                tag: "v1.1.0".to_string(),
+                etag: Some("\"one\"".to_string()),
+            }]
+        };
+        let (api_base, requests) =
+            serve_release_sources(vec![(DEMO_REPOSITORY, [scripted(), scripted()].concat())]).await;
+
+        let anonymous = roots.check(&api_base, Duration::ZERO, None).await;
+        assert_eq!(requests_for(&requests)[0].authorization, None);
+        assert!(!anonymous.check.token_configured);
+
+        // A configured token authenticates the request only. It is a credential:
+        // it must not be copied into the cache file or into the report the
+        // frontend receives.
+        let authenticated = roots
+            .check(&api_base, Duration::ZERO, Some("secret-token"))
+            .await;
+        assert_eq!(
+            requests_for(&requests)[1].authorization.as_deref(),
+            Some("Bearer secret-token")
+        );
+        let cache = std::fs::read_to_string(roots.cache()).unwrap();
+        assert!(!cache.contains("secret-token"));
+        let report = serde_json::to_string(&authenticated).expect("the report is serializable");
+        assert!(!report.contains("secret-token"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_a_bounded_stale_entry() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        let (api_base, _) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![
+                ScriptedResponse::Release {
+                    tag: "v1.1.0".to_string(),
+                    etag: None,
+                },
+                ScriptedResponse::Status {
+                    code: 500,
+                    headers: Vec::new(),
+                },
+                ScriptedResponse::Status {
+                    code: 500,
+                    headers: Vec::new(),
+                },
+            ],
+        )])
+        .await;
+
+        roots.check(&api_base, Duration::ZERO, None).await;
+        let failed = roots.check(&api_base, Duration::ZERO, None).await;
+        let summary = demo_summary(&failed);
+        assert!(summary.stale);
+        assert_eq!(
+            summary.latest_version.as_deref(),
+            Some("v1.1.0"),
+            "remembered metadata stands in"
+        );
+        assert!(summary.update_available);
+        assert_eq!(
+            summary.error_kind,
+            Some(AgentPluginUpdateErrorKind::NetworkFailed),
+            "a stand-in still carries why it could not be refreshed"
+        );
+        assert_eq!(
+            failed.check.status,
+            AgentPluginUpdateCheckStatus::NetworkFailed
+        );
+
+        // Past the retention window the remembered release is dropped, so a
+        // withdrawn release cannot be offered indefinitely.
+        let mut cache = update_cache_bytes(&roots.cache());
+        cache["entries"][DEMO_REPOSITORY]["fetched_at"] = serde_json::json!(1);
+        std::fs::write(roots.cache(), serde_json::to_vec(&cache).unwrap()).unwrap();
+        let aged = roots.check(&api_base, Duration::ZERO, None).await;
+        let summary = demo_summary(&aged);
+        assert!(!summary.stale);
+        assert_eq!(summary.latest_version, None);
+        assert!(!summary.update_available);
+        assert!(summary.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cache_is_rebuilt_instead_of_reported() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(
+            &roots.packages(),
+            "1.0.0",
+            Some("https://github.com/example/demo-plugin"),
+        );
+        std::fs::write(roots.cache(), b"{ not json").unwrap();
+        let (api_base, requests) = serve_release_sources(vec![(
+            DEMO_REPOSITORY,
+            vec![ScriptedResponse::Release {
+                tag: "v1.1.0".to_string(),
+                etag: None,
+            }],
+        )])
+        .await;
+
+        let report = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(report.check.status, AgentPluginUpdateCheckStatus::Ok);
+        assert!(demo_summary(&report).error.is_none());
+        assert_eq!(requests_for(&requests).len(), 1);
+        assert_eq!(update_cache_bytes(&roots.cache())["version"], 1);
+    }
+
+    #[tokio::test]
+    async fn plugins_without_a_usable_repository_never_spend_a_request() {
+        let roots = PluginRoots::new();
+        write_installed_plugin(&roots.packages(), "1.0.0", None);
+        write(
+            &roots.packages().join("other-plugin").join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"other-plugin","version":"1.0.0","repository":"https://gitlab.com/example/other-plugin"}}"#
+            ),
+        );
+        let (api_base, requests) = serve_release_sources(Vec::new()).await;
+
+        let report = roots.check(&api_base, Duration::from_secs(600), None).await;
+        assert_eq!(requests_for(&requests).len(), 0);
+        assert_eq!(
+            report.check.checked,
+            builtin_repository_count(),
+            "only plugins with a resolvable repository are checked"
+        );
+        assert_eq!(report.check.status, AgentPluginUpdateCheckStatus::Partial);
+        assert!(
+            demo_summary(&report).error.is_none(),
+            "declaring no repository is not a failure"
+        );
+        let unsupported = report
+            .updates
+            .iter()
+            .find(|update| update.id == "other-plugin")
+            .unwrap();
+        assert_eq!(
+            unsupported.error_kind,
+            Some(AgentPluginUpdateErrorKind::RepositoryUnsupported)
+        );
     }
 
     #[test]

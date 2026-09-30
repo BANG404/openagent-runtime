@@ -226,7 +226,7 @@ export class OpenAgentClient {
     });
   }
 
-  checkAgentPluginUpdates(): Promise<import("./types").AgentPluginUpdateSummary[]> {
+  checkAgentPluginUpdates(): Promise<import("./types").AgentPluginUpdateReport> {
     return this.invokeProduct("check_agent_plugin_updates", {});
   }
 

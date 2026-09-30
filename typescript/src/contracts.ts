@@ -1,7 +1,7 @@
 import type {
   AgentRole,
   AgentPluginSummary,
-  AgentPluginUpdateSummary,
+  AgentPluginUpdateReport,
   AgentPluginMarketplaceSummary,
   AgentMemoryEntry,
   AskUserField,
@@ -478,7 +478,7 @@ export interface DesktopProductCommandMap {
   };
   check_agent_plugin_updates: {
     request: Record<string, never>;
-    response: AgentPluginUpdateSummary[];
+    response: AgentPluginUpdateReport;
   };
   update_agent_plugin: {
     request: { id: string };
