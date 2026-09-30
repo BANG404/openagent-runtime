@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex};
 
 fn now_millis() -> i64 {
     SystemTime::now()
@@ -32,6 +32,8 @@ fn now_millis() -> i64 {
 pub struct SubAgentSnapshot {
     pub agent_id: String,
     pub task_name: String,
+    /// Canonical Codex-style path, for example `/root/research/parser`.
+    pub agent_path: String,
     pub status: String,
     pub parent_conv_id: Option<String>,
     pub last_message: Option<String>,
@@ -52,10 +54,56 @@ struct SubAgentRecord {
 pub struct SubAgentRegistry {
     records: Mutex<HashMap<String, SubAgentRecord>>,
     spawn_lock: Mutex<()>,
-    notify: Notify,
+    activity: Mutex<HashMap<String, watch::Sender<u64>>>,
+}
+
+fn normalize_agent_path(current: &str, reference: &str) -> Option<String> {
+    let mut parts = if reference.starts_with('/') {
+        Vec::new()
+    } else {
+        current
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    for part in reference.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() <= 1 {
+                    return None;
+                }
+                parts.pop();
+            }
+            value if !value.chars().any(char::is_control) => parts.push(value.to_string()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty() && parts.first().is_some_and(|part| part == "root"))
+        .then(|| format!("/{}", parts.join("/")))
 }
 
 impl SubAgentRegistry {
+    async fn activity_receiver(&self, parent_conv_id: &str) -> watch::Receiver<u64> {
+        let mut activity = self.activity.lock().await;
+        activity
+            .entry(parent_conv_id.to_string())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+
+    async fn bump_activity(&self, parent_conv_id: Option<&str>) {
+        let Some(parent_conv_id) = parent_conv_id else {
+            return;
+        };
+        let mut activity = self.activity.lock().await;
+        let sender = activity
+            .entry(parent_conv_id.to_string())
+            .or_insert_with(|| watch::channel(0).0);
+        sender.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
     async fn insert(
         &self,
         snapshot: SubAgentSnapshot,
@@ -63,6 +111,7 @@ impl SubAgentRegistry {
         model_binding: Option<ChatModelBinding>,
         reasoning_effort: Option<ReasoningEffort>,
     ) {
+        let parent_conv_id = snapshot.parent_conv_id.clone();
         self.records.lock().await.insert(
             snapshot.agent_id.clone(),
             SubAgentRecord {
@@ -73,18 +122,25 @@ impl SubAgentRegistry {
                 reasoning_effort,
             },
         );
-        self.notify.notify_waiters();
+        self.bump_activity(parent_conv_id.as_deref()).await;
     }
 
     async fn update(&self, agent_id: &str, status: &str, output: Option<String>) {
-        if let Some(record) = self.records.lock().await.get_mut(agent_id) {
-            record.snapshot.status = status.to_string();
-            if let Some(output) = output {
-                record.output = output.clone();
-                record.snapshot.last_message = (!output.trim().is_empty()).then_some(output);
+        let parent_conv_id = {
+            let mut records = self.records.lock().await;
+            let parent_conv_id = records
+                .get(agent_id)
+                .and_then(|record| record.snapshot.parent_conv_id.clone());
+            if let Some(record) = records.get_mut(agent_id) {
+                record.snapshot.status = status.to_string();
+                if let Some(output) = output {
+                    record.output = output.clone();
+                    record.snapshot.last_message = (!output.trim().is_empty()).then_some(output);
+                }
             }
-        }
-        self.notify.notify_waiters();
+            parent_conv_id
+        };
+        self.bump_activity(parent_conv_id.as_deref()).await;
     }
 
     async fn get(
@@ -114,17 +170,25 @@ impl SubAgentRegistry {
         parent_conv_id: &str,
         workspace: Option<String>,
     ) -> anyhow::Result<()> {
-        let conversations = memory
-            .get_child_conversations(parent_conv_id.to_string(), workspace)
-            .await?;
-        let mut hydrated = Vec::new();
-        for conversation in conversations {
-            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
-            if conversation.flow_kind.as_deref() != Some("subagent_v2")
-                && persisted_config.is_none()
-            {
+        let conversations = memory.get_conversations(workspace).await?;
+        let metadata_by_id = conversations
+            .iter()
+            .map(|conversation| (conversation.id.clone(), conversation))
+            .collect::<HashMap<_, _>>();
+        let root_id = std::iter::successors(Some(parent_conv_id.to_string()), |id| {
+            metadata_by_id
+                .get(id)
+                .and_then(|conversation| conversation.parent_conv_id.clone())
+        })
+        .last()
+        .unwrap_or_else(|| parent_conv_id.to_string());
+
+        let mut task_names = HashMap::new();
+        for conversation in &conversations {
+            if conversation.flow_kind.as_deref() != Some("subagent_v2") {
                 continue;
             }
+            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
             let task_name = persisted_config
                 .as_ref()
                 .and_then(|config| config.task_name.clone())
@@ -134,6 +198,73 @@ impl SubAgentRegistry {
                         .split_once(" · ")
                         .map_or_else(|| conversation.title.clone(), |(name, _)| name.to_string())
                 });
+            task_names.insert(conversation.id.clone(), task_name);
+        }
+
+        fn belongs_to_root(
+            id: &str,
+            root_id: &str,
+            metadata_by_id: &HashMap<String, &crate::checkpoint::ConversationMeta>,
+        ) -> bool {
+            let mut current = id;
+            let mut seen = std::collections::HashSet::new();
+            while current != root_id {
+                if !seen.insert(current.to_string()) {
+                    return false;
+                }
+                let Some(parent) = metadata_by_id
+                    .get(current)
+                    .and_then(|conversation| conversation.parent_conv_id.as_deref())
+                else {
+                    return false;
+                };
+                current = parent;
+            }
+            true
+        }
+
+        fn path_for(
+            id: &str,
+            root_id: &str,
+            metadata_by_id: &HashMap<String, &crate::checkpoint::ConversationMeta>,
+            task_names: &HashMap<String, String>,
+            visiting: &mut std::collections::HashSet<String>,
+        ) -> Option<String> {
+            if id == root_id {
+                return Some("/root".to_string());
+            }
+            if !visiting.insert(id.to_string()) {
+                return None;
+            }
+            let parent = metadata_by_id
+                .get(id)
+                .and_then(|conversation| conversation.parent_conv_id.as_deref())?;
+            let parent_path = path_for(parent, root_id, metadata_by_id, task_names, visiting)?;
+            let task_name = task_names.get(id)?;
+            Some(format!("{parent_path}/{task_name}"))
+        }
+
+        let mut hydrated = Vec::new();
+        for conversation in &conversations {
+            if !task_names.contains_key(&conversation.id)
+                || !belongs_to_root(&conversation.id, &root_id, &metadata_by_id)
+            {
+                continue;
+            }
+            let persisted_config = memory.get_subagent_config(conversation.id.clone()).await?;
+            let task_name = task_names
+                .get(&conversation.id)
+                .cloned()
+                .unwrap_or_default();
+            let Some(agent_path) = path_for(
+                &conversation.id,
+                &root_id,
+                &metadata_by_id,
+                &task_names,
+                &mut std::collections::HashSet::new(),
+            ) else {
+                continue;
+            };
             let branches = memory.get_branches(conversation.id.clone()).await?;
             let active_tip = memory
                 .get_active_branch_tip(conversation.id.clone())
@@ -172,10 +303,11 @@ impl SubAgentRegistry {
             };
             hydrated.push((
                 SubAgentSnapshot {
-                    agent_id: conversation.id,
+                    agent_id: conversation.id.clone(),
                     task_name,
+                    agent_path,
                     status: status.to_string(),
-                    parent_conv_id: conversation.parent_conv_id,
+                    parent_conv_id: conversation.parent_conv_id.clone(),
                     last_message: None,
                 },
                 branch_id,
@@ -196,7 +328,7 @@ impl SubAgentRegistry {
                 });
         }
         drop(records);
-        self.notify.notify_waiters();
+        self.bump_activity(Some(parent_conv_id)).await;
         Ok(())
     }
 
@@ -208,7 +340,10 @@ impl SubAgentRegistry {
             .values()
             .filter(|record| record.snapshot.parent_conv_id.as_deref() == Some(parent_conv_id))
             .filter(|record| {
-                path_prefix.is_none_or(|prefix| record.snapshot.task_name.starts_with(prefix))
+                path_prefix.is_none_or(|prefix| {
+                    record.snapshot.agent_path.starts_with(prefix)
+                        || record.snapshot.task_name.starts_with(prefix)
+                })
             })
             .map(|record| record.snapshot.clone())
             .collect::<Vec<_>>();
@@ -226,21 +361,29 @@ impl SubAgentRegistry {
             .count()
     }
 
+    async fn path_for(&self, agent_id: &str) -> Option<String> {
+        self.records
+            .lock()
+            .await
+            .get(agent_id)
+            .map(|record| record.snapshot.agent_path.clone())
+    }
+
     async fn wait_for_update(&self, parent_conv_id: &str, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut notified = Box::pin(self.notify.notified());
-        let before = self.list(parent_conv_id, None).await;
+        let mut activity = self.activity_receiver(parent_conv_id).await;
+        let before = *activity.borrow();
         loop {
-            let changed = tokio::time::timeout_at(deadline, &mut notified).await;
+            if *activity.borrow() != before {
+                return true;
+            }
+            let changed = tokio::time::timeout_at(deadline, activity.changed()).await;
             if changed.is_err() {
                 return false;
             }
-            let next_notification = Box::pin(self.notify.notified());
-            let after = self.list(parent_conv_id, None).await;
-            if after != before {
+            if changed.is_ok() && *activity.borrow_and_update() != before {
                 return true;
             }
-            notified = next_notification;
         }
     }
 }
@@ -409,6 +552,10 @@ fn forked_checkpoint(mut data: CheckpointData, fork_turns: Option<&str>) -> Chec
             flow: None,
         };
     }
+    // File-change records belong to the originating conversation checkpoint.
+    // A child fork receives the message history, while its own terminal turn
+    // must create and own any new file-change records.
+    data.file_change_ids.clear();
     if !mode.eq_ignore_ascii_case("all") {
         if let Ok(turns) = mode.parse::<usize>() {
             let user_positions = data
@@ -452,8 +599,15 @@ fn resolve_model_binding(
     config: &Config,
     model: Option<&str>,
 ) -> Result<Option<ChatModelBinding>, ToolCallError> {
-    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
-        return Ok(None);
+    let requested = model.map(str::trim).filter(|model| !model.is_empty());
+    let inherited = (!config.defaults.chat_model.provider_id.trim().is_empty()
+        && !config.defaults.chat_model.model.trim().is_empty())
+    .then(|| ChatModelBinding {
+        provider_id: config.defaults.chat_model.provider_id.clone(),
+        model: config.defaults.chat_model.model.clone(),
+    });
+    let Some(model) = requested else {
+        return Ok(inherited);
     };
     let provider = config
         .providers
@@ -478,6 +632,32 @@ async fn set_durable_flow_status(context: &MultiAgentV2ToolContext, agent_id: &s
             tracing::warn!(agent_id, %error, "failed to persist sub-agent flow status");
         }
     }
+}
+
+async fn emit_subagent_activity(
+    runtime: &Arc<OpenAgentRuntime>,
+    registry: &SubAgentRegistry,
+    agent_id: &str,
+    kind: &str,
+) {
+    let Some((snapshot, _, _, _, _)) = registry.get(agent_id).await else {
+        return;
+    };
+    runtime
+        .state()
+        .events
+        .emit(
+            "subagent-activity",
+            serde_json::json!({
+                "parent_conv_id": snapshot.parent_conv_id,
+                "agent_id": snapshot.agent_id,
+                "agent_path": snapshot.agent_path,
+                "task_name": snapshot.task_name,
+                "status": snapshot.status,
+                "kind": kind,
+            }),
+        )
+        .ok();
 }
 
 async fn spawn_agent(
@@ -528,6 +708,11 @@ async fn spawn_agent(
             "task_name '{task_name}' is already in use"
         )));
     }
+    let parent_agent_path = registry
+        .path_for(&parent_conv_id)
+        .await
+        .unwrap_or_else(|| "/root".to_string());
+    let agent_path = format!("{parent_agent_path}/{task_name}");
     let role = match args.agent_type.as_deref() {
         Some(role_name) => find_role(&context.conversation_memory, Some(role_name)).await?,
         None => inherited_parent_role(&context.conversation_memory, &parent_conv_id).await?,
@@ -546,11 +731,20 @@ async fn spawn_agent(
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
         if let Some(parent_tip) = parent_tip {
-            store
-                .get_checkpoint(parent_tip)
+            let durable = store
+                .get_checkpoint(parent_tip.clone())
                 .await
                 .map_err(|error| ToolCallError(error.to_string()))?
-                .map(|(meta, data)| (meta.checkpoint_id, data))
+                .map(|(meta, data)| (meta.checkpoint_id, data));
+            let live = runtime
+                .state()
+                .conversation_snapshots
+                .lock()
+                .await
+                .get(&parent_conv_id)
+                .cloned()
+                .map(|data| (parent_tip, data));
+            live.or(durable)
         } else {
             None
         }
@@ -657,6 +851,26 @@ async fn spawn_agent(
     let child_cancellation =
         register_child_cancellation(&context.cancel_flags, Some(&parent_conv_id), &sub_conv_id)
             .await;
+    let initial_status = if child_cancellation.is_cancelled() {
+        "interrupted"
+    } else {
+        "running"
+    };
+    registry
+        .insert(
+            SubAgentSnapshot {
+                agent_id: sub_conv_id.clone(),
+                task_name: task_name.clone(),
+                agent_path: agent_path.clone(),
+                status: initial_status.to_string(),
+                parent_conv_id: Some(parent_conv_id.clone()),
+                last_message: None,
+            },
+            branch_id.clone(),
+            model_binding.clone(),
+            args.reasoning_effort,
+        )
+        .await;
     runtime
         .state()
         .events
@@ -668,6 +882,7 @@ async fn spawn_agent(
                 "title": title,
                 "task": task,
                 "task_name": task_name,
+                "agent_path": agent_path,
                 "role_id": role.as_ref().map(|role| role.id.clone()),
                 "task_msg_id": task_msg_id,
                 "asst_msg_id": asst_msg_id,
@@ -678,20 +893,27 @@ async fn spawn_agent(
             }),
         )
         .ok();
-    registry
-        .insert(
-            SubAgentSnapshot {
-                agent_id: sub_conv_id.clone(),
-                task_name: task_name.clone(),
-                status: "running".to_string(),
-                parent_conv_id: Some(parent_conv_id.clone()),
-                last_message: None,
-            },
-            branch_id.clone(),
-            model_binding.clone(),
-            args.reasoning_effort,
-        )
-        .await;
+    if child_cancellation.is_cancelled() {
+        set_durable_flow_status(context, &sub_conv_id, "interrupted").await;
+        runtime
+            .state()
+            .events
+            .emit(
+                "subagent-stopped",
+                serde_json::json!({
+                    "agent_id": sub_conv_id.clone(),
+                    "status": "interrupted",
+                    "agent_path": agent_path,
+                    "branch_id": branch_id,
+                }),
+            )
+            .ok();
+        return Ok(SpawnAgentResult {
+            agent_id: sub_conv_id,
+            task_name,
+            status: "interrupted".to_string(),
+        });
+    }
 
     let user_message = ChatMessageRecord {
         id: task_msg_id.clone(),
@@ -799,6 +1021,13 @@ async fn spawn_agent(
                 }),
             )
             .ok();
+        emit_subagent_activity(
+            &runtime_for_task,
+            &registry_for_task,
+            &task_agent_id,
+            "completed",
+        )
+        .await;
     });
     Ok(SpawnAgentResult {
         agent_id: sub_conv_id,
@@ -985,9 +1214,16 @@ impl Tool for InterruptAgentTool {
             .events
             .emit(
                 "subagent-stopped",
-                serde_json::json!({ "agent_id": target.0.agent_id, "status": "interrupted" }),
+                serde_json::json!({ "agent_id": target.0.agent_id.clone(), "agent_path": target.0.agent_path.clone(), "status": "interrupted" }),
             )
             .ok();
+        emit_subagent_activity(
+            &runtime,
+            &runtime.state().subagent_registry,
+            &target.0.agent_id,
+            "interrupted",
+        )
+        .await;
         Ok(InterruptAgentResult { previous_status })
     }
 }
@@ -1066,6 +1302,18 @@ impl Tool for FollowupTaskTool {
                 if !flag.enqueue_user_message(message).await {
                     return Err(ToolCallError("Target agent is interrupted".to_string()));
                 }
+                runtime
+                    .state()
+                    .subagent_registry
+                    .bump_activity(target.0.parent_conv_id.as_deref())
+                    .await;
+                emit_subagent_activity(
+                    &runtime,
+                    &runtime.state().subagent_registry,
+                    &target.0.agent_id,
+                    "message",
+                )
+                .await;
                 return Ok(FollowupTaskResult {
                     agent_id: target.0.agent_id,
                     queued: true,
@@ -1198,12 +1446,19 @@ impl Tool for FollowupTaskTool {
                 .emit(
                     "subagent-stopped",
                     serde_json::json!({
-                        "agent_id": agent_id,
+                        "agent_id": agent_id.clone(),
                         "status": status,
                         "branch_id": branch_id,
                     }),
                 )
                 .ok();
+            emit_subagent_activity(
+                &runtime_for_task,
+                &registry_for_task,
+                &agent_id,
+                "completed",
+            )
+            .await;
         });
         Ok(FollowupTaskResult {
             agent_id: target.0.agent_id,
@@ -1271,20 +1526,42 @@ impl Tool for SendMessageTool {
             if !flag.enqueue_user_message(message).await {
                 return Err(ToolCallError("Target agent is interrupted".to_string()));
             }
+            runtime
+                .state()
+                .subagent_registry
+                .bump_activity(target.0.parent_conv_id.as_deref())
+                .await;
+            emit_subagent_activity(
+                &runtime,
+                &runtime.state().subagent_registry,
+                &target.0.agent_id,
+                "message",
+            )
+            .await;
             return Ok(FollowupTaskResult {
                 agent_id: target.0.agent_id,
                 queued: true,
             });
         }
-        FollowupTaskTool(self.0.clone())
-            .call(
-                _context,
-                FollowupTaskArgs {
-                    target: args.target,
-                    message,
-                },
-            )
-            .await
+        if !flag.enqueue_user_message(message).await {
+            return Err(ToolCallError("Target agent is interrupted".to_string()));
+        }
+        runtime
+            .state()
+            .subagent_registry
+            .bump_activity(target.0.parent_conv_id.as_deref())
+            .await;
+        emit_subagent_activity(
+            &runtime,
+            &runtime.state().subagent_registry,
+            &target.0.agent_id,
+            "message",
+        )
+        .await;
+        Ok(FollowupTaskResult {
+            agent_id: target.0.agent_id,
+            queued: true,
+        })
     }
 }
 
@@ -1308,27 +1585,67 @@ async fn resolve_target(
         return Err(ToolCallError("target is empty".to_string()));
     }
     context.hydrate_registry(parent_conv_id).await?;
-    let agents = runtime
-        .state()
-        .subagent_registry
-        .list(parent_conv_id, None)
-        .await;
-    let snapshot = agents
-        .into_iter()
-        .find(|agent| agent.agent_id == target || agent.task_name == target)
-        .ok_or_else(|| ToolCallError(format!("Unknown child agent '{target}'")))?;
-    runtime
-        .state()
-        .subagent_registry
-        .get(&snapshot.agent_id)
-        .await
-        .ok_or_else(|| ToolCallError(format!("Unknown child agent '{target}'")))
+    let registry = &runtime.state().subagent_registry;
+    let records = registry.records.lock().await;
+    let current_path = records
+        .get(parent_conv_id)
+        .map(|record| record.snapshot.agent_path.clone())
+        .unwrap_or_else(|| "/root".to_string());
+
+    fn top_agent_id(agent_id: &str, records: &HashMap<String, SubAgentRecord>) -> String {
+        let mut current = agent_id.to_string();
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(current.clone()) {
+            let Some(parent) = records
+                .get(&current)
+                .and_then(|record| record.snapshot.parent_conv_id.clone())
+            else {
+                break;
+            };
+            current = parent;
+            if !records.contains_key(&current) {
+                break;
+            }
+        }
+        current
+    }
+
+    let current_root = top_agent_id(parent_conv_id, &records);
+    let direct = records.values().find(|record| {
+        record.snapshot.parent_conv_id.as_deref() == Some(parent_conv_id)
+            && (record.snapshot.agent_id == target || record.snapshot.task_name == target)
+    });
+    let selected = direct
+        .or_else(|| {
+            records.values().find(|record| {
+                record.snapshot.agent_id == target
+                    && top_agent_id(&record.snapshot.agent_id, &records) == current_root
+            })
+        })
+        .or_else(|| {
+            let path = normalize_agent_path(&current_path, target)?;
+            records.values().find(|record| {
+                record.snapshot.agent_path == path
+                    && top_agent_id(&record.snapshot.agent_id, &records) == current_root
+            })
+        });
+    let record =
+        selected.ok_or_else(|| ToolCallError(format!("Unknown child agent '{target}'")))?;
+    Ok((
+        record.snapshot.clone(),
+        record.output.clone(),
+        record.branch_id.clone(),
+        record.model_binding.clone(),
+        record.reasoning_effort,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_fork_turns;
+    use super::{normalize_agent_path, validate_fork_turns, SubAgentRegistry, SubAgentSnapshot};
     use crate::config::MultiAgentV2Config;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn v2_fork_turns_accepts_codex_values() {
@@ -1345,5 +1662,55 @@ mod tests {
             MultiAgentV2Config::default().default_wait_timeout_ms,
             30_000
         );
+    }
+
+    #[test]
+    fn agent_paths_support_canonical_and_ancestor_relative_references() {
+        assert_eq!(
+            normalize_agent_path("/root/worker/parser", "/root/reviewer"),
+            Some("/root/reviewer".to_string())
+        );
+        assert_eq!(
+            normalize_agent_path("/root/worker/parser", "../../reviewer"),
+            Some("/root/reviewer".to_string())
+        );
+        assert_eq!(normalize_agent_path("/root", "../../escape"), None);
+        assert_eq!(
+            normalize_agent_path("/root", "bad/name!"),
+            Some("/root/bad/name!".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_activity_does_not_lose_a_notification_before_subscription() {
+        let registry = Arc::new(SubAgentRegistry::default());
+        registry
+            .insert(
+                SubAgentSnapshot {
+                    agent_id: "child".to_string(),
+                    task_name: "child".to_string(),
+                    agent_path: "/root/child".to_string(),
+                    status: "running".to_string(),
+                    parent_conv_id: Some("parent".to_string()),
+                    last_message: None,
+                },
+                "branch".to_string(),
+                None,
+                None,
+            )
+            .await;
+        let waiter = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                registry
+                    .wait_for_update("parent", Duration::from_millis(50))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        registry
+            .update("child", "completed", Some("done".to_string()))
+            .await;
+        assert!(waiter.await.expect("waiter task should finish"));
     }
 }
