@@ -500,8 +500,16 @@ pub fn builtin_plugin_for_tool(tool: &str) -> Option<&'static BuiltinAgentPlugin
 }
 
 pub fn builtin_tool_enabled(config: &crate::config::Config, tool: &str) -> bool {
-    builtin_plugin_for_tool(tool)
-        .is_none_or(|plugin| crate::config::agent_plugin_enabled(config, plugin.id))
+    let Some(plugin) = builtin_plugin_for_tool(tool) else {
+        return true;
+    };
+    if plugin.id == MULTI_AGENT_V2_ID {
+        // Multi-Agent V2 is a Runtime capability, not a user-manageable
+        // plugin. Its dedicated Runtime switch is the only admission gate;
+        // ignore stale entries left in the former plugin settings map.
+        return config.multi_agent_v2.enabled;
+    }
+    crate::config::agent_plugin_enabled(config, plugin.id)
 }
 
 /// The admission rule for one Runtime command. Registry ownership wins over
@@ -5139,9 +5147,13 @@ mod tests {
         config
             .agent_plugins_enabled
             .insert("goal".to_string(), false);
+        config
+            .agent_plugins_enabled
+            .insert(MULTI_AGENT_V2_ID.to_string(), false);
         assert!(builtin_tool_enabled(&config, "create_goal"));
         assert!(builtin_tool_enabled(&config, "chat_group_send_message"));
         assert!(builtin_tool_enabled(&config, "exec_command"));
+        assert!(builtin_tool_enabled(&config, "spawn_agent"));
         config.multi_agent_v2.enabled = false;
         assert!(!builtin_tool_enabled(&config, "spawn_agent"));
         assert!(builtin_plugin("missing").is_none());

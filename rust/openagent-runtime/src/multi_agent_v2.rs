@@ -28,6 +28,26 @@ fn now_millis() -> i64 {
         .as_millis() as i64
 }
 
+/// The Codex V2 collaboration contract is part of the model-facing Runtime
+/// prompt. Keep it separate from plugin metadata so the model can use the
+/// built-in tools even when no Agent Plugin is installed.
+pub(crate) fn usage_hint(language: &str, subagent: bool) -> &'static str {
+    match (language == "en", subagent) {
+        (true, false) => {
+            "## Multi-Agent Collaboration\n\nYou are `/root`, the primary agent for this conversation. For complex work with independent, well-bounded subtasks or a useful independent review, delegate with `spawn_agent`; use a unique `task_name`, then coordinate with `list_agents`, `wait_agent`, `send_message`, `followup_task`, and `interrupt_agent`. Keep simple work in the current turn and do not split it for ceremony. Child agents share the current workspace, so coordinate ownership and combine their results before replying to the user. Agent roles are optional configuration; `search_roles` and `create_role` are not required to spawn a child agent."
+        }
+        (false, false) => {
+            "## 多智能体协作\n\n你是当前会话的 `/root` 主智能体。对于复杂、边界清晰且可以并行处理的子任务，或需要独立审查的工作，使用 `spawn_agent` 委托；为每个子代理使用唯一的 `task_name`，再用 `list_agents`、`wait_agent`、`send_message`、`followup_task` 和 `interrupt_agent` 协调。简单任务直接在当前回合完成，不要为了形式拆分。子代理共享当前工作区，最终需要整合结果后再回复用户。智能体角色只是可选配置；调用 `search_roles` 或 `create_role` 不是创建子代理的前置条件。"
+        }
+        (true, true) => {
+            "## Multi-Agent Collaboration\n\nYou are a child agent in a Codex-style agent tree. Complete the assigned task independently, keep your work scoped to the request, and report a concise result in your final response for the parent agent. You may spawn descendants for clearly separable work when useful; use the agent paths and coordination tools to communicate with the parent and sibling agents."
+        }
+        (false, true) => {
+            "## 多智能体协作\n\n你是 Codex 风格智能体树中的子代理。独立完成分配的任务，保持改动范围与请求一致，并在最终回复中向父代理报告简洁结果。对于边界清晰的子任务，可以继续创建后代代理；使用智能体路径和协作工具与父代理及兄弟代理沟通。"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct SubAgentSnapshot {
     pub agent_id: String,
@@ -1642,10 +1662,20 @@ async fn resolve_target(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_agent_path, validate_fork_turns, SubAgentRegistry, SubAgentSnapshot};
+    use super::{
+        normalize_agent_path, usage_hint, validate_fork_turns, SubAgentRegistry, SubAgentSnapshot,
+    };
     use crate::config::MultiAgentV2Config;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn usage_hint_identifies_root_and_child_agents() {
+        assert!(usage_hint("zh", false).contains("/root"));
+        assert!(usage_hint("zh", false).contains("spawn_agent"));
+        assert!(usage_hint("zh", true).contains("子代理"));
+        assert!(usage_hint("en", true).contains("child agent"));
+    }
 
     #[test]
     fn v2_fork_turns_accepts_codex_values() {

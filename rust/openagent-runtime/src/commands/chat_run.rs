@@ -604,6 +604,12 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         active_role.as_ref(),
     )
     .await;
+    if config.multi_agent_v2.enabled {
+        let subagent = matches!(run_kind, "subagent_v2" | "subagent_v2_followup");
+        let hint = crate::multi_agent_v2::usage_hint(config.language.as_str(), subagent);
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(hint);
+    }
     if let Some(suffix) = run_profile.system_prompt_suffix.as_deref() {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(suffix);

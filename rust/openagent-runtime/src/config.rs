@@ -772,6 +772,9 @@ impl Default for MultiAgentV2Config {
 /// registry entry owns the product setting that is its own legacy fallback, so
 /// this function carries no second table of capability names.
 pub fn agent_plugin_enabled(config: &Config, plugin_id: &str) -> bool {
+    if plugin_id == crate::agent_plugins::MULTI_AGENT_V2_ID {
+        return config.multi_agent_v2.enabled;
+    }
     if let Some(enabled) = config.agent_plugins_enabled.get(plugin_id) {
         return *enabled;
     }
@@ -959,7 +962,8 @@ pub fn normalize_config(config: &mut Config) {
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
     config.agent_plugins_enabled.retain(|id, _| {
         let bytes = id.as_bytes();
-        (1..=64).contains(&bytes.len())
+        id != crate::agent_plugins::MULTI_AGENT_V2_ID
+            && (1..=64).contains(&bytes.len())
             && bytes.iter().all(|byte| {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
             })
@@ -1944,6 +1948,9 @@ network = "restricted"
         config
             .agent_plugins_enabled
             .insert("../escape".into(), false);
+        config
+            .agent_plugins_enabled
+            .insert(crate::agent_plugins::MULTI_AGENT_V2_ID.into(), false);
         normalize_config(&mut config);
 
         assert_eq!(
@@ -1952,6 +1959,9 @@ network = "restricted"
         );
         assert!(!config.agent_plugins_enabled.contains_key("Bad Plugin"));
         assert!(!config.agent_plugins_enabled.contains_key("../escape"));
+        assert!(!config
+            .agent_plugins_enabled
+            .contains_key(crate::agent_plugins::MULTI_AGENT_V2_ID));
 
         assert!(!agent_plugin_enabled(&config, "demo-plugin"));
         assert!(agent_plugin_enabled(&config, "goal"));
