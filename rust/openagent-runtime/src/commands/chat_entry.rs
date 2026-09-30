@@ -130,6 +130,33 @@ pub(super) async fn submit_agent_input_impl(
                     AgentCommand::Graph => "/graph",
                     AgentCommand::Compact => unreachable!(),
                 };
+                // A published product package owns the capability whenever its
+                // runtime-bound flow is installed. The standard package gets
+                // the same short product command for compatibility, while the
+                // Runtime only supplies the generic flow loop and checkpoint
+                // mechanics. The local implementation remains a migration
+                // fallback until the corresponding package is available.
+                let builtin_id = command_name.trim_start_matches('/');
+                if let Some(flow) =
+                    resolve_installed_builtin_flow_invocation(state, builtin_id, &argument).await?
+                {
+                    return run_plugin_flow(
+                        runtime,
+                        state,
+                        flow,
+                        conv_id,
+                        original_text,
+                        parent_checkpoint_id,
+                        branch_id,
+                        attachment_paths,
+                        contexts,
+                        model_binding,
+                        user_message_id,
+                        assistant_message_id,
+                    )
+                    .await
+                    .map(|_| SubmissionOutcome::RunCompleted);
+                }
                 let kind = crate::agent_plugins::builtin_plugin_for_command(command_name)
                     .filter(|plugin| {
                         matches!(
@@ -163,6 +190,34 @@ pub(super) async fn submit_agent_input_impl(
             "slash command maps to a client action and cannot start an agent run: {action:?}"
         )),
     }
+}
+
+async fn resolve_installed_builtin_flow_invocation(
+    state: &AppState,
+    builtin_id: &str,
+    argument_text: &str,
+) -> Result<Option<ResolvedPluginFlow>, String> {
+    let Some(roots) = state.agent_plugin_roots.as_ref() else {
+        return Ok(None);
+    };
+    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let launch = state.plugin_process_launch().await;
+    let Some(flow) = crate::agent_plugins::resolve_installed_builtin_flow(
+        &roots.packages,
+        &roots.data,
+        &enabled_plugins,
+        &launch,
+        builtin_id,
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    validate_plugin_argument(&flow.name, &flow.argument, argument_text)?;
+    Ok(Some(ResolvedPluginFlow {
+        flow,
+        argument_text: argument_text.to_string(),
+    }))
 }
 
 struct ResolvedPluginCommand {

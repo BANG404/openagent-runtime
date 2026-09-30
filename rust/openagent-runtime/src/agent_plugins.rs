@@ -3638,6 +3638,47 @@ pub async fn resolve_installed_plugin_flow(
     })
 }
 
+/// Resolve the conventional slash command owned by a published product
+/// package. A runtime-bound package keeps its public product id (`goal`,
+/// `graph`, and so on) while the portable flow remains namespaced as
+/// `<plugin>:<flow>`. The alias is resolved only when the installed package
+/// declares the matching trusted runtime binding; an unrelated package cannot
+/// claim a product command by reusing its name.
+pub async fn resolve_installed_builtin_flow(
+    packages_root: &Path,
+    data_root: &Path,
+    enabled_plugins: &std::collections::BTreeMap<String, bool>,
+    launch: &PluginProcessLaunch,
+    builtin_id: &str,
+) -> Option<InstalledPluginFlow> {
+    let flow_name = format!("{builtin_id}:{builtin_id}");
+    let installed = load_installed_plugins(packages_root, data_root).await;
+    let package_has_flow = installed.iter().any(|plugin| {
+        plugin.summary.id == builtin_id
+            && plugin.summary.runtime.as_deref() == Some(builtin_id)
+            && enabled_plugins.get(builtin_id).copied().unwrap_or(true)
+            && plugin.summary.error.is_none()
+            && plugin
+                .flows
+                .iter()
+                .any(|flow| flow.summary.name == flow_name)
+    });
+    if !package_has_flow {
+        return None;
+    }
+
+    // Resolve again through the canonical path-checking function. This keeps
+    // the alias from becoming a second executable-resolution implementation.
+    resolve_installed_plugin_flow(
+        packages_root,
+        data_root,
+        enabled_plugins,
+        launch,
+        &flow_name,
+    )
+    .await
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubLatestRelease {
     tag_name: String,
@@ -5279,6 +5320,37 @@ mod tests {
         let serialized = serde_json::to_value(flow).unwrap();
         assert!(serialized.get("step").is_none());
         assert!(serialized.get("timeout_secs").is_none());
+    }
+
+    #[tokio::test]
+    async fn resolves_a_runtime_bound_flow_through_its_product_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("goal");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"runtime":"goal","flows":[{{"id":"goal","label":"Goal","description":"Work an objective","argument":"required_text","step":"bin/goal-step.mjs"}}]}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/goal-step.mjs"), "export {};\n");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let launch = PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::workspace_write(),
+            Some(workspace),
+            None,
+        );
+
+        let resolved = resolve_installed_builtin_flow(&packages, &data, &enabled, &launch, "goal")
+            .await
+            .expect("a runtime-bound package flow should own /goal");
+        assert_eq!(resolved.plugin_id, "goal");
+        assert_eq!(resolved.name, "goal:goal");
+        assert_eq!(resolved.flow_id, "plugin:goal:goal");
+        assert!(resolved.step.contains("goal-step.mjs"));
     }
 
     #[test]

@@ -1769,8 +1769,42 @@ pub async fn compose_tool_server_for_role_with_embedding(
         server: Arc::new(Mutex::new(None)),
         mounted: Arc::new(Mutex::new(HashSet::new())),
     };
+    // A published product package is the owner of its declared MCP names. A
+    // matching built-in descriptor may still be present for compatibility, but
+    // it must not win the name collision or make the package implementation
+    // unreachable. Collect the enabled plugin names before composing the base
+    // registry so the package tool is mounted directly below.
+    let mut plugin_owned_names = HashSet::new();
+    for connection in connections {
+        let is_plugin_owned =
+            connection.plugin_owned || connection.server_id.starts_with("plugin:");
+        if !is_plugin_owned {
+            continue;
+        }
+        let definitions = connection
+            .tool_source
+            .tool_server
+            .get_tool_defs(None)
+            .await
+            .unwrap_or_default();
+        plugin_owned_names.extend(
+            definitions
+                .into_iter()
+                .filter(|definition| {
+                    definition.name != TOOL_LOAD_NAME
+                        && !connection
+                            .tool_source
+                            .disabled_tools
+                            .contains(&definition.name)
+                })
+                .map(|definition| definition.name),
+        );
+    }
     let mut composed = ToolServer::new();
     for definition in base.get_tool_defs(None).await.unwrap_or_default() {
+        if plugin_owned_names.contains(&definition.name) {
+            continue;
+        }
         match proxy_tool(definition, base.clone()) {
             Ok(tool) => composed = composed.dynamic_tool(tool),
             Err(error) => tracing::warn!(error, "skipping invalid built-in tool definition"),
@@ -2398,6 +2432,57 @@ mod tests {
             .await;
         assert!(plugin.is_success());
         assert_eq!(plugin.output().render(), "plugin");
+    }
+
+    #[tokio::test]
+    async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
+        let base = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "update_goal",
+                "Legacy Goal tool",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("legacy")) }),
+            ))
+            .run();
+        let plugin_tools = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "update_goal",
+                "Package Goal tool",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("package")) }),
+            ))
+            .run();
+        let plugin_connection = McpConnectionHandle {
+            server_id: "plugin:goal:goal".into(),
+            plugin_owned: false,
+            tool_source: McpToolSource {
+                tool_server: plugin_tools,
+                disabled_tools: HashSet::new(),
+            },
+            ui_tools: Arc::new(Mutex::new(HashMap::new())),
+            peer: Arc::new(Mutex::new(None)),
+            shutdown_tx: None,
+            task: tokio::spawn(async {}),
+        };
+
+        let composed = compose_tool_server(base, &[plugin_connection]).await;
+        let definitions = composed
+            .get_tool_defs(None)
+            .await
+            .expect("composed definitions");
+        assert_eq!(
+            definitions
+                .iter()
+                .filter(|definition| definition.name == "update_goal")
+                .count(),
+            1,
+            "the package owns the name without a disambiguated legacy copy"
+        );
+        let result = composed
+            .execute("update_goal", "{}", &mut ToolContext::new())
+            .await;
+        assert!(result.is_success());
+        assert_eq!(result.output().render(), "package");
     }
 
     #[tokio::test]
