@@ -80,7 +80,7 @@ pub struct SubAgentPersistedConfig {
     pub model_binding: Option<String>,
     pub reasoning_effort: Option<String>,
 }
-const CURRENT_SCHEMA_VERSION: i64 = 9;
+const CURRENT_SCHEMA_VERSION: i64 = 10;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -894,7 +894,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=8).contains(&version) {
+        if (1..=9).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -4301,6 +4301,34 @@ mod tests {
         assert!(!migration_backup_path(&memory.db_path, CURRENT_SCHEMA_VERSION).exists());
         assert!(!schema_object_exists(&conn, "table", "chat_groups").unwrap());
         assert!(!schema_object_exists(&conn, "table", "chat_group_messages").unwrap());
+
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn schema_v9_migration_adds_subagent_config_storage() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-schema-v9-subagent-config-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        let db_path = memory.db_path.clone();
+        drop(memory);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE subagent_configs;
+             PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+        let conn = Connection::open(&migrated.db_path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        validate_current_schema(&conn).unwrap();
+        assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
 
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
