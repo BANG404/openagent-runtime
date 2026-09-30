@@ -43,14 +43,14 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     ))
 }
 
-/// Merge the builtin registry projection with the installed packages.
+/// Merge the trusted capability registry projection with installed packages.
 ///
-/// Every builtin claims an installed overlay: a package whose id and declared
-/// runtime both name that builtin. The overlay supplies the package's own
-/// skills, MCP servers, commands, and daemon while the Runtime keeps owning
-/// durable state, permissions, and execution, and `builtin` stays true so the
-/// card keeps its product identity. Installed packages without a claim follow
-/// the builtins, sorted by name.
+/// A runtime-bound package is the product capability's public implementation,
+/// so it replaces the registry-only card instead of being merged into a
+/// `builtin: true` projection. The registry remains an internal ownership and
+/// lifecycle table; the settings surface must be able to uninstall and update
+/// the package that supplies the behavior. Installed packages without a claim
+/// follow the capability cards, sorted by name.
 ///
 /// `builtins` is the registry projection, so claiming overlays by walking it
 /// covers every product capability. A second hardcoded id list would silently
@@ -78,41 +78,20 @@ fn merge_builtin_and_installed_plugins(
             plugin.id == builtin.id && plugin.runtime.as_deref() == Some(builtin.id.as_str())
         });
         if let Some(index) = claimed {
-            let overlay = installed.remove(index);
-            builtin.path = overlay.path;
-            builtin.version = overlay.version.or(builtin.version);
-            builtin.repository = overlay.repository.or(builtin.repository);
-            builtin.homepage = overlay.homepage.or(builtin.homepage);
-            builtin.license = overlay.license.or(builtin.license);
-            builtin.author = overlay.author.or(builtin.author);
-            builtin.keywords = overlay.keywords;
-            // Capabilities are a union rather than a concatenation. The builtin
-            // names what the Runtime owns for that product capability and the
-            // package names what it ships, so a package that restates a product
-            // token is saying something true, and the merged declaration should
-            // read as the set it means. Today's consumers match with `any` and
-            // the plugin card does not render this list, so the repetition was
-            // inert; the exposed summary is what would have carried it forward.
-            for capability in overlay.capabilities {
-                if !builtin.capabilities.contains(&capability) {
-                    builtin.capabilities.push(capability);
-                }
-            }
-            builtin.commands.extend(overlay.commands);
-            builtin.command_specs.extend(overlay.command_specs);
-            // Flows are package behavior rather than product identity: the
-            // Runtime owns the loop and the package owns every decision inside
-            // it, so an overlay's list replaces the builtin's instead of
-            // extending it, exactly like its skills and MCP servers.
-            builtin.flows = overlay.flows;
-            builtin.message_policies.extend(overlay.message_policies);
-            builtin.skills = overlay.skills;
-            builtin.mcp_servers = overlay.mcp_servers;
-            builtin.sidebar_views = overlay.sidebar_views;
-            builtin.automation_hooks = overlay.automation_hooks;
-            builtin.daemon = overlay.daemon.or(builtin.daemon);
-            builtin.warnings = overlay.warnings;
-            builtin.error = overlay.error;
+            let mut package = installed.remove(index);
+            package.enabled = config
+                .agent_plugins_enabled
+                .get(&package.id)
+                .copied()
+                .unwrap_or(builtin.enabled);
+            // A package may omit descriptive provenance while still claiming a
+            // trusted product identity. Keep the registry's repository and
+            // description as display fallbacks without importing any runtime
+            // component or marking the package as builtin.
+            package.repository = package.repository.or(builtin.repository);
+            package.description = package.description.or(builtin.description);
+            plugins.push(package);
+            continue;
         }
         builtin.enabled = config
             .agent_plugins_enabled
@@ -334,7 +313,7 @@ mod tests {
         for (index, id) in ids.iter().enumerate() {
             let plugin = &plugins[index];
             assert_eq!(plugin.id, *id, "registry order is the card order");
-            assert!(plugin.builtin, "the card keeps its product identity");
+            assert!(!plugin.builtin, "the installed package owns the card");
             assert_eq!(plugin.path, format!("package://{id}"), "the package wins");
             assert!(
                 plugin
@@ -358,10 +337,9 @@ mod tests {
     }
 
     #[test]
-    fn a_claimed_overlay_unions_capabilities_without_repeating_them() {
-        // The product packages may name their own components beside the product
-        // capability the builtin already names, so the merged list is a set with
-        // the builtin's tokens first.
+    fn a_claimed_package_keeps_its_declared_capabilities() {
+        // The package card exposes the package declaration directly. The
+        // trusted registry remains internal and is not merged into the card.
         let mut overlay = installed_plugin("chat-groups", Some("chat-groups"));
         overlay.capabilities = vec!["chat-groups".to_string(), "skills".to_string()];
         let plugins = merged(vec![overlay], &Config::default());
@@ -377,8 +355,8 @@ mod tests {
 
     #[test]
     fn a_claimed_overlay_replaces_rather_than_extends_package_lists() {
-        // The builtin cua-driver card carries its own MCP entry. An installed
-        // overlay owns that list, so an empty overlay list must clear it.
+        // The registry-only Cua card carries a compatibility MCP entry. An
+        // installed package owns the card, so an empty package list stays empty.
         let plugins = merged(
             vec![installed_plugin("cua-driver", Some("cua-driver"))],
             &Config::default(),
@@ -386,7 +364,8 @@ mod tests {
         let cua = plugins
             .iter()
             .find(|plugin| plugin.id == "cua-driver")
-            .expect("the builtin stays present");
+            .expect("the package stays present");
+        assert!(!cua.builtin);
         assert!(
             cua.mcp_servers.is_empty(),
             "package-owned component lists replace the builtin's"
@@ -395,10 +374,8 @@ mod tests {
 
     #[test]
     fn a_claimed_overlay_supplies_the_package_provenance() {
-        // The builtin registration is product code with no manifest of its own,
-        // so an installed overlay is the only source of published provenance:
-        // the card must show the package's homepage, license, author, and
-        // keywords rather than losing them at the merge.
+        // The installed package is the source of published provenance: the card
+        // must show its homepage, license, author, and keywords directly.
         let plugins = merged(
             vec![installed_plugin("goal", Some("goal"))],
             &Config::default(),
