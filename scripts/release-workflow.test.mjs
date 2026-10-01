@@ -12,9 +12,6 @@ const prepareWorkflow = readFileSync(
 const internalClientPackage = JSON.parse(
   readFileSync(new URL("../typescript/package.json", import.meta.url), "utf8"),
 );
-const harnessPackage = JSON.parse(
-  readFileSync(new URL("../harness-typescript/package.json", import.meta.url), "utf8"),
-);
 
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
@@ -56,9 +53,7 @@ test("SDK tags are created only after full public qualification", () => {
 
 test("SDK publication reuses full qualification instead of repeating source validation", () => {
   const metadataVerification = workflow.indexOf("name: Verify release metadata");
-  const harnessPublish = workflow.indexOf("publish-harness:");
   assert.ok(metadataVerification >= 0);
-  assert.ok(harnessPublish > metadataVerification);
   assert.match(workflow, /node scripts\/release\.mjs --verify-tag/);
   assert.match(workflow, /repository: BANG404\/openagent/);
   assert.match(workflow, /pattern: sdk-development-runtime-\*/);
@@ -71,43 +66,25 @@ test("SDK publication reuses full qualification instead of repeating source vali
   assert.doesNotMatch(workflow, /cargo test --workspace/);
   assert.doesNotMatch(workflow, /cargo build --release -p openagent-server/);
   assert.doesNotMatch(workflow, /OPENAGENT_SERVER_BINARY/);
+  assert.doesNotMatch(workflow, /harness-typescript|verify-harness|publish-harness/i);
 });
 
-test("host-driven staging validates release artifacts without publishing them", () => {
+test("host-driven staging validates Runtime artifacts without publishing an npm client", () => {
   assert.match(workflow, /SDK_RELEASE_OPERATION:/);
-  assert.match(workflow, /verify-harness:/);
-  assert.match(workflow, /npm pack --dry-run --json/);
   assert.match(workflow, /name: Upload staged SDK Runtime candidate/);
   assert.match(workflow, /name: sdk-release-candidate-\$\{\{ env\.SDK_RELEASE_TAG \}\}/);
   assert.match(
     workflow,
-    /publish-harness:[\s\S]*?if: github\.event_name != 'workflow_dispatch' \|\| inputs\.operation == 'publish'/,
-  );
-  assert.match(
-    workflow,
     /name: Publish private core binaries\r?\n        if: env\.SDK_RELEASE_OPERATION == 'publish'/,
   );
+  assert.doesNotMatch(workflow, /npm|harness/i);
 });
 
-test("SDK publication uses npm Trusted Publishing only for the Harness client", () => {
-  assert.match(
-    workflow,
-    /publish-harness:[\s\S]*?runs-on: ubuntu-latest\r?\n    environment: npm\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write/,
-  );
-  assert.match(workflow, /node-version: 24\.15\.0/);
-  assert.match(workflow, /npm install --global npm@12\.0\.2/);
-  assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN|secrets\.NPM_TOKEN/);
-  assert.doesNotMatch(workflow, /npm dist-tag add/);
-  assert.match(workflow, /npm publish --tag "\$DISTRIBUTION_TAG"/);
-  assert.doesNotMatch(
-    workflow.match(/verify-harness:[\s\S]*?\n {2}publish-harness:/)?.[0] ?? "",
-    /environment: npm|id-token: write/,
-  );
-  assert.doesNotMatch(workflow, /npm view "@bang404\/openagent-sdk/);
-  assert.doesNotMatch(workflow, /working-directory: typescript/);
+test("SDK release contains no public client or npm publication path", () => {
+  assert.doesNotMatch(workflow, /harness-typescript|openagent-harness|verify-harness|publish-harness/i);
+  assert.doesNotMatch(workflow, /npm|NODE_AUTH_TOKEN|NPM_TOKEN/i);
   assert.equal(internalClientPackage.private, true);
   assert.equal(internalClientPackage.publishConfig, undefined);
-  assert.equal(harnessPackage.repository.url, "git+https://github.com/BANG404/openagent-sdk.git");
 });
 
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {

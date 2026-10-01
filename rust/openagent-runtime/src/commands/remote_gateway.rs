@@ -62,7 +62,7 @@ static REMOTE_ACTIVE_CONVERSATIONS: OnceLock<Arc<Mutex<HashSet<String>>>> = Once
 #[derive(Clone)]
 struct GatewayState {
     runtime: Arc<OpenAgentRuntime>,
-    headless_token_hash: Option<String>,
+    bearer_token_hash: Option<String>,
     workspace_authorization: WorkspaceAuthorization,
     allow_browser_api: bool,
     require_remote_enabled: bool,
@@ -71,40 +71,25 @@ struct GatewayState {
     sessions: Arc<Mutex<HashMap<String, GatewaySession>>>,
     failed_pairings: Arc<Mutex<VecDeque<Instant>>>,
     asset_grants: Arc<Mutex<HashMap<String, RemoteAssetGrant>>>,
-    harness_runs: Arc<Mutex<HashMap<String, HarnessRunRecord>>>,
-    harness_idempotency: Arc<Mutex<HashMap<String, String>>>,
-    harness_sessions: Arc<Mutex<HashSet<String>>>,
     draining: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 enum WorkspaceAuthorization {
     RemoteConfig,
-    Fixed(Arc<Vec<String>>),
     RuntimeSelected,
 }
 
-/// Runtime options for an embedded, authenticated HTTP gateway. Desktop callers
-/// use [`start_remote_gateway`]; headless hosts use these options to bind an
-/// ephemeral loopback port without changing the user's Remote Gateway settings.
+/// Runtime options for the authenticated loopback gateway used by the
+/// supervised desktop Runtime. Desktop callers use [`start_remote_gateway`]
+/// for the paired browser gateway and these options for the product API.
 #[derive(Clone, Debug)]
-pub struct RemoteGatewayOptions {
+pub struct DesktopGatewayOptions {
     pub listen: SocketAddr,
     pub bearer_token: String,
-    pub workspace_authorization: HeadlessWorkspaceAuthorization,
-    pub expose_product_api: bool,
 }
 
-/// Workspace boundary for a loopback headless gateway. External harnesses use
-/// a fixed canonical allowlist, while the supervised desktop server follows
-/// the workspace selected by its Runtime.
-#[derive(Clone, Debug)]
-pub enum HeadlessWorkspaceAuthorization {
-    Fixed(Vec<String>),
-    RuntimeSelected,
-}
-
-/// A running headless gateway. Dropping the handle does not stop the server;
+/// A running desktop gateway. Dropping the handle does not stop the server;
 /// callers should invoke [`RemoteGatewayHandle::shutdown`] for a clean exit.
 pub struct RemoteGatewayHandle {
     local_addr: SocketAddr,
@@ -135,14 +120,6 @@ struct GatewaySession {
 struct RemoteAssetGrant {
     file: PathBuf,
     expires_at: Instant,
-}
-
-#[derive(Clone)]
-struct HarnessRunRecord {
-    session_id: String,
-    created_at: i64,
-    user_message_id: String,
-    assistant_message_id: String,
 }
 
 #[derive(Serialize)]
@@ -233,79 +210,6 @@ struct RunRequest {
     contexts: Vec<UserMessageContext>,
     #[serde(default)]
     model_binding: Option<ChatModelBinding>,
-}
-
-#[derive(Serialize)]
-struct HarnessCapabilities {
-    protocol_version: u32,
-    server_version: &'static str,
-    capabilities: Vec<&'static str>,
-}
-
-#[derive(Deserialize)]
-struct CreateHarnessSessionRequest {
-    workspace_id: String,
-    #[serde(default)]
-    role_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct HarnessSessionResponse {
-    session_id: String,
-}
-
-#[derive(Serialize)]
-struct HarnessSessionState {
-    session_id: String,
-    title: Option<String>,
-    status: String,
-}
-
-#[derive(Deserialize)]
-struct CreateHarnessRunRequest {
-    input: String,
-    #[serde(default)]
-    attachments: Vec<String>,
-    #[serde(default)]
-    model: Option<ChatModelBinding>,
-    #[serde(default)]
-    idempotency_key: Option<String>,
-}
-
-#[derive(Serialize)]
-struct HarnessRunAccepted {
-    run_id: String,
-    session_id: String,
-    status: &'static str,
-}
-
-#[derive(Clone, Serialize)]
-struct HarnessMessage {
-    id: String,
-    role: String,
-    text: String,
-    status: String,
-    timestamp: i64,
-}
-
-#[derive(Clone, Serialize)]
-struct HarnessRunState {
-    run_id: String,
-    session_id: String,
-    status: String,
-    checkpoint_id: Option<String>,
-    messages: Vec<HarnessMessage>,
-    interrupts: Vec<RemoteInterrupt>,
-    created_at: i64,
-}
-
-#[derive(Serialize)]
-struct HarnessEventEnvelope {
-    protocol_version: u32,
-    run_id: String,
-    sequence: u64,
-    event_type: &'static str,
-    data: HarnessRunState,
 }
 
 #[derive(Deserialize)]
@@ -553,30 +457,18 @@ pub fn start_remote_gateway(runtime: Arc<OpenAgentRuntime>) -> Result<(), String
     Ok(())
 }
 
-/// Start a machine-authenticated gateway for an external harness. This does not
-/// enable LAN access or mutate the persisted Remote Gateway configuration.
-pub async fn start_headless_gateway(
+/// Start the authenticated loopback gateway used by the supervised desktop
+/// Runtime. This does not enable LAN access or mutate the persisted Remote
+/// Gateway configuration.
+pub async fn start_desktop_gateway(
     runtime: Arc<OpenAgentRuntime>,
-    options: RemoteGatewayOptions,
+    options: DesktopGatewayOptions,
 ) -> Result<RemoteGatewayHandle, String> {
     if options.bearer_token.len() < 32 {
-        return Err("Harness bearer token must contain at least 32 bytes".to_string());
+        return Err("Runtime bearer token must contain at least 32 bytes".to_string());
     }
-    let workspace_authorization = match options.workspace_authorization {
-        HeadlessWorkspaceAuthorization::Fixed(workspaces) => {
-            let allowed_workspaces = workspaces
-                .iter()
-                .map(|workspace| canonical_workspace(workspace))
-                .collect::<Result<Vec<_>, _>>()?;
-            if allowed_workspaces.is_empty() {
-                return Err("At least one harness workspace is required".to_string());
-            }
-            WorkspaceAuthorization::Fixed(Arc::new(allowed_workspaces))
-        }
-        HeadlessWorkspaceAuthorization::RuntimeSelected => WorkspaceAuthorization::RuntimeSelected,
-    };
     if !options.listen.ip().is_loopback() {
-        return Err("Headless gateway must listen on a loopback address".to_string());
+        return Err("Desktop gateway must listen on a loopback address".to_string());
     }
     let listener = tokio::net::TcpListener::bind(options.listen)
         .await
@@ -585,16 +477,12 @@ pub async fn start_headless_gateway(
     let state = gateway_state(
         runtime,
         Some(hash_secret(&options.bearer_token)),
-        workspace_authorization,
+        WorkspaceAuthorization::RuntimeSelected,
         false,
         false,
         Some(false),
     );
-    let router = if options.expose_product_api {
-        gateway_router(state)
-    } else {
-        harness_gateway_router(state)
-    };
+    let router = gateway_router(state);
     let (shutdown, wait_for_shutdown) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = axum::serve(
@@ -606,7 +494,7 @@ pub async fn start_headless_gateway(
         })
         .await;
         if let Err(error) = result {
-            tracing::warn!(%error, "OpenAgent headless gateway stopped");
+            tracing::warn!(%error, "OpenAgent desktop gateway stopped");
         }
     });
     Ok(RemoteGatewayHandle {
@@ -618,7 +506,7 @@ pub async fn start_headless_gateway(
 
 fn gateway_state(
     runtime: Arc<OpenAgentRuntime>,
-    headless_token_hash: Option<String>,
+    bearer_token_hash: Option<String>,
     workspace_authorization: WorkspaceAuthorization,
     allow_browser_api: bool,
     require_remote_enabled: bool,
@@ -626,7 +514,7 @@ fn gateway_state(
 ) -> GatewayState {
     GatewayState {
         runtime,
-        headless_token_hash,
+        bearer_token_hash,
         workspace_authorization,
         allow_browser_api,
         require_remote_enabled,
@@ -635,9 +523,6 @@ fn gateway_state(
         sessions: Arc::new(Mutex::new(HashMap::new())),
         failed_pairings: Arc::new(Mutex::new(VecDeque::new())),
         asset_grants: Arc::new(Mutex::new(HashMap::new())),
-        harness_runs: Arc::new(Mutex::new(HashMap::new())),
-        harness_idempotency: Arc::new(Mutex::new(HashMap::new())),
-        harness_sessions: Arc::new(Mutex::new(HashSet::new())),
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -722,7 +607,6 @@ fn gateway_router(state: GatewayState) -> Router {
             "/api/conversations/{conv_id}/interrupts/{interrupt_id}/response",
             post(submit_remote_interrupt_response),
         )
-        .merge(harness_router())
         .fallback(get(frontend_asset))
         .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
         .layer(middleware::map_response(apply_security_headers))
@@ -737,42 +621,7 @@ fn gateway_router(state: GatewayState) -> Router {
         .with_state(state)
 }
 
-fn harness_gateway_router(state: GatewayState) -> Router {
-    harness_router()
-        .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
-        .layer(middleware::map_response(apply_security_headers))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            reject_writes_while_draining,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_network_scope,
-        ))
-        .with_state(state)
-}
-
-fn harness_router() -> Router<GatewayState> {
-    Router::new()
-        .route("/v1/capabilities", get(harness_capabilities))
-        .route("/v1/workspaces", get(harness_workspaces))
-        .route("/v1/attachments", post(harness_upload_attachment))
-        .route("/v1/sessions", post(create_harness_session))
-        .route(
-            "/v1/sessions/{session_id}",
-            get(get_harness_session).delete(delete_harness_session),
-        )
-        .route("/v1/sessions/{session_id}/runs", post(create_harness_run))
-        .route("/v1/runs/{run_id}", get(get_harness_run))
-        .route("/v1/runs/{run_id}/events", get(harness_run_events))
-        .route("/v1/runs/{run_id}/cancel", post(cancel_harness_run))
-        .route(
-            "/v1/runs/{run_id}/interrupts/{interrupt_id}/response",
-            post(respond_harness_interrupt),
-        )
-}
-
-fn authorize_harness(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
+fn authorize_bearer(state: &GatewayState, headers: &HeaderMap) -> Result<(), GatewayError> {
     if authenticate_bearer(state, headers) {
         Ok(())
     } else {
@@ -798,7 +647,7 @@ async fn desktop_product_operation(
     headers: HeaderMap,
     Json(request): Json<DesktopProductOperationRequest>,
 ) -> Result<Json<Value>, GatewayError> {
-    authorize_harness(&state, &headers)?;
+    authorize_bearer(&state, &headers)?;
     let runtime_state = state.runtime.state();
     let result: Result<Value, String> = async {
         match request.operation.as_str() {
@@ -1534,447 +1383,6 @@ async fn desktop_product_operation(
     }
     .await;
     result.map(Json).map_err(GatewayError::bad_request)
-}
-
-async fn harness_capabilities(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-) -> Result<Json<HarnessCapabilities>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    Ok(Json(HarnessCapabilities {
-        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
-        server_version: env!("CARGO_PKG_VERSION"),
-        capabilities: vec![
-            "sessions",
-            "runs",
-            "sse",
-            "interrupts",
-            "attachments",
-            "cancellation",
-            "mcp",
-        ],
-    }))
-}
-
-async fn harness_workspaces(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<RemoteWorkspace>>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let values = allowed_workspace_paths(&state)
-        .await?
-        .iter()
-        .filter_map(|path| canonical_workspace(path).ok())
-        .map(|path| RemoteWorkspace {
-            id: workspace_id(&path),
-            name: Path::new(&path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&path)
-                .to_string(),
-        })
-        .collect();
-    Ok(Json(values))
-}
-
-async fn harness_upload_attachment(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    payload: Json<UploadAttachmentRequest>,
-) -> Result<Json<RemoteAttachment>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    store_remote_attachment(payload.0).await
-}
-
-async fn create_harness_session(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    Json(request): Json<CreateHarnessSessionRequest>,
-) -> Result<(StatusCode, Json<HarnessSessionResponse>), GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let response = create_conversation_record(
-        &state,
-        CreateConversationRequest {
-            workspace_id: request.workspace_id,
-            role_id: request.role_id,
-        },
-        "Harness session",
-        "harness",
-    )
-    .await?
-    .0;
-    state
-        .harness_sessions
-        .lock()
-        .await
-        .insert(response.conv_id.clone());
-    Ok((
-        StatusCode::CREATED,
-        Json(HarnessSessionResponse {
-            session_id: response.conv_id,
-        }),
-    ))
-}
-
-async fn get_harness_session(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(session_id): AxumPath<String>,
-) -> Result<Json<HarnessSessionState>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    ensure_harness_session(&state, &session_id).await?;
-    conversation_route(&state, &session_id).await?;
-    let snapshot = load_conversation_state(state.runtime.state(), &session_id).await;
-    let status = match snapshot.phase {
-        Some(CheckpointPhase::Interrupted) => "interrupted",
-        Some(CheckpointPhase::FinalCompleted) => "idle",
-        Some(CheckpointPhase::FinalCancelled) => "idle",
-        Some(CheckpointPhase::FinalFailed) => "idle",
-        Some(CheckpointPhase::BeforeCompletion) => "running",
-        None => "idle",
-    };
-    Ok(Json(HarnessSessionState {
-        session_id,
-        title: snapshot.title,
-        status: status.to_string(),
-    }))
-}
-
-async fn delete_harness_session(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(session_id): AxumPath<String>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    ensure_harness_session(&state, &session_id).await?;
-    let (workspace, _, _) = conversation_route(&state, &session_id).await?;
-    if is_remote_conversation_active(&session_id).await {
-        return Err(GatewayError::bad_request(
-            "Cancel the active run before deleting this session",
-        ));
-    }
-    send_remote_workspace_action(
-        &workspace,
-        RemoteWorkspaceAction::Delete {
-            conv_id: session_id.clone(),
-        },
-    )
-    .await
-    .map_err(GatewayError::bad_request)?;
-    state
-        .harness_runs
-        .lock()
-        .await
-        .retain(|_, run| run.session_id != session_id);
-    state
-        .harness_idempotency
-        .lock()
-        .await
-        .retain(|key, _| !key.starts_with(&format!("{session_id}:")));
-    state.harness_sessions.lock().await.remove(&session_id);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn create_harness_run(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(session_id): AxumPath<String>,
-    Json(request): Json<CreateHarnessRunRequest>,
-) -> Result<(StatusCode, Json<HarnessRunAccepted>), GatewayError> {
-    authorize_harness(&state, &headers)?;
-    ensure_harness_session(&state, &session_id).await?;
-    conversation_route(&state, &session_id).await?;
-    let idempotency = request
-        .idempotency_key
-        .as_ref()
-        .map(|key| {
-            if key.is_empty() || key.len() > 128 {
-                return Err(GatewayError::bad_request(
-                    "Idempotency key must contain 1 to 128 bytes",
-                ));
-            }
-            Ok(format!("{session_id}:{key}"))
-        })
-        .transpose()?;
-    let run_id = uuid::Uuid::new_v4().to_string();
-    if let Some(composite) = idempotency.as_ref() {
-        let mut keys = state.harness_idempotency.lock().await;
-        if let Some(run_id) = keys.get(composite).cloned() {
-            return Ok((
-                StatusCode::OK,
-                Json(HarnessRunAccepted {
-                    run_id,
-                    session_id,
-                    status: "accepted",
-                }),
-            ));
-        }
-        keys.insert(composite.clone(), run_id.clone());
-    }
-
-    let user_message_id = uuid::Uuid::new_v4().to_string();
-    let assistant_message_id = uuid::Uuid::new_v4().to_string();
-    let run_request = RunRequest {
-        text: request.input,
-        user_message_id: user_message_id.clone(),
-        assistant_message_id: assistant_message_id.clone(),
-        attachments: request.attachments,
-        contexts: Vec::new(),
-        model_binding: request.model,
-    };
-    if let Err(error) = submit_run(&state, session_id.clone(), run_request).await {
-        if let Some(composite) = idempotency {
-            let mut keys = state.harness_idempotency.lock().await;
-            if keys.get(&composite) == Some(&run_id) {
-                keys.remove(&composite);
-            }
-        }
-        return Err(error);
-    }
-    {
-        let mut runs = state.harness_runs.lock().await;
-        if runs.len() >= 1024 {
-            if let Some(oldest) = runs
-                .iter()
-                .min_by_key(|(_, run)| run.created_at)
-                .map(|(id, _)| id.clone())
-            {
-                runs.remove(&oldest);
-            }
-        }
-        runs.insert(
-            run_id.clone(),
-            HarnessRunRecord {
-                session_id: session_id.clone(),
-                created_at: now_secs(),
-                user_message_id,
-                assistant_message_id,
-            },
-        );
-    }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(HarnessRunAccepted {
-            run_id,
-            session_id,
-            status: "accepted",
-        }),
-    ))
-}
-
-async fn harness_run_record(
-    state: &GatewayState,
-    run_id: &str,
-) -> Result<HarnessRunRecord, GatewayError> {
-    state
-        .harness_runs
-        .lock()
-        .await
-        .get(run_id)
-        .cloned()
-        .ok_or_else(|| GatewayError {
-            status: StatusCode::NOT_FOUND,
-            message: "Harness run not found".to_string(),
-        })
-}
-
-async fn ensure_harness_session(
-    state: &GatewayState,
-    session_id: &str,
-) -> Result<(), GatewayError> {
-    if state.harness_sessions.lock().await.contains(session_id) {
-        Ok(())
-    } else {
-        Err(GatewayError {
-            status: StatusCode::NOT_FOUND,
-            message: "Harness session not found".to_string(),
-        })
-    }
-}
-
-fn project_harness_run(
-    run_id: &str,
-    record: &HarnessRunRecord,
-    state: RemoteConversationState,
-) -> HarnessRunState {
-    let user_index = state
-        .messages
-        .iter()
-        .position(|message| message.id == record.user_message_id);
-    let assistant_index = state
-        .messages
-        .iter()
-        .position(|message| message.id == record.assistant_message_id);
-    let is_latest = assistant_index.is_none_or(|index| index + 1 == state.messages.len());
-    let assistant_aborted = assistant_index.is_some_and(|index| {
-        state.messages[index].status == crate::checkpoint::CheckpointMessageStatus::Aborted
-    });
-    let status = if !is_latest {
-        if assistant_aborted {
-            "cancelled"
-        } else {
-            "completed"
-        }
-    } else {
-        match state.phase {
-            Some(CheckpointPhase::Interrupted) => "interrupted",
-            Some(CheckpointPhase::FinalCompleted) => "completed",
-            Some(CheckpointPhase::FinalCancelled) => "cancelled",
-            Some(CheckpointPhase::FinalFailed) => "failed",
-            Some(CheckpointPhase::BeforeCompletion) => "running",
-            None if user_index.is_none() => "accepted",
-            None => "running",
-        }
-    };
-    let start = user_index.unwrap_or(state.messages.len());
-    let end = assistant_index
-        .map(|index| index + 1)
-        .unwrap_or(state.messages.len());
-    HarnessRunState {
-        run_id: run_id.to_string(),
-        session_id: record.session_id.clone(),
-        status: status.to_string(),
-        checkpoint_id: state.checkpoint_id,
-        messages: state
-            .messages
-            .into_iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .map(|message| {
-                let text = crate::checkpoint::checkpoint_message_display_text(&message);
-                HarnessMessage {
-                    id: message.id,
-                    role: message.role,
-                    text,
-                    status: match message.status {
-                        crate::checkpoint::CheckpointMessageStatus::Completed => {
-                            "completed".to_string()
-                        }
-                        crate::checkpoint::CheckpointMessageStatus::Aborted => {
-                            "aborted".to_string()
-                        }
-                    },
-                    timestamp: message.timestamp,
-                }
-            })
-            .collect(),
-        interrupts: state.interrupts,
-        created_at: record.created_at,
-    }
-}
-
-async fn get_harness_run(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(run_id): AxumPath<String>,
-) -> Result<Json<HarnessRunState>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let record = harness_run_record(&state, &run_id).await?;
-    conversation_route(&state, &record.session_id).await?;
-    let snapshot = load_conversation_state(state.runtime.state(), &record.session_id).await;
-    Ok(Json(project_harness_run(&run_id, &record, snapshot)))
-}
-
-async fn harness_run_events(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(run_id): AxumPath<String>,
-) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let record = harness_run_record(&state, &run_id).await?;
-    let (workspace, _, _) = conversation_route(&state, &record.session_id).await?;
-    let stream = open_remote_workspace_state_stream(&workspace, &record.session_id)
-        .await
-        .map_err(GatewayError::unavailable)?;
-    let events = futures::stream::unfold(
-        (BufReader::new(stream).lines(), 0_u64, run_id, record),
-        |(mut lines, sequence, run_id, record)| async move {
-            match lines.next_line().await {
-                Ok(Some(json)) => {
-                    let snapshot = match serde_json::from_str::<RemoteConversationState>(&json) {
-                        Ok(snapshot) => snapshot,
-                        Err(_) => return None,
-                    };
-                    let next_sequence = sequence + 1;
-                    let envelope = HarnessEventEnvelope {
-                        protocol_version: openagent_protocol::SDK_PROTOCOL_VERSION,
-                        run_id: run_id.clone(),
-                        sequence: next_sequence,
-                        event_type: "run.state",
-                        data: project_harness_run(&run_id, &record, snapshot),
-                    };
-                    let data = match serde_json::to_string(&envelope) {
-                        Ok(data) => data,
-                        Err(_) => return None,
-                    };
-                    Some((
-                        Ok(Event::default()
-                            .id(next_sequence.to_string())
-                            .event("run.state")
-                            .data(data)),
-                        (lines, next_sequence, run_id, record),
-                    ))
-                }
-                Ok(None) | Err(_) => None,
-            }
-        },
-    );
-    Ok(Sse::new(events)
-        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15))))
-}
-
-async fn cancel_harness_run(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath(run_id): AxumPath<String>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let record = harness_run_record(&state, &run_id).await?;
-    let (workspace, _, _) = conversation_route(&state, &record.session_id).await?;
-    send_remote_workspace_action(
-        &workspace,
-        RemoteWorkspaceAction::Cancel {
-            conv_id: record.session_id,
-        },
-    )
-    .await
-    .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::ACCEPTED)
-}
-
-async fn respond_harness_interrupt(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath((run_id, interrupt_id)): AxumPath<(String, String)>,
-    Json(request): Json<InterruptResponseRequest>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
-    let record = harness_run_record(&state, &run_id).await?;
-    let (workspace, _, _) = conversation_route(&state, &record.session_id).await?;
-    let snapshot = load_conversation_state(state.runtime.state(), &record.session_id).await;
-    let interrupt = snapshot
-        .interrupts
-        .iter()
-        .find(|interrupt| interrupt.id == interrupt_id)
-        .ok_or_else(|| GatewayError::bad_request("Interrupt is stale or already resolved"))?;
-    validate_interrupt_value(interrupt, &request.response)?;
-    let response = serde_json::to_string(&request.response)
-        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    send_remote_workspace_action(
-        &workspace,
-        RemoteWorkspaceAction::Resume {
-            conv_id: record.session_id,
-            interrupt_id,
-            response,
-            branch_id: None,
-            assistant_message_id: uuid::Uuid::new_v4().to_string(),
-            model_binding: None,
-            await_outcome: false,
-        },
-    )
-    .await
-    .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::ACCEPTED)
 }
 
 pub async fn get_remote_gateway_status() -> Result<RemoteGatewayStatus, String> {
@@ -4243,7 +3651,7 @@ async fn desktop_bootstrap(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
 ) -> Result<Json<StartupBootstrap>, GatewayError> {
-    authorize_harness(&state, &headers)?;
+    authorize_bearer(&state, &headers)?;
     get_startup_bootstrap(state.runtime.clone())
         .await
         .map(Json)
@@ -4254,7 +3662,7 @@ async fn desktop_health(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
 ) -> Result<Json<DesktopHealthResponse>, GatewayError> {
-    authorize_harness(&state, &headers)?;
+    authorize_bearer(&state, &headers)?;
     Ok(Json(DesktopHealthResponse {
         status: "ok",
         pid: std::process::id(),
@@ -4266,7 +3674,7 @@ async fn desktop_drain(
     headers: HeaderMap,
     Json(request): Json<DesktopDrainRequest>,
 ) -> Result<Json<DesktopDrainResponse>, GatewayError> {
-    authorize_harness(&state, &headers)?;
+    authorize_bearer(&state, &headers)?;
     if state.draining.swap(true, Ordering::AcqRel) {
         tracing::warn!(
             target: "openagent_runtime::component_update",
@@ -4329,7 +3737,7 @@ async fn desktop_resume(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, GatewayError> {
-    authorize_harness(&state, &headers)?;
+    authorize_bearer(&state, &headers)?;
     let was_draining = state.draining.swap(false, Ordering::AcqRel);
     tracing::info!(
         target: "openagent_runtime::component_update",
@@ -4380,7 +3788,7 @@ async fn authorize_write(state: &GatewayState, headers: &HeaderMap) -> Result<()
 }
 
 fn authenticate_bearer(state: &GatewayState, headers: &HeaderMap) -> bool {
-    let Some(expected) = state.headless_token_hash.as_deref() else {
+    let Some(expected) = state.bearer_token_hash.as_deref() else {
         return false;
     };
     bearer_token_matches(expected, headers)
@@ -4473,7 +3881,6 @@ async fn ensure_workspace_allowed(
 
 async fn allowed_workspace_paths(state: &GatewayState) -> Result<Vec<String>, GatewayError> {
     match &state.workspace_authorization {
-        WorkspaceAuthorization::Fixed(paths) => Ok(paths.as_ref().clone()),
         WorkspaceAuthorization::RuntimeSelected => {
             let current = state
                 .runtime
@@ -4650,7 +4057,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_auth_requires_the_exact_bearer_token() {
+    fn desktop_auth_requires_the_exact_bearer_token() {
         let token = "0123456789abcdef0123456789abcdef";
         let expected = hash_secret(token);
         let mut headers = HeaderMap::new();
@@ -4826,83 +4233,6 @@ mod tests {
     }
 
     #[test]
-    fn harness_projection_omits_reasoning_and_tool_payloads() {
-        let state = RemoteConversationState {
-            conv_id: "session-1".into(),
-            title: None,
-            phase: Some(CheckpointPhase::FinalCompleted),
-            checkpoint_id: Some("checkpoint-1".into()),
-            messages: vec![
-                CheckpointMessage {
-                    id: "user-1".into(),
-                    role: "user".into(),
-                    content: vec![SerializableContent::Text {
-                        text: "request".into(),
-                    }],
-                    items: None,
-                    status: crate::checkpoint::CheckpointMessageStatus::Completed,
-                    timestamp: 0,
-                    first_token_at: None,
-                    completed_at: Some(0),
-                    tags: Vec::new(),
-                    plugin_tags: Vec::new(),
-                    plugin_user_visible: true,
-                    plugin_model_visible: true,
-                    metadata: None,
-                },
-                CheckpointMessage {
-                    id: "assistant-1".into(),
-                    role: "assistant".into(),
-                    content: vec![
-                        SerializableContent::Reasoning {
-                            id: None,
-                            text: "private reasoning".into(),
-                            provider_content: Vec::new(),
-                        },
-                        SerializableContent::ToolUse {
-                            id: "tool-1".into(),
-                            call_id: None,
-                            name: "terminal_exec".into(),
-                            input: serde_json::json!({"secret": "value"}),
-                            signature: None,
-                            additional_params: None,
-                        },
-                        SerializableContent::Text {
-                            text: "public answer".into(),
-                        },
-                    ],
-                    items: None,
-                    status: crate::checkpoint::CheckpointMessageStatus::Completed,
-                    timestamp: 1,
-                    first_token_at: None,
-                    completed_at: Some(1),
-                    tags: Vec::new(),
-                    plugin_tags: Vec::new(),
-                    plugin_user_visible: true,
-                    plugin_model_visible: true,
-                    metadata: None,
-                },
-            ],
-            interrupts: Vec::new(),
-        };
-        let projected = project_harness_run(
-            "run-1",
-            &HarnessRunRecord {
-                session_id: "session-1".into(),
-                created_at: 1,
-                user_message_id: "user-1".into(),
-                assistant_message_id: "assistant-1".into(),
-            },
-            state,
-        );
-        let json = serde_json::to_string(&projected).unwrap();
-        assert!(json.contains("public answer"));
-        assert!(!json.contains("private reasoning"));
-        assert!(!json.contains("secret"));
-        assert_eq!(projected.status, "completed");
-    }
-
-    #[test]
     fn workspace_ids_do_not_expose_paths() {
         let id = workspace_id("C:/private/project");
         assert_eq!(id.len(), 24);
@@ -4940,33 +4270,6 @@ mod tests {
             allowed_workspace_paths(&state).await.unwrap(),
             vec![second.to_string_lossy().into_owned()]
         );
-    }
-
-    #[tokio::test]
-    async fn harness_workspace_authorization_stays_fixed_after_runtime_switches() {
-        let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        std::fs::create_dir_all(&first).unwrap();
-        std::fs::create_dir_all(&second).unwrap();
-        let first = canonical_workspace(&first.to_string_lossy()).unwrap();
-        let runtime = OpenAgentRuntime::builder(Config::default())
-            .workspace(first.clone())
-            .build()
-            .unwrap()
-            .runtime;
-        let state = gateway_state(
-            runtime.clone(),
-            None,
-            WorkspaceAuthorization::Fixed(Arc::new(vec![first.clone()])),
-            false,
-            false,
-            Some(false),
-        );
-        *runtime.state().current_workspace.lock().await =
-            Some(second.to_string_lossy().into_owned());
-
-        assert_eq!(allowed_workspace_paths(&state).await.unwrap(), vec![first]);
     }
 
     #[test]

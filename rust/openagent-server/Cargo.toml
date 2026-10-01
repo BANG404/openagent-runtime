@@ -3,7 +3,7 @@ name = "openagent-server"
 version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Standalone OpenAgent HTTP runtime for non-Rust clients"
+description = "Supervised OpenAgent desktop Runtime HTTP sidecar"
 publish = false
 
 [[bin]]

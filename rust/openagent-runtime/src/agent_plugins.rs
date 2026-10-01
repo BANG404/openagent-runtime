@@ -6090,12 +6090,16 @@ mod tests {
         assert_eq!(resolved.plugin_id, "cua-driver");
         assert!(resolved.command.contains("driver.cmd"));
 
-        let reason = resolved
+        assert_eq!(resolved.process_policy.exemption_reason(), None);
+        let managed = resolved
             .process_policy
-            .exemption_reason()
-            .expect("the reserved desktop topology is a recorded exemption");
-        assert!(reason.contains("fixed product policy"), "{reason}");
-        assert_eq!(resolved.process_policy.managed(), None);
+            .managed()
+            .expect("a daemon without an explicit host-access grant remains confined");
+        assert_eq!(managed.plugin_id(), "cua-driver");
+        assert_eq!(managed.policy_root(), temp.path());
+        assert!(managed
+            .data_root()
+            .ends_with(std::path::Path::new("plugin-data").join("cua-driver")));
         assert!(
             serde_json::to_value(&resolved)
                 .unwrap()

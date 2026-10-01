@@ -55,8 +55,8 @@ touches the host application's transcript UI, read the host repository's
   that backup-and-consent boundary. First-run onboarding completion is durable
   product configuration; keep it in the versioned config beneath the selected
   application root rather than in host- or WebView-local storage.
-- `rust/openagent-server/` owns the standalone authenticated HTTP process for
-  non-Rust clients. Keep it a thin lifecycle host over the product bootstrap
+- `rust/openagent-server/` owns the supervised authenticated HTTP process for
+  the Tauri desktop. Keep it a thin lifecycle host over the product bootstrap
   and runtime. Its versioned `--desktop-bootstrap inspect|apply-transition`
   JSON command is the desktop's startup boundary: the server inspects private
   configuration and database compatibility, applies only a user-confirmed
@@ -90,9 +90,6 @@ touches the host application's transcript UI, read the host repository's
   and development snapshots but must not be published as
   `@bang404/openagent-sdk`. It never contains runtime implementation, prompts,
   persistence, provider payloads, or diagnostics.
-- `harness-typescript/` owns the publishable, Tauri-free third-party client and
-  the `/v1` OpenAPI contract. It must remain behavior-free and must not expose
-  prompts, reasoning, provider payloads, checkpoint records, or Inspector data.
 - Ordinary public-host builds do not link private SDK Rust crates. They compile
   the server first, package it as a sidecar, and obtain product bootstrap inputs
   through the server command boundary. `openagent-app`, `openagent-runtime`, and
@@ -201,8 +198,6 @@ cargo test --workspace
 cd typescript && bun install --frozen-lockfile
 cd typescript && bun test
 cd typescript && bun run check
-cd harness-typescript && bun install --frozen-lockfile
-cd harness-typescript && bun run check && bun run check:openapi && bun test
 ```
 
 The SDK workspace supplies the application package and dependencies:
@@ -241,7 +236,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   Release jobs stamp package metadata in their build worktrees; a SHA with no
   release-worthy SDK commits reuses its newest ancestor release. SDK release
   tags, nightly schedules, and manual dispatches with `full` selected send the
-  immutable SDK commit to the public host repository's trusted `sdk-ci.yml`
+  immutable SDK commit to the host repository's trusted `sdk-ci.yml`
   workflow with every capability and the full cross-platform tier selected.
   Manual dispatches may clear `full` to classify the requested commit against
   its first parent so unrelated platform sandboxes are skipped. Keep `full`
@@ -249,8 +244,8 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   Host-driven releases explicitly dispatch current `main` SDK CI with the
   immutable commit SHA and `full=true`, then dispatch SDK release staging with
   the immutable `sdk-v*` tag as explicit input. Staging builds and validates the
-  release metadata and Harness package but publishes neither npm nor a GitHub
-  Release; it exposes the release-qualified Runtime binaries, checksums, and
+  release metadata but publishes neither an npm client nor a GitHub Release; it
+  exposes the release-qualified Runtime binaries, checksums, and
   machine-readable manifest together as one short-lived private workflow
   artifact. Desktop packaging must reuse those exact bytes rather than compile
   the pinned Runtime again. After every desktop candidate is attached to its
@@ -261,14 +256,6 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   verifies the immutable tag. Automation fixes can therefore safely retry an
   older unpublished tag without rewriting it. Never rely on a tag pushed
   by `GITHUB_TOKEN` to start another workflow.
-  Publish only `@bang404/openagent-harness` through npm Trusted Publishing
-  from the dedicated GitHub-hosted publication job. Grant `id-token: write`
-  only to that job, pin an
-  npm CLI version that supports OIDC, and retain no `NODE_AUTH_TOKEN` or npm
-  publication secret. Use `npm publish --tag` as the sole registry mutation;
-  retries of an existing version verify its dist-tag instead of attempting a
-  token-authenticated `npm dist-tag` write. Every published package must declare
-  the exact private GitHub repository URL required by the npm trust relationship.
   Nightly schedules continue to dispatch qualification for the current private
   `main` commit.
   The SDK Release workflow must observe the exact commit's successful
@@ -276,12 +263,11 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   Publication reuses that exact-SHA source qualification instead of rerunning
   formatting, lint, workspace tests, or client tests. The private control,
   preparation, and release-finalization jobs run on the repository-scoped
-  `openagent-sdk` self-hosted runner. Harness npm publication runs on the
-  dedicated GitHub-hosted OIDC job. The public full workflow
+  `openagent-sdk` self-hosted runner. The host's full workflow
   owns the four platform server builds; private publication waits for that exact
   workflow run to complete successfully and downloads its short-lived Runtime
-  artifacts instead of rebuilding them in the private repository. Metadata and
-  npm package builds remain private publication gates. The cross-repository
+  artifacts instead of rebuilding them in the private repository. Metadata
+  builds remain private publication gates. The cross-repository
   reader token inherits the dispatcher App installation permissions for the
   explicitly selected public host repository; do not request a narrower
   permission override that can disagree with the installed App grant.
@@ -290,10 +276,10 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   checksum beside the server artifact. Linux artifact jobs must install
   `binutils`, `libcap-dev`, and `pkg-config` before preparing the helper; a
   release Linux build without that digest remains a compile-time failure.
-  Nightly and explicit full runs may additionally refresh public development
-  Runtime and TypeScript-client artifacts for external frontend debugging; each
-  manifest must identify the exact immutable SDK commit, and tag-triggered
-  validation must not overwrite the development channel.
+  Nightly and explicit full runs may additionally refresh development Runtime
+  and TypeScript-client artifacts for desktop/frontend debugging; each manifest
+  must identify the exact immutable SDK commit, and tag-triggered validation
+  must not overwrite the development channel.
   Keep package classification in `scripts/sdk-ci-changes.mjs` aligned with crate
   ownership. Full qualification forces every capability; manual validation with
   `full` cleared uses the classifier without sending private paths outside this repository.

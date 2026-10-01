@@ -96,7 +96,6 @@ jobs:
             -f "inputs[macos_sandbox]=${{ steps.changes.outputs.macosSandbox }}"
             -f "inputs[windows_sandbox]=${{ steps.changes.outputs.windowsSandbox }}"
             -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}"
-            -f "inputs[harness]=${{ steps.changes.outputs.harness }}"
             -f "inputs[host]=${{ steps.changes.outputs.host }}"
           )
           workflow="$(gh api repos/BANG404/openagent/contents/.github/workflows/sdk-ci.yml?ref=master --jq '.content' | base64 --decode)"

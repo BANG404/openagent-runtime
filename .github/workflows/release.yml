@@ -133,86 +133,12 @@ jobs:
         run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
 
-  verify-harness:
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SDK_RELEASE_TAG }}
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - name: Stamp release artifact versions
-        shell: bash
-        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
-      - run: bun install --frozen-lockfile && bun run build
-        working-directory: harness-typescript
-      - name: Verify public Harness package contents
-        run: npm pack --dry-run --json >/dev/null
-        working-directory: harness-typescript
-
-  publish-harness:
-    needs: verify-harness
-    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'publish'
-    runs-on: ubuntu-latest
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SDK_RELEASE_TAG }}
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24.15.0
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-      - name: Install Trusted Publishing-compatible npm
-        run: npm install --global npm@12.0.2
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.2.21
-      - name: Stamp release artifact versions
-        shell: bash
-        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
-      - run: bun install --frozen-lockfile && bun run build
-        working-directory: harness-typescript
-      - name: Select npm distribution tag
-        id: distribution
-        env:
-          RELEASE_TAG: ${{ env.SDK_RELEASE_TAG }}
-        run: |
-          version="${RELEASE_TAG#sdk-v}"
-          if [[ "$version" == *-* ]]; then
-            echo "tag=next" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Publish public Harness client
-        working-directory: harness-typescript
-        env:
-          DISTRIBUTION_TAG: ${{ steps.distribution.outputs.tag }}
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if ! npm view "@bang404/openagent-harness@$version" version >/dev/null 2>&1; then
-            npm publish --tag "$DISTRIBUTION_TAG"
-          elif [[ "$(npm view "@bang404/openagent-harness" "dist-tags.$DISTRIBUTION_TAG")" != "$version" ]]; then
-            echo "Existing @bang404/openagent-harness@$version does not own dist-tag $DISTRIBUTION_TAG." >&2
-            exit 1
-          fi
-
   github-release:
-    needs: [qualify, verify, verify-harness, publish-harness]
+    needs: [qualify, verify]
     if: >-
       always()
       && needs.qualify.result == 'success'
       && needs.verify.result == 'success'
-      && needs.verify-harness.result == 'success'
-      && (needs.publish-harness.result == 'success' || needs.publish-harness.result == 'skipped')
     runs-on: [self-hosted, openagent-sdk, linux-x64-cache]
     steps:
       - uses: actions/checkout@v4

@@ -10,7 +10,6 @@ const ALL_CAPABILITIES = Object.freeze({
   macosSandbox: true,
   windowsSandbox: true,
   typescript: true,
-  harness: true,
   host: true,
 });
 
@@ -65,11 +64,6 @@ export function classifySdkChanges(files, forceAll = false) {
     file.startsWith("rust/openagent-runtime/src/process_sandbox/native/windows"),
   );
   const typescriptChanged = normalized.some((file) => file.startsWith("typescript/"));
-  const harnessChanged = normalized.some((file) => file.startsWith("harness-typescript/"));
-  const harnessContractChanged = normalized.some(
-    (file) =>
-      file.startsWith("rust/openagent-protocol/") || file.startsWith("rust/openagent-server/"),
-  );
 
   return {
     rust: cargoChanged || rustChanged,
@@ -78,7 +72,6 @@ export function classifySdkChanges(files, forceAll = false) {
     macosSandbox: cargoChanged || sandboxCommonChanged || macosSandboxChanged,
     windowsSandbox: cargoChanged || sandboxCommonChanged || windowsSandboxChanged,
     typescript: cargoChanged || typescriptChanged,
-    harness: cargoChanged || harnessContractChanged || harnessChanged,
     host: cargoChanged || hostContractChanged || typescriptChanged,
   };
 }

@@ -11,11 +11,10 @@ not select Tauri commands, HTTP routes, or event sources.
 | Protocol contracts | `rust/openagent-protocol` | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies |
 | Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, runtime events, development APIs, and remote gateway |
 | Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
-| Standalone host | `rust/openagent-server` | Runs the application backend as an authenticated HTTP/JSON process for non-Rust clients |
+| Runtime sidecar | `rust/openagent-server` | Runs the application backend as the Tauri host's supervised authenticated HTTP/JSON process |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
 | Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations to the embedded command adapter or the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names |
 | HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
-| Public harness client | `harness-typescript` | Tauri-free, behavior-free client for the machine-authenticated `/v1` contract |
 
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
 when a wire contract changes incompatibly. Additive optional fields do not
@@ -35,12 +34,13 @@ verified model without restarting. Tauri supplies only an optional packaged seed
 path and proxies the finite operation and event contract. The explicit embedded
 debug adapter preserves that same contract for Runtime-local diagnosis.
 
-Non-Rust clients run `openagent-server` and use the same authenticated Remote
-Gateway REST/SSE contract through `typescript/src/httpTransport.ts` or an
-equivalent HTTP client. Rust applications embed `openagent-runtime` directly,
-construct it with `RuntimeBuilder`, and attach only the optional `RuntimeHost`
-capabilities they support. `RuntimeBuilder` has no environment, application-
-directory, default-installation, or transport startup side effects.
+The Tauri host runs `openagent-server` as a supervised sidecar and uses the
+typed desktop operation transport in `typescript/src/httpTransport.ts`. Paired
+browsers use the authenticated Remote Gateway REST/SSE contract through the same
+typed client. Rust applications embed `openagent-runtime` directly, construct it
+with `RuntimeBuilder`, and attach only the optional `RuntimeHost` capabilities
+they support. `RuntimeBuilder` has no environment, application-directory,
+default-installation, or transport startup side effects.
 
 Rust embedders use `OpenAgentRuntime::facade()` for conversation creation,
 submission, cancellation, durable renderable history, deletion, and interrupt
@@ -104,21 +104,12 @@ cancellation, and exposes the ordinary agent execution boundary. A plugin may
 offer its own polling or read operation; the host does not create a hidden
 Graph run state or reducer.
 
-External harnesses use a narrower boundary. `openagent-server` binds an
-ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
-sessions, runs, text-only run projections, interrupts, cancellation, and SSE.
-It never exposes the desktop local-capability bridge or durable runtime
-records. Its Windows executable embeds the OpenAgent product icon so supervised
-and standalone server processes retain the product identity in native process
-surfaces. The publishable TypeScript package owns no runtime behavior and does
-not depend on Tauri.
-
-The supervised desktop process may use the product `/api` routes through the
-same loopback-only server with its process-scoped Bearer token. Bearer-authenticated
-product reads and writes do not create a browser session and do not require
-Cookie or CSRF headers. The paired browser gateway continues to require its
-existing Cookie, same-origin, and CSRF checks; this machine-authenticated path
-does not enable browser assets, pairing, LAN access, or unrestricted workspaces.
+The supervised desktop process uses a loopback-only server with a process-scoped
+Bearer token. Bearer-authenticated product reads and writes use the typed
+`/api/desktop/*` operation boundary; they do not create a browser session and do
+not require Cookie or CSRF headers. The paired browser gateway continues to
+require its existing Cookie, same-origin, and CSRF checks. The desktop path does
+not enable browser assets, pairing, LAN access, or unrestricted workspaces.
 The authenticated `/api/events` stream projects the transport-neutral Runtime
 event bus for the supervising desktop host. A lagged subscriber receives an
 explicit `resync` event and must restore durable state before consuming later
@@ -164,8 +155,8 @@ and resume transition without recording conversation identifiers or content.
 Browser Cookie/CSRF sessions cannot invoke either process-lifecycle operation.
 
 Released server binaries are immutable process resources rather than dynamic
-libraries. The release manifest binds one SDK version and Harness protocol
-range to a size and SHA-256 for each supported target. Supervising hosts install
+libraries. The release manifest binds one SDK version and protocol version to a
+size and SHA-256 for each supported target. Supervising hosts install
 into a versioned staging directory, verify all bytes, atomically activate that
 directory, and restart the process to load a new runtime. A failed download or
 startup restarts the previous verified version. Active runs are not an
@@ -190,8 +181,7 @@ supervised server also accepts the single
 signal stops the gateway and flushes tracing before process exit; it is not a
 network API and does not weaken Bearer authentication on loopback transports.
 Every supervising desktop Runtime starts `openagent-server` with
-`--desktop-api`, while standalone Harness launches expose only `/v1` and return
-`404` for product `/api` paths. When the primary desktop additionally passes
+`--desktop-api`. When the primary desktop additionally passes
 `--desktop-primary`, that process also owns the product channel supervisor,
 configured remote gateway, scheduled-hook restoration, and MCP connections. Workspace-window
 processes omit the flag, so primary-only background services are never
@@ -205,8 +195,7 @@ navigation context without opening SQLite or constructing an in-process Runtime.
 The supervisor forwards that context unchanged to `openagent-server`. A supervised
 desktop may change the Runtime's selected workspace through the typed product
 operation; the desktop gateway authorizes exactly that selected existing
-directory rather than a startup allowlist. Standalone Harness authorization
-remains a fixed canonical allowlist and never expands after launch.
+directory rather than a startup allowlist.
 Cross-workspace navigation can therefore remain in the current desktop shell. A
 fresh `openagent-server` loads the verified persistent embedding resource when
 available; a missing or corrupt resource remains an onboarding repair state and

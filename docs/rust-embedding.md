@@ -35,7 +35,7 @@ openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
 | Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
 | Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
 | Commands | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API |
-| Desktop capabilities | Optionally implement `RuntimeHost`; all methods have headless-safe defaults |
+| Desktop capabilities | Optionally implement `RuntimeHost`; all methods have host-safe defaults |
 
 Static host tools implement the re-exported `RuntimeTool` trait and can be
 registered with `RuntimeToolRegistry::new().tool(tool).run()`. Dynamic tools
@@ -203,7 +203,7 @@ conversation while allowing independent conversations to execute concurrently.
 - Never persist live events as the conversation authority. Durable checkpoint
   snapshots remain authoritative.
 - Provider secrets, prompts, reasoning, and Inspector data are outside the
-  public harness protocol and must remain protected by the embedding host.
+  desktop transport boundary and must remain protected by the embedding host.
 
 Custom persistence engines are not yet a public port. Embedders that need
 durable runtime-owned branch, attachment, and checkpoint semantics must use the

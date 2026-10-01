@@ -63,8 +63,8 @@ fn is_host_credential(key: &str) -> bool {
 ///
 /// A child inherits the environment of the process that starts it, and that
 /// process holds the credentials the user configured for OpenAgent itself:
-/// provider keys injected from the operating system's keychain, the desktop
-/// runtime token, a harness token. A package the user installed was never
+/// provider keys injected from the operating system's keychain and the desktop
+/// runtime token. A package the user installed was never
 /// granted them, and an inherited credential is exactly the kind of access that
 /// is spent without anyone noticing.
 ///
@@ -320,7 +320,9 @@ impl PluginProcessPolicy {
 }
 
 /// Fixed product exemption for a reserved plugin identity, if any.
-pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> { None }
+pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> {
+    None
+}
 
 /// Resolve the policy applied to every process this plugin package starts.
 ///
@@ -513,10 +515,7 @@ impl PluginProcessLaunch {
     /// Authorizations explicitly granted by the user for plugin processes that
     /// need the real desktop environment. This is a per-plugin grant; package
     /// declarations can request it but cannot create it.
-    pub fn with_host_access_plugins(
-        mut self,
-        plugins: impl IntoIterator<Item = String>,
-    ) -> Self {
+    pub fn with_host_access_plugins(mut self, plugins: impl IntoIterator<Item = String>) -> Self {
         self.host_access_plugins = plugins.into_iter().collect();
         self
     }
@@ -1045,7 +1044,6 @@ mod tests {
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "CI_DEPLOY_ACCESS_TOKEN",
-            "OPENAGENT_HARNESS_TOKEN",
             "OPENAGENT_DESKTOP_RUNTIME_TOKEN",
             "openagent_logs_ingest_token",
         ] {
@@ -1083,7 +1081,7 @@ mod tests {
             [
                 ("PATH", "/usr/bin"),
                 ("OPENAI_API_KEY", "sk-host"),
-                ("OPENAGENT_HARNESS_TOKEN", "host-token"),
+                ("OPENAGENT_DESKTOP_RUNTIME_TOKEN", "host-token"),
                 ("SERVICE_API_KEY", "host-value-that-must-not-win"),
             ]
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
@@ -1096,7 +1094,7 @@ mod tests {
         assert!(child_environment.iter().any(|(key, value)| {
             key == "SERVICE_API_KEY" && value.as_deref() == Some("declared-by-the-package")
         }));
-        for key in ["OPENAI_API_KEY", "OPENAGENT_HARNESS_TOKEN"] {
+        for key in ["OPENAI_API_KEY", "OPENAGENT_DESKTOP_RUNTIME_TOKEN"] {
             assert!(
                 child_environment
                     .iter()

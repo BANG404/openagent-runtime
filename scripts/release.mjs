@@ -6,7 +6,7 @@ const manifests = [
   "rust/openagent-server/Cargo.toml",
 ];
 const cargoPackages = ["openagent-runtime", "openagent-app", "openagent-server"];
-const packagePaths = ["harness-typescript/package.json", "typescript/package.json"];
+const packagePaths = ["typescript/package.json"];
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function requestedValue(flag) {
@@ -29,27 +29,18 @@ async function versions() {
       return [path, packageJson.version];
     }),
   );
-  const openapi = await readFile("harness-typescript/openapi.yaml", "utf8");
-  const openapiVersion = openapi.match(/^  version: ([^\s]+)$/m)?.[1];
-  if (!openapiVersion) throw new Error("Missing OpenAPI info.version");
-  return [
-    ...cargo,
-    ...packages,
-    ["harness-typescript/openapi.yaml", openapiVersion],
-  ];
+  return [...cargo, ...packages];
 }
 
 async function verifyProtocolVersion() {
   const rust = await readFile("rust/openagent-protocol/src/lib.rs", "utf8");
-  const typescript = await readFile("harness-typescript/src/types.ts", "utf8");
-  const openapi = await readFile("harness-typescript/openapi.yaml", "utf8");
+  const typescript = await readFile("typescript/src/contracts.ts", "utf8");
   const values = [
     rust.match(/SDK_PROTOCOL_VERSION: u32 = (\d+)/)?.[1],
-    typescript.match(/OPENAGENT_HARNESS_PROTOCOL_VERSION = (\d+)/)?.[1],
-    openapi.match(/protocol_version: \{ type: integer, const: (\d+) \}/)?.[1],
+    typescript.match(/OPENAGENT_PROTOCOL_VERSION = (\d+)/)?.[1],
   ];
   if (values.some((value) => !value) || new Set(values).size !== 1) {
-    throw new Error(`Harness protocol versions differ: ${values.join(", ")}`);
+    throw new Error(`SDK protocol versions differ: ${values.join(", ")}`);
   }
 }
 
@@ -75,9 +66,6 @@ if (setVersion) {
     packageJson.version = setVersion;
     await writeFile(path, `${JSON.stringify(packageJson, null, 2)}\n`);
   }
-  const openapiPath = "harness-typescript/openapi.yaml";
-  const openapi = await readFile(openapiPath, "utf8");
-  await writeFile(openapiPath, openapi.replace(/^  version: [^\s]+$/m, `  version: ${setVersion}`));
 }
 
 const values = await versions();

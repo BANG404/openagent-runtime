@@ -17,8 +17,8 @@ use openagent_app::{
 #[cfg(debug_assertions)]
 use openagent_runtime::commands::start_dev_api;
 use openagent_runtime::commands::{
-    effective_mcp_servers, set_workspace, start_headless_gateway, start_remote_gateway,
-    HeadlessWorkspaceAuthorization, RemoteGatewayOptions,
+    effective_mcp_servers, set_workspace, start_desktop_gateway, start_remote_gateway,
+    DesktopGatewayOptions,
 };
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
@@ -33,13 +33,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 const DESKTOP_PRIMARY_LOCK_FILE: &str = "desktop-primary.lock";
 
-struct StandaloneHost {
+struct DesktopRuntimeHost {
     embedding_resource: EmbeddingResourceManager,
     embedding_seed: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
-impl RuntimeHost for StandaloneHost {
+impl RuntimeHost for DesktopRuntimeHost {
     fn translate(&self, _key: &str, fallback: &str) -> String {
         fallback.to_string()
     }
@@ -237,6 +237,9 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
 
 async fn run() -> Result<(), String> {
     let expose_product_api = has_argument("--desktop-api");
+    if !expose_product_api {
+        return Err("openagent-server only supports the supervised desktop runtime".to_string());
+    }
     let primary_desktop_services = has_argument("--desktop-primary");
     if primary_desktop_services && !expose_product_api {
         return Err("--desktop-primary requires --desktop-api".to_string());
@@ -257,7 +260,7 @@ async fn run() -> Result<(), String> {
     let embedding_seed = argument_value("--embedding-seed")
         .map(PathBuf::from)
         .filter(|path| path.is_dir());
-    if !runtime.set_host(Arc::new(StandaloneHost {
+    if !runtime.set_host(Arc::new(DesktopRuntimeHost {
         embedding_resource: EmbeddingResourceManager::default(),
         embedding_seed,
     })) {
@@ -266,7 +269,7 @@ async fn run() -> Result<(), String> {
     tokio::spawn(openagent_runtime::commands::watch_config(runtime.clone()));
 
     let workspace = argument_value("--workspace")
-        .ok_or_else(|| "--workspace is required for the headless server".to_string())?;
+        .ok_or_else(|| "--workspace is required for the supervised desktop Runtime".to_string())?;
     set_workspace(runtime.clone(), Some(workspace.clone())).await?;
     if primary_desktop_services {
         start_primary_desktop_services(runtime.clone()).await;
@@ -279,21 +282,15 @@ async fn run() -> Result<(), String> {
         .unwrap_or_else(|| "127.0.0.1:0".to_string())
         .parse::<SocketAddr>()
         .map_err(|error| format!("Invalid --listen address: {error}"))?;
-    let token_env =
-        argument_value("--token-env").unwrap_or_else(|| "OPENAGENT_HARNESS_TOKEN".to_string());
+    let token_env = argument_value("--token-env")
+        .unwrap_or_else(|| "OPENAGENT_DESKTOP_RUNTIME_TOKEN".to_string());
     let bearer_token = std::env::var(&token_env)
-        .map_err(|_| format!("Harness token environment variable {token_env} is not set"))?;
-    let gateway = start_headless_gateway(
+        .map_err(|_| format!("Runtime token environment variable {token_env} is not set"))?;
+    let gateway = start_desktop_gateway(
         runtime,
-        RemoteGatewayOptions {
+        DesktopGatewayOptions {
             listen,
             bearer_token,
-            workspace_authorization: if expose_product_api {
-                HeadlessWorkspaceAuthorization::RuntimeSelected
-            } else {
-                HeadlessWorkspaceAuthorization::Fixed(vec![workspace])
-            },
-            expose_product_api,
         },
     )
     .await?;
@@ -311,7 +308,7 @@ async fn run() -> Result<(), String> {
     if argument_value("--output").as_deref() == Some("json") {
         println!("{ready}");
     } else {
-        println!("OpenAgent harness server: {endpoint}");
+        println!("OpenAgent desktop runtime: {endpoint}");
         println!(
             "Protocol version: {}",
             openagent_protocol::SDK_PROTOCOL_VERSION

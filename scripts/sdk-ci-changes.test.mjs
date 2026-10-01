@@ -10,7 +10,6 @@ const none = {
   macosSandbox: false,
   windowsSandbox: false,
   typescript: false,
-  harness: false,
   host: false,
 };
 const all = {
@@ -34,13 +33,6 @@ test("TypeScript changes select the SDK client and public host", () => {
   });
 });
 
-test("Harness-only changes select the Harness capability", () => {
-  assert.deepEqual(classifySdkChanges(["harness-typescript/src/client.ts"]), {
-    ...none,
-    harness: true,
-  });
-});
-
 test("runtime implementation changes select only their Rust package", () => {
   assert.deepEqual(classifySdkChanges(["rust/openagent-runtime/src/model.rs"]), {
     ...none,
@@ -60,14 +52,12 @@ test("contract changes select only direct downstream compatibility checks", () =
     ...none,
     rust: true,
     rustPackages: "openagent-protocol",
-    harness: true,
     host: true,
   });
   assert.deepEqual(classifySdkChanges(["rust/openagent-server/src/main.rs"]), {
     ...none,
     rust: true,
     rustPackages: "openagent-server",
-    harness: true,
   });
 });
 

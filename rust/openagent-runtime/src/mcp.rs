@@ -2383,18 +2383,15 @@ mod tests {
     }
 
     #[test]
-    fn user_authored_and_reserved_entries_are_left_alone() {
+    fn user_authored_entries_are_unmanaged_but_reserved_plugin_entries_require_identity() {
         let user = stdio_entry("user-server", false);
         assert!(resolve_stdio_confinement(&user, None)
             .expect("a user-authored entry is not a plugin process")
             .is_none());
 
-        // The persisted Cua entry is plugin-owned but reserved, so it must keep
-        // launching exactly as it always has even though it carries no identity.
         let reserved = stdio_entry("cua-driver", true);
-        assert!(resolve_stdio_confinement(&reserved, None)
-            .expect("the reserved topology is a recorded exemption")
-            .is_none());
+        let error = confinement_error(&reserved, None);
+        assert!(error.contains("no kernel process identity"), "{error}");
     }
 
     #[test]
