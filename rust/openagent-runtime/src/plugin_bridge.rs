@@ -495,7 +495,9 @@ pub fn append_environment(
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{allowed, PluginBridgeConfig, BRIDGE_ENV_TOKEN};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex as StdMutex};
 
     #[test]
     fn bridge_exposes_the_same_capability_surface_to_every_package() {
@@ -504,5 +506,28 @@ mod tests {
         assert!(allowed("goal", "agent.wake"));
         assert!(allowed("demo", "conversation.create"));
         assert!(!allowed("demo", "filesystem.read"));
+    }
+
+    #[test]
+    fn bridge_allocates_independent_tokens_for_new_plugins() {
+        let config = PluginBridgeConfig {
+            url: "http://127.0.0.1:1/v1/execute".to_string(),
+            tokens: Arc::new(StdMutex::new(BTreeMap::new())),
+        };
+        let goal = config.environment("goal");
+        let demo = config.environment("demo");
+        let goal_token = goal
+            .iter()
+            .find(|(name, _)| name == BRIDGE_ENV_TOKEN)
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let demo_token = demo
+            .iter()
+            .find(|(name, _)| name == BRIDGE_ENV_TOKEN)
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        assert!(!goal_token.is_empty());
+        assert!(!demo_token.is_empty());
+        assert_ne!(goal_token, demo_token);
     }
 }
