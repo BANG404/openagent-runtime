@@ -2613,25 +2613,35 @@ mod checkpoint_message_tests {
             messages: Vec::new(),
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::BeforeCompletion),
-            flow: Some(crate::plugin_flow::plugin_state(
-                "goal",
-                "plugin:goal:goal",
-                "finish the migration",
-                "running",
-            )),
+            flow: Some(
+                crate::plugin_flow::plugin_projection(
+                    "goal",
+                    serde_json::json!({
+                        "plugin_id": "goal",
+                        "flow_id": "plugin:goal:goal",
+                        "title": "finish the migration",
+                        "package_status": "running",
+                    }),
+                )
+                .unwrap(),
+            ),
         };
 
         let encoded = serde_json::to_string(&checkpoint).expect("serialize checkpoint");
         let decoded: CheckpointData =
             serde_json::from_str(&encoded).expect("deserialize checkpoint");
 
-        assert!(matches!(
-            decoded.flow,
-            Some(crate::plugin_flow::FlowState::Plugin(crate::plugin_flow::PluginFlowState {
-                title,
-                ..
-            })) if title == "finish the migration"
-        ));
+        assert_eq!(
+            decoded
+                .flow
+                .as_ref()
+                .and_then(|flow| match flow {
+                    crate::plugin_flow::FlowState::Plugin(state) => state.state().get("title"),
+                    crate::plugin_flow::FlowState::Legacy { .. } => None,
+                })
+                .and_then(serde_json::Value::as_str),
+            Some("finish the migration")
+        );
     }
 
     #[test]

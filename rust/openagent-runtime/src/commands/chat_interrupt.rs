@@ -468,6 +468,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                 serde_json::json!({
                     "conv_id": conv_id,
                     "checkpoint_id": checkpoint_id,
+                    "branch_id": branch_id,
                     "metadata": metadata_fields,
                     "file_change_ids": []
                 }),
@@ -600,6 +601,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": approval_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": approval_metadata_fields,
                 "file_change_ids": approval_checkpoint_payload.file_change_ids
             }),
@@ -901,6 +903,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": emitted_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": { "step": step, "tools_used": tools_used },
                 "file_change_ids": file_change_ids,
             }),

@@ -656,15 +656,25 @@ fn follow_up_suggestions_for_conversation(
 }
 
 fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, Option<String>) {
-    let kind = data.flow.as_ref().map(|flow| match flow {
-        crate::plugin_flow::FlowState::Plugin(plugin) => plugin.plugin_id.clone(),
-        crate::plugin_flow::FlowState::Legacy { kind, .. } => format!("legacy:{kind}"),
-    });
-    let status = data
-        .flow
-        .as_ref()
-        .map(|flow| flow.status().as_str().to_string());
-    (kind, status)
+    match data.flow.as_ref() {
+        Some(crate::plugin_flow::FlowState::Plugin(plugin)) => {
+            // New package projections are opaque. Persist only the identity
+            // needed to scope a conversation list entry; status belongs to the
+            // package projection and is read by the package-owned UI state.
+            (Some(plugin.plugin_id.clone()), None)
+        }
+        Some(crate::plugin_flow::FlowState::Legacy { kind, state }) => {
+            // Old Goal/Graph checkpoints remain readable. Keep their legacy
+            // metadata for existing conversation lists without applying that
+            // schema to new plugin projections.
+            let status = state
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            (Some(format!("legacy:{kind}")), status)
+        }
+        None => (None, None),
+    }
 }
 
 pub(crate) fn normalize_agent_memory_content(content: &str) -> String {
@@ -5612,12 +5622,18 @@ mod tests {
             messages: Vec::new(),
             file_change_ids: Vec::new(),
             phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
-            flow: Some(crate::plugin_flow::plugin_state(
-                "goal",
-                "plugin:goal:goal",
-                "project me",
-                "running",
-            )),
+            flow: Some(
+                crate::plugin_flow::plugin_projection(
+                    "goal",
+                    serde_json::json!({
+                        "plugin_id": "goal",
+                        "flow_id": "plugin:goal:goal",
+                        "title": "project me",
+                        "package_status": "running",
+                    }),
+                )
+                .unwrap(),
+            ),
         };
         memory
             .create_checkpoint(
@@ -5640,7 +5656,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(conversation.flow_kind.as_deref(), Some("goal"));
-        assert_eq!(conversation.flow_status.as_deref(), Some("running"));
+        assert_eq!(
+            conversation.flow_status, None,
+            "new plugin projection state stays opaque to conversation metadata"
+        );
 
         let conn = Connection::open(&memory.db_path).unwrap();
         let goal_table_count: i64 = conn

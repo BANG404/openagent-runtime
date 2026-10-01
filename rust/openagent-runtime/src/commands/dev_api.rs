@@ -43,15 +43,6 @@ struct ChatRequest {
     parent_checkpoint_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct GoalRequest {
-    objective: String,
-    #[serde(default)]
-    conv_id: Option<String>,
-    #[serde(default)]
-    parent_checkpoint_id: Option<String>,
-}
-
 /// Package-relative staging directory for the committed MCP Apps fixture. The
 /// black-box runner copies `tests/fixtures/mcp-app-demo/` here before seeding.
 const MCP_APP_FIXTURE_DIR: &str = "mcp-app-fixture";
@@ -213,7 +204,9 @@ impl ApiError {
             status: StatusCode::NOT_FOUND,
             code: "conversation_not_found",
             message: "No checkpoint exists for this conversation".to_string(),
-            next_action: Some("Run chat or goal first, or verify the conversation id."),
+            next_action: Some(
+                "Run a chat or an enabled package command first, or verify the conversation id.",
+            ),
         }
     }
 }
@@ -259,7 +252,6 @@ pub fn start_dev_api(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
             .route("/v1/commands", get(agent_commands))
             .route("/v1/input/resolve", post(resolve_input_contract))
             .route("/v1/chat", post(chat))
-            .route("/v1/goals", post(goal))
             .route(
                 "/v1/diagnostics/context-compaction",
                 post(context_compaction_diagnostic),
@@ -398,43 +390,6 @@ async fn chat(
         })
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(run_result(&api.runtime, conv_id).await))
-}
-
-async fn goal(
-    AxumState(api): AxumState<DevApiState>,
-    headers: HeaderMap,
-    Json(request): Json<GoalRequest>,
-) -> Result<Json<RunResult>, ApiError> {
-    authorize(&headers, &api)?;
-    if request.objective.trim().is_empty() {
-        return Err(ApiError::bad_request("objective must not be empty"));
-    }
-    let conv_id = request
-        .conv_id
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let branch_id = ensure_dev_conversation_branch(
-        &api.runtime,
-        &conv_id,
-        "Debug API goal",
-        request.parent_checkpoint_id.as_deref(),
-    )
-    .await?;
-    OpenAgentFacade::new(api.runtime.clone())
-        .submit_agent_input(AgentInputRequest {
-            conv_id: conv_id.clone(),
-            text: format!("/goal {}", request.objective),
-            parent_checkpoint_id: request.parent_checkpoint_id,
-            branch_id: Some(branch_id.clone()),
-            attachments: Vec::new(),
-            contexts: Vec::new(),
-            model_binding: None,
-            user_message_id: None,
-            assistant_message_id: None,
-        })
-        .await
-        .map_err(ApiError::bad_request)?;
-    set_branch_head_to_active_tip(&api.runtime, &conv_id, &branch_id).await?;
     Ok(Json(run_result(&api.runtime, conv_id).await))
 }
 
@@ -819,29 +774,6 @@ async fn ensure_dev_conversation_branch(
         .await
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     Ok(branch_id)
-}
-
-async fn set_branch_head_to_active_tip(
-    runtime: &Arc<OpenAgentRuntime>,
-    conv_id: &str,
-    branch_id: &str,
-) -> Result<(), ApiError> {
-    let state = runtime.state();
-    let memory = state.conversation_memory.lock().await;
-    let Some(memory) = memory.as_ref() else {
-        return Err(ApiError::bad_request("Conversation storage is unavailable"));
-    };
-    let Some(checkpoint_id) = memory
-        .get_active_branch_tip(conv_id.to_string())
-        .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))?
-    else {
-        return Ok(());
-    };
-    memory
-        .set_branch_head(branch_id.to_string(), checkpoint_id)
-        .await
-        .map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
 async fn resume_interrupt(

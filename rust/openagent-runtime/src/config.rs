@@ -778,17 +778,26 @@ impl Default for MultiAgentV2Config {
     }
 }
 
-/// Resolve the lifecycle switch for any product or portable plugin. Product
-/// settings remain compatible with older config shapes while the shared map
-/// provides one lookup contract to Runtime component loaders. Each builtin
-/// registry entry owns the product setting that is its own legacy fallback, so
-/// this function carries no second table of capability names.
+/// Resolve the lifecycle switch for any portable plugin. The shared map is the
+/// current source of truth; the two legacy product switches below remain only
+/// so older settings can disable an already-installed package after upgrade.
 pub fn agent_plugin_enabled(config: &Config, plugin_id: &str) -> bool {
     if plugin_id == crate::agent_plugins::MULTI_AGENT_V2_ID {
         return config.multi_agent_v2.enabled;
     }
     if let Some(enabled) = config.agent_plugins_enabled.get(plugin_id) {
         return *enabled;
+    }
+    if plugin_id == crate::agent_plugins::CHAT_GROUPS_ID {
+        return config.chat_groups_enabled;
+    }
+    if plugin_id == crate::agent_plugins::CUA_DRIVER_ID {
+        return config
+            .mcp
+            .servers
+            .iter()
+            .find(|server| server.id == crate::agent_plugins::CUA_DRIVER_ID)
+            .is_some_and(|server| server.enabled);
     }
     crate::agent_plugins::builtin_plugin(plugin_id)
         .map(|plugin| (plugin.legacy_enabled)(config))
@@ -2016,9 +2025,8 @@ network = "restricted"
     }
 
     #[test]
-    fn every_builtin_owns_its_legacy_lifecycle_switch() {
-        // A builtin registry entry resolves the product setting that predates
-        // the shared map, and the shared map overrides it.
+    fn legacy_product_switches_only_apply_to_compatibility_ids() {
+        // Goal and Graph are ordinary packages with no Runtime registry entry.
         let config = Config::default();
         assert!(agent_plugin_enabled(&config, "goal"));
         assert!(agent_plugin_enabled(&config, "graph"));

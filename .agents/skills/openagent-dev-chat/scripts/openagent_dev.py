@@ -96,10 +96,10 @@ def main():
         elif args.command == "context-compaction": result = call(manifest, "POST", "/v1/diagnostics/context-compaction")
         elif args.command == "chat-group-conversation": result = call(manifest, "POST", "/v1/diagnostics/chat-group-conversation")
         elif args.command in ("chat", "goal"):
-            payload = {"text" if args.command == "chat" else "objective": args.text}
+            payload = {"text": args.text if args.command == "chat" else f"/goal {args.text}"}
             if args.conv_id: payload["conv_id"] = args.conv_id
             if args.parent_checkpoint_id: payload["parent_checkpoint_id"] = args.parent_checkpoint_id
-            result = call(manifest, "POST", "/v1/chat" if args.command == "chat" else "/v1/goals", payload)
+            result = call(manifest, "POST", "/v1/chat", payload)
         elif args.command in ("conversation", "interrupts", "diagnose", "renderability"):
             suffix = "state" if args.command == "conversation" else args.command
             result = call(manifest, "GET", f"/v1/conversations/{args.conv_id}/{suffix}")

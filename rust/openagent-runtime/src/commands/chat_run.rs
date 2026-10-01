@@ -915,16 +915,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         if !restoring_checkpoint && !request_restored_from_compaction {
             if let Some(prompt) = request_messages.last().cloned() {
                 prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
-                let flow_tag = (run_kind == "plugin-flow").then_some(
-                    if backend_persistence.user_msg.is_some() {
-                        AgentMessageTag::PluginFlowBootstrap
-                    } else {
-                        AgentMessageTag::PluginFlowContinuation
-                    },
-                );
-                if let Some(tag) = flow_tag {
-                    prompt_checkpoint_writer.tag_latest_text_user(tag).await;
-                }
                 if let Some(plugin_message) = run_profile.plugin_message.clone() {
                     prompt_checkpoint_writer
                         .tag_latest_text_user_with_plugin(
@@ -1364,6 +1354,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": emitted_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": {
                     "step": step,
                     "tools_used": tools_used,
@@ -1777,22 +1768,14 @@ mod retry_delay_tests {
     }
 
     #[test]
-    fn plugin_flows_do_not_hide_package_tools() {
+    fn package_runs_do_not_hide_package_tools() {
         assert!(tool_available_for_run(
-            "plugin-flow",
-            "plugin:goal:update",
+            "plugin",
+            "plugin:alpha:update",
             false
         ));
-        assert!(tool_available_for_run(
-            "plugin-flow",
-            "plugin:graph:read",
-            false
-        ));
-        assert!(tool_available_for_run(
-            "chat",
-            "plugin:chat-groups:send",
-            false
-        ));
+        assert!(tool_available_for_run("plugin", "plugin:beta:read", false));
+        assert!(tool_available_for_run("chat", "plugin:gamma:send", false));
         assert!(!tool_available_for_run("chat", "view_image", false));
         assert!(tool_available_for_run("chat", "view_image", true));
     }

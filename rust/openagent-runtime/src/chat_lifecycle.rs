@@ -2690,12 +2690,18 @@ mod tests {
                 messages: Vec::new(),
                 file_change_ids: Vec::new(),
                 phase: None,
-                flow: Some(crate::plugin_flow::plugin_state(
-                    "graph",
-                    "plugin:graph:graph",
-                    "run graph",
-                    "running",
-                )),
+                flow: Some(
+                    crate::plugin_flow::plugin_projection(
+                        "graph",
+                        serde_json::json!({
+                            "plugin_id": "graph",
+                            "flow_id": "plugin:graph:graph",
+                            "title": "run graph",
+                            "package_status": "running",
+                        }),
+                    )
+                    .unwrap(),
+                ),
             },
         )])));
         let writer = PromptCheckpointWriter::new(
