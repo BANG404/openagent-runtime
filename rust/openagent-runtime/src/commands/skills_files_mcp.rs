@@ -455,6 +455,9 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
         {
             continue;
         }
+        if bridge.is_some() {
+            state.plugin_bridge.register_plugin(&plugin.summary.id);
+        }
         for server in &mut plugin.mcp_servers {
             if let Some(bridge) = bridge.as_ref() {
                 let mut environment = server

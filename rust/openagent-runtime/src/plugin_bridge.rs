@@ -26,15 +26,32 @@ const BRIDGE_ENV_URL: &str = "OPENAGENT_PLUGIN_HOST_URL";
 const BRIDGE_ENV_TOKEN: &str = "OPENAGENT_PLUGIN_HOST_TOKEN";
 const BRIDGE_ENV_ID: &str = "OPENAGENT_PLUGIN_ID";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct PluginBridgeConfig {
     pub url: String,
-    pub tokens: BTreeMap<String, String>,
+    tokens: Arc<StdMutex<BTreeMap<String, String>>>,
 }
 
 impl PluginBridgeConfig {
+    fn register_plugin(&self, plugin_id: &str) -> String {
+        let mut tokens = self
+            .tokens
+            .lock()
+            .expect("plugin bridge token lock poisoned");
+        tokens
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            })
+            .clone()
+    }
+
     pub fn environment(&self, plugin_id: &str) -> Vec<(String, String)> {
-        let token = self.tokens.get(plugin_id).cloned().unwrap_or_default();
+        let token = self.register_plugin(plugin_id);
         vec![
             (BRIDGE_ENV_URL.to_string(), self.url.clone()),
             (BRIDGE_ENV_TOKEN.to_string(), token),
@@ -68,19 +85,7 @@ impl PluginBridge {
         listener.set_nonblocking(true).ok()?;
         let listener = tokio::net::TcpListener::from_std(listener).ok()?;
         let address = listener.local_addr().ok()?;
-        let tokens = ["graph", "chat-groups"]
-            .into_iter()
-            .map(|plugin| {
-                (
-                    plugin.to_string(),
-                    format!(
-                        "{}{}",
-                        uuid::Uuid::new_v4().simple(),
-                        uuid::Uuid::new_v4().simple()
-                    ),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
+        let tokens = Arc::new(StdMutex::new(BTreeMap::new()));
         let state = BridgeState {
             runtime,
             tokens: tokens.clone(),
@@ -101,6 +106,12 @@ impl PluginBridge {
         self.endpoint.get().cloned().or(Some(config))
     }
 
+    pub fn register_plugin(&self, plugin_id: &str) {
+        if let Some(config) = self.endpoint.get() {
+            config.register_plugin(plugin_id);
+        }
+    }
+
     pub fn env_url() -> &'static str {
         BRIDGE_ENV_URL
     }
@@ -113,7 +124,7 @@ impl PluginBridge {
 #[derive(Clone)]
 struct BridgeState {
     runtime: Arc<OpenAgentRuntime>,
-    tokens: BTreeMap<String, String>,
+    tokens: Arc<StdMutex<BTreeMap<String, String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +154,18 @@ fn authorized(headers: &HeaderMap, token: Option<&str>) -> bool {
         .is_some_and(|value| value == token)
 }
 
+fn authorized_plugin(
+    headers: &HeaderMap,
+    tokens: &Arc<StdMutex<BTreeMap<String, String>>>,
+    plugin_id: &str,
+) -> bool {
+    let expected = tokens
+        .lock()
+        .ok()
+        .and_then(|tokens| tokens.get(plugin_id).cloned());
+    authorized(headers, expected.as_deref())
+}
+
 fn response(result: Result<Value, String>) -> (StatusCode, Json<PluginResponse>) {
     match result {
         Ok(result) => (
@@ -170,12 +193,10 @@ async fn execute(
     Json(request): Json<PluginRequest>,
 ) -> impl IntoResponse {
     let requested_plugin = plugin_id(&request.args).ok();
-    if !authorized(
-        &headers,
-        requested_plugin
-            .as_deref()
-            .and_then(|plugin| state.tokens.get(plugin).map(String::as_str)),
-    ) {
+    if !requested_plugin
+        .as_deref()
+        .is_some_and(|plugin| authorized_plugin(&headers, &state.tokens, plugin))
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(PluginResponse {
@@ -203,29 +224,21 @@ fn plugin_id(args: &Value) -> Result<String, String> {
 }
 
 fn allowed(plugin: &str, operation: &str) -> bool {
-    // Only trusted runtime-bound product packages receive the host bridge.
-    // Ordinary portable packages stay inside PLUGIN_DATA and their declared
-    // MCP/flow surface.
-    match plugin {
-        "graph" => matches!(
+    // Every enabled package receives the same capability-shaped host surface.
+    // The package identity is authenticated by its launch token; operation
+    // admission must therefore depend on the stable host API, not on a list of
+    // product IDs that would make new plugins second-class citizens.
+    !plugin.trim().is_empty()
+        && matches!(
             operation,
             "conversation.create"
                 | "conversation.state"
                 | "conversation.cancel"
                 | "agent.submit"
-                | "event.emit"
-        ),
-        "chat-groups" => matches!(
-            operation,
-            "conversation.create"
-                | "conversation.state"
-                | "conversation.cancel"
-                | "agent.submit"
+                | "agent.wake"
                 | "roles.list"
                 | "event.emit"
-        ),
-        _ => false,
-    }
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,7 +437,7 @@ async fn dispatch(
                 .await?;
             Ok(json!({}))
         }
-        "agent.submit" => {
+        "agent.submit" | "agent.wake" => {
             let request: AgentInputRequest =
                 serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
                     .map_err(|error| format!("agent.submit request is invalid: {error}"))?;
@@ -485,10 +498,11 @@ mod tests {
     use super::allowed;
 
     #[test]
-    fn bridge_capabilities_are_scoped_to_bound_packages() {
+    fn bridge_exposes_the_same_capability_surface_to_every_package() {
         assert!(allowed("graph", "agent.submit"));
         assert!(allowed("chat-groups", "roles.list"));
-        assert!(!allowed("goal", "agent.submit"));
-        assert!(!allowed("demo", "conversation.create"));
+        assert!(allowed("goal", "agent.wake"));
+        assert!(allowed("demo", "conversation.create"));
+        assert!(!allowed("demo", "filesystem.read"));
     }
 }

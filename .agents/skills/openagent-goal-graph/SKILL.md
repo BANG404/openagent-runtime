@@ -36,6 +36,13 @@ plugin host bridge.
 - `/goal` and `/graph` resolve an enabled installed package Flow. A missing
   package is an installation/configuration error; Runtime does not run a local
   fallback or generate a domain prompt.
+- A Flow is only the package's declared process entry point. It is not an
+  internal Goal/Graph implementation or a permission grant: the package owns
+  the complete domain loop and may use the common plugin host bridge
+  (`conversation.*`, `agent.submit`/`agent.wake`, `roles.list`, and
+  `event.emit`) to create children and wake agents. The Runtime must not add a
+  new builtin-specific bridge branch when another package needs the same host
+  capabilities.
 - Keep the original prefixed user text in checkpoints. The package step returns
   each provider prompt and its own optional display projection.
 - Reuse the submitted turn's preallocated assistant message ID for the initial

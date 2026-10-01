@@ -454,6 +454,21 @@ impl AppState {
         let session = config.permission_profile.clone();
         let workspace = self.current_workspace.lock().await.clone();
         let bridge = self.plugin_bridge.ensure_started(self.runtime_handle.get());
+        if let (Some(roots), Some(_bridge)) = (self.agent_plugin_roots.as_ref(), bridge.as_ref()) {
+            let installed =
+                crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
+            for plugin in installed {
+                if plugin.summary.error.is_none()
+                    && config
+                        .agent_plugins_enabled
+                        .get(&plugin.summary.id)
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    self.plugin_bridge.register_plugin(&plugin.summary.id);
+                }
+            }
+        }
         crate::plugin_process_policy::PluginProcessLaunch::new(
             session,
             workspace.map(std::path::PathBuf::from),
