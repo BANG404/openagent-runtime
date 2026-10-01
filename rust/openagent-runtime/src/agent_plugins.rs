@@ -3489,7 +3489,7 @@ fn shell_command_for(executable: &Path) -> String {
         format!(
             "{} {}",
             shell_quote_path(Path::new("node")),
-            shell_quote_path(executable)
+            shell_quote_argument_path(executable)
         )
     } else {
         shell_quote_path(executable)
@@ -3558,6 +3558,12 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
+            let builtin_flow_alias = plugin
+                .summary
+                .runtime
+                .as_deref()
+                .filter(|runtime| *runtime == plugin_id)
+                .map(|_| format!("{plugin_id}:{plugin_id}"));
             let mut entries = plugin
                 .summary
                 .command_specs
@@ -3576,6 +3582,16 @@ pub async fn installed_plugin_command_specs(
                     .summary
                     .flows
                     .into_iter()
+                    .filter(|flow| {
+                        // Runtime-bound product packages also have a short
+                        // compatibility alias such as `/goal` or `/graph`.
+                        // Keep the namespaced flow routable internally, but
+                        // expose only the alias in the composer so one
+                        // capability does not appear twice.
+                        builtin_flow_alias
+                            .as_deref()
+                            .is_none_or(|alias| flow.name != alias)
+                    })
                     .map(|flow| (flow.name, flow.argument, flow.label, flow.description)),
             );
             entries
@@ -4062,6 +4078,23 @@ fn shell_quote_path(path: &Path) -> String {
     {
         let value = strip_verbatim_prefix(&value);
         format!("& '{}'", value.replace('\'', "''"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// Quote a path used as an argument to an interpreter. On PowerShell the call
+/// operator belongs only before the command itself; putting it before the
+/// script argument makes PowerShell launch the script as a second command and
+/// leaves the interpreter without the package payload on stdin.
+fn shell_quote_argument_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let value = strip_verbatim_prefix(&value);
+        format!("'{}'", value.replace('\'', "''"))
     }
     #[cfg(not(windows))]
     {
@@ -6002,6 +6035,25 @@ mod tests {
         assert!(resolved.step.contains("goal-step.mjs"));
     }
 
+    #[tokio::test]
+    async fn hides_the_namespaced_alias_for_runtime_bound_flow_catalogs() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("plugin-data");
+        let root = packages.join("goal");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"runtime":"goal","flows":[{{"id":"goal","label":"Goal","description":"Work an objective","argument":"required_text","step":"bin/goal-step.mjs"}}]}}}}}}"#
+            ),
+        );
+        write(&root.join("bin/goal-step.mjs"), "export {{}};\n");
+
+        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
+        assert!(specs.is_empty());
+    }
+
     #[test]
     fn rejects_invalid_portable_flow_descriptors_but_keeps_valid_siblings() {
         let temp = tempfile::tempdir().unwrap();
@@ -6951,6 +7003,11 @@ mod tests {
         assert!(
             scripted.contains("node") && scripted.contains("goal-step.mjs"),
             "a JavaScript entry point must reach the shell through its interpreter: {scripted}"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            scripted, "& 'node' '/plugins/demo/bin/goal-step.mjs'",
+            "PowerShell must pass the script path as an argument to node"
         );
 
         let native = shell_command_for(Path::new("/plugins/demo/bin/tool.exe"));
