@@ -31,12 +31,6 @@ pub const GRAPH_ID: &str = "graph";
 pub const MULTI_AGENT_V2_ID: &str = "multi-agent-v2";
 pub const CUA_DRIVER_ID: &str = "cua-driver";
 
-/// The largest autonomous turn count a package flow may declare. Validation
-/// bounds the manifest so a package cannot ask for an unbounded loop, and the
-/// Runtime stops the flow at the declared limit even when the package never
-/// reports completion.
-pub const MAX_FLOW_ITERATIONS: u32 = 100;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPluginRoots {
     pub packages: PathBuf,
@@ -45,6 +39,19 @@ pub struct AgentPluginRoots {
     /// cache rather than durable state: every value in it is one request away
     /// from being rebuilt, so it is never migrated and may always be deleted.
     pub cache: PathBuf,
+}
+
+/// Project legacy product switches into the shared plugin enablement map.
+/// Callers that pass a map to an asynchronous loader must use this helper so
+/// every path applies the same resolver as direct Runtime checks.
+pub fn enabled_plugin_map(config: &crate::config::Config) -> BTreeMap<String, bool> {
+    let mut enabled = config.agent_plugins_enabled.clone();
+    for plugin in builtin_plugin_registry() {
+        enabled
+            .entry(plugin.id.to_string())
+            .or_insert_with(|| (plugin.legacy_enabled)(config));
+    }
+    enabled
 }
 
 impl AgentPluginRoots {
@@ -154,6 +161,12 @@ pub struct AgentPluginDaemonLaunch {
     /// The package's own writable directory, so the daemon can keep durable
     /// state without writing into the immutable package it was loaded from.
     pub data_root: String,
+    /// The package environment resolved by the trusted loader, including the
+    /// authenticated Host Bridge variables when the bridge is available.
+    /// Daemon supervisors must pass this through unchanged alongside their
+    /// daemon-specific variables.
+    #[serde(skip_serializing)]
+    pub environment: Vec<(String, String)>,
     /// The kernel policy resolved for this daemon at launch time. Serialization
     /// deliberately omits it: the policy is a runtime decision, and a consumer
     /// that only read a serialized launch would not have resolved one.
@@ -226,30 +239,6 @@ pub struct AgentPluginCommand {
     pub summary: AgentPluginCommandSummary,
 }
 
-/// A package-declared execution flow: the Runtime runs the autonomous turn loop
-/// and the package owns every decision inside it. The step executable receives
-/// the current state and the previous turn's output and returns the next
-/// prompt, so the prompt text, the completion rule, and the state shape are
-/// package behavior rather than Runtime code.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct AgentPluginFlowSummary {
-    pub id: String,
-    pub name: String,
-    pub argument: String,
-    pub label: String,
-    pub description: String,
-    pub max_iterations: u32,
-    #[serde(skip_serializing)]
-    pub step: String,
-    #[serde(skip_serializing)]
-    pub timeout_secs: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentPluginFlow {
-    pub summary: AgentPluginFlowSummary,
-}
-
 /// The parsed `extensions.openagent` object. A struct rather than a tuple
 /// because every projection field the Runtime exposes is one more component
 /// type here, and a positional list stops being readable at this length.
@@ -258,7 +247,6 @@ struct OpenAgentExtensions {
     runtime: Option<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
-    flows: Vec<AgentPluginFlowSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
@@ -411,7 +399,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Persistent goal execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-goal",
             capabilities: &["command", "checkpoint"],
-            // The package contributes the actual slash command/flow. This
+            // The package contributes the actual slash command. This
             // registry entry is identity and lifecycle metadata only.
             commands: &[],
             tools: &[],
@@ -426,7 +414,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Dependency graph execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-graph",
             capabilities: &["command", "checkpoint"],
-            // The package contributes the actual slash command/flow. This
+            // The package contributes the actual slash command. This
             // registry entry is identity and lifecycle metadata only.
             commands: &[],
             tools: &[],
@@ -746,7 +734,6 @@ pub struct AgentPluginSummary {
     pub capabilities: Vec<String>,
     pub commands: Vec<String>,
     pub command_specs: Vec<AgentPluginCommandSummary>,
-    pub flows: Vec<AgentPluginFlowSummary>,
     pub message_policies: Vec<AgentPluginMessagePolicy>,
     pub skills: Vec<AgentPluginSkillSummary>,
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
@@ -763,7 +750,6 @@ pub struct AgentPluginSummary {
 pub struct LoadedAgentPlugin {
     pub summary: AgentPluginSummary,
     pub commands: Vec<AgentPluginCommand>,
-    pub flows: Vec<AgentPluginFlow>,
     pub skills: Vec<SkillMetadata>,
     pub mcp_servers: Vec<McpServerConfig>,
 }
@@ -782,7 +768,6 @@ struct Manifest {
     warnings: Vec<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
-    flows: Vec<AgentPluginFlowSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
@@ -815,7 +800,6 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             capabilities: Vec::new(),
             commands: Vec::new(),
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
@@ -827,7 +811,6 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             error: Some(error.into()),
         },
         commands: Vec::new(),
-        flows: Vec::new(),
         skills: Vec::new(),
         mcp_servers: Vec::new(),
     }
@@ -1017,84 +1000,6 @@ fn parse_openagent_extensions(
                 label: label.to_string(),
                 description: description.to_string(),
                 command: command.to_string(),
-                timeout_secs,
-            });
-        }
-    }
-    let mut flows = Vec::new();
-    if let Some(value) = openagent.get("flows") {
-        let entries = match value.as_array() {
-            Some(entries) => entries.as_slice(),
-            None => {
-                warnings.push("Disabled plugin flows: 'flows' must be an array".to_string());
-                &[]
-            }
-        };
-        for (index, value) in entries.iter().enumerate() {
-            let Some(entry) = value.as_object() else {
-                warnings.push(format!(
-                    "Skipped plugin flow {index}: entry must be an object"
-                ));
-                continue;
-            };
-            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-            let label = entry
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let description = entry
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let argument = entry
-                .get("argument")
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            let step = entry
-                .get("step")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let timeout_secs = entry
-                .get("timeout_secs")
-                .and_then(Value::as_u64)
-                .unwrap_or(60);
-            let max_iterations = entry
-                .get("max_iterations")
-                .and_then(Value::as_u64)
-                .unwrap_or(MAX_FLOW_ITERATIONS as u64);
-            let unknown = entry.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "id" | "label"
-                        | "description"
-                        | "argument"
-                        | "step"
-                        | "timeout_secs"
-                        | "max_iterations"
-                )
-            });
-            if unknown
-                || !is_plugin_name(id)
-                || label.trim().is_empty()
-                || description.trim().is_empty()
-                || !matches!(argument, "none" | "required_text")
-                || !component_path(step)
-                || !(1..=300).contains(&timeout_secs)
-                || !(1..=MAX_FLOW_ITERATIONS as u64).contains(&max_iterations)
-            {
-                warnings.push(format!(
-                    "Skipped plugin flow {index}: invalid id, argument, step, timeout, or iteration limit"
-                ));
-                continue;
-            }
-            flows.push(AgentPluginFlowSummary {
-                id: format!("plugin:{plugin_name}:{id}"),
-                name: format!("{plugin_name}:{id}"),
-                argument: argument.to_string(),
-                label: label.to_string(),
-                description: description.to_string(),
-                max_iterations: max_iterations as u32,
-                step: step.to_string(),
                 timeout_secs,
             });
         }
@@ -1294,7 +1199,6 @@ fn parse_openagent_extensions(
                     runtime,
                     capabilities,
                     commands,
-                    flows,
                     message_policies,
                     sidebar_views,
                     automation_hooks,
@@ -1358,7 +1262,6 @@ fn parse_openagent_extensions(
         runtime,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -1891,7 +1794,6 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         runtime,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         mut automation_hooks,
@@ -1979,7 +1881,6 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         warnings,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -2294,7 +2195,7 @@ fn plugin_process_identity(
 /// writable state.
 ///
 /// MCP servers and daemons get these from their declared entry; a portable
-/// command or flow step is launched from a bare path, so the Runtime supplies
+/// command is launched from a bare path, so the Runtime supplies
 /// the same two names. Both values come from the trusted walk's identity, so a
 /// package cannot influence either.
 pub(crate) fn plugin_child_environment(
@@ -2313,6 +2214,28 @@ pub(crate) fn plugin_child_environment(
     ];
     crate::plugin_bridge::append_environment(&mut environment, identity.plugin_id(), bridge);
     environment
+}
+
+/// Resolve the common package environment for an automation hook. Hooks are
+/// package processes too: they receive the same package root, writable data
+/// root, and authenticated host bridge as MCP servers, commands, and
+/// daemons. The executable path is revalidated inside the package root before
+/// this helper returns anything.
+pub(crate) fn plugin_hook_environment(
+    roots: &AgentPluginRoots,
+    plugin_id: &str,
+    bridge: Option<&crate::plugin_bridge::PluginBridgeConfig>,
+) -> Option<Vec<(String, String)>> {
+    if !is_plugin_name(plugin_id) {
+        return None;
+    }
+    let packages_root = std::fs::canonicalize(&roots.packages).ok()?;
+    let package_root = std::fs::canonicalize(packages_root.join(plugin_id)).ok()?;
+    if package_root.parent() != Some(packages_root.as_path()) {
+        return None;
+    }
+    let identity = plugin_process_identity(plugin_id, &package_root, &roots.data, &[]).ok()?;
+    Some(plugin_child_environment(&identity, bridge))
 }
 
 fn parse_mcp_servers(
@@ -2635,26 +2558,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             Some(AgentPluginCommand { summary })
         })
         .collect::<Vec<_>>();
-    let flows = manifest
-        .flows
-        .into_iter()
-        .filter_map(|summary| {
-            let path = root.join(&summary.step);
-            let valid = contained_existing(&root, &path)
-                .ok()
-                .is_some_and(|resolved| {
-                    std::fs::metadata(resolved).is_ok_and(|meta| meta.is_file())
-                });
-            if !valid {
-                warnings.push(format!(
-                    "Skipped plugin flow '{}': step is missing or outside the plugin root",
-                    summary.name
-                ));
-                return None;
-            }
-            Some(AgentPluginFlow { summary })
-        })
-        .collect::<Vec<_>>();
     let daemon = manifest.daemon.filter(|daemon| {
         if contained_file(&root, &root.join(&daemon.command)) {
             true
@@ -2689,7 +2592,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             .iter()
             .map(|command| command.summary.clone())
             .collect(),
-        flows: flows.iter().map(|flow| flow.summary.clone()).collect(),
         message_policies: manifest.message_policies,
         skills: skills
             .iter()
@@ -2724,7 +2626,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     LoadedAgentPlugin {
         summary,
         commands,
-        flows,
         skills,
         mcp_servers,
     }
@@ -2761,7 +2662,6 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                 .map(|value| (*value).to_string())
                 .collect(),
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: plugin
                 .message_policies
                 .iter()
@@ -3483,7 +3383,7 @@ fn scripted_entry(command: &Path) -> bool {
 /// The shell command that runs one resolved package file.
 ///
 /// A declared path gives no interpreter field, so the same extension heuristic
-/// the daemon launch uses applies to portable commands and flow steps: a
+/// the daemon launch uses applies to portable commands: a
 /// JavaScript entry point runs under the interpreter rule, and the file is run
 /// directly otherwise. Applying it here is what lets one manifest work on every
 /// platform, instead of a package shipping a separate `.cmd` shim for Windows
@@ -3535,16 +3435,15 @@ pub async fn resolve_installed_plugin_daemon(
         transport: resolved.daemon.transport,
         capabilities: resolved.daemon.capabilities,
         data_root: resolved.executable.data_root.clone(),
+        environment: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
 }
 
-/// Build the Runtime command projection for enabled portable plugins. Package
-/// flows join the catalog as ordinary namespaced commands, because a flow is
-/// addressed the same way one is: the composer offers `/plugin-id:flow-id` and
-/// the submit path decides what owning that name means. The returned catalog
-/// intentionally contains only display and routing metadata; executable paths
-/// remain inside `LoadedAgentPlugin` for the submit path.
+/// Build the Runtime command projection for enabled portable plugins. A
+/// command whose id matches its package id gets the same generic short alias
+/// as every other package entry point, so `/goal` and `/goal:goal` route to one
+/// package command while the catalog exposes only `/goal`.
 pub async fn installed_plugin_command_specs(
     packages_root: &Path,
     data_root: &Path,
@@ -3562,26 +3461,16 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
-            let mut entries = plugin
+            let entries = plugin
                 .summary
                 .command_specs
                 .into_iter()
                 .map(|command| {
-                    (
-                        command.name,
-                        command.argument,
-                        command.label,
-                        command.description,
-                    )
+                    let name =
+                        command_short_alias(&plugin_id, &command.name).unwrap_or(command.name);
+                    (name, command.argument, command.label, command.description)
                 })
                 .collect::<Vec<_>>();
-            entries.extend(plugin.summary.flows.into_iter().map(|flow| {
-                // A package may use its own id as the public entry
-                // point. This generic alias rule applies equally to
-                // every package and never needs a Goal/Graph branch.
-                let name = flow_short_alias(&plugin_id, &flow.name).unwrap_or(flow.name);
-                (name, flow.argument, flow.label, flow.description)
-            }));
             let mut names = BTreeSet::new();
             entries
                 .into_iter()
@@ -3604,12 +3493,17 @@ pub async fn installed_plugin_command_specs(
         .collect()
 }
 
-/// Return the package id as a short command when a flow's id matches it.
-/// Namespaced flows remain routable by their full `<plugin>:<flow>` name.
-fn flow_short_alias(plugin_id: &str, flow_name: &str) -> Option<String> {
+/// Return the package id as a short command when a command id matches it.
+/// The full `<plugin>:<command>` name remains routable by the resolver.
+fn command_short_alias(plugin_id: &str, command_name: &str) -> Option<String> {
     let prefix = format!("{plugin_id}:");
-    let flow_id = flow_name.strip_prefix(&prefix)?;
-    (flow_id == plugin_id).then(|| plugin_id.to_string())
+    let command_id = command_name.strip_prefix(&prefix)?;
+    (command_id == plugin_id).then(|| plugin_id.to_string())
+}
+
+fn command_matches_name(plugin_id: &str, command_name: &str, requested: &str) -> bool {
+    command_name == requested
+        || command_short_alias(plugin_id, command_name).as_deref() == Some(requested)
 }
 
 /// Resolve one user-facing namespaced command to a contained executable.
@@ -3634,15 +3528,14 @@ pub async fn resolve_installed_plugin_command(
             .copied()
             .unwrap_or(true)
             && plugin.summary.error.is_none()
-            && plugin
-                .commands
-                .iter()
-                .any(|command| command.summary.name == name)
+            && plugin.commands.iter().any(|command| {
+                command_matches_name(&plugin.summary.id, &command.summary.name, name)
+            })
     })?;
     let command = plugin
         .commands
         .into_iter()
-        .find(|command| command.summary.name == name)?;
+        .find(|command| command_matches_name(&plugin.summary.id, &command.summary.name, name))?;
     let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
     let executable = std::fs::canonicalize(root.join(&command.summary.command)).ok()?;
     if !executable.starts_with(&root) || !std::fs::metadata(&executable).ok()?.is_file() {
@@ -3670,91 +3563,6 @@ pub async fn resolve_installed_plugin_command(
         argument: command.summary.argument,
         command: shell_command_for(&executable),
         timeout_secs: command.summary.timeout_secs,
-        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
-        process_policy: launch.resolve(&process_identity),
-    })
-}
-
-/// A resolved package flow, ready for the Runtime's autonomous loop.
-///
-/// The Runtime owns the loop mechanics; the step executable owns every
-/// decision inside it. The carried policy is the one resolved for the running
-/// session, so the flow's process is confined exactly as the package's other
-/// processes are.
-#[derive(Debug, Clone)]
-pub struct InstalledPluginFlow {
-    /// The installed package name, e.g. `goal`.
-    pub plugin_id: String,
-    /// Namespaced catalog name, e.g. `goal:goal`.
-    pub name: String,
-    /// Namespaced catalog id, e.g. `plugin:goal:goal`; the step receives it back
-    /// as `flow_id` and the UI names the flow by it.
-    pub flow_id: String,
-    pub argument: String,
-    pub step: String,
-    pub timeout_secs: u64,
-    pub max_iterations: u32,
-    /// `PLUGIN_ROOT` and `PLUGIN_DATA` for the step, so a step and the
-    /// package's own MCP server share one state directory.
-    pub env: Vec<(String, String)>,
-    pub process_policy: crate::plugin_process_policy::PluginProcessPolicy,
-}
-
-/// Resolve one user-facing namespaced flow to a contained step executable.
-/// Symlinks are canonicalized again at dispatch time so an installed package
-/// cannot redirect flow execution outside its package root.
-pub async fn resolve_installed_plugin_flow(
-    packages_root: &Path,
-    data_root: &Path,
-    enabled_plugins: &std::collections::BTreeMap<String, bool>,
-    launch: &PluginProcessLaunch,
-    name: &str,
-) -> Option<InstalledPluginFlow> {
-    let plugins = load_installed_plugins(packages_root, data_root).await;
-    let plugin = plugins.into_iter().find(|plugin| {
-        enabled_plugins
-            .get(&plugin.summary.id)
-            .copied()
-            .unwrap_or(true)
-            && plugin.summary.error.is_none()
-            && plugin.flows.iter().any(|flow| {
-                flow.summary.name == name
-                    || flow_short_alias(&plugin.summary.id, &flow.summary.name)
-                        .is_some_and(|alias| alias == name)
-            })
-    })?;
-    let flow = plugin.flows.into_iter().find(|flow| {
-        flow.summary.name == name
-            || flow_short_alias(&plugin.summary.id, &flow.summary.name)
-                .is_some_and(|alias| alias == name)
-    })?;
-    let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
-    let step = std::fs::canonicalize(root.join(&flow.summary.step)).ok()?;
-    if !step.starts_with(&root) || !std::fs::metadata(&step).ok()?.is_file() {
-        return None;
-    }
-    let process_identity = plugin_process_identity(
-        &plugin.summary.id,
-        &root,
-        data_root,
-        &plugin.summary.capabilities,
-    )
-    .map_err(|error| {
-        tracing::warn!(
-            plugin = %plugin.summary.id,
-            %error,
-            "plugin flow cannot run because its process policy cannot be resolved"
-        );
-    })
-    .ok()?;
-    Some(InstalledPluginFlow {
-        plugin_id: plugin.summary.id,
-        name: flow.summary.name,
-        flow_id: flow.summary.id,
-        argument: flow.summary.argument,
-        step: shell_command_for(&step),
-        timeout_secs: flow.summary.timeout_secs,
-        max_iterations: flow.summary.max_iterations,
         env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
@@ -5331,6 +5139,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_enablement_map_projects_legacy_switches() {
+        let mut config = crate::config::Config::default();
+        config.chat_groups_enabled = false;
+        config
+            .agent_plugins_enabled
+            .insert(GOAL_ID.to_string(), false);
+
+        let enabled = enabled_plugin_map(&config);
+        assert_eq!(enabled.get(CHAT_GROUPS_ID), Some(&false));
+        assert_eq!(enabled.get(GOAL_ID), Some(&false));
+        assert_eq!(enabled.get(GRAPH_ID), Some(&true));
+    }
+
+    #[test]
     fn every_builtin_registration_names_its_own_runtime_binding() {
         // An installed package claims a builtin card by declaring the same id
         // and runtime binding, and the manifest validator accepts a runtime
@@ -5929,138 +5751,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn loads_portable_flows_without_exposing_package_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("flow-plugin");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"flow-plugin","extensions":{{"openagent":{{"flows":[{{"id":"goal","label":"Goal","description":"Persistent goal execution","argument":"required_text","step":"bin/goal-flow.mjs","timeout_secs":45,"max_iterations":7}}]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/goal-flow.mjs"), "export {};\n");
-
-        let loaded = load_one(&root, &temp.path().join("data"));
-        assert!(loaded.summary.error.is_none());
-        assert_eq!(loaded.summary.flows.len(), 1);
-        let flow = &loaded.summary.flows[0];
-        assert_eq!(flow.id, "plugin:flow-plugin:goal");
-        assert_eq!(flow.name, "flow-plugin:goal");
-        assert_eq!(flow.label, "Goal");
-        assert_eq!(flow.argument, "required_text");
-        assert_eq!(flow.max_iterations, 7);
-        assert_eq!(loaded.flows.len(), 1);
-        assert!(loaded.flows[0].summary.step.contains("goal-flow.mjs"));
-
-        // The step path and timeout stay inside the Runtime: a frontend
-        // descriptor must never carry package filesystem details.
-        let serialized = serde_json::to_value(flow).unwrap();
-        assert!(serialized.get("step").is_none());
-        assert!(serialized.get("timeout_secs").is_none());
-    }
-
     #[tokio::test]
-    async fn resolves_a_package_flow_through_its_generic_short_alias() {
+    async fn package_id_command_has_one_short_catalog_entry_and_two_routes() {
         let temp = tempfile::tempdir().unwrap();
         let packages = temp.path().join("plugins");
         let data = temp.path().join("plugin-data");
-        let root = packages.join("demo-flow");
+        let root = packages.join("goal");
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"commands":[{{"id":"goal","label":"Goal","description":"Run a package-owned goal","argument":"required_text","command":"bin/goal.mjs"}}]}}}}}}"#
             ),
         );
-        write(&root.join("bin/demo-step.mjs"), "export {};\n");
+        write(
+            &root.join("bin/goal.mjs"),
+            "process.stdout.write('prompt');\n",
+        );
+
+        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
+        assert_eq!(
+            specs.len(),
+            1,
+            "the short alias must not duplicate the command"
+        );
+        assert_eq!(specs[0].name, "goal");
+        assert_eq!(specs[0].plugin_id.as_deref(), Some("goal"));
+
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
         let launch = PluginProcessLaunch::new(
             crate::permissions::PermissionProfile::workspace_write(),
             Some(workspace),
             None,
         );
-
-        let resolved =
-            resolve_installed_plugin_flow(&packages, &data, &enabled, &launch, "demo-flow")
-                .await
-                .expect("a package flow whose id matches the package should own its short alias");
-        assert_eq!(resolved.plugin_id, "demo-flow");
-        assert_eq!(resolved.name, "demo-flow:demo-flow");
-        assert_eq!(resolved.flow_id, "plugin:demo-flow:demo-flow");
-        assert!(resolved.step.contains("demo-step.mjs"));
-    }
-
-    #[tokio::test]
-    async fn exposes_only_the_generic_short_alias_for_same_id_flow_catalogs() {
-        let temp = tempfile::tempdir().unwrap();
-        let packages = temp.path().join("plugins");
-        let data = temp.path().join("plugin-data");
-        let root = packages.join("demo-flow");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/demo-step.mjs"), "export {{}};\n");
-
-        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
-        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "demo-flow");
-    }
-
-    #[test]
-    fn rejects_invalid_portable_flow_descriptors_but_keeps_valid_siblings() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("broken-flow-plugin");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"broken-flow-plugin","extensions":{{"openagent":{{"flows":[
-                    {{"id":"escaping","label":"Escaping","description":"Outside the package","argument":"none","step":"../evil.mjs"}},
-                    {{"id":"bad-argument","label":"Bad","description":"Unsupported mode","argument":"optional","step":"bin/fine.mjs"}},
-                    {{"id":"unknown-field","label":"Extra","description":"Carries junk","argument":"none","step":"bin/fine.mjs","extra":true}},
-                    {{"id":"zero-iterations","label":"Zero","description":"No turns","argument":"none","step":"bin/fine.mjs","max_iterations":0}},
-                    {{"id":"huge-iterations","label":"Huge","description":"Unbounded","argument":"none","step":"bin/fine.mjs","max_iterations":100000}},
-                    {{"id":"missing-step","label":"Missing","description":"No executable","argument":"none","step":"bin/absent.mjs"}},
-                    {{"id":"valid","label":"Valid","description":"Runs","argument":"none","step":"bin/fine.mjs"}}
-                ]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/fine.mjs"), "export {};\n");
-        write(&temp.path().join("evil.mjs"), "export {};\n");
-
-        let loaded = load_one(&root, &temp.path().join("data"));
-        assert!(loaded.summary.error.is_none());
-        assert_eq!(
-            loaded.summary.flows.len(),
-            1,
-            "only the conforming flow survives"
-        );
-        assert_eq!(loaded.summary.flows[0].name, "broken-flow-plugin:valid");
-        assert_eq!(
-            loaded.summary.flows[0].max_iterations, MAX_FLOW_ITERATIONS,
-            "an omitted iteration limit falls back to the Runtime ceiling"
-        );
-        assert!(
-            loaded
-                .summary
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("Skipped plugin flow 0")),
-            "an escaping step is rejected by validation"
-        );
-        assert!(
-            loaded
-                .summary
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("step is missing or outside")),
-            "a step that resolves outside the package is dropped at load"
-        );
+        for route in ["goal", "goal:goal"] {
+            let resolved =
+                resolve_installed_plugin_command(&packages, &data, &enabled, &launch, route)
+                    .await
+                    .expect("both the short and namespaced route should resolve");
+            assert_eq!(resolved.plugin_id, "goal");
+            assert_eq!(resolved.name, "goal:goal");
+        }
     }
 
     #[tokio::test]
@@ -6089,13 +5821,20 @@ mod tests {
                 .expect("the reserved daemon must resolve");
         assert_eq!(resolved.plugin_id, "cua-driver");
         assert!(resolved.command.contains("driver.cmd"));
+        assert!(resolved
+            .environment
+            .iter()
+            .any(|(name, _)| name == "PLUGIN_ROOT"));
+        assert!(resolved
+            .environment
+            .iter()
+            .any(|(name, value)| name == "PLUGIN_DATA" && value.ends_with("cua-driver")));
 
-        let reason = resolved
-            .process_policy
-            .exemption_reason()
-            .expect("the reserved desktop topology is a recorded exemption");
-        assert!(reason.contains("fixed product policy"), "{reason}");
-        assert_eq!(resolved.process_policy.managed(), None);
+        assert_eq!(resolved.process_policy.exemption_reason(), None);
+        assert!(
+            resolved.process_policy.managed().is_some(),
+            "the reserved package still uses the same managed policy as every plugin"
+        );
         assert!(
             serde_json::to_value(&resolved)
                 .unwrap()
@@ -6103,6 +5842,10 @@ mod tests {
                 .is_none(),
             "a resolved policy is a runtime decision, not part of the launch contract"
         );
+        assert!(serde_json::to_value(&resolved)
+            .unwrap()
+            .get("environment")
+            .is_none());
     }
 
     #[tokio::test]

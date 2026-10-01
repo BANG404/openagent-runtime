@@ -10,7 +10,7 @@ diagnostics, and runtime invariants in this repository.
 | Change area | Required skill |
 | --- | --- |
 | Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime` |
-| `/goal`, `/graph`, plugin Flow integration, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
+| `/goal`, `/graph`, package projection integration, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
 | Debugging conversation/checkpoint records | `inspect-conversation-checkpoints` |
 | Driving or diagnosing the running debug app/API | `openagent-dev-chat` |
 
@@ -29,7 +29,7 @@ touches the host application's transcript UI, read the host repository's
   persistence, checkpoints, interrupts, tools, terminal sessions, MCP, skills,
   roles, compaction, tracing, the development API, and remote gateway. Product
   domain state and tools live in standard Agent Plugin packages; Runtime only
-  hosts the common process/Flow bridge, agent execution, checkpoints,
+  hosts the common plugin capability bridge, agent execution, checkpoints,
   cancellation, permissions, and events. It must remain Tauri-independent.
   `RuntimeBuilder` must not inspect
   process environment, choose application directories, install defaults, start
@@ -105,8 +105,8 @@ touches the host application's transcript UI, read the host repository's
 ## Runtime and transport rules
 
 - `submit_agent_input` is the single route for ordinary chat, `/compact`, and
-  package-owned commands/flows such as a plugin-provided `/goal` or `/graph`.
-  Adapters must not choose the flow themselves.
+  package-owned commands such as a plugin-provided `/goal` or `/graph`.
+  Adapters must not choose the package implementation themselves.
 - Agent chat-group sends persist explicit member IDs from the `mentions`
   parameter; their message content is never parsed for wake targets. The
   special `all` value expands to every member, and target order is preserved

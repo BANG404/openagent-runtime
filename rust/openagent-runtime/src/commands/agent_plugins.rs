@@ -12,7 +12,7 @@ fn roots(state: &AppState) -> Result<agent_plugins::AgentPluginRoots, String> {
 pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
     let roots = roots(state)?;
     let mut config = state.config.lock().await;
-    let enabled_plugins = config.agent_plugins_enabled.clone();
+    let enabled_plugins = agent_plugins::enabled_plugin_map(&config);
     let mut hooks =
         agent_plugins::automation_hooks_from_installed_plugins(&roots.packages, &roots.data);
     hooks.retain(|hook| {
@@ -65,11 +65,7 @@ fn merge_builtin_and_installed_plugins(
         plugin.enabled = crate::config::agent_plugin_enabled(config, &plugin.id);
     }
     for plugin in &mut installed {
-        plugin.enabled = config
-            .agent_plugins_enabled
-            .get(&plugin.id)
-            .copied()
-            .unwrap_or(true);
+        plugin.enabled = crate::config::agent_plugin_enabled(config, &plugin.id);
     }
     installed.sort_by(|left, right| left.name.cmp(&right.name));
 
@@ -80,11 +76,7 @@ fn merge_builtin_and_installed_plugins(
         });
         if let Some(index) = claimed {
             let mut package = installed.remove(index);
-            package.enabled = config
-                .agent_plugins_enabled
-                .get(&package.id)
-                .copied()
-                .unwrap_or(builtin.enabled);
+            package.enabled = crate::config::agent_plugin_enabled(config, &package.id);
             // A package may omit descriptive provenance while still claiming a
             // trusted product identity. Keep the registry's repository and
             // description as display fallbacks without importing any runtime
@@ -94,11 +86,7 @@ fn merge_builtin_and_installed_plugins(
             plugins.push(package);
             continue;
         }
-        builtin.enabled = config
-            .agent_plugins_enabled
-            .get(&builtin.id)
-            .copied()
-            .unwrap_or(builtin.enabled);
+        builtin.enabled = crate::config::agent_plugin_enabled(config, &builtin.id);
         plugins.push(builtin);
     }
     plugins.append(&mut installed);
@@ -281,7 +269,6 @@ mod tests {
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),

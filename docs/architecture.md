@@ -9,7 +9,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Protocol contracts | `rust/openagent-protocol` | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies |
-| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, runtime events, development APIs, and remote gateway |
+| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, generic plugin capabilities, runtime events, development APIs, and remote gateway |
 | Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
 | Standalone host | `rust/openagent-server` | Runs the application backend as an authenticated HTTP/JSON process for non-Rust clients |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
@@ -217,7 +217,7 @@ loads the verified replacement into its live Runtime without process restart.
 
 The shared cross-transport surface currently covers:
 
-- raw Agent input, including canonical chat, package-owned commands/flows, and
+- raw Agent input, including canonical chat and package-owned commands, and
   `/compact` routing;
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
@@ -237,7 +237,7 @@ The shared cross-transport surface currently covers:
 
 | Product capability | Tauri transport | HTTP transport |
 | --- | --- | --- |
-| Chat, `/compact`, and package-owned flows | Typed command | Authenticated run endpoint |
+| Chat, `/compact`, and package-owned commands | Typed command | Authenticated run endpoint |
 | Live response and terminal state | Typed Tauri events | Conversation-scoped SSE |
 | Conversation create/list/update/delete/cancel | Typed commands | REST resources |
 | Durable history, branch switching, edit-and-fork | Typed commands | Conversation history and branch endpoints |
@@ -273,7 +273,7 @@ desktop access.
   lengths match the label count. Keep both English and Chinese prompt variants
   aligned whenever the rendered component grammar changes.
 - `submit_agent_input` remains the single raw-input route. Adapters never
-  choose a package flow or domain implementation themselves.
+  choose a package command implementation or domain implementation themselves.
 - `chat_group_start` cannot create a member for the active role. The runtime
   rejects that self-membership before creating the child conversation, while
   a primary conversation or a different role may start the group.

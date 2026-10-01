@@ -1469,6 +1469,17 @@ pub(crate) struct ChatRunProfile {
     pub(crate) parent_conv_id: Option<String>,
     pub(crate) reasoning_effort_override: Option<crate::config::ReasoningEffort>,
     pub(crate) run_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Optional package-owned control-message metadata. The package decides
+    /// when a continuation is needed; the Runtime only records its message
+    /// with the declared audience projection and runs the ordinary Agent turn.
+    pub(crate) plugin_message: Option<PluginMessageProfile>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PluginMessageProfile {
+    pub(crate) tag: String,
+    pub(crate) user_visible: bool,
+    pub(crate) model_visible: bool,
 }
 
 impl Default for ChatRunProfile {
@@ -1482,6 +1493,7 @@ impl Default for ChatRunProfile {
             parent_conv_id: None,
             reasoning_effort_override: None,
             run_guard: None,
+            plugin_message: None,
         }
     }
 }

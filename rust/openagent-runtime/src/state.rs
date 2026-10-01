@@ -459,11 +459,7 @@ impl AppState {
                 crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
             for plugin in installed {
                 if plugin.summary.error.is_none()
-                    && config
-                        .agent_plugins_enabled
-                        .get(&plugin.summary.id)
-                        .copied()
-                        .unwrap_or(true)
+                    && crate::config::agent_plugin_enabled(&config, &plugin.summary.id)
                 {
                     self.plugin_bridge.register_plugin(&plugin.summary.id);
                 }

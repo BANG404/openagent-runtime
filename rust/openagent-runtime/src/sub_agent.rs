@@ -578,17 +578,25 @@ impl Tool for DispatchRoleTool {
             // an empty one means the role has no MCP servers of its own.
             let connections = state.mcp_join_handles.lock().await;
             let mut allowed_mcp_ids = role.mcp_server_ids.clone();
-            let chat_groups_enabled = tool
-                .config
-                .lock()
-                .await
-                .agent_plugins_enabled
-                .get(crate::agent_plugins::CHAT_GROUPS_ID)
-                .copied()
-                .unwrap_or(true);
-            let chat_groups_server = "plugin:chat-groups:chat-groups";
-            if chat_groups_enabled && !allowed_mcp_ids.iter().any(|id| id == chat_groups_server) {
-                allowed_mcp_ids.push(chat_groups_server.to_string());
+            // Every enabled plugin-owned MCP server is available through the
+            // same generic child-agent composition path. Keep product package
+            // IDs out of Runtime logic: adding a plugin must never require a
+            // new special-case allowlist entry here.
+            let config = tool.config.lock().await.clone();
+            for connection in connections.iter().filter(|connection| {
+                connection.is_plugin_owned()
+                    && connection
+                        .server_id()
+                        .strip_prefix("plugin:")
+                        .and_then(|id| id.split(':').next())
+                        .is_none_or(|plugin_id| {
+                            crate::config::agent_plugin_enabled(&config, plugin_id)
+                        })
+            }) {
+                let server_id = connection.server_id().to_string();
+                if !allowed_mcp_ids.iter().any(|id| id == &server_id) {
+                    allowed_mcp_ids.push(server_id);
+                }
             }
             let allowed_mcp = Some(allowed_mcp_ids.as_slice());
             let tool_server = compose_tool_server_for_role_with_embedding(
@@ -625,6 +633,7 @@ impl Tool for DispatchRoleTool {
                     parent_conv_id: None,
                     reasoning_effort_override: None,
                     run_guard: None,
+                    plugin_message: None,
                 },
             )
             .await

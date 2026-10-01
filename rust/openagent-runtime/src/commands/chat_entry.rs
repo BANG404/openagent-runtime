@@ -22,32 +22,15 @@ pub(super) async fn submit_agent_input_impl(
     } = request;
     let resolved = resolve_input(&text).map_err(|error| error.to_string())?;
 
-    // Portable plugin commands and flows are intentionally resolved after the
-    // shared protocol parser: unknown slash tokens remain ordinary chat unless
-    // an enabled installed plugin owns the namespaced name.
+    // Portable plugin commands are resolved after the shared protocol parser:
+    // unknown slash tokens remain ordinary chat unless an enabled installed
+    // plugin owns the name.
     if matches!(&resolved, ResolvedInput::Chat { .. }) {
         match resolve_plugin_invocation(state, &text).await? {
-            Some(ResolvedPluginInvocation::Flow(flow)) => {
-                return run_plugin_flow(
-                    runtime,
-                    state,
-                    flow,
-                    conv_id,
-                    text,
-                    parent_checkpoint_id,
-                    branch_id,
-                    attachment_paths,
-                    contexts,
-                    model_binding,
-                    user_message_id,
-                    assistant_message_id,
-                )
-                .await
-                .map(|_| SubmissionOutcome::RunCompleted);
-            }
             Some(ResolvedPluginInvocation::Command(plugin_command)) => {
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "conversation_id": &conv_id,
+                    "branch_id": &branch_id,
                     "plugin_id": &plugin_command.plugin_id,
                     "command": &plugin_command.name,
                     "argument": &plugin_command.argument_text,
@@ -78,18 +61,26 @@ pub(super) async fn submit_agent_input_impl(
                 if expanded.is_empty() {
                     return Err("plugin command returned an empty prompt".to_string());
                 }
-                return run_chat_input(
+                return run_plugin_chat_input(
                     runtime,
                     state,
-                    conv_id,
-                    expanded,
-                    parent_checkpoint_id,
-                    branch_id,
-                    attachment_paths,
-                    contexts,
-                    model_binding,
-                    user_message_id,
-                    assistant_message_id,
+                    AgentInputRequest {
+                        conv_id,
+                        text: expanded,
+                        parent_checkpoint_id,
+                        branch_id,
+                        attachments: attachment_paths,
+                        contexts,
+                        model_binding,
+                        user_message_id,
+                        assistant_message_id,
+                    },
+                    PluginAgentOptions {
+                        plugin_id: plugin_command.plugin_id,
+                        hidden: true,
+                        flow: None,
+                        display_text: Some(text),
+                    },
                 )
                 .await
                 .map(|_| SubmissionOutcome::RunCompleted);
@@ -127,6 +118,33 @@ pub(super) async fn submit_agent_input_impl(
     }
 }
 
+/// A package-owned wake request. The Runtime does not interpret the package's
+/// state or schedule its loop; it only applies generic message visibility and
+/// checkpoint projection while executing one ordinary Agent turn.
+#[derive(Clone, Debug)]
+pub(crate) struct PluginAgentOptions {
+    pub(crate) plugin_id: String,
+    pub(crate) hidden: bool,
+    pub(crate) flow: Option<crate::plugin_flow::FlowState>,
+    /// The original slash input for a portable command. The package's stdout
+    /// is the model prompt, while this value remains the user-visible record.
+    pub(crate) display_text: Option<String>,
+}
+
+pub(crate) async fn submit_plugin_agent_input_impl(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &AppState,
+    request: AgentInputRequest,
+    options: PluginAgentOptions,
+) -> Result<SubmissionOutcome, String> {
+    if options.plugin_id.trim().is_empty() {
+        return Err("plugin agent request requires plugin identity".to_string());
+    }
+    run_plugin_chat_input(runtime, state, request, options)
+        .await
+        .map(|_| SubmissionOutcome::RunCompleted)
+}
+
 struct ResolvedPluginCommand {
     plugin_id: String,
     name: String,
@@ -139,16 +157,10 @@ struct ResolvedPluginCommand {
     process_policy: crate::plugin_process_policy::PluginProcessPolicy,
 }
 
-struct ResolvedPluginFlow {
-    flow: crate::agent_plugins::InstalledPluginFlow,
-    argument_text: String,
-}
-
 /// A namespaced token an enabled package owns. The Runtime decides what
 /// owning that name means; the package only declares it.
 enum ResolvedPluginInvocation {
     Command(ResolvedPluginCommand),
-    Flow(ResolvedPluginFlow),
 }
 
 async fn resolve_plugin_invocation(
@@ -169,7 +181,8 @@ async fn resolve_plugin_invocation(
     let Some(roots) = state.agent_plugin_roots.as_ref() else {
         return Ok(None);
     };
-    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let config = state.config.lock().await.clone();
+    let enabled_plugins = crate::agent_plugins::enabled_plugin_map(&config);
     let launch = state.plugin_process_launch().await;
     if let Some(command) = crate::agent_plugins::resolve_installed_plugin_command(
         &roots.packages,
@@ -193,22 +206,7 @@ async fn resolve_plugin_invocation(
             },
         )));
     }
-    let Some(flow) = crate::agent_plugins::resolve_installed_plugin_flow(
-        &roots.packages,
-        &roots.data,
-        &enabled_plugins,
-        &launch,
-        &name,
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-    validate_plugin_argument(&name, &flow.argument, &argument_text)?;
-    Ok(Some(ResolvedPluginInvocation::Flow(ResolvedPluginFlow {
-        flow,
-        argument_text,
-    })))
+    Ok(None)
 }
 
 fn validate_plugin_argument(name: &str, mode: &str, argument_text: &str) -> Result<(), String> {
@@ -221,175 +219,6 @@ fn validate_plugin_argument(name: &str, mode: &str, argument_text: &str) -> Resu
     }
 }
 
-/// One flow step response. The step returns the prompt for the next turn,
-/// whether the flow is complete, and optionally the display projection of its
-/// own state; the Runtime interprets nothing else, so a package owns its own
-/// state schema and completion rule.
-#[derive(serde::Deserialize)]
-struct PluginFlowStep {
-    prompt: String,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    state: Option<crate::plugin_flow::PluginFlowState>,
-}
-
-/// Run a package-declared flow. The Runtime owns the loop: it asks the step
-/// for each turn's prompt, runs that turn, and stops when the step reports
-/// completion, the turn is cancelled or interrupted, or the flow's declared
-/// iteration limit is reached. Every decision inside the loop belongs to the
-/// package, and its state lives under its own `PLUGIN_DATA`.
-#[allow(clippy::too_many_arguments)]
-async fn run_plugin_flow(
-    runtime: Arc<OpenAgentRuntime>,
-    state: &AppState,
-    invocation: ResolvedPluginFlow,
-    conv_id: String,
-    original_text: String,
-    parent_checkpoint_id: Option<String>,
-    branch_id: Option<String>,
-    attachment_paths: Vec<String>,
-    contexts: Vec<UserMessageContext>,
-    model_binding: Option<ChatModelBinding>,
-    user_message_id: Option<String>,
-    assistant_message_id: Option<String>,
-) -> Result<(), String> {
-    let ResolvedPluginFlow {
-        flow,
-        argument_text,
-    } = invocation;
-    let mut conv_id = conv_id;
-    let mut parent_checkpoint_id = parent_checkpoint_id;
-    let mut last_output = String::new();
-
-    for iteration in 1..=flow.max_iterations {
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "conversation_id": &conv_id,
-            "plugin_id": &flow.plugin_id,
-            "flow_id": &flow.flow_id,
-            "iteration": iteration,
-            "argument": &argument_text,
-            "input": &original_text,
-            "last_output": &last_output,
-        }))
-        .map_err(|error| error.to_string())?;
-        let output = crate::terminal::run_automation_command(
-            &state.config,
-            &state.current_workspace,
-            state.process_sandbox.as_ref(),
-            Some(&flow.process_policy),
-            &flow.env,
-            &flow.step,
-            &payload,
-            flow.timeout_secs,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        if output.exit_code != Some(0) {
-            return Err(if output.stderr.trim().is_empty() {
-                "plugin flow step failed".to_string()
-            } else {
-                output.stderr.trim().to_string()
-            });
-        }
-        let step: PluginFlowStep = serde_json::from_str(output.stdout.trim())
-            .map_err(|error| format!("plugin flow step returned invalid JSON: {error}"))?;
-        let prompt = step.prompt.trim().to_string();
-        if prompt.is_empty() {
-            return Err("plugin flow step returned an empty prompt".to_string());
-        }
-
-        // The Runtime stamps its own identity onto the projection so a package
-        // cannot present itself as another package's flow.
-        let flow_override = step.state.clone().map(|mut plugin_state| {
-            plugin_state.plugin_id = flow.plugin_id.clone();
-            plugin_state.flow_id = flow.flow_id.clone();
-            crate::plugin_flow::FlowState::Plugin(plugin_state)
-        });
-        if let Some(flow_state) = flow_override.clone() {
-            super::emit_plugin_flow_updated(state, &conv_id, &flow.flow_id, flow_state);
-        }
-
-        // The step reports completion from the state the previous turn left
-        // behind, so the flow ends here rather than spending a turn on a prompt
-        // that can only wind down. The first iteration always runs: a flow must
-        // produce at least one turn.
-        if step.done && iteration > 1 {
-            break;
-        }
-
-        let first = iteration == 1;
-        let user_msg_id = if first {
-            user_message_id
-                .clone()
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-        } else {
-            uuid::Uuid::new_v4().to_string()
-        };
-        let assistant_msg_id =
-            super::flow_iteration_assistant_message_id(first, assistant_message_id.as_deref());
-        let display_user_msg = first.then(|| ChatMessageRecord {
-            id: user_msg_id.clone(),
-            conv_id: conv_id.clone(),
-            checkpoint_id: None,
-            role: "user".to_string(),
-            content: prompt.clone(),
-            items: None,
-            aborted: false,
-            timestamp: now_millis(),
-            first_token_at: None,
-            completed_at: None,
-            system_prompt: None,
-            tools: None,
-            tags: Vec::new(),
-            plugin_tags: Vec::new(),
-        });
-        if !first {
-            super::emit_plugin_flow_iteration_started(
-                state,
-                &conv_id,
-                &flow.flow_id,
-                iteration,
-                &prompt,
-                &user_msg_id,
-                &assistant_msg_id,
-            );
-        }
-
-        let outcome = send_chat_message_inner(
-            runtime.clone(),
-            state,
-            conv_id.clone(),
-            "plugin-flow",
-            prompt,
-            parent_checkpoint_id.clone(),
-            branch_id.clone(),
-            if first {
-                attachment_paths.clone()
-            } else {
-                Vec::new()
-            },
-            if first { contexts.clone() } else { Vec::new() },
-            model_binding.clone(),
-            BackendChatMessagePersistence {
-                user_msg: display_user_msg,
-                assistant_msg_id: Some(assistant_msg_id),
-            },
-            Some(user_msg_id),
-            flow_override,
-            None,
-        )
-        .await?;
-        conv_id = outcome.conv_id.clone();
-        last_output = outcome.persisted_response.clone();
-        if outcome.was_cancelled || outcome.interrupted || outcome.stream_error.is_some() {
-            break;
-        }
-        parent_checkpoint_id = super::latest_checkpoint_id(state, &conv_id).await;
-    }
-    Ok(())
-}
-
 /// Resolve the command catalog against the currently installed and enabled
 /// portable plugins. Builtin commands remain sourced from the protocol crate.
 pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
@@ -399,7 +228,7 @@ pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
     let Some(roots) = state.agent_plugin_roots.as_ref() else {
         return commands;
     };
-    let enabled_plugins = config.agent_plugins_enabled.clone();
+    let enabled_plugins = crate::agent_plugins::enabled_plugin_map(&config);
     commands.extend(
         crate::agent_plugins::installed_plugin_command_specs(
             &roots.packages,
@@ -408,6 +237,8 @@ pub async fn agent_commands_for_state(state: &AppState) -> Vec<CommandSpec> {
         )
         .await,
     );
+    let mut names = std::collections::BTreeSet::new();
+    commands.retain(|command| names.insert(command.name.clone()));
     commands
 }
 
@@ -426,7 +257,7 @@ mod tests {
             .insert("graph".to_string(), true);
         let mut commands = command_specs();
         crate::agent_plugins::retain_enabled_commands(&mut commands, &config);
-        // Product flows are contributed by installed plugins. The protocol
+        // Package commands are contributed by installed plugins. The protocol
         // catalog contains only host-owned commands, so a package can never
         // be duplicated by a built-in Goal/Graph entry.
         assert!(!commands.iter().any(|command| command.name == "goal"));
@@ -473,13 +304,77 @@ async fn run_chat_input(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
 ) -> Result<(), String> {
-    let user_msg_id = user_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    run_chat_input_with_options(
+        runtime,
+        state,
+        conv_id,
+        text,
+        parent_checkpoint_id,
+        branch_id,
+        attachment_paths,
+        contexts,
+        model_binding,
+        user_message_id,
+        assistant_message_id,
+        None,
+    )
+    .await
+}
+
+async fn run_plugin_chat_input(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &AppState,
+    request: AgentInputRequest,
+    options: PluginAgentOptions,
+) -> Result<(), String> {
+    run_chat_input_with_options(
+        runtime,
+        state,
+        request.conv_id,
+        request.text,
+        request.parent_checkpoint_id,
+        request.branch_id,
+        request.attachments,
+        request.contexts,
+        request.model_binding,
+        request.user_message_id,
+        request.assistant_message_id,
+        Some(options),
+    )
+    .await
+}
+
+async fn run_chat_input_with_options(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &AppState,
+    conv_id: String,
+    text: String,
+    parent_checkpoint_id: Option<String>,
+    branch_id: Option<String>,
+    attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
+    model_binding: Option<ChatModelBinding>,
+    user_message_id: Option<String>,
+    assistant_message_id: Option<String>,
+    plugin_options: Option<PluginAgentOptions>,
+) -> Result<(), String> {
+    let user_msg_id = user_message_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let display_text = plugin_options
+        .as_ref()
+        .and_then(|options| options.display_text.clone())
+        .unwrap_or_else(|| text.clone());
+    let display_is_plugin_command = plugin_options
+        .as_ref()
+        .filter(|options| options.display_text.is_some())
+        .is_some();
     let user_msg = ChatMessageRecord {
         id: user_msg_id.clone(),
         conv_id: conv_id.clone(),
         checkpoint_id: None,
         role: "user".to_string(),
-        content: text.clone(),
+        content: display_text,
         items: None,
         aborted: false,
         timestamp: now_millis(),
@@ -487,18 +382,32 @@ async fn run_chat_input(
         completed_at: None,
         system_prompt: None,
         tools: None,
-        tags: if text.starts_with("[chat_group:") {
+        tags: if display_is_plugin_command {
+            vec![crate::checkpoint::AgentMessageTag::PluginCommandInput]
+        } else if text.starts_with("[chat_group:") {
             vec![crate::checkpoint::AgentMessageTag::ChatGroupMention]
         } else {
             Vec::new()
         },
         plugin_tags: Vec::new(),
     };
-    // Every plugin wake uses the same persisted parent relationship as the
-    // built-in delegated-agent path. Registering it before the run starts
-    // closes the cancellation race for Graph nodes, chat-group members, and
-    // third-party plugin children alike.
     let run_profile = child_run_profile(state, &conv_id).await;
+    let (plugin_message, flow_override) = plugin_options
+        .map(|options| {
+            (
+                options.hidden.then(|| PluginMessageProfile {
+                    tag: format!("plugin:{}:control", options.plugin_id),
+                    user_visible: false,
+                    model_visible: true,
+                }),
+                options.flow,
+            )
+        })
+        .unwrap_or((None, None));
+    let run_profile = ChatRunProfile {
+        plugin_message,
+        ..run_profile
+    };
 
     send_chat_message_inner_with_profile(
         runtime.clone(),
@@ -518,7 +427,7 @@ async fn run_chat_input(
             ),
         },
         Some(user_msg_id),
-        None,
+        flow_override,
         None,
         run_profile,
     )

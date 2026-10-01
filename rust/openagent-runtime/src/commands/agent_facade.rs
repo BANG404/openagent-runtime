@@ -39,6 +39,26 @@ impl OpenAgentFacade {
         .await
     }
 
+    /// Execute one package-owned wake. Package state and scheduling stay in
+    /// the package process; this method only supplies the generic hidden
+    /// message and checkpoint projection boundary.
+    pub(crate) async fn submit_plugin_agent_input(
+        &self,
+        request: AgentInputRequest,
+        options: crate::commands::PluginAgentOptions,
+    ) -> Result<SubmissionOutcome, String> {
+        crate::model::scope_model_backends(
+            self.runtime.state().model_backends.clone(),
+            submit_plugin_agent_input_impl(
+                self.runtime.clone(),
+                self.runtime.state(),
+                request,
+                options,
+            ),
+        )
+        .await
+    }
+
     pub async fn resume_interrupt(&self, request: ResumeInterruptRequest) -> Result<(), String> {
         crate::model::scope_model_backends(
             self.runtime.state().model_backends.clone(),

@@ -28,6 +28,7 @@ const BRIDGE_ENV_ID: &str = "OPENAGENT_PLUGIN_ID";
 const MAX_PLUGIN_ID_BYTES: usize = 128;
 const MAX_EVENT_NAME_BYTES: usize = 128;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_WAKE_RETRIES: u32 = 80;
 const IDENTITY_MISMATCH_ERROR: &str = "plugin host bridge identity mismatch";
 
 #[derive(Clone, Debug)]
@@ -358,7 +359,10 @@ async fn create_conversation(
             parent_conv_id: request.parent_conv_id,
             compacted_from_conv_id: None,
             flow_kind: None,
-            flow_status: Some("running".to_string()),
+            // Package-owned orchestration is represented by the package's
+            // checkpoint projection. A generic child conversation must not be
+            // marked as a Runtime flow or inherit a host-owned status.
+            flow_status: None,
             role_id: request.role_id,
         })
         .await
@@ -594,35 +598,97 @@ struct PluginAgentInput {
     user_message_id: Option<String>,
     #[serde(default, alias = "assistantMessageId")]
     assistant_message_id: Option<String>,
+    /// A package-owned display projection. The Runtime stores and transports
+    /// it opaquely; it never applies Goal/Graph semantics to this value.
+    #[serde(default)]
+    flow: Option<crate::plugin_flow::FlowState>,
+    /// Continuation prompts are model-visible but hidden from the normal
+    /// transcript. Only the authenticated package can request this boundary.
+    #[serde(default)]
+    hidden: bool,
 }
 
 impl PluginAgentInput {
-    fn into_request(self) -> Result<AgentInputRequest, String> {
+    fn into_request(
+        self,
+    ) -> Result<
+        (
+            AgentInputRequest,
+            bool,
+            Option<crate::plugin_flow::FlowState>,
+        ),
+        String,
+    > {
+        let hidden = self.hidden;
+        let flow = self.flow;
         let conv_id = self.conv_id.trim().to_string();
         let text = self.text.trim().to_string();
         if conv_id.is_empty() || text.is_empty() {
             return Err("agent request requires non-empty conv_id and text".to_string());
         }
-        Ok(AgentInputRequest {
-            conv_id,
-            text,
-            parent_checkpoint_id: self.parent_checkpoint_id,
-            branch_id: self.branch_id,
-            attachments: self.attachments,
-            contexts: self.contexts,
-            model_binding: self.model_binding,
-            user_message_id: self.user_message_id,
-            assistant_message_id: self.assistant_message_id,
-        })
+        Ok((
+            AgentInputRequest {
+                conv_id,
+                text,
+                parent_checkpoint_id: self.parent_checkpoint_id,
+                branch_id: self.branch_id,
+                attachments: self.attachments,
+                contexts: self.contexts,
+                model_binding: self.model_binding,
+                user_message_id: self.user_message_id,
+                assistant_message_id: self.assistant_message_id,
+            },
+            hidden,
+            flow,
+        ))
     }
 }
 
-fn parse_agent_input(args: &Value, operation: &str) -> Result<(AgentInputRequest, bool), String> {
+fn parse_agent_input(
+    args: &Value,
+    operation: &str,
+    plugin: &str,
+) -> Result<
+    (
+        AgentInputRequest,
+        bool,
+        bool,
+        Option<crate::plugin_flow::FlowState>,
+    ),
+    String,
+> {
     let source = args.get("request").cloned().unwrap_or_else(|| args.clone());
     let request: PluginAgentInput = serde_json::from_value(source)
         .map_err(|error| format!("{operation} request is invalid: {error}"))?;
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
-    Ok((request.into_request()?, wait))
+    let (request, hidden, flow) = request.into_request()?;
+    let flow = flow
+        .map(|flow| validate_plugin_flow_projection(plugin, flow))
+        .transpose()?;
+    Ok((request, wait, hidden, flow))
+}
+
+fn validate_plugin_flow_projection(
+    plugin: &str,
+    flow: crate::plugin_flow::FlowState,
+) -> Result<crate::plugin_flow::FlowState, String> {
+    match &flow {
+        crate::plugin_flow::FlowState::Plugin(state)
+            if state.plugin_id == plugin
+                && state
+                    .flow_id
+                    .strip_prefix(&format!("plugin:{plugin}:"))
+                    .is_some_and(|id| !id.is_empty()) =>
+        {
+            Ok(flow)
+        }
+        crate::plugin_flow::FlowState::Plugin(_) => {
+            Err("agent request flow projection belongs to another plugin".to_string())
+        }
+        crate::plugin_flow::FlowState::Legacy { .. } => {
+            Err("agent request flow projection must use kind 'plugin'".to_string())
+        }
+    }
 }
 
 fn plugin_event_name(plugin: &str, requested: &str) -> Result<String, String> {
@@ -654,6 +720,50 @@ fn plugin_event_name(plugin: &str, requested: &str) -> Result<String, String> {
             .ok_or_else(|| "event.emit name belongs to another plugin".to_string());
     }
     Ok(format!("{prefix}{name}"))
+}
+
+async fn submit_plugin_wake(
+    runtime: Arc<OpenAgentRuntime>,
+    request: AgentInputRequest,
+    plugin_id: String,
+    hidden: bool,
+    flow: Option<crate::plugin_flow::FlowState>,
+) -> Result<openagent_protocol::SubmissionOutcome, String> {
+    let mut attempts = 0u32;
+    loop {
+        let result = OpenAgentFacade::new(runtime.clone())
+            .submit_plugin_agent_input(
+                request.clone(),
+                crate::commands::PluginAgentOptions {
+                    plugin_id: plugin_id.clone(),
+                    hidden,
+                    flow: flow.clone(),
+                    display_text: None,
+                },
+            )
+            .await;
+        match result {
+            Err(error) if error.contains("already active") => {
+                let Some((next_attempt, delay)) = next_busy_wake_retry(attempts) else {
+                    return Err(error);
+                };
+                attempts = next_attempt;
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn next_busy_wake_retry(attempts: u32) -> Option<(u32, std::time::Duration)> {
+    if attempts >= MAX_WAKE_RETRIES {
+        return None;
+    }
+    let next_attempt = attempts + 1;
+    Some((
+        next_attempt,
+        std::time::Duration::from_millis((100 + next_attempt * 100).min(1500) as u64),
+    ))
 }
 
 async fn dispatch(
@@ -695,24 +805,23 @@ async fn dispatch(
         "branch.head.set" => branch_set_head(runtime, &args).await,
         "branch.active.set" => branch_set_active(runtime, &args).await,
         "agent.submit" | "agent.wake" => {
-            let (request, wait) = parse_agent_input(&args, &operation)?;
+            let (request, wait, hidden, flow) = parse_agent_input(&args, &operation, &plugin)?;
             let conv_id = request.conv_id.clone();
             if operation == "agent.wake" && !wait {
                 let runtime = runtime.clone();
                 let wake_conv_id = conv_id.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = OpenAgentFacade::new(runtime)
-                        .submit_agent_input(request)
-                        .await
+                    if let Err(error) =
+                        submit_plugin_wake(runtime, request, plugin, hidden, flow).await
                     {
                         tracing::warn!(%error, conv_id = %wake_conv_id, "plugin agent wake failed");
                     }
                 });
                 Ok(json!({ "accepted": true, "conv_id": conv_id }))
             } else {
-                let outcome = OpenAgentFacade::new(runtime.clone())
-                    .submit_agent_input(request)
-                    .await?;
+                let outcome =
+                    submit_plugin_wake(runtime.clone(), request, plugin.clone(), hidden, flow)
+                        .await?;
                 let state = conversation_state(
                     runtime,
                     &json!({ "plugin_id": plugin, "conv_id": conv_id }),
@@ -772,8 +881,9 @@ pub fn append_environment(
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed, authenticated_plugin, bind_plugin_identity, parse_agent_input, plugin_event_name,
-        PluginBridgeConfig, BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR,
+        allowed, authenticated_plugin, bind_plugin_identity, next_busy_wake_retry,
+        parse_agent_input, plugin_event_name, PluginBridgeConfig, BRIDGE_ENV_TOKEN,
+        IDENTITY_MISMATCH_ERROR, MAX_WAKE_RETRIES,
     };
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
@@ -838,7 +948,7 @@ mod tests {
 
     #[test]
     fn bridge_accepts_snake_case_agent_wake_requests_and_async_wait() {
-        let (request, wait) = parse_agent_input(
+        let (request, wait, hidden, flow) = parse_agent_input(
             &json!({
                 "conv_id": "child",
                 "text": "continue",
@@ -847,12 +957,94 @@ mod tests {
                 "wait": false,
             }),
             "agent.wake",
+            "demo",
         )
         .expect("snake_case requests are part of the plugin contract");
         assert_eq!(request.conv_id, "child");
         assert_eq!(request.branch_id.as_deref(), Some("branch"));
         assert_eq!(request.parent_checkpoint_id.as_deref(), Some("checkpoint"));
         assert!(!wait, "wait=false must select the asynchronous wake path");
+        assert!(!hidden);
+        assert!(flow.is_none());
+    }
+
+    #[test]
+    fn bridge_accepts_hidden_owned_package_projections() {
+        let (request, wait, hidden, flow) = parse_agent_input(
+            &json!({
+                "request": {
+                    "conversation_id": "child",
+                    "text": "continue privately",
+                    "hidden": true,
+                    "flow": {
+                        "kind": "plugin",
+                        "state": {
+                            "plugin_id": "demo",
+                            "flow_id": "plugin:demo:run",
+                            "title": "Demo",
+                            "status": "running",
+                            "items": []
+                        }
+                    }
+                },
+                "wait": false
+            }),
+            "agent.wake",
+            "demo",
+        )
+        .expect("a package may carry its own hidden continuation projection");
+        assert_eq!(request.conv_id, "child");
+        assert!(!wait);
+        assert!(hidden);
+        assert!(flow.is_some());
+    }
+
+    #[test]
+    fn bridge_rejects_cross_package_and_legacy_projections() {
+        let cross_package = parse_agent_input(
+            &json!({
+                "conv_id": "child",
+                "text": "continue",
+                "flow": {
+                    "kind": "plugin",
+                    "state": {
+                        "plugin_id": "other",
+                        "flow_id": "plugin:other:run",
+                        "title": "Other",
+                        "status": "running"
+                    }
+                }
+            }),
+            "agent.submit",
+            "demo",
+        )
+        .expect_err("a package cannot project another package's state");
+        assert!(cross_package.contains("belongs to another plugin"));
+
+        let legacy = parse_agent_input(
+            &json!({
+                "conv_id": "child",
+                "text": "continue",
+                "flow": { "kind": "graph", "state": { "status": "running" } }
+            }),
+            "agent.submit",
+            "demo",
+        )
+        .expect_err("new package calls must use the generic projection shape");
+        assert!(legacy.contains("must use kind 'plugin'"));
+    }
+
+    #[test]
+    fn busy_wake_retry_stops_at_the_documented_boundary() {
+        let mut attempts = 0;
+        for expected in 1..=MAX_WAKE_RETRIES {
+            let (next, delay) = next_busy_wake_retry(attempts).expect("retry remains available");
+            assert_eq!(next, expected);
+            assert!(delay >= std::time::Duration::from_millis(200));
+            assert!(delay <= std::time::Duration::from_millis(1500));
+            attempts = next;
+        }
+        assert!(next_busy_wake_retry(attempts).is_none());
     }
 
     #[test]

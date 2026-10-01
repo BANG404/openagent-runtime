@@ -991,6 +991,7 @@ async fn spawn_agent(
                 parent_conv_id: None,
                 reasoning_effort_override: reasoning_effort,
                 run_guard: None,
+                plugin_message: None,
             },
         )
         .await;
@@ -1434,6 +1435,7 @@ impl Tool for FollowupTaskTool {
                     parent_conv_id: None,
                     reasoning_effort_override: target.4,
                     run_guard: Some(run_guard),
+                    plugin_message: None,
                 },
             )
             .await;

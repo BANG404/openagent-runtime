@@ -30,6 +30,12 @@ struct StructuredHookOutput {
 #[derive(Serialize)]
 pub(crate) struct AutomationHookInvocation<'a> {
     pub conversation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_conv_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<&'a str>,
     pub run_id: &'a str,
     pub turn: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,9 +115,19 @@ async fn execute_hook(
                 .and_then(|value| value.split(':').next())
                 .filter(|plugin_id| !plugin_id.is_empty())
                 .map(|plugin_id| {
-                    plugin_bridge
-                        .as_ref()
-                        .map(|bridge| bridge.environment(plugin_id))
+                    plugin_roots
+                        .and_then(|roots| {
+                            crate::agent_plugins::plugin_hook_environment(
+                                roots,
+                                plugin_id,
+                                plugin_bridge.as_ref(),
+                            )
+                        })
+                        .or_else(|| {
+                            plugin_bridge
+                                .as_ref()
+                                .map(|bridge| bridge.environment(plugin_id))
+                        })
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
@@ -329,7 +345,9 @@ pub(crate) async fn run_automation_hooks(
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_hook, truncate_context, MAX_AGENT_CONTEXT_BYTES};
+    use super::{
+        matches_hook, truncate_context, AutomationHookInvocation, MAX_AGENT_CONTEXT_BYTES,
+    };
     use crate::config::{AutomationHookAction, AutomationHookConfig, AutomationHookEvent};
 
     fn hook(matcher: &str) -> AutomationHookConfig {
@@ -361,5 +379,27 @@ mod tests {
         let context = truncate_context("界".repeat(MAX_AGENT_CONTEXT_BYTES));
         assert!(context.len() <= MAX_AGENT_CONTEXT_BYTES + 40);
         assert!(context.ends_with("[automation hook output truncated]"));
+    }
+
+    #[test]
+    fn hook_payload_carries_branch_context_without_model_data() {
+        let payload = serde_json::to_value(AutomationHookInvocation {
+            conversation_id: "conversation",
+            branch_id: Some("branch"),
+            parent_conv_id: Some("parent"),
+            role_id: Some("role"),
+            run_id: "run",
+            turn: 2,
+            tool_name: None,
+            tool_use_id: None,
+            tool_input: None,
+            tool_response: None,
+        })
+        .expect("hook payload serializes");
+        assert_eq!(payload["conversation_id"], "conversation");
+        assert_eq!(payload["branch_id"], "branch");
+        assert_eq!(payload["parent_conv_id"], "parent");
+        assert_eq!(payload["role_id"], "role");
+        assert!(payload.get("prompt").is_none());
     }
 }

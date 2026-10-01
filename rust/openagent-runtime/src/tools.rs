@@ -70,6 +70,9 @@ tokio::task_local! {
     /// branch": callers that cannot supply a branch leave the session
     /// unattributed rather than mislabelling it.
     pub static ACTIVE_BRANCH_ID: Option<String>;
+    /// Workspace selected for the in-flight chat turn. Plugin MCP tools receive
+    /// this through the generic `_openagent` context envelope.
+    pub static ACTIVE_WORKSPACE: Option<String>;
     /// Checkpoint writer for the in-flight outer run. Long-running tools can
     /// durably advance checkpoint-owned state before performing nested work.
     pub static ACTIVE_CHECKPOINT_WRITER: crate::chat_lifecycle::PromptCheckpointWriter;

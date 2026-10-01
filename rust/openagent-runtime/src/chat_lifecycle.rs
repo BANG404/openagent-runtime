@@ -472,6 +472,45 @@ impl PromptCheckpointWriter {
         );
     }
 
+    /// Attach a package-owned control tag to the prompt that was just seeded.
+    /// The tag has already been authenticated and namespaced by the host
+    /// bridge. Keeping this operation generic lets every plugin hide its own
+    /// continuation messages without adding a Goal/Graph branch here.
+    pub(crate) async fn tag_latest_text_user_with_plugin(
+        &self,
+        tag: String,
+        user_visible: bool,
+        model_visible: bool,
+    ) {
+        if tag.trim().is_empty() || (!user_visible && !model_visible) {
+            return;
+        }
+        let _update = self.snapshot_update_lock.lock().await;
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
+                return;
+            };
+            if let Some(message) = snapshot.messages.iter_mut().rev().find(|message| {
+                message.role == "user"
+                    && message.content.iter().any(|content| {
+                        matches!(content, crate::checkpoint::SerializableContent::Text { .. })
+                    })
+            }) {
+                if !message.plugin_tags.contains(&tag) {
+                    message.plugin_tags.push(tag);
+                }
+                message.plugin_user_visible &= user_visible;
+                message.plugin_model_visible &= model_visible;
+            }
+            snapshot.clone()
+        };
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+    }
+
     /// An `ask_user` or approval interrupt is delivered to the stream as a
     /// synthetic tool result. It exists only to stop the current request: the
     /// resume command supplies the real tool result after the user responds.
@@ -1294,6 +1333,12 @@ fn request_from_checkpoint(
 }
 
 impl ChatLifecycleHook {
+    fn branch_id(&self) -> Option<&str> {
+        self.checkpoint_writer
+            .as_ref()
+            .and_then(|writer| writer.branch_id.as_deref())
+    }
+
     pub(crate) fn new(
         config: Arc<Mutex<Config>>,
         runtime_handle: SharedRuntimeHandle,
@@ -1471,6 +1516,9 @@ impl ChatLifecycleHook {
             event,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
+                branch_id: self.branch_id(),
+                parent_conv_id: None,
+                role_id: None,
                 run_id,
                 turn,
                 tool_name: None,
@@ -1618,6 +1666,9 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::AfterModel,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    branch_id: self.branch_id(),
+                    parent_conv_id: None,
+                    role_id: None,
                     run_id: &run_id,
                     turn: event.turn,
                     tool_name: None,
@@ -1676,6 +1727,9 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::BeforeTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    branch_id: self.branch_id(),
+                    parent_conv_id: None,
+                    role_id: None,
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -1697,6 +1751,9 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::PermissionRequest,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    branch_id: self.branch_id(),
+                    parent_conv_id: None,
+                    role_id: None,
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -1823,6 +1880,9 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::AfterTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    branch_id: self.branch_id(),
+                    parent_conv_id: None,
+                    role_id: None,
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -2014,6 +2074,9 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::BeforeModel,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    branch_id: self.branch_id(),
+                    parent_conv_id: None,
+                    role_id: None,
                     run_id: &run_id,
                     turn: event.turn,
                     tool_name: None,
@@ -2106,9 +2169,10 @@ mod tests {
         TERMINAL_POLL_TOOL_CHOICE,
     };
     use crate::checkpoint::{
-        checkpoint_agent_messages, messages_from_serializable, AgentMessageTag, AttachmentKind,
-        BranchMeta, CheckpointData, CheckpointMessage, CheckpointMessageStatus, CheckpointPhase,
-        ConversationMeta, SerializableContent, SerializableMessage,
+        checkpoint_agent_messages, checkpoint_message_display_text, messages_from_serializable,
+        AgentMessageTag, AttachmentKind, BranchMeta, ChatMessageRecord, CheckpointData,
+        CheckpointMessage, CheckpointMessageStatus, CheckpointPhase, ConversationMeta,
+        SerializableContent, SerializableMessage,
     };
     use crate::conversation_memory::ConversationMemory;
     use crate::state::ChatCancellation;
@@ -3099,6 +3163,83 @@ mod tests {
         assert_eq!(persisted["messages"][0]["content"][1]["type"], "attachment");
         assert_eq!(persisted["messages"][0]["content"][2]["name"], "notes.pdf");
         assert!(persisted["messages"][0]["content"][1].get("data").is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_command_keeps_raw_input_visible_without_replaying_it_to_provider() {
+        let snapshots = Arc::new(Mutex::new(HashMap::new()));
+        let display = CheckpointMessage::from_chat_record(&ChatMessageRecord {
+            id: "plugin-input".into(),
+            conv_id: "conversation".into(),
+            checkpoint_id: None,
+            role: "user".into(),
+            content: "/goal ship the release".into(),
+            items: None,
+            aborted: false,
+            timestamp: 10,
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+            tags: vec![AgentMessageTag::PluginCommandInput],
+            plugin_tags: Vec::new(),
+        });
+        assert!(display.plugin_user_visible);
+        assert!(!display.plugin_model_visible);
+
+        let writer = PromptCheckpointWriter::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(HashMap::new())),
+            snapshots.clone(),
+            "conversation".into(),
+            None,
+            vec![display],
+        );
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "Execute the Goal plugin for: ship the release".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        writer
+            .tag_latest_text_user_with_plugin("plugin:goal:control".into(), false, true)
+            .await;
+
+        let snapshot = snapshots
+            .lock()
+            .await
+            .get("conversation")
+            .cloned()
+            .expect("seeded plugin snapshot");
+        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(
+            checkpoint_message_display_text(&snapshot.messages[0]),
+            "/goal ship the release"
+        );
+        assert_eq!(
+            checkpoint_message_display_text(&snapshot.messages[1]),
+            "Execute the Goal plugin for: ship the release"
+        );
+        assert!(snapshot.messages[0]
+            .tags
+            .contains(&AgentMessageTag::PluginCommandInput));
+        assert!(!snapshot.messages[0].plugin_model_visible);
+        assert!(snapshot.messages[1]
+            .plugin_tags
+            .iter()
+            .any(|tag| tag == "plugin:goal:control"));
+        assert!(!snapshot.messages[1].plugin_user_visible);
+
+        let provider = checkpoint_agent_messages(&snapshot.messages);
+        assert_eq!(provider.len(), 1);
+        assert_eq!(
+            checkpoint_message_display_text(&CheckpointMessage::from_provider(
+                provider.into_iter().next().expect("provider prompt"),
+            )),
+            "Execute the Goal plugin for: ship the release"
+        );
     }
 
     #[tokio::test]

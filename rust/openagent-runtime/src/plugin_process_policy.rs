@@ -320,7 +320,9 @@ impl PluginProcessPolicy {
 }
 
 /// Fixed product exemption for a reserved plugin identity, if any.
-pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> { None }
+pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> {
+    None
+}
 
 /// Resolve the policy applied to every process this plugin package starts.
 ///
@@ -513,10 +515,7 @@ impl PluginProcessLaunch {
     /// Authorizations explicitly granted by the user for plugin processes that
     /// need the real desktop environment. This is a per-plugin grant; package
     /// declarations can request it but cannot create it.
-    pub fn with_host_access_plugins(
-        mut self,
-        plugins: impl IntoIterator<Item = String>,
-    ) -> Self {
+    pub fn with_host_access_plugins(mut self, plugins: impl IntoIterator<Item = String>) -> Self {
         self.host_access_plugins = plugins.into_iter().collect();
         self
     }
