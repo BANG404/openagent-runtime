@@ -60,7 +60,8 @@ Flash inputs use `kind: "flash"` and one of `title`,
 
 Chat inputs use `kind: "chat"` and a non-empty `turns` array. A turn supports:
 
-- `text` for ordinary input or canonical `/goal` and `/graph` commands;
+- `text` for ordinary input or a package-owned command/flow (for example a
+  plugin that exposes `/goal` or `/graph`);
 - `attachments` referencing fixture-local text or base64 files;
 - one untrusted quoted-context value in `quote`;
 - ordered `interrupt_responses` for completing an `ask_user` capability case.

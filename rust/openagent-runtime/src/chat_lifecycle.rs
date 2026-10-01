@@ -1495,6 +1495,7 @@ impl ChatLifecycleHook {
             event,
             invocation,
             self.plugin_roots.as_ref(),
+            Some(&self.runtime_handle),
         )
         .await;
         let mut context = AutomationHookContext::default();

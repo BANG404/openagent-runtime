@@ -96,15 +96,13 @@ without waiting, write to stdin, and terminate a selected session. This
 boundary never discovers unrelated operating-system processes and does not
 persist terminal output beyond the owning Runtime process.
 
-Graph execution uses the same background polling shape: `create_goal_graph`
-returns a runtime-local run id immediately, and `graph_read` waits for a
-model-selected duration or terminal Graph status before returning node updates
-since its cursor. The polling session is ephemeral; checkpoint Graph flow is
-still the durable state and is persisted before each incremental update appears.
-`cancel_goal_graph` cancels active node conversations and persists `cancelled`
-on the Graph and unfinished nodes. `delete_goal_graph` releases a terminal
-session and removes the Graph only from the new active checkpoint, preserving
-earlier history. Terminal sessions expire after a short final-read window.
+Graph-like orchestration is package-owned. A plugin persists its topology and
+reducers under `PLUGIN_DATA`, creates child conversations and branches through
+the common host bridge, and wakes agents through `agent.wake`. The Runtime only
+persists the package's optional display projection, applies inherited
+cancellation, and exposes the ordinary agent execution boundary. A plugin may
+offer its own polling or read operation; the host does not create a hidden
+Graph run state or reducer.
 
 External harnesses use a narrower boundary. `openagent-server` binds an
 ephemeral loopback port, authorizes a process-scoped Bearer token, and exposes
@@ -219,8 +217,8 @@ loads the verified replacement into its live Runtime without process restart.
 
 The shared cross-transport surface currently covers:
 
-- raw Agent input, including canonical chat, `/goal`, `/graph`, and `/compact`
-  routing;
+- raw Agent input, including canonical chat, package-owned commands/flows, and
+  `/compact` routing;
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
   history, branch selection, edit-and-fork, and file-change rollback;
@@ -239,7 +237,7 @@ The shared cross-transport surface currently covers:
 
 | Product capability | Tauri transport | HTTP transport |
 | --- | --- | --- |
-| Chat, `/compact`, `/goal`, `/graph` | Typed command | Authenticated run endpoint |
+| Chat, `/compact`, and package-owned flows | Typed command | Authenticated run endpoint |
 | Live response and terminal state | Typed Tauri events | Conversation-scoped SSE |
 | Conversation create/list/update/delete/cancel | Typed commands | REST resources |
 | Durable history, branch switching, edit-and-fork | Typed commands | Conversation history and branch endpoints |
@@ -274,8 +272,8 @@ desktop access.
   leading `+`, and multi-series charts use `{name, data}` objects whose data
   lengths match the label count. Keep both English and Chinese prompt variants
   aligned whenever the rendered component grammar changes.
-- `submit_agent_input` remains the single raw-input route. Adapters never choose
-  chat, Goal, or Graph execution themselves.
+- `submit_agent_input` remains the single raw-input route. Adapters never
+  choose a package flow or domain implementation themselves.
 - `chat_group_start` cannot create a member for the active role. The runtime
   rejects that self-membership before creating the child conversation, while
   a primary conversation or a different role may start the group.
@@ -310,7 +308,7 @@ desktop access.
 - Remote workspaces execute in their existing workspace process. The gateway
   forwards SDK requests through authenticated loopback IPC and never switches
   the primary process's global workspace.
-- Long-running chat, Goal, and Graph submissions return `run_accepted` after
+- Long-running chat and package submissions return `run_accepted` after
   dispatch. Immediate commands such as `/compact` return their canonical
   `immediate_command` outcome so clients cannot remain falsely pending when no
   checkpoint changes.

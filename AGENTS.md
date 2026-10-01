@@ -27,9 +27,9 @@ touches the host application's transcript UI, read the host repository's
 - `rust/openagent-runtime/` owns the reusable Rust execution engine: chat and
   flash agents, Rig integrations, configuration types, prompt context,
   persistence, checkpoints, interrupts, tools, terminal sessions, MCP, skills,
-  roles, compaction, tracing, the development API, and remote gateway. Goal,
-  Graph, and Chat Groups domain state and tools live in standard Agent Plugin
-  packages; Runtime only hosts their generic Flow/MCP bridge, checkpoints,
+  roles, compaction, tracing, the development API, and remote gateway. Product
+  domain state and tools live in standard Agent Plugin packages; Runtime only
+  hosts the common process/Flow bridge, agent execution, checkpoints,
   cancellation, permissions, and events. It must remain Tauri-independent.
   `RuntimeBuilder` must not inspect
   process environment, choose application directories, install defaults, start
@@ -104,8 +104,9 @@ touches the host application's transcript UI, read the host repository's
 
 ## Runtime and transport rules
 
-- `submit_agent_input` is the single route for ordinary chat, `/compact`,
-  `/goal`, and `/graph`. Adapters must not choose the flow themselves.
+- `submit_agent_input` is the single route for ordinary chat, `/compact`, and
+  package-owned commands/flows such as a plugin-provided `/goal` or `/graph`.
+  Adapters must not choose the flow themselves.
 - Agent chat-group sends persist explicit member IDs from the `mentions`
   parameter; their message content is never parsed for wake targets. The
   special `all` value expands to every member, and target order is preserved

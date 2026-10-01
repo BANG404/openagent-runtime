@@ -297,9 +297,9 @@ pub struct BuiltinMessagePolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinPluginRuntime {
-    ChatGroups,
-    Goal,
-    Graph,
+    /// A product package whose domain implementation is supplied by the
+    /// installed plugin. The Runtime only keeps identity and lifecycle data.
+    Package,
     MultiAgentV2,
     CuaDriver,
 }
@@ -402,7 +402,7 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             tools: &[],
             message_policies: CHAT_GROUP_POLICIES,
             mcp_server: None,
-            runtime: BuiltinPluginRuntime::ChatGroups,
+            runtime: BuiltinPluginRuntime::Package,
             legacy_enabled: chat_groups_legacy_enabled,
         },
         BuiltinAgentPluginRegistration {
@@ -411,11 +411,13 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Persistent goal execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-goal",
             capabilities: &["command", "checkpoint"],
-            commands: &["/goal"],
+            // The package contributes the actual slash command/flow. This
+            // registry entry is identity and lifecycle metadata only.
+            commands: &[],
             tools: &[],
             message_policies: GOAL_POLICIES,
             mcp_server: None,
-            runtime: BuiltinPluginRuntime::Goal,
+            runtime: BuiltinPluginRuntime::Package,
             legacy_enabled: always_enabled,
         },
         BuiltinAgentPluginRegistration {
@@ -424,11 +426,13 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             description: "Dependency graph execution through checkpoints.",
             repository: "https://github.com/BANG404/openagent-graph",
             capabilities: &["command", "checkpoint"],
-            commands: &["/graph"],
+            // The package contributes the actual slash command/flow. This
+            // registry entry is identity and lifecycle metadata only.
+            commands: &[],
             tools: &[],
             message_policies: GRAPH_POLICIES,
             mcp_server: None,
-            runtime: BuiltinPluginRuntime::Graph,
+            runtime: BuiltinPluginRuntime::Package,
             legacy_enabled: always_enabled,
         },
         BuiltinAgentPluginRegistration {
@@ -3558,12 +3562,6 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
-            let builtin_flow_alias = plugin
-                .summary
-                .runtime
-                .as_deref()
-                .filter(|runtime| *runtime == plugin_id)
-                .map(|_| format!("{plugin_id}:{plugin_id}"));
             let mut entries = plugin
                 .summary
                 .command_specs
@@ -3577,25 +3575,17 @@ pub async fn installed_plugin_command_specs(
                     )
                 })
                 .collect::<Vec<_>>();
-            entries.extend(
-                plugin
-                    .summary
-                    .flows
-                    .into_iter()
-                    .filter(|flow| {
-                        // Runtime-bound product packages also have a short
-                        // compatibility alias such as `/goal` or `/graph`.
-                        // Keep the namespaced flow routable internally, but
-                        // expose only the alias in the composer so one
-                        // capability does not appear twice.
-                        builtin_flow_alias
-                            .as_deref()
-                            .is_none_or(|alias| flow.name != alias)
-                    })
-                    .map(|flow| (flow.name, flow.argument, flow.label, flow.description)),
-            );
+            entries.extend(plugin.summary.flows.into_iter().map(|flow| {
+                // A package may use its own id as the public entry
+                // point. This generic alias rule applies equally to
+                // every package and never needs a Goal/Graph branch.
+                let name = flow_short_alias(&plugin_id, &flow.name).unwrap_or(flow.name);
+                (name, flow.argument, flow.label, flow.description)
+            }));
+            let mut names = BTreeSet::new();
             entries
                 .into_iter()
+                .filter(|(name, _, _, _)| names.insert(name.clone()))
                 .map(move |(name, argument, label, description)| CommandSpec {
                     name,
                     owner: CommandOwner::Runtime,
@@ -3612,6 +3602,14 @@ pub async fn installed_plugin_command_specs(
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// Return the package id as a short command when a flow's id matches it.
+/// Namespaced flows remain routable by their full `<plugin>:<flow>` name.
+fn flow_short_alias(plugin_id: &str, flow_name: &str) -> Option<String> {
+    let prefix = format!("{plugin_id}:");
+    let flow_id = flow_name.strip_prefix(&prefix)?;
+    (flow_id == plugin_id).then(|| plugin_id.to_string())
 }
 
 /// Resolve one user-facing namespaced command to a contained executable.
@@ -3719,12 +3717,17 @@ pub async fn resolve_installed_plugin_flow(
             .copied()
             .unwrap_or(true)
             && plugin.summary.error.is_none()
-            && plugin.flows.iter().any(|flow| flow.summary.name == name)
+            && plugin.flows.iter().any(|flow| {
+                flow.summary.name == name
+                    || flow_short_alias(&plugin.summary.id, &flow.summary.name)
+                        .is_some_and(|alias| alias == name)
+            })
     })?;
-    let flow = plugin
-        .flows
-        .into_iter()
-        .find(|flow| flow.summary.name == name)?;
+    let flow = plugin.flows.into_iter().find(|flow| {
+        flow.summary.name == name
+            || flow_short_alias(&plugin.summary.id, &flow.summary.name)
+                .is_some_and(|alias| alias == name)
+    })?;
     let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
     let step = std::fs::canonicalize(root.join(&flow.summary.step)).ok()?;
     if !step.starts_with(&root) || !std::fs::metadata(&step).ok()?.is_file() {
@@ -3755,47 +3758,6 @@ pub async fn resolve_installed_plugin_flow(
         env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
-}
-
-/// Resolve the conventional slash command owned by a published product
-/// package. A runtime-bound package keeps its public product id (`goal`,
-/// `graph`, and so on) while the portable flow remains namespaced as
-/// `<plugin>:<flow>`. The alias is resolved only when the installed package
-/// declares the matching trusted runtime binding; an unrelated package cannot
-/// claim a product command by reusing its name.
-pub async fn resolve_installed_builtin_flow(
-    packages_root: &Path,
-    data_root: &Path,
-    enabled_plugins: &std::collections::BTreeMap<String, bool>,
-    launch: &PluginProcessLaunch,
-    builtin_id: &str,
-) -> Option<InstalledPluginFlow> {
-    let flow_name = format!("{builtin_id}:{builtin_id}");
-    let installed = load_installed_plugins(packages_root, data_root).await;
-    let package_has_flow = installed.iter().any(|plugin| {
-        plugin.summary.id == builtin_id
-            && plugin.summary.runtime.as_deref() == Some(builtin_id)
-            && enabled_plugins.get(builtin_id).copied().unwrap_or(true)
-            && plugin.summary.error.is_none()
-            && plugin
-                .flows
-                .iter()
-                .any(|flow| flow.summary.name == flow_name)
-    });
-    if !package_has_flow {
-        return None;
-    }
-
-    // Resolve again through the canonical path-checking function. This keeps
-    // the alias from becoming a second executable-resolution implementation.
-    resolve_installed_plugin_flow(
-        packages_root,
-        data_root,
-        enabled_plugins,
-        launch,
-        &flow_name,
-    )
-    .await
 }
 
 /// A GitHub release as the update path reads it. Serialized into the update
@@ -5730,20 +5692,14 @@ mod tests {
         assert_eq!(plugins[0].runtime.as_deref(), Some("chat-groups"));
         assert_eq!(plugins[1].runtime.as_deref(), Some("goal"));
         assert_eq!(plugins[2].runtime.as_deref(), Some("graph"));
-        assert_eq!(plugins[1].commands, vec!["/goal"]);
+        assert!(plugins[1].commands.is_empty());
         assert!(plugins[2]
             .message_policies
             .iter()
             .any(|policy| policy.tag == "graph_node_continuation" && !policy.user_visible));
         assert_eq!(plugins[4].mcp_servers[0].name, "cua-driver");
-        assert_eq!(
-            builtin_plugin_for_command("/goal").map(|plugin| plugin.id),
-            Some("goal")
-        );
-        assert_eq!(
-            builtin_plugin_for_command("/graph").map(|plugin| plugin.id),
-            Some("graph")
-        );
+        assert!(builtin_plugin_for_command("/goal").is_none());
+        assert!(builtin_plugin_for_command("/graph").is_none());
         assert!(builtin_plugin_for_tool("create_goal").is_none());
         assert!(builtin_plugin_for_tool("chat_group_send_message").is_none());
         assert_eq!(
@@ -5787,15 +5743,15 @@ mod tests {
         config
             .agent_plugins_enabled
             .insert("goal".to_string(), false);
-        assert!(!builtin_command_enabled(&config, "goal"));
-        assert!(!builtin_command_enabled(&config, "/goal"));
+        assert!(builtin_command_enabled(&config, "goal"));
+        assert!(builtin_command_enabled(&config, "/goal"));
         assert!(builtin_command_enabled(&config, "graph"));
         assert!(builtin_command_enabled(&config, "compact"));
 
         let mut commands = openagent_protocol::command_specs();
         retain_enabled_commands(&mut commands, &config);
         assert!(!commands.iter().any(|command| command.name == "goal"));
-        assert!(commands.iter().any(|command| command.name == "graph"));
+        assert!(!commands.iter().any(|command| command.name == "graph"));
 
         // Portable specs keep their own owner tag and are filtered by the same
         // projection so every catalog consumer shares one admission rule.
@@ -6005,53 +5961,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_a_runtime_bound_flow_through_its_product_alias() {
+    async fn resolves_a_package_flow_through_its_generic_short_alias() {
         let temp = tempfile::tempdir().unwrap();
         let packages = temp.path().join("plugins");
         let data = temp.path().join("plugin-data");
-        let root = packages.join("goal");
+        let root = packages.join("demo-flow");
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"runtime":"goal","flows":[{{"id":"goal","label":"Goal","description":"Work an objective","argument":"required_text","step":"bin/goal-step.mjs"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
             ),
         );
-        write(&root.join("bin/goal-step.mjs"), "export {};\n");
+        write(&root.join("bin/demo-step.mjs"), "export {};\n");
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
         let launch = PluginProcessLaunch::new(
             crate::permissions::PermissionProfile::workspace_write(),
             Some(workspace),
             None,
         );
 
-        let resolved = resolve_installed_builtin_flow(&packages, &data, &enabled, &launch, "goal")
-            .await
-            .expect("a runtime-bound package flow should own /goal");
-        assert_eq!(resolved.plugin_id, "goal");
-        assert_eq!(resolved.name, "goal:goal");
-        assert_eq!(resolved.flow_id, "plugin:goal:goal");
-        assert!(resolved.step.contains("goal-step.mjs"));
+        let resolved =
+            resolve_installed_plugin_flow(&packages, &data, &enabled, &launch, "demo-flow")
+                .await
+                .expect("a package flow whose id matches the package should own its short alias");
+        assert_eq!(resolved.plugin_id, "demo-flow");
+        assert_eq!(resolved.name, "demo-flow:demo-flow");
+        assert_eq!(resolved.flow_id, "plugin:demo-flow:demo-flow");
+        assert!(resolved.step.contains("demo-step.mjs"));
     }
 
     #[tokio::test]
-    async fn hides_the_namespaced_alias_for_runtime_bound_flow_catalogs() {
+    async fn exposes_only_the_generic_short_alias_for_same_id_flow_catalogs() {
         let temp = tempfile::tempdir().unwrap();
         let packages = temp.path().join("plugins");
         let data = temp.path().join("plugin-data");
-        let root = packages.join("goal");
+        let root = packages.join("demo-flow");
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"runtime":"goal","flows":[{{"id":"goal","label":"Goal","description":"Work an objective","argument":"required_text","step":"bin/goal-step.mjs"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
             ),
         );
-        write(&root.join("bin/goal-step.mjs"), "export {{}};\n");
+        write(&root.join("bin/demo-step.mjs"), "export {{}};\n");
 
-        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
         let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
-        assert!(specs.is_empty());
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "demo-flow");
     }
 
     #[test]

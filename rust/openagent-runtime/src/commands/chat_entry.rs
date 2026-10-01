@@ -114,83 +114,17 @@ pub(super) async fn submit_agent_input_impl(
         )
         .await
         .map(|_| SubmissionOutcome::RunCompleted),
-        ResolvedInput::AgentCommand {
-            command,
-            argument,
-            original_text,
-        } => match command {
+        ResolvedInput::AgentCommand { command, .. } => match command {
             AgentCommand::Compact => {
                 compact_conversation(runtime.as_ref(), state, conv_id, model_binding)
                     .await
                     .map(|changed| SubmissionOutcome::ImmediateCommand { command, changed })
-            }
-            AgentCommand::Goal | AgentCommand::Graph => {
-                let command_name = match command {
-                    AgentCommand::Goal => "/goal",
-                    AgentCommand::Graph => "/graph",
-                    AgentCommand::Compact => unreachable!(),
-                };
-                // A published product package owns the capability. The Runtime
-                // only supplies the generic Flow loop and checkpoint mechanics;
-                // an absent package is an installation/configuration error.
-                let builtin_id = command_name.trim_start_matches('/');
-                if let Some(flow) =
-                    resolve_installed_builtin_flow_invocation(state, builtin_id, &argument).await?
-                {
-                    return run_plugin_flow(
-                        runtime,
-                        state,
-                        flow,
-                        conv_id,
-                        original_text,
-                        parent_checkpoint_id,
-                        branch_id,
-                        attachment_paths,
-                        contexts,
-                        model_binding,
-                        user_message_id,
-                        assistant_message_id,
-                    )
-                    .await
-                    .map(|_| SubmissionOutcome::RunCompleted);
-                }
-                Err(format!(
-                    "The standard Agent Plugin for {command_name} is not installed or enabled"
-                ))
             }
         },
         ResolvedInput::ClientAction { action, .. } => Err(format!(
             "slash command maps to a client action and cannot start an agent run: {action:?}"
         )),
     }
-}
-
-async fn resolve_installed_builtin_flow_invocation(
-    state: &AppState,
-    builtin_id: &str,
-    argument_text: &str,
-) -> Result<Option<ResolvedPluginFlow>, String> {
-    let Some(roots) = state.agent_plugin_roots.as_ref() else {
-        return Ok(None);
-    };
-    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
-    let launch = state.plugin_process_launch().await;
-    let Some(flow) = crate::agent_plugins::resolve_installed_builtin_flow(
-        &roots.packages,
-        &roots.data,
-        &enabled_plugins,
-        &launch,
-        builtin_id,
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-    validate_plugin_argument(&flow.name, &flow.argument, argument_text)?;
-    Ok(Some(ResolvedPluginFlow {
-        flow,
-        argument_text: argument_text.to_string(),
-    }))
 }
 
 struct ResolvedPluginCommand {
@@ -492,26 +426,27 @@ mod tests {
             .insert("graph".to_string(), true);
         let mut commands = command_specs();
         crate::agent_plugins::retain_enabled_commands(&mut commands, &config);
+        // Product flows are contributed by installed plugins. The protocol
+        // catalog contains only host-owned commands, so a package can never
+        // be duplicated by a built-in Goal/Graph entry.
         assert!(!commands.iter().any(|command| command.name == "goal"));
-        assert!(commands.iter().any(|command| command.name == "graph"));
+        assert!(!commands.iter().any(|command| command.name == "graph"));
         assert!(commands.iter().any(|command| command.name == "compact"));
     }
 
     #[test]
-    fn registry_ownership_hides_commands_with_a_stale_descriptor() {
+    fn plugin_enablement_hides_commands_with_a_stale_descriptor() {
         let mut config = Config::default();
         config
             .agent_plugins_enabled
-            .insert("goal".to_string(), false);
-        // A descriptor that lost its owner tag must still be gated by the
-        // registry entry that owns the command name.
+            .insert("demo".to_string(), false);
         let mut commands = vec![CommandSpec {
-            name: "goal".to_string(),
+            name: "demo:run".to_string(),
             owner: openagent_protocol::CommandOwner::Runtime,
             argument: openagent_protocol::CommandArgument::RequiredText,
             label_key: String::new(),
             description_key: String::new(),
-            plugin_id: None,
+            plugin_id: Some("demo".to_string()),
             label: None,
             description: None,
         }];
@@ -559,17 +494,11 @@ async fn run_chat_input(
         },
         plugin_tags: Vec::new(),
     };
-    let is_chat_group_wake = text.starts_with("[chat_group:");
-
-    // Group wake tasks are spawned after the sender's tool call returns. A
-    // parent cancellation can therefore race with this submission. Bind the
-    // wake to a freshly registered child cancellation so an already-cancelled
-    // parent is inherited instead of being cleared by the ordinary turn reset.
-    let run_profile = if is_chat_group_wake {
-        group_wake_run_profile(state, &conv_id).await
-    } else {
-        ChatRunProfile::default()
-    };
+    // Every plugin wake uses the same persisted parent relationship as the
+    // built-in delegated-agent path. Registering it before the run starts
+    // closes the cancellation race for Graph nodes, chat-group members, and
+    // third-party plugin children alike.
+    let run_profile = child_run_profile(state, &conv_id).await;
 
     send_chat_message_inner_with_profile(
         runtime.clone(),
@@ -597,7 +526,10 @@ async fn run_chat_input(
     .map(|_| ())
 }
 
-async fn group_wake_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
+async fn child_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
+    // The persisted conversation parent is the single source of truth for
+    // inherited cancellation. Plugins create that relationship through
+    // conversation.create before calling agent.wake.
     let parent_conv_id = {
         let memory = state.conversation_memory.lock().await;
         let Some(memory) = memory.as_ref() else {
