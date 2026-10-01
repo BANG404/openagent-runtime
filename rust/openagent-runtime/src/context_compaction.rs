@@ -532,6 +532,7 @@ mod tests {
                     Some(rig::message::ImageMediaType::PNG),
                     None,
                 )],
+                meta: None,
             }],
             tag: None,
         }
@@ -780,6 +781,7 @@ mod tests {
                     tool_use_id: "ignored-result".into(),
                     call_id: None,
                     content: vec![rig::message::ToolResultContent::text("ignored output")],
+                    meta: None,
                 }],
                 tag: None,
             },

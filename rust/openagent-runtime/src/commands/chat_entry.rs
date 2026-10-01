@@ -801,6 +801,7 @@ pub async fn create_chat_group_conversation_diagnostic(
                     tool_use_id: tool_call_id,
                     call_id: None,
                     content: vec![rig::message::ToolResultContent::text(tool_result)],
+                    meta: None,
                 }],
             ),
         ],

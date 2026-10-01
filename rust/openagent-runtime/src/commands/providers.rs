@@ -740,6 +740,7 @@ macro_rules! stream_chat_agent_tracked {
                 String,
                 crate::mcp::McpUiInvocation,
             > = std::collections::HashMap::new();
+            let mut load_tool_calls = std::collections::HashSet::<String>::new();
             let mut cancel_rx = $cancel.subscribe();
             let mut pause_rx = $cancel.subscribe_stream_pause();
             let mut disconnect_rx = $cancel.subscribe_disconnect();
@@ -1111,6 +1112,9 @@ macro_rules! stream_chat_agent_tracked {
                             .await;
                         let tc_name = tool_call.function.name.clone();
                         let tc_args = tool_call.function.arguments.clone();
+                        if tc_name == "load_tool" {
+                            load_tool_calls.insert(internal_call_id.clone());
+                        }
                         if tc_name == "ask_user" {
                             // Keep the original model payload available when serde rejects it
                             // before AskUserTool::call can run. Checkpoints only contain a
@@ -1205,6 +1209,10 @@ macro_rules! stream_chat_agent_tracked {
                         let call_id = tool_result.call_id.clone();
                         let result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
                         let content = crate::checkpoint::tool_result_text(&result_content);
+                        let meta = load_tool_calls
+                            .remove(&internal_call_id)
+                            .then(|| crate::mcp::load_tool_metadata_from_result(&content))
+                            .flatten();
                         let mut mcp_ui = mcp_ui_by_internal_call.remove(&internal_call_id);
                         if let Some(ui) = mcp_ui.as_mut() {
                             ui.content = result_content
@@ -1275,8 +1283,9 @@ macro_rules! stream_chat_agent_tracked {
                                 content: vec![crate::checkpoint::SerializableContent::ToolResult {
                                     tool_use_id: tool_use_id.clone(),
                                     call_id,
-                                    content: result_content,
-                                }],
+                                content: result_content,
+                                meta,
+                            }],
                                 tag: is_temporary_terminal_poll.then_some(
                                     crate::checkpoint::AgentMessageTag::TerminalPoll,
                                 ),

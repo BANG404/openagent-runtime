@@ -2412,6 +2412,7 @@ mod tests {
                 content: vec![rig::message::ToolResultContent::text(
                     "The tool `web_search` does not exist, so it was not executed.",
                 )],
+                meta: None,
             }],
             tag: None,
         }
@@ -3368,6 +3369,7 @@ mod tests {
                 })
                 .to_string(),
             )],
+            meta: None,
         };
 
         assert!(is_interrupt_tool_result(&item));
@@ -3399,6 +3401,7 @@ mod tests {
                     tool_use_id: "call-1".into(),
                     call_id: None,
                     content: vec![rig::message::ToolResultContent::text("file contents")],
+                    meta: None,
                 }],
                 tag: None,
             },

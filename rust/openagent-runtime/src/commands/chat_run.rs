@@ -711,11 +711,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let allowed_mcp = active_role
             .as_ref()
             .map(|role| role.mcp_server_ids.as_slice());
-        crate::mcp::compose_tool_server_for_role_with_embedding(
+        let restored_tool_mounts = persisted_tool_loads(&stored_messages);
+        crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
             base,
             &connections,
             allowed_mcp,
             state.embedding_model.clone(),
+            &restored_tool_mounts,
         )
         .await
     };

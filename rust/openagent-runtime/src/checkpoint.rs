@@ -989,6 +989,11 @@ pub enum SerializableContent {
         #[serde(default)]
         call_id: Option<String>,
         content: Vec<ToolResultContent>,
+        /// Runtime-only metadata attached to the durable tool result. This is
+        /// deliberately ignored by provider projection and is used to
+        /// restore turn-scoped capabilities such as `load_tool` mounts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<ToolResultMeta>,
     },
     #[serde(rename = "reasoning")]
     Reasoning {
@@ -1013,6 +1018,31 @@ pub enum SerializableContent {
     },
     #[serde(rename = "multimodal")]
     Multimodal { content: UserContent },
+}
+
+/// Runtime metadata persisted beside a tool result. The provider-facing
+/// message contains only the result content; this field survives checkpoint
+/// restore so the runtime can rebuild its per-turn tool registry safely.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResultMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_tool: Option<ToolLoadMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolLoadMetadata {
+    #[serde(default)]
+    pub servers: Vec<ToolLoadServerMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolLoadServerMetadata {
+    pub server_id: String,
+    /// Source tool names are persisted rather than disambiguated aliases.
+    /// The current tool registry recomputes aliases after applying its current
+    /// built-in, role, and disabled-tool policy.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 const MEMORY_CONTEXT_PREFIX: &str = "<openagent-memory-context>\n";
@@ -1465,6 +1495,42 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
         .collect()
 }
 
+/// Collect the union of deferred MCP tools recorded by successful `load_tool`
+/// results. The current connection/role policy is applied later by MCP
+/// composition; this function only reads durable checkpoint metadata.
+pub fn persisted_tool_loads(messages: &[SerializableMessage]) -> Vec<ToolLoadServerMetadata> {
+    let mut by_server =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for message in messages {
+        let SerializableMessage::User { content, .. } = message else {
+            continue;
+        };
+        for content in content {
+            let SerializableContent::ToolResult {
+                meta:
+                    Some(ToolResultMeta {
+                        load_tool: Some(ToolLoadMetadata { servers }),
+                    }),
+                ..
+            } = content
+            else {
+                continue;
+            };
+            for server in servers {
+                let tools = by_server.entry(server.server_id.clone()).or_default();
+                tools.extend(server.tools.iter().cloned());
+            }
+        }
+    }
+    by_server
+        .into_iter()
+        .map(|(server_id, tools)| ToolLoadServerMetadata {
+            server_id,
+            tools: tools.into_iter().collect(),
+        })
+        .collect()
+}
+
 pub fn checkpoint_has_tag(messages: &[CheckpointMessage], tag: AgentMessageTag) -> bool {
     messages.iter().any(|message| message.tags.contains(&tag))
 }
@@ -1522,6 +1588,7 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
                         tool_use_id: tr.id.clone(),
                         call_id: tr.call_id.clone(),
                         content: tr.content.iter().cloned().collect(),
+                        meta: None,
                     },
                     other => SerializableContent::Multimodal {
                         content: other.clone(),
@@ -1912,6 +1979,7 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             tool_use_id,
                             call_id,
                             content,
+                            ..
                         } => Some(UserContent::ToolResult(ToolResult {
                             id: tool_use_id.clone(),
                             call_id: call_id.clone(),
@@ -2164,6 +2232,45 @@ mod checkpoint_message_tests {
         let round_trip = CheckpointMessage::from_provider(to_serializable(&provider[0]));
         assert_eq!(round_trip.metadata, Some(metadata));
         assert_eq!(round_trip.content, checkpoint.content);
+    }
+
+    #[test]
+    fn load_tool_metadata_survives_checkpoint_and_stays_out_of_provider_messages() {
+        let stored = SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: "load-1".into(),
+                call_id: Some("provider-load-1".into()),
+                content: vec![ToolResultContent::text(
+                    r#"{"servers":[{"server_id":"web","tools":["search"]}]}"#,
+                )],
+                meta: Some(ToolResultMeta {
+                    load_tool: Some(ToolLoadMetadata {
+                        servers: vec![ToolLoadServerMetadata {
+                            server_id: "web".into(),
+                            tools: vec!["search".into()],
+                        }],
+                    }),
+                }),
+            }],
+            tag: None,
+        };
+        let checkpoint = CheckpointMessage::from_provider(stored);
+        let durable = checkpoint_agent_messages(std::slice::from_ref(&checkpoint));
+        assert_eq!(
+            persisted_tool_loads(&durable),
+            vec![ToolLoadServerMetadata {
+                server_id: "web".into(),
+                tools: vec!["search".into()],
+            }]
+        );
+        let provider = messages_from_serializable(&durable);
+        let Message::User { content } = &provider[0] else {
+            panic!("expected tool result user message");
+        };
+        let UserContent::ToolResult(result) = content.iter().next().expect("tool result") else {
+            panic!("expected tool result content");
+        };
+        assert_eq!(result.call_id.as_deref(), Some("provider-load-1"));
     }
 
     #[test]
@@ -2796,6 +2903,7 @@ mod checkpoint_message_tests {
                     tool_use_id: "tool-1".into(),
                     call_id: None,
                     content: vec![ToolResultContent::text("done")],
+                    meta: None,
                 }],
                 tag: None,
             },
@@ -3069,6 +3177,7 @@ mod checkpoint_message_tests {
                     "temporary": true,
                     "metadata": { "kind": "terminal_poll" }
                 }))],
+                meta: None,
             }],
             tag: Some(AgentMessageTag::TerminalPoll),
         });
@@ -3174,6 +3283,7 @@ mod checkpoint_message_tests {
                 tool_use_id: id.to_string(),
                 call_id: None,
                 content: vec![ToolResultContent::text(format!("result for {id}"))],
+                meta: None,
             }],
             tag: None,
         };
@@ -3241,6 +3351,7 @@ mod checkpoint_message_tests {
                     tool_use_id: "call-1".into(),
                     call_id: Some("provider-call-1".into()),
                     content: result_content.clone(),
+                    meta: None,
                 }],
                 tag: None,
             },
@@ -3303,6 +3414,7 @@ mod checkpoint_message_tests {
                 tool_use_id: "call-before-compaction".to_string(),
                 call_id: None,
                 content: vec![ToolResultContent::text("orphaned result")],
+                meta: None,
             }],
             tag: None,
         };
@@ -3328,6 +3440,7 @@ mod checkpoint_message_tests {
                     tool_use_id: "call-before-compaction".into(),
                     call_id: None,
                     content: vec![ToolResultContent::text("orphaned result")],
+                    meta: None,
                 }],
                 tag: None,
             },
@@ -3450,6 +3563,7 @@ mod checkpoint_message_tests {
                     tool_use_id: "call_1".into(),
                     call_id: None,
                     content: vec![ToolResultContent::text("tool output")],
+                    meta: None,
                 }],
                 tag: None,
             },

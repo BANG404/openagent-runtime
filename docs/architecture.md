@@ -67,9 +67,13 @@ Plugin-owned tools are mounted directly into the role-scoped Rig tool definition
 set. Ordinary MCP tools remain in a deferred candidate catalog and the initial
 provider request receives only the built-ins plus `load_tool`. `load_tool` searches the
 catalog by lexical and optional embedding similarity, returns the selected
-server/tool definitions, and adds those tools to the same ToolServer. The next
-provider request therefore receives the loaded tools as ordinary direct tools;
-there is no generic `tool_call` forwarding route. Role MCP allowlists and
+server/tool definitions, and adds those tools to the same ToolServer. The
+selected server and source tool names are also persisted in the `load_tool`
+tool-result metadata; a later turn revalidates that metadata against the
+current role-scoped catalog before remounting it. The metadata is runtime-only
+and is omitted from provider messages. The next provider request therefore
+receives the loaded tools as ordinary direct tools; there is no generic
+`tool_call` forwarding route. Role MCP allowlists and
 per-server disabled-tool settings are applied while building the catalog, while
 plugin-owned sources remain available to every role. When two sources expose the
 same name, the loaded tool receives a stable server-qualified alias.

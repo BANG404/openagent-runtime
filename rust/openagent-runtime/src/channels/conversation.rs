@@ -1342,6 +1342,7 @@ mod tests {
                         tool_use_id: "tool-1".into(),
                         call_id: None,
                         content: Vec::new(),
+                        meta: None,
                     },
                 ],
                 items: None,

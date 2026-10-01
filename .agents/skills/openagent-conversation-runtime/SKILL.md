@@ -195,6 +195,11 @@ state transition over reconciliation or reconstruction heuristics.
   retry budget resending the original projection, and do not classify unrelated
   provider failures as context-limit errors.
 - UI-only records are durable but must be filtered from provider projection.
+- A successful `load_tool` result persists its selected server and source tool
+  names in tool-result metadata. New turns read that metadata before composing
+  the role-scoped ToolServer and remount only entries still present in the
+  current connection catalog and role/disabled-tool policy. The metadata is
+  runtime-only and must never be sent to the model provider.
 - Do not restore the removed built-in webpage search or fetching tools, their
   provider configuration, or their base and delegated-role registrations.
 

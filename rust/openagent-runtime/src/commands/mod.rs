@@ -2,11 +2,11 @@ use crate::checkpoint::{
     append_serializable_message, checkpoint_agent_messages, checkpoint_has_tag,
     checkpoint_turn_metadata, checkpoint_user_authored_texts,
     messages_for_provider_from_serializable, messages_from_checkpoint, messages_from_serializable,
-    request_for_provider_from_checkpoint_with_roles, serializable_request_for_provider_with_roles,
-    to_serializable, AgentMessageTag, AttachmentKind, BranchMeta, ChatMessageRecord, ChatTaskUsage,
-    CheckpointData, CheckpointMessage, CheckpointMetadataFields, CheckpointPhase, ConvPatch,
-    ConversationMeta, FileChange, ProviderRoleReference, SerializableContent, SerializableMessage,
-    TaskTrace,
+    persisted_tool_loads, request_for_provider_from_checkpoint_with_roles,
+    serializable_request_for_provider_with_roles, to_serializable, AgentMessageTag, AttachmentKind,
+    BranchMeta, ChatMessageRecord, ChatTaskUsage, CheckpointData, CheckpointMessage,
+    CheckpointMetadataFields, CheckpointPhase, ConvPatch, ConversationMeta, FileChange,
+    ProviderRoleReference, SerializableContent, SerializableMessage, TaskTrace,
 };
 use crate::config::{
     self, normalize_config, AgentConfig, Config, DefaultModelBinding, FlashAgentConfig,
