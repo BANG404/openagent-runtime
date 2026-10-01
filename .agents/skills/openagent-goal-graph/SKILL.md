@@ -5,20 +5,20 @@ description: Preserve OpenAgent Goal and Graph plugin integration invariants. Us
 
 # OpenAgent Goal and Graph
 
-Treat Goal/Graph as standard Agent Plugins. The package owns domain state,
-prompts, completion rules, graph reducers, and MCP tools; Runtime owns only the
-generic Flow loop, checkpoint persistence, cancellation, permissions, and the
-plugin host bridge.
+Treat Goal and Graph as examples of standard Agent Plugins, never as Runtime
+features. The package owns domain state, prompts, completion rules, graph
+reducers, MCP tools, and wake scheduling. Runtime exposes the same host bridge
+to every package and only provides generic agent execution, checkpoint
+persistence, cancellation, and permissions.
 
 ## Durable state
 
-- Plugin `PLUGIN_DATA` is the authoritative source for new Goal and Graph
-  state. `CheckpointData.flow` stores only the package's display projection;
-  older `goal`/`graph` payloads remain opaque legacy data.
+- Plugin `PLUGIN_DATA` is the authoritative source for package state.
+  `CheckpointData.flow` stores only the package's display projection; older
+  `goal`/`graph` payloads remain opaque legacy data.
 - Persist the plugin projection and `CheckpointData.messages` together in every
   recovery and terminal checkpoint.
-- The Goal and Graph packages, rather than Runtime, define completion and
-  dependency rules.
+- The package, rather than Runtime, defines completion and dependency rules.
 - Treat an absent or blank `update_goal` To-Do result as no result. Models
   should omit `result` until concrete evidence exists; the runtime trims and
   persists only non-empty results so placeholder strings cannot reject the
@@ -32,16 +32,18 @@ plugin host bridge.
 
 ## Provider boundary and continuation
 
-- Route `/goal` and `/graph` through `submit_agent_input`.
-- `/goal` and `/graph` resolve an enabled installed package Flow. A missing
-  package is an installation/configuration error; Runtime does not run a local
-  fallback or generate a domain prompt.
+- Unknown slash input is passed through `submit_agent_input` and resolved only
+  when an enabled package owns the command or flow. A package named `goal` or
+  `graph` may expose a same-ID flow as `/goal` or `/graph` through the generic
+  short-alias rule; the alias selects that package entry point and never
+  selects a Runtime implementation. A missing package is an installation or
+  configuration error.
 - A Flow is only the package's declared process entry point. It is not an
   internal Goal/Graph implementation or a permission grant: the package owns
   the complete domain loop and may use the common plugin host bridge
-  (`conversation.*`, `agent.submit`/`agent.wake`, `roles.list`, and
-  `event.emit`) to create children and wake agents. The Runtime must not add a
-  new builtin-specific bridge branch when another package needs the same host
+  (`conversation.*`, `branch.*`, `agent.submit`/`agent.wake`, `roles.list`, and
+  `event.emit`) to create children and wake agents. Runtime must not add a
+  builtin-specific bridge branch when another package needs the same host
   capabilities.
 - Keep the original prefixed user text in checkpoints. The package step returns
   each provider prompt and its own optional display projection.
@@ -55,11 +57,12 @@ plugin host bridge.
 
 ## Graph execution
 
-- Start each graph node in its own child conversation/branch with its own
-  package-owned Flow prompt and hidden tagged bootstrap message.
-- Register every Graph node with the shared inherited child-cancellation path
-  before emitting `subagent-started` or starting its run. Stopping the parent
-  Graph conversation must therefore cancel active nodes and nodes concurrently
+- The package starts each graph node in its own child conversation/branch with
+  its own package-owned prompt and hidden tagged bootstrap message, using
+  `conversation.create`, `branch.create`, and `agent.wake`.
+- Register every node with the shared inherited child-cancellation path before
+  emitting `subagent-started` or starting its run. Stopping the parent
+  conversation must therefore cancel active nodes and nodes concurrently
   entering execution through the same descendant cascade as delegated roles.
 - `create_goal_graph` starts node execution in the package's background task
   and returns its run id immediately. `graph_read` observes package-owned state
@@ -70,7 +73,7 @@ plugin host bridge.
   `cancelled`; late node reductions must not overwrite that terminal state.
 - `delete_goal_graph` accepts only a terminal run and removes the package state
   file. Earlier conversation checkpoints remain immutable history.
-- The parent Graph stores topology, node status, dependency results, and child
+- The package's parent state stores topology, node status, dependency results, and child
   conversation/checkpoint references; do not duplicate child Goal state.
 - Reduce parallel node results through the package's serialized parent reducer
   so they cannot create competing parent states. Persist each reduced node

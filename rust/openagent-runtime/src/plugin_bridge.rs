@@ -7,7 +7,7 @@
 //! than Goal, Graph, or Chat Groups APIs; the package decides how to compose
 //! them.
 
-use crate::checkpoint::{BranchMeta, SerializableContent};
+use crate::checkpoint::{BranchMeta, ConvPatch, SerializableContent};
 use crate::commands::OpenAgentFacade;
 use crate::state::OpenAgentRuntime;
 use axum::extract::State as AxumState;
@@ -25,6 +25,10 @@ use tokio::sync::OnceCell;
 const BRIDGE_ENV_URL: &str = "OPENAGENT_PLUGIN_HOST_URL";
 const BRIDGE_ENV_TOKEN: &str = "OPENAGENT_PLUGIN_HOST_TOKEN";
 const BRIDGE_ENV_ID: &str = "OPENAGENT_PLUGIN_ID";
+const MAX_PLUGIN_ID_BYTES: usize = 128;
+const MAX_EVENT_NAME_BYTES: usize = 128;
+const MAX_EVENT_PAYLOAD_BYTES: usize = 512 * 1024;
+const IDENTITY_MISMATCH_ERROR: &str = "plugin host bridge identity mismatch";
 
 #[derive(Clone, Debug)]
 pub struct PluginBridgeConfig {
@@ -143,27 +147,40 @@ struct PluginResponse {
     error: Option<String>,
 }
 
-fn authorized(headers: &HeaderMap, token: Option<&str>) -> bool {
-    let Some(token) = token else {
-        return false;
-    };
-    headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|value| value == token)
-}
-
-fn authorized_plugin(
+fn authenticated_plugin(
     headers: &HeaderMap,
     tokens: &Arc<StdMutex<BTreeMap<String, String>>>,
-    plugin_id: &str,
-) -> bool {
-    let expected = tokens
+) -> Option<String> {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))?;
+    tokens
         .lock()
-        .ok()
-        .and_then(|tokens| tokens.get(plugin_id).cloned());
-    authorized(headers, expected.as_deref())
+        .ok()?
+        .iter()
+        .find(|(_, token)| token.as_str() == bearer)
+        .map(|(plugin_id, _)| plugin_id.clone())
+}
+
+/// Bind the identity recovered from the bearer token to the request. Plugin
+/// callers may omit `plugin_id` because the token already identifies them;
+/// when they include it, it must agree with that authenticated identity.
+fn bind_plugin_identity(authenticated: &str, args: Value) -> Result<Value, String> {
+    let mut object = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "plugin host arguments must be a JSON object".to_string())?;
+    if object.contains_key("plugin_id")
+        && plugin_id(&Value::Object(object.clone())).ok().as_deref() != Some(authenticated)
+    {
+        return Err(IDENTITY_MISMATCH_ERROR.to_string());
+    }
+    object.insert(
+        "plugin_id".to_string(),
+        Value::String(authenticated.to_string()),
+    );
+    Ok(Value::Object(object))
 }
 
 fn response(result: Result<Value, String>) -> (StatusCode, Json<PluginResponse>) {
@@ -192,11 +209,7 @@ async fn execute(
     headers: HeaderMap,
     Json(request): Json<PluginRequest>,
 ) -> impl IntoResponse {
-    let requested_plugin = plugin_id(&request.args).ok();
-    if !requested_plugin
-        .as_deref()
-        .is_some_and(|plugin| authorized_plugin(&headers, &state.tokens, plugin))
-    {
+    let Some(authenticated) = authenticated_plugin(&headers, &state.tokens) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(PluginResponse {
@@ -205,8 +218,22 @@ async fn execute(
                 error: Some("plugin host bridge authorization failed".to_string()),
             }),
         );
-    }
-    response(dispatch(&state.runtime, request.operation, request.args).await)
+    };
+    let args = match bind_plugin_identity(&authenticated, request.args) {
+        Ok(args) => args,
+        Err(error) if error == IDENTITY_MISMATCH_ERROR => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(PluginResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(error),
+                }),
+            );
+        }
+        Err(error) => return response(Err(error)),
+    };
+    response(dispatch(&state.runtime, &authenticated, request.operation, args).await)
 }
 
 fn arg<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
@@ -217,7 +244,7 @@ fn arg<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<T, St
 fn plugin_id(args: &Value) -> Result<String, String> {
     let id: String = arg(args, "plugin_id")?;
     let id = id.trim().to_string();
-    if id.is_empty() {
+    if id.is_empty() || id.len() > MAX_PLUGIN_ID_BYTES {
         return Err("plugin host requires plugin_id".to_string());
     }
     Ok(id)
@@ -233,7 +260,14 @@ fn allowed(plugin: &str, operation: &str) -> bool {
             operation,
             "conversation.create"
                 | "conversation.state"
+                | "conversation.children"
+                | "conversation.update"
                 | "conversation.cancel"
+                | "conversation.delete"
+                | "branch.create"
+                | "branch.list"
+                | "branch.head.set"
+                | "branch.active.set"
                 | "agent.submit"
                 | "agent.wake"
                 | "roles.list"
@@ -250,6 +284,42 @@ struct CreatePluginConversation {
     parent_conv_id: Option<String>,
     #[serde(default)]
     role_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginConversationPatch {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    title_source: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    updated_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePluginBranch {
+    #[serde(default)]
+    id: Option<String>,
+    conv_id: String,
+    #[serde(default)]
+    parent_branch_id: Option<String>,
+    #[serde(default)]
+    forked_from_checkpoint_id: Option<String>,
+    #[serde(default)]
+    forked_from_message_id: Option<String>,
+}
+
+fn required_string(args: &Value, name: &str) -> Result<String, String> {
+    let value: String = arg(args, name)?;
+    let value = value.trim().to_string();
+    if value.is_empty() || value.len() > 512 {
+        return Err(format!(
+            "plugin host argument '{name}' must be a non-empty string"
+        ));
+    }
+    Ok(value)
 }
 
 async fn create_conversation(
@@ -309,11 +379,100 @@ async fn create_conversation(
     Ok(json!({ "conv_id": id, "branch_id": branch_id }))
 }
 
+async fn conversation_children(
+    runtime: &Arc<OpenAgentRuntime>,
+    args: &Value,
+) -> Result<Value, String> {
+    let parent_conv_id = required_string(args, "parent_conv_id")?;
+    let workspace: Option<String> = args
+        .get("workspace")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("conversation.children workspace is invalid: {error}"))?;
+    let children = OpenAgentFacade::new(runtime.clone())
+        .child_conversations(parent_conv_id, workspace)
+        .await?;
+    serde_json::to_value(children).map_err(|error| error.to_string())
+}
+
+async fn conversation_update(
+    runtime: &Arc<OpenAgentRuntime>,
+    args: &Value,
+) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let patch: PluginConversationPatch = serde_json::from_value(args.clone())
+        .map_err(|error| format!("conversation.update arguments are invalid: {error}"))?;
+    OpenAgentFacade::new(runtime.clone())
+        .update_conversation(
+            conv_id.clone(),
+            ConvPatch {
+                title: patch.title,
+                title_source: patch.title_source,
+                pinned: patch.pinned,
+                updated_at: patch.updated_at,
+            },
+        )
+        .await?;
+    Ok(json!({ "conv_id": conv_id }))
+}
+
+async fn branch_create(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
+    let request: CreatePluginBranch = serde_json::from_value(args.clone())
+        .map_err(|error| format!("branch.create arguments are invalid: {error}"))?;
+    let branch_id = request
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    OpenAgentFacade::new(runtime.clone())
+        .create_branch(
+            branch_id.clone(),
+            request.conv_id.clone(),
+            request.parent_branch_id,
+            request.forked_from_checkpoint_id,
+            request.forked_from_message_id,
+        )
+        .await?;
+    let branch = OpenAgentFacade::new(runtime.clone())
+        .branches(request.conv_id)
+        .await?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "branch.create did not return the new branch".to_string())?;
+    serde_json::to_value(branch).map_err(|error| error.to_string())
+}
+
+async fn branch_list(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let branches = OpenAgentFacade::new(runtime.clone())
+        .branches(conv_id)
+        .await?;
+    serde_json::to_value(branches).map_err(|error| error.to_string())
+}
+
+async fn branch_set_head(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
+    let branch_id = required_string(args, "branch_id")?;
+    let checkpoint_id = required_string(args, "checkpoint_id")?;
+    OpenAgentFacade::new(runtime.clone())
+        .set_branch_head(branch_id.clone(), checkpoint_id.clone())
+        .await?;
+    Ok(json!({ "branch_id": branch_id, "checkpoint_id": checkpoint_id }))
+}
+
+async fn branch_set_active(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let checkpoint_id = required_string(args, "checkpoint_id")?;
+    OpenAgentFacade::new(runtime.clone())
+        .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
+        .await?;
+    Ok(json!({ "conv_id": conv_id, "checkpoint_id": checkpoint_id }))
+}
+
 async fn conversation_state(
     runtime: &Arc<OpenAgentRuntime>,
     args: &Value,
 ) -> Result<Value, String> {
-    let conv_id: String = arg(args, "conv_id")?;
+    let conv_id = required_string(args, "conv_id")?;
     let (title, workspace, role_id, branch_id, durable) = {
         let memory = runtime.state().conversation_memory.lock().await;
         let Some(memory) = memory.as_ref() else {
@@ -416,12 +575,97 @@ fn unix_secs() -> i64 {
         .as_secs() as i64
 }
 
+#[derive(Debug, Deserialize)]
+struct PluginAgentInput {
+    #[serde(alias = "convId", alias = "conversation_id")]
+    conv_id: String,
+    text: String,
+    #[serde(default, alias = "parentCheckpointId")]
+    parent_checkpoint_id: Option<String>,
+    #[serde(default, alias = "branchId")]
+    branch_id: Option<String>,
+    #[serde(default)]
+    attachments: Vec<String>,
+    #[serde(default)]
+    contexts: Vec<openagent_protocol::UserMessageContext>,
+    #[serde(default, alias = "modelBinding")]
+    model_binding: Option<openagent_protocol::ChatModelBinding>,
+    #[serde(default, alias = "userMessageId")]
+    user_message_id: Option<String>,
+    #[serde(default, alias = "assistantMessageId")]
+    assistant_message_id: Option<String>,
+}
+
+impl PluginAgentInput {
+    fn into_request(self) -> Result<AgentInputRequest, String> {
+        let conv_id = self.conv_id.trim().to_string();
+        let text = self.text.trim().to_string();
+        if conv_id.is_empty() || text.is_empty() {
+            return Err("agent request requires non-empty conv_id and text".to_string());
+        }
+        Ok(AgentInputRequest {
+            conv_id,
+            text,
+            parent_checkpoint_id: self.parent_checkpoint_id,
+            branch_id: self.branch_id,
+            attachments: self.attachments,
+            contexts: self.contexts,
+            model_binding: self.model_binding,
+            user_message_id: self.user_message_id,
+            assistant_message_id: self.assistant_message_id,
+        })
+    }
+}
+
+fn parse_agent_input(args: &Value, operation: &str) -> Result<(AgentInputRequest, bool), String> {
+    let source = args.get("request").cloned().unwrap_or_else(|| args.clone());
+    let request: PluginAgentInput = serde_json::from_value(source)
+        .map_err(|error| format!("{operation} request is invalid: {error}"))?;
+    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+    Ok((request.into_request()?, wait))
+}
+
+fn plugin_event_name(plugin: &str, requested: &str) -> Result<String, String> {
+    let name = requested.trim();
+    if name.is_empty()
+        || name.len() > MAX_EVENT_NAME_BYTES
+        || name.starts_with("runtime.")
+        || name
+            .chars()
+            .any(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
+    {
+        return Err("event.emit name is invalid or reserved".to_string());
+    }
+    // These are transport-neutral lifecycle events consumed by the common
+    // frontend. All other plugin events are namespaced so one package cannot
+    // impersonate another package's event stream.
+    if matches!(
+        name,
+        "plugin-flow-updated" | "plugin-flow-iteration-started" | "subagent-started"
+    ) {
+        return Ok(name.to_string());
+    }
+    let prefix = format!("plugin:{plugin}:");
+    if name.starts_with("plugin:") {
+        return name
+            .strip_prefix(&prefix)
+            .filter(|rest| !rest.is_empty())
+            .map(|_| name.to_string())
+            .ok_or_else(|| "event.emit name belongs to another plugin".to_string());
+    }
+    Ok(format!("{prefix}{name}"))
+}
+
 async fn dispatch(
     runtime: &Arc<OpenAgentRuntime>,
+    authenticated_plugin: &str,
     operation: String,
     args: Value,
 ) -> Result<Value, String> {
     let plugin = plugin_id(&args)?;
+    if plugin != authenticated_plugin {
+        return Err(IDENTITY_MISMATCH_ERROR.to_string());
+    }
     if !allowed(&plugin, &operation) {
         return Err(format!(
             "plugin '{plugin}' cannot call host operation '{operation}'"
@@ -430,25 +674,52 @@ async fn dispatch(
     match operation.as_str() {
         "conversation.create" => create_conversation(runtime, &args).await,
         "conversation.state" => conversation_state(runtime, &args).await,
+        "conversation.children" => conversation_children(runtime, &args).await,
+        "conversation.update" => conversation_update(runtime, &args).await,
         "conversation.cancel" => {
-            let conv_id: String = arg(&args, "conv_id")?;
+            let conv_id = required_string(&args, "conv_id")?;
             OpenAgentFacade::new(runtime.clone())
                 .cancel_conversation(conv_id)
                 .await?;
             Ok(json!({}))
         }
-        "agent.submit" | "agent.wake" => {
-            let request: AgentInputRequest =
-                serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
-                    .map_err(|error| format!("agent.submit request is invalid: {error}"))?;
-            let conv_id = request.conv_id.clone();
-            let outcome = OpenAgentFacade::new(runtime.clone())
-                .submit_agent_input(request)
+        "conversation.delete" => {
+            let conv_id = required_string(&args, "conv_id")?;
+            OpenAgentFacade::new(runtime.clone())
+                .delete_conversation(conv_id)
                 .await?;
-            let state =
-                conversation_state(runtime, &json!({ "plugin_id": plugin, "conv_id": conv_id }))
+            Ok(json!({}))
+        }
+        "branch.create" => branch_create(runtime, &args).await,
+        "branch.list" => branch_list(runtime, &args).await,
+        "branch.head.set" => branch_set_head(runtime, &args).await,
+        "branch.active.set" => branch_set_active(runtime, &args).await,
+        "agent.submit" | "agent.wake" => {
+            let (request, wait) = parse_agent_input(&args, &operation)?;
+            let conv_id = request.conv_id.clone();
+            if operation == "agent.wake" && !wait {
+                let runtime = runtime.clone();
+                let wake_conv_id = conv_id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = OpenAgentFacade::new(runtime)
+                        .submit_agent_input(request)
+                        .await
+                    {
+                        tracing::warn!(%error, conv_id = %wake_conv_id, "plugin agent wake failed");
+                    }
+                });
+                Ok(json!({ "accepted": true, "conv_id": conv_id }))
+            } else {
+                let outcome = OpenAgentFacade::new(runtime.clone())
+                    .submit_agent_input(request)
                     .await?;
-            Ok(json!({ "outcome": outcome, "state": state }))
+                let state = conversation_state(
+                    runtime,
+                    &json!({ "plugin_id": plugin, "conv_id": conv_id }),
+                )
+                .await?;
+                Ok(json!({ "accepted": true, "outcome": outcome, "state": state }))
+            }
         }
         "roles.list" => {
             let workspace: Option<String> = args
@@ -466,16 +737,21 @@ async fn dispatch(
         }
         "event.emit" => {
             let name: String = arg(&args, "name")?;
-            if name.trim().is_empty() || name.len() > 128 || name.starts_with("runtime.") {
-                return Err("event.emit name is invalid or reserved".to_string());
-            }
+            let name = plugin_event_name(&plugin, &name)?;
             let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+            if serde_json::to_vec(&payload)
+                .map_err(|error| error.to_string())?
+                .len()
+                > MAX_EVENT_PAYLOAD_BYTES
+            {
+                return Err("event.emit payload is too large".to_string());
+            }
             runtime
                 .state()
                 .events
                 .emit(&name, payload)
                 .map_err(|error| error.to_string())?;
-            Ok(json!({}))
+            Ok(json!({ "name": name }))
         }
         _ => Err(format!("unknown plugin host operation '{operation}'")),
     }
@@ -495,17 +771,22 @@ pub fn append_environment(
 
 #[cfg(test)]
 mod tests {
-    use super::{allowed, PluginBridgeConfig, BRIDGE_ENV_TOKEN};
+    use super::{
+        allowed, authenticated_plugin, bind_plugin_identity, parse_agent_input, plugin_event_name,
+        PluginBridgeConfig, BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR,
+    };
+    use axum::http::{HeaderMap, HeaderValue};
+    use serde_json::json;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex as StdMutex};
 
     #[test]
     fn bridge_exposes_the_same_capability_surface_to_every_package() {
-        assert!(allowed("graph", "agent.submit"));
-        assert!(allowed("chat-groups", "roles.list"));
-        assert!(allowed("goal", "agent.wake"));
-        assert!(allowed("demo", "conversation.create"));
-        assert!(!allowed("demo", "filesystem.read"));
+        assert!(allowed("plugin-a", "agent.submit"));
+        assert!(allowed("plugin-b", "roles.list"));
+        assert!(allowed("plugin-c", "agent.wake"));
+        assert!(allowed("plugin-d", "conversation.create"));
+        assert!(!allowed("plugin-d", "filesystem.read"));
     }
 
     #[test]
@@ -529,5 +810,80 @@ mod tests {
         assert!(!goal_token.is_empty());
         assert!(!demo_token.is_empty());
         assert_ne!(goal_token, demo_token);
+    }
+
+    #[test]
+    fn bridge_rejects_missing_or_unknown_tokens() {
+        let tokens = Arc::new(StdMutex::new(BTreeMap::from([(
+            "demo".to_string(),
+            "demo-token".to_string(),
+        )])));
+        assert!(authenticated_plugin(&HeaderMap::new(), &tokens).is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer wrong"));
+        assert!(authenticated_plugin(&headers, &tokens).is_none());
+    }
+
+    #[test]
+    fn bridge_binds_token_identity_and_rejects_a_mismatched_plugin_id() {
+        let bound = bind_plugin_identity("demo", json!({ "conv_id": "conversation" }))
+            .expect("the bearer identity should be injected");
+        assert_eq!(bound["plugin_id"], "demo");
+
+        let error = bind_plugin_identity("demo", json!({ "plugin_id": "other" }))
+            .expect_err("a plugin cannot claim another token identity");
+        assert_eq!(error, IDENTITY_MISMATCH_ERROR);
+    }
+
+    #[test]
+    fn bridge_accepts_snake_case_agent_wake_requests_and_async_wait() {
+        let (request, wait) = parse_agent_input(
+            &json!({
+                "conv_id": "child",
+                "text": "continue",
+                "branch_id": "branch",
+                "parent_checkpoint_id": "checkpoint",
+                "wait": false,
+            }),
+            "agent.wake",
+        )
+        .expect("snake_case requests are part of the plugin contract");
+        assert_eq!(request.conv_id, "child");
+        assert_eq!(request.branch_id.as_deref(), Some("branch"));
+        assert_eq!(request.parent_checkpoint_id.as_deref(), Some("checkpoint"));
+        assert!(!wait, "wait=false must select the asynchronous wake path");
+    }
+
+    #[test]
+    fn bridge_namespaces_plugin_events_and_preserves_shared_lifecycle_events() {
+        assert_eq!(
+            plugin_event_name("demo", "progress").unwrap(),
+            "plugin:demo:progress"
+        );
+        assert_eq!(
+            plugin_event_name("demo", "plugin:demo:progress").unwrap(),
+            "plugin:demo:progress"
+        );
+        assert!(plugin_event_name("demo", "plugin:other:progress").is_err());
+        assert_eq!(
+            plugin_event_name("demo", "subagent-started").unwrap(),
+            "subagent-started"
+        );
+    }
+
+    #[test]
+    fn bridge_admission_includes_conversation_and_branch_modules_for_any_plugin() {
+        for operation in [
+            "conversation.children",
+            "conversation.update",
+            "conversation.delete",
+            "branch.create",
+            "branch.list",
+            "branch.head.set",
+            "branch.active.set",
+        ] {
+            assert!(allowed("demo", operation), "{operation}");
+        }
     }
 }

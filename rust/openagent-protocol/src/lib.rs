@@ -45,8 +45,6 @@ pub struct CommandSpec {
 #[serde(rename_all = "snake_case")]
 pub enum AgentCommand {
     Compact,
-    Goal,
-    Graph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,18 +192,6 @@ pub fn command_specs() -> Vec<CommandSpec> {
             "slashCmdCompactDesc",
             CommandArgument::None,
         ),
-        runtime_spec(
-            "goal",
-            "slashCmdGoalLabel",
-            "slashCmdGoalDesc",
-            CommandArgument::RequiredText,
-        ),
-        runtime_spec(
-            "graph",
-            "slashCmdGraphLabel",
-            "slashCmdGraphDesc",
-            CommandArgument::RequiredText,
-        ),
         client_spec("skills", "slashCmdSkillsLabel", "slashCmdSkillsDesc"),
         client_spec("settings", "slashCmdSettingsLabel", "slashCmdSettingsDesc"),
     ]
@@ -240,20 +226,6 @@ pub fn resolve_input(input: &str) -> Result<ResolvedInput, InputError> {
             argument,
             input.trim_end(),
             CommandArgument::None,
-        )?,
-        "goal" => agent_command(
-            AgentCommand::Goal,
-            "goal",
-            argument,
-            input.trim_end(),
-            CommandArgument::RequiredText,
-        )?,
-        "graph" => agent_command(
-            AgentCommand::Graph,
-            "graph",
-            argument,
-            input.trim_end(),
-            CommandArgument::RequiredText,
         )?,
         "new" => client_action(
             ClientAction::NewConversation,
@@ -302,9 +274,9 @@ pub fn resolve_input(input: &str) -> Result<ResolvedInput, InputError> {
 
 /// Whether a transport must wait for the canonical submission result.
 ///
-/// Long-running Chat, Goal, and Graph requests may be acknowledged after
-/// dispatch. Compact and client-owned commands must return their immediate
-/// outcome so a transport does not leave the caller pending indefinitely.
+/// Long-running chat and plugin requests may be acknowledged after dispatch.
+/// Compact and client-owned commands must return their immediate outcome so a
+/// transport does not leave the caller pending indefinitely.
 pub fn submission_requires_synchronous_outcome(input: &str) -> Result<bool, InputError> {
     resolve_input(input).map(|resolved| {
         matches!(
@@ -384,10 +356,7 @@ fn runtime_spec(
         argument,
         label_key: label_key.to_string(),
         description_key: description_key.to_string(),
-        plugin_id: match name {
-            "goal" | "graph" => Some(name.to_string()),
-            _ => None,
-        },
+        plugin_id: None,
         label: None,
         description: None,
     }
@@ -468,11 +437,13 @@ mod tests {
     #[test]
     fn identifies_submissions_that_require_a_synchronous_transport_result() {
         assert!(!submission_requires_synchronous_outcome("hello").unwrap());
+        // Product commands are plugin-owned. The protocol parser must leave
+        // their tokens available to the installed-plugin resolver.
         assert!(!submission_requires_synchronous_outcome("/goal ship it").unwrap());
         assert!(!submission_requires_synchronous_outcome("/graph build it").unwrap());
         assert!(submission_requires_synchronous_outcome("/compact").unwrap());
         assert!(submission_requires_synchronous_outcome("/new").unwrap());
-        assert!(submission_requires_synchronous_outcome("/goal").is_err());
+        assert!(!submission_requires_synchronous_outcome("/goal").unwrap());
     }
 
     #[test]
@@ -492,21 +463,17 @@ mod tests {
     }
 
     #[test]
-    fn resolves_agent_commands_case_insensitively() {
+    fn leaves_plugin_commands_for_the_installed_plugin_resolver() {
         assert_eq!(
             resolve_input("/GOAL  improve test coverage ").unwrap(),
-            ResolvedInput::AgentCommand {
-                command: AgentCommand::Goal,
-                argument: "improve test coverage".to_string(),
-                original_text: "/GOAL  improve test coverage".to_string(),
+            ResolvedInput::Chat {
+                text: "/GOAL  improve test coverage".to_string(),
             }
         );
         assert_eq!(
             resolve_input("/graph\nplan and execute").unwrap(),
-            ResolvedInput::AgentCommand {
-                command: AgentCommand::Graph,
-                argument: "plan and execute".to_string(),
-                original_text: "/graph\nplan and execute".to_string(),
+            ResolvedInput::Chat {
+                text: "/graph\nplan and execute".to_string(),
             }
         );
     }
@@ -551,10 +518,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_agent_command_argument() {
-        let error = resolve_input("/goal").unwrap_err();
-        assert_eq!(error.code, InputErrorCode::MissingArgument);
-        assert_eq!(error.command.as_deref(), Some("goal"));
+    fn leaves_plugin_command_without_an_argument_for_plugin_validation() {
+        assert_eq!(
+            resolve_input("/goal").unwrap(),
+            ResolvedInput::Chat {
+                text: "/goal".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -599,11 +569,8 @@ mod tests {
         names.dedup();
 
         assert_eq!(names.len(), specs.len());
-        assert!(specs.iter().any(|spec| {
-            spec.name == "goal"
-                && spec.owner == CommandOwner::Runtime
-                && spec.argument == CommandArgument::RequiredText
-        }));
+        assert!(!specs.iter().any(|spec| spec.name == "goal"));
+        assert!(!specs.iter().any(|spec| spec.name == "graph"));
         assert!(specs.iter().any(|spec| {
             spec.name == "compact"
                 && spec.owner == CommandOwner::Runtime

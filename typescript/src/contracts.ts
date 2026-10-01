@@ -61,7 +61,7 @@ export type SubmitAgentInputOutcome =
   | { type: "run_accepted" }
   | {
       type: "immediate_command";
-      command: "compact" | "goal" | "graph";
+      command: "compact";
       changed: boolean;
     };
 
@@ -230,7 +230,7 @@ export type ResolvedAgentInput =
   | { type: "chat"; text: string }
   | {
       type: "agent_command";
-      command: "compact" | "goal" | "graph";
+      command: "compact";
       argument: string;
       original_text: string;
     }

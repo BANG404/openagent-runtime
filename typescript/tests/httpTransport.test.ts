@@ -23,7 +23,7 @@ describe("HttpTransport", () => {
       if (url.endsWith("/roles")) return json([]);
       if (url.endsWith("/files?query=read")) return json(["README.md"]);
       if (url.endsWith("/api/models")) return json([{ provider_id: "p1", provider_name: "Provider", model: "m1", is_default: true }]);
-      if (url.endsWith("/api/commands")) return json([{ name: "goal", owner: "runtime", argument: "required_text", label_key: "slashCmdGoalLabel", description_key: "slashCmdGoalDesc" }]);
+      if (url.endsWith("/api/commands")) return json([{ name: "demo:run", owner: "runtime", argument: "required_text", label_key: "", description_key: "", plugin_id: "demo" }]);
       if (url.endsWith("/api/preferences")) return json({
         theme: "dark",
         language: "zh",
@@ -67,11 +67,12 @@ describe("HttpTransport", () => {
     await expect(client.listRemoteWorkspaceFiles("workspace-1", "read")).resolves.toEqual(["README.md"]);
     await expect(client.listRemoteModels()).resolves.toHaveLength(1);
     await expect(client.listAgentCommands()).resolves.toEqual([{
-      name: "goal",
+      name: "demo:run",
       owner: "runtime",
       argument: "required_text",
-      label_key: "slashCmdGoalLabel",
-      description_key: "slashCmdGoalDesc",
+      label_key: "",
+      description_key: "",
+      plugin_id: "demo",
     }]);
     await expect(client.getRemotePreferences()).resolves.toEqual({
       theme: "dark",
@@ -223,25 +224,25 @@ describe("HttpTransport", () => {
     await expect(client.restoreRemoteSession()).resolves.toBe(false);
   });
 
-  test("preserves structured Runtime input errors across HTTP", async () => {
+  test("preserves structured client input errors across HTTP", async () => {
     const client = new OpenAgentClient(new HttpTransport({
       fetch: async () => json({
         error: JSON.stringify({
-          code: "missing_argument",
-          command: "goal",
-          message: "The /goal command requires text",
+          code: "unexpected_argument",
+          command: "settings",
+          message: "The /settings command does not accept an argument",
         }),
       }, 400),
     }));
 
     try {
-      await client.invokeProduct("resolve_agent_input", { text: "/goal" });
+      await client.invokeProduct("resolve_agent_input", { text: "/settings now" });
       throw new Error("expected resolve_agent_input to fail");
     } catch (error) {
       expect(error).toBeInstanceOf(Error);
-      expect(error.message).toBe("The /goal command requires text");
-      expect(error.code).toBe("missing_argument");
-      expect(error.command).toBe("goal");
+      expect(error.message).toBe("The /settings command does not accept an argument");
+      expect(error.code).toBe("unexpected_argument");
+      expect(error.command).toBe("settings");
     }
   });
 

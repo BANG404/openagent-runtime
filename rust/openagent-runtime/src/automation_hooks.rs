@@ -97,11 +97,24 @@ async fn execute_hook(
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
     plugin_roots: Option<&AgentPluginRoots>,
+    plugin_bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
 ) -> Option<AutomationHookMessage> {
     let context = match &hook.action {
         AutomationHookAction::AgentMessage { message } => message.clone(),
         AutomationHookAction::Command { command } => {
             let started = std::time::Instant::now();
+            let plugin_env = hook
+                .id
+                .strip_prefix("plugin:")
+                .and_then(|value| value.split(':').next())
+                .filter(|plugin_id| !plugin_id.is_empty())
+                .map(|plugin_id| {
+                    plugin_bridge
+                        .as_ref()
+                        .map(|bridge| bridge.environment(plugin_id))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             let result = crate::terminal::run_automation_command(
                 &config,
                 &workspace,
@@ -111,7 +124,7 @@ async fn execute_hook(
                 // catalog and the package daemon carry a resolved plugin
                 // policy.
                 None,
-                &[],
+                &plugin_env,
                 command,
                 payload.as_slice(),
                 hook.timeout_secs,
@@ -240,6 +253,7 @@ pub(crate) async fn run_automation_hook_messages(
     event: AutomationHookEvent,
     invocation: AutomationHookInvocation<'_>,
     plugin_roots: Option<&AgentPluginRoots>,
+    runtime_handle: Option<&crate::state::SharedRuntimeHandle>,
 ) -> Vec<AutomationHookMessage> {
     let hooks = config
         .lock()
@@ -254,6 +268,12 @@ pub(crate) async fn run_automation_hook_messages(
     if hooks.is_empty() {
         return Vec::new();
     }
+    let plugin_bridge = runtime_handle
+        .and_then(|handle| handle.get())
+        .and_then(|runtime| {
+            let bridge = runtime.state().plugin_bridge.clone();
+            bridge.ensure_started(Some(runtime))
+        });
 
     let payload = match serde_json::to_vec(&serde_json::json!({
         "hook_event_name": event_name(event),
@@ -274,6 +294,7 @@ pub(crate) async fn run_automation_hook_messages(
             workspace.clone(),
             process_sandbox.clone(),
             plugin_roots,
+            plugin_bridge.clone(),
         )
     }))
     .await
@@ -290,12 +311,20 @@ pub(crate) async fn run_automation_hooks(
     event: AutomationHookEvent,
     invocation: AutomationHookInvocation<'_>,
 ) -> Vec<String> {
-    run_automation_hook_messages(config, workspace, process_sandbox, event, invocation, None)
-        .await
-        .into_iter()
-        .filter(|message| message.model_visible)
-        .map(|message| message.text)
-        .collect()
+    run_automation_hook_messages(
+        config,
+        workspace,
+        process_sandbox,
+        event,
+        invocation,
+        None,
+        None,
+    )
+    .await
+    .into_iter()
+    .filter(|message| message.model_visible)
+    .map(|message| message.text)
+    .collect()
 }
 
 #[cfg(test)]
