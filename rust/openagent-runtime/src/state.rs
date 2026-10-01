@@ -369,7 +369,7 @@ pub struct AppState {
     /// Product-selected roots for installed portable Agent Plugins and their
     /// persistent writable data. Embedders opt in explicitly through the builder.
     pub agent_plugin_roots: Option<AgentPluginRoots>,
-    /// Lazily started loopback bridge for trusted runtime-bound Agent Plugins.
+    /// Lazily started loopback bridge for enabled installed Agent Plugins.
     pub plugin_bridge: Arc<crate::plugin_bridge::PluginBridge>,
     /// Per-request oneshot channels for frontend-assisted tools.
     pub interrupt_channels: InterruptChannels,
