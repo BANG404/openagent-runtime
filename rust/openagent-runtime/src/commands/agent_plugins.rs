@@ -183,15 +183,18 @@ pub async fn install_official_agent_plugin(
         .ok_or_else(|| "cannot locate the personal marketplace directory".to_string())?
         .join(".agents")
         .join("plugins");
-    std::fs::create_dir_all(&marketplace_root)
+    tokio::fs::create_dir_all(&marketplace_root)
+        .await
         .map_err(|error| format!("failed to create the personal marketplace directory: {error}"))?;
     let temporary_root = marketplace_root.join(format!(
         ".openagent-official-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::create_dir(&temporary_root).map_err(|error| {
-        format!("failed to create the official marketplace staging directory: {error}")
-    })?;
+    tokio::fs::create_dir(&temporary_root)
+        .await
+        .map_err(|error| {
+            format!("failed to create the official marketplace staging directory: {error}")
+        })?;
     let marketplace_path = temporary_root.join("marketplace.json");
     let document = serde_json::json!({
         "name": "openagent-official",
@@ -207,15 +210,18 @@ pub async fn install_official_agent_plugin(
             }
         }]
     });
-    let result = (|| {
-        let bytes = serde_json::to_vec(&document)
-            .map_err(|error| format!("failed to encode the official marketplace: {error}"))?;
-        std::fs::write(&marketplace_path, bytes)
-            .map_err(|error| format!("failed to write the official marketplace: {error}"))
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_dir_all(&temporary_root);
-        return Err(error);
+    let bytes = match serde_json::to_vec(&document) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&temporary_root).await;
+            return Err(format!(
+                "failed to encode the official marketplace: {error}"
+            ));
+        }
+    };
+    if let Err(error) = tokio::fs::write(&marketplace_path, bytes).await {
+        let _ = tokio::fs::remove_dir_all(&temporary_root).await;
+        return Err(format!("failed to write the official marketplace: {error}"));
     }
     let result = install_marketplace_agent_plugin(
         state,
@@ -226,7 +232,7 @@ pub async fn install_official_agent_plugin(
             .to_string(),
     )
     .await;
-    if let Err(error) = std::fs::remove_dir_all(&temporary_root) {
+    if let Err(error) = tokio::fs::remove_dir_all(&temporary_root).await {
         tracing::warn!(error = %error, "failed to remove temporary official marketplace");
     }
     result
