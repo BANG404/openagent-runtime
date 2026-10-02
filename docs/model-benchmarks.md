@@ -119,6 +119,7 @@ required:
 | Quoted prior response | `chat_quoted_context` | correct reference handling |
 | Multi-turn recall | `chat_multi_turn` | retained value in the next model turn |
 | HTML and Mermaid rendering | `chat_render_tools` | exact render tool selection and arguments |
+
 Adding a model feature requires a new deterministic suite or an explicit
 mapping to an existing row. Removing one of these suites fails the benchmark
 crate's fixture coverage test.

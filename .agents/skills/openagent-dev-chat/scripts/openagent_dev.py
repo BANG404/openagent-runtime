@@ -54,7 +54,6 @@ def parser():
     sub.add_parser("commands", parents=[common])
     resolve = sub.add_parser("resolve", parents=[common]); resolve.add_argument("input")
     sub.add_parser("context-compaction", parents=[common])
-    sub.add_parser("chat-group-conversation", parents=[common])
     for name in ("chat", "goal"):
         item = sub.add_parser(name, parents=[common]); item.add_argument("text"); item.add_argument("--conv-id"); item.add_argument("--parent-checkpoint-id"); item.add_argument("--include-traces", action="store_true"); item.add_argument("--include-messages", action="store_true"); item.add_argument("--include-prompt", action="store_true"); item.add_argument("--include-tools", action="store_true")
     for name in ("conversation", "interrupts", "traces", "checkpoints", "diagnose", "renderability"):
@@ -94,7 +93,6 @@ def main():
         elif args.command == "commands": result = call(manifest, "GET", "/v1/commands")
         elif args.command == "resolve": result = call(manifest, "POST", "/v1/input/resolve", {"text": args.input})
         elif args.command == "context-compaction": result = call(manifest, "POST", "/v1/diagnostics/context-compaction")
-        elif args.command == "chat-group-conversation": result = call(manifest, "POST", "/v1/diagnostics/chat-group-conversation")
         elif args.command in ("chat", "goal"):
             payload = {"text": args.text if args.command == "chat" else f"/goal {args.text}"}
             if args.conv_id: payload["conv_id"] = args.conv_id
