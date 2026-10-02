@@ -214,9 +214,7 @@ pub async fn read_agent_plugin_asset(
 mod tests {
     use super::*;
 
-    /// An installed package summary. The optional runtime field is provenance
-    /// metadata and never changes the merge behavior.
-    fn installed_plugin(id: &str, runtime: Option<&str>) -> AgentPluginSummary {
+    fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
             id: id.to_string(),
             name: id.to_string(),
@@ -234,7 +232,6 @@ mod tests {
                 url: None,
             }),
             keywords: vec![id.to_string()],
-            runtime: runtime.map(str::to_string),
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],
             command_specs: Vec::new(),
@@ -259,12 +256,9 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_packages_remain_independent_of_runtime_provenance() {
+    fn ordinary_packages_remain_independent_of_runtime_registry() {
         let plugins = merged(
-            vec![
-                installed_plugin("zeta", Some("goal")),
-                installed_plugin("alpha", Some("graph")),
-            ],
+            vec![installed_plugin("zeta"), installed_plugin("alpha")],
             &Config::default(),
         );
         let ids = plugins
@@ -273,6 +267,5 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["alpha", "zeta"]);
         assert!(plugins.iter().all(|plugin| !plugin.builtin));
-        assert_eq!(plugins[0].runtime.as_deref(), Some("graph"));
     }
 }

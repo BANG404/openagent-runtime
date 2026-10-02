@@ -251,7 +251,6 @@ pub struct AgentPluginCommand {
 /// type here, and a positional list stops being readable at this length.
 #[derive(Debug, Default)]
 struct OpenAgentExtensions {
-    runtime: Option<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
@@ -290,11 +289,6 @@ pub struct BuiltinMessagePolicy {
     pub model_visible: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinPluginRuntime {
-    MultiAgentV2,
-}
-
 // No `PartialEq`: a registration holds a function pointer, and Rust does not
 // guarantee that two references to the same function item share an address, so
 // a derived comparison would be unpredictably wrong rather than merely unused.
@@ -308,7 +302,6 @@ pub struct BuiltinAgentPluginRegistration {
     pub commands: &'static [&'static str],
     pub tools: &'static [&'static str],
     pub message_policies: &'static [BuiltinMessagePolicy],
-    pub runtime: BuiltinPluginRuntime,
     /// Resolves this capability's lifecycle switch in a configuration that has
     /// no shared `agent_plugins_enabled` entry. Product settings predate that
     /// map and remain the fallback, so existing configs keep working.
@@ -391,7 +384,6 @@ pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
             "followup_task",
         ],
         message_policies: &[],
-        runtime: BuiltinPluginRuntime::MultiAgentV2,
         legacy_enabled: multi_agent_v2_legacy_enabled,
     }]
 }
@@ -666,14 +658,10 @@ pub struct AgentPluginSummary {
     pub description: Option<String>,
     pub path: String,
     pub repository: Option<String>,
-    /// Package provenance from the validated manifest. The Runtime never treats
-    /// it as authority for capabilities or trust.
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub author: Option<AgentPluginAuthorSummary>,
     pub keywords: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime: Option<String>,
     pub capabilities: Vec<String>,
     pub commands: Vec<String>,
     pub command_specs: Vec<AgentPluginCommandSummary>,
@@ -707,7 +695,6 @@ struct Manifest {
     license: Option<String>,
     author: Option<AgentPluginAuthorSummary>,
     keywords: Vec<String>,
-    runtime: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
@@ -739,7 +726,6 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             license: None,
             author: None,
             keywords: Vec::new(),
-            runtime: None,
             capabilities: Vec::new(),
             commands: Vec::new(),
             command_specs: Vec::new(),
@@ -821,29 +807,6 @@ fn is_message_tag(value: &str) -> bool {
         && !value.contains("..")
 }
 
-/// Read the optional legacy provenance marker from `extensions.openagent`.
-///
-/// This value is metadata only. It never selects an implementation, grants a
-/// capability, creates a catalog card, or requires a matching Runtime entry.
-/// Keeping the string lets older packages update in place while every package
-/// now follows the same ordinary-plugin path.
-fn resolve_runtime_binding(value: Option<&Value>) -> (Option<String>, Option<String>) {
-    let Some(value) = value else {
-        return (None, None);
-    };
-    if let Some(value) = value
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return (Some(value.to_string()), None);
-    }
-    (
-        None,
-        Some("Ignored plugin runtime provenance: expected a non-empty string".to_string()),
-    )
-}
-
 fn parse_openagent_extensions(
     object: &Map<String, Value>,
     plugin_name: &str,
@@ -862,10 +825,11 @@ fn parse_openagent_extensions(
         warnings.push("Ignored non-object extensions.openagent".to_string());
         return OpenAgentExtensions::default();
     };
-
-    let (runtime, runtime_warning) = resolve_runtime_binding(openagent.get("runtime"));
-    if let Some(warning) = runtime_warning {
-        warnings.push(warning);
+    if openagent.contains_key("runtime") {
+        warnings.push(
+            "Ignored extensions.openagent field 'runtime'; packages do not bind Runtime implementations"
+                .to_string(),
+        );
     }
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -1134,7 +1098,6 @@ fn parse_openagent_extensions(
             let Some(entry) = value.as_object() else {
                 warnings.push("Disabled plugin daemon: expected an object".to_string());
                 return OpenAgentExtensions {
-                    runtime,
                     capabilities,
                     commands,
                     message_policies,
@@ -1197,7 +1160,6 @@ fn parse_openagent_extensions(
         }
     };
     OpenAgentExtensions {
-        runtime,
         capabilities,
         commands,
         message_policies,
@@ -1729,7 +1691,6 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
 
     let mut extension_warnings = Vec::new();
     let OpenAgentExtensions {
-        runtime,
         capabilities,
         commands,
         message_policies,
@@ -1815,7 +1776,6 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
                     .collect()
             })
             .unwrap_or_default(),
-        runtime,
         warnings,
         capabilities,
         commands,
@@ -2520,7 +2480,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         license: manifest.license,
         author: manifest.author,
         keywords: manifest.keywords,
-        runtime: manifest.runtime,
         capabilities: manifest.capabilities,
         commands: commands
             .iter()
@@ -2581,14 +2540,10 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             description: Some(plugin.description.to_string()),
             path: format!("builtin://{}", plugin.id),
             repository: Some(plugin.repository.to_string()),
-            // Runtime-owned registrations are product code, not distributed
-            // packages. Ordinary package provenance is read from its manifest
-            // and is never merged into this projection.
             homepage: None,
             license: None,
             author: None,
             keywords: Vec::new(),
-            runtime: Some(plugin.id.to_string()),
             capabilities: plugin
                 .capabilities
                 .iter()
@@ -4121,20 +4076,6 @@ async fn check_plugin_updates_at(
         if plugin.summary.id == MULTI_AGENT_V2_ID {
             continue;
         }
-        if let Some(index) = plugins
-            .iter()
-            .position(|builtin| builtin.id == plugin.summary.id)
-        {
-            if plugin.summary.runtime.as_deref() == Some(plugin.summary.id.as_str()) {
-                if plugin.summary.version.is_some() {
-                    plugins[index].version = plugin.summary.version.clone();
-                }
-                if plugin.summary.repository.is_some() {
-                    plugins[index].repository = plugin.summary.repository.clone();
-                }
-                continue;
-            }
-        }
         plugins.push(plugin.summary);
     }
     let token_configured = token.is_some();
@@ -5050,6 +4991,27 @@ mod tests {
     }
 
     #[test]
+    fn package_runtime_field_is_ignored_without_a_summary_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("legacy-binding");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"legacy-binding","extensions":{{"openagent":{{"runtime":"graph","capabilities":["mcp"]}}}}}}"#
+            ),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("field 'runtime'")));
+        let encoded = serde_json::to_value(&loaded.summary).unwrap();
+        assert!(encoded.get("runtime").is_none());
+    }
+
+    #[test]
     fn runtime_registry_is_limited_to_runtime_owned_capabilities() {
         let cards = builtin_agent_plugins();
         let mut ids = builtin_plugin_registry()
@@ -5067,24 +5029,7 @@ mod tests {
                 .find(|card| card.id == plugin.id)
                 .expect("every registration projects a card");
             assert!(card.builtin);
-            assert_eq!(card.runtime.as_deref(), Some(plugin.id));
-
-            let (runtime, warning) =
-                resolve_runtime_binding(Some(&Value::String(plugin.id.to_string())));
-            assert_eq!(
-                runtime.as_deref(),
-                Some(plugin.id),
-                "a registered capability name is a valid runtime binding"
-            );
-            assert!(warning.is_none());
         }
-
-        let (runtime, warning) = resolve_runtime_binding(Some(&Value::String("goal".into())));
-        assert_eq!(runtime.as_deref(), Some("goal"));
-        assert!(warning.is_none());
-        assert_eq!(resolve_runtime_binding(None), (None, None));
-        let (_, warning) = resolve_runtime_binding(Some(&Value::Bool(true)));
-        assert!(warning.is_some());
     }
 
     fn write(path: &Path, content: &str) {
