@@ -1055,6 +1055,20 @@ async fn desktop_product_operation(
                     .await?,
                 )
             }
+            "install_official_agent_plugin" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                let display_name = desktop_operation_arg(&request.args, "display_name")?;
+                let source_url = desktop_operation_arg(&request.args, "source_url")?;
+                desktop_operation_value(
+                    super::install_official_agent_plugin(
+                        runtime_state,
+                        plugin_id,
+                        display_name,
+                        source_url,
+                    )
+                    .await?,
+                )
+            }
             "uninstall_agent_plugin" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
                 desktop_operation_value(super::uninstall_agent_plugin(runtime_state, id).await?)

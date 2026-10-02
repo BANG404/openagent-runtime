@@ -559,8 +559,6 @@ pub struct AgentPluginUpdateSummary {
 pub enum AgentPluginUpdateErrorKind {
     /// The machine's IP address exhausted its GitHub request quota.
     RateLimited,
-    /// GitHub rejected the configured token.
-    Unauthorized,
     /// Transport, DNS, timeout, or an unexpected status.
     NetworkFailed,
     /// The manifest repository is not an HTTPS `github.com/owner/repo` URL.
@@ -579,7 +577,6 @@ pub enum AgentPluginUpdateCheckStatus {
     /// Some plugins could not be read; the rest were checked.
     Partial,
     RateLimited,
-    Unauthorized,
     NetworkFailed,
 }
 
@@ -590,9 +587,6 @@ pub struct AgentPluginUpdateCheck {
     pub checked: usize,
     /// Plugins answered from the local freshness cache without any request.
     pub cached: usize,
-    /// Whether a token was supplied, so the surface can point at the setting
-    /// that lifts the anonymous quota.
-    pub token_configured: bool,
     /// Unix seconds at which the GitHub quota resets, when GitHub said so.
     pub rate_limit_reset: Option<u64>,
 }
@@ -3557,9 +3551,7 @@ impl ReleaseFetchError {
     }
 }
 
-/// Classify a non-success response. GitHub reports both a rate limit and a
-/// rejected token as ordinary responses, so the status and the rate-limit
-/// headers — not the body text — decide the category.
+/// Classify a non-success response using the rate-limit headers.
 fn classify_github_failure(
     status: reqwest::StatusCode,
     remaining: Option<&str>,
@@ -3567,12 +3559,6 @@ fn classify_github_failure(
     retry_after: Option<&str>,
 ) -> ReleaseFetchError {
     let rate_limit_reset = reset.and_then(|value| value.trim().parse::<u64>().ok());
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return ReleaseFetchError::new(
-            AgentPluginUpdateErrorKind::Unauthorized,
-            "GitHub rejected the configured token (401 Unauthorized)",
-        );
-    }
     let exhausted = remaining.is_some_and(|value| value.trim() == "0");
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || (status == reqwest::StatusCode::FORBIDDEN && (exhausted || retry_after.is_some()))
@@ -3600,16 +3586,12 @@ fn classify_github_failure(
 ///
 /// `etag` is the validator remembered from the previous successful fetch, so an
 /// unchanged repository answers `304 Not Modified` and its stored bytes are
-/// reused. The token is attached here and nowhere else: asset downloads go to
-/// `github.com` rather than the API and follow redirects, so a token must never
-/// travel with them. If the base URL ever becomes configurable it must be
-/// allowlisted to a known GitHub host first, or a token would be sent to
-/// whatever host the configuration named.
+/// reused. All metadata is public and this request intentionally carries no
+/// user credentials.
 async fn fetch_latest_release(
     client: &reqwest::Client,
     api_base: &str,
     repository_path: &str,
-    token: Option<&str>,
     etag: Option<&str>,
 ) -> Result<ReleaseFetch, ReleaseFetchError> {
     let endpoint = format!("{api_base}/repos/{repository_path}/releases/latest");
@@ -3617,9 +3599,6 @@ async fn fetch_latest_release(
         .get(endpoint)
         .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json");
-    if let Some(token) = token {
-        request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-    }
     if let Some(etag) = etag {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
@@ -3862,7 +3841,6 @@ async fn resolve_release(
     client: &reqwest::Client,
     api_base: &str,
     repository_path: &str,
-    token: Option<&str>,
     remembered: Option<&PluginUpdateCacheEntry>,
     fresh_ttl: Duration,
 ) -> ResolvedRelease {
@@ -3885,7 +3863,6 @@ async fn resolve_release(
         client,
         api_base,
         repository_path,
-        token,
         remembered.and_then(|entry| entry.etag.as_deref()),
     )
     .await
@@ -4006,11 +3983,9 @@ fn update_summary(
     }
 }
 
-/// Machine-wide conditions outrank one unreadable plugin, and a rejected token
-/// outranks a rate limit because every request fails before quota matters.
+/// Machine-wide conditions outrank one unreadable plugin.
 fn update_check_rank(status: AgentPluginUpdateCheckStatus) -> u8 {
     match status {
-        AgentPluginUpdateCheckStatus::Unauthorized => 4,
         AgentPluginUpdateCheckStatus::RateLimited => 3,
         AgentPluginUpdateCheckStatus::NetworkFailed => 2,
         AgentPluginUpdateCheckStatus::Partial => 1,
@@ -4031,7 +4006,6 @@ fn worse_update_check_status(
 
 fn update_check_status_for(kind: AgentPluginUpdateErrorKind) -> AgentPluginUpdateCheckStatus {
     match kind {
-        AgentPluginUpdateErrorKind::Unauthorized => AgentPluginUpdateCheckStatus::Unauthorized,
         AgentPluginUpdateErrorKind::RateLimited => AgentPluginUpdateCheckStatus::RateLimited,
         AgentPluginUpdateErrorKind::NetworkFailed => AgentPluginUpdateCheckStatus::NetworkFailed,
         AgentPluginUpdateErrorKind::RepositoryUnsupported
@@ -4039,28 +4013,15 @@ fn update_check_status_for(kind: AgentPluginUpdateErrorKind) -> AgentPluginUpdat
     }
 }
 
-/// Resolve the trim-or-none form of a configured token. An empty or whitespace
-/// value means anonymous requests, which is the pre-existing behavior.
-pub fn github_token(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 pub async fn check_plugin_updates(
     packages_root: PathBuf,
     data_root: PathBuf,
     cache_path: PathBuf,
-    token: Option<String>,
 ) -> AgentPluginUpdateReport {
     check_plugin_updates_at(
         packages_root,
         data_root,
         cache_path,
-        token,
         GITHUB_API_BASE,
         PLUGIN_UPDATE_FRESH_TTL,
     )
@@ -4074,7 +4035,6 @@ async fn check_plugin_updates_at(
     packages_root: PathBuf,
     data_root: PathBuf,
     cache_path: PathBuf,
-    token: Option<String>,
     api_base: &str,
     fresh_ttl: Duration,
 ) -> AgentPluginUpdateReport {
@@ -4089,7 +4049,6 @@ async fn check_plugin_updates_at(
         }
         plugins.push(plugin.summary);
     }
-    let token_configured = token.is_some();
     let client = match reqwest::Client::builder()
         .timeout(PLUGIN_UPDATE_REQUEST_TIMEOUT)
         .build()
@@ -4113,7 +4072,6 @@ async fn check_plugin_updates_at(
                     status: AgentPluginUpdateCheckStatus::NetworkFailed,
                     checked: 0,
                     cached: 0,
-                    token_configured,
                     rate_limit_reset: None,
                 },
             };
@@ -4128,8 +4086,6 @@ async fn check_plugin_updates_at(
         .filter_map(|plugin| plugin.repository.as_deref())
         .filter_map(github_repository_path)
         .collect();
-    let token = token.as_deref();
-
     let mut results = Vec::with_capacity(plugins.len());
     let mut refreshed = HashMap::new();
     let mut status = AgentPluginUpdateCheckStatus::Ok;
@@ -4159,7 +4115,6 @@ async fn check_plugin_updates_at(
             &client,
             api_base,
             &repository_path,
-            token,
             remembered.entries.get(&repository_path),
             fresh_ttl,
         )
@@ -4186,7 +4141,6 @@ async fn check_plugin_updates_at(
             status,
             checked,
             cached,
-            token_configured,
             rate_limit_reset,
         },
     }
@@ -4778,7 +4732,6 @@ pub async fn update_plugin(
     packages_root: PathBuf,
     data_root: PathBuf,
     cache_path: PathBuf,
-    token: Option<String>,
 ) -> Result<AgentPluginSummary, String> {
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
@@ -4813,7 +4766,6 @@ pub async fn update_plugin(
         &metadata_client,
         GITHUB_API_BASE,
         &repository_path,
-        token.as_deref(),
         remembered.entries.get(&repository_path),
         PLUGIN_UPDATE_FRESH_TTL,
     )
@@ -6104,13 +6056,12 @@ mod tests {
             &self,
             api_base: &str,
             fresh_ttl: Duration,
-            token: Option<&str>,
+            _token: Option<&str>,
         ) -> AgentPluginUpdateReport {
             check_plugin_updates_at(
                 self.packages(),
                 self.data(),
                 self.cache(),
-                token.map(str::to_string),
                 api_base,
                 fresh_ttl,
             )
@@ -6257,7 +6208,6 @@ mod tests {
             AgentPluginUpdateCheckStatus::RateLimited
         );
         assert_eq!(report.check.rate_limit_reset, Some(1_800_000_000));
-        assert!(!report.check.token_configured);
         let summary = demo_summary(&report);
         assert_eq!(
             summary.error_kind,
@@ -6294,7 +6244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rejected_token_outranks_every_other_failure() {
+    async fn an_unauthorized_response_is_a_transport_failure_without_credentials() {
         let roots = PluginRoots::new();
         write_installed_plugin(
             &roots.packages(),
@@ -6310,21 +6260,15 @@ mod tests {
         )])
         .await;
 
-        let report = roots
-            .check(&api_base, Duration::from_secs(600), Some("secret-token"))
-            .await;
+        let report = roots.check(&api_base, Duration::from_secs(600), None).await;
         assert_eq!(
             report.check.status,
-            AgentPluginUpdateCheckStatus::Unauthorized
+            AgentPluginUpdateCheckStatus::NetworkFailed
         );
-        assert!(report.check.token_configured);
-        assert_eq!(
-            requests_for(&requests)[0].authorization.as_deref(),
-            Some("Bearer secret-token")
-        );
+        assert_eq!(requests_for(&requests)[0].authorization, None);
         assert_eq!(
             demo_summary(&report).error_kind,
-            Some(AgentPluginUpdateErrorKind::Unauthorized)
+            Some(AgentPluginUpdateErrorKind::NetworkFailed)
         );
     }
 
@@ -6347,22 +6291,12 @@ mod tests {
 
         let anonymous = roots.check(&api_base, Duration::ZERO, None).await;
         assert_eq!(requests_for(&requests)[0].authorization, None);
-        assert!(!anonymous.check.token_configured);
-
-        // A configured token authenticates the request only. It is a credential:
-        // it must not be copied into the cache file or into the report the
-        // frontend receives.
-        let authenticated = roots
-            .check(&api_base, Duration::ZERO, Some("secret-token"))
-            .await;
-        assert_eq!(
-            requests_for(&requests)[1].authorization.as_deref(),
-            Some("Bearer secret-token")
-        );
+        let second = roots.check(&api_base, Duration::ZERO, None).await;
+        assert_eq!(requests_for(&requests)[1].authorization, None);
         let cache = std::fs::read_to_string(roots.cache()).unwrap();
-        assert!(!cache.contains("secret-token"));
-        let report = serde_json::to_string(&authenticated).expect("the report is serializable");
-        assert!(!report.contains("secret-token"));
+        let report = serde_json::to_string(&second).expect("the report is serializable");
+        assert!(!cache.contains("Authorization"));
+        assert!(!report.contains("token"));
     }
 
     #[tokio::test]

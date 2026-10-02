@@ -174,6 +174,18 @@ export class OpenAgentClient {
     });
   }
 
+  installOfficialAgentPlugin(
+    pluginId: string,
+    displayName: string,
+    sourceUrl: string,
+  ): Promise<import("./types").AgentPluginSummary> {
+    return this.invokeProduct("install_official_agent_plugin", {
+      plugin_id: pluginId,
+      display_name: displayName,
+      source_url: sourceUrl,
+    });
+  }
+
   checkAgentPluginUpdates(): Promise<import("./types").AgentPluginUpdateReport> {
     return this.invokeProduct("check_agent_plugin_updates", {});
   }

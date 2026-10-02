@@ -129,12 +129,114 @@ pub async fn install_marketplace_agent_plugin(
     Ok(summary)
 }
 
+fn valid_official_plugin_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
+pub fn validate_official_plugin_source(plugin_id: &str, source_url: &str) -> Result<(), String> {
+    if !valid_official_plugin_id(plugin_id) {
+        return Err("official plugin id is invalid".to_string());
+    }
+    let url = reqwest::Url::parse(source_url)
+        .map_err(|error| format!("official plugin source URL is invalid: {error}"))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "official plugin source URL must be HTTPS without credentials, query, or fragment"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Install one reviewed registry entry through the Runtime marketplace path.
+/// The temporary marketplace stays inside the supported personal marketplace
+/// root, so the same source validation and package staging rules apply to
+/// official and user-provided marketplace entries.
+pub async fn install_official_agent_plugin(
+    state: &AppState,
+    plugin_id: String,
+    display_name: String,
+    source_url: String,
+) -> Result<AgentPluginSummary, String> {
+    validate_official_plugin_source(&plugin_id, &source_url)?;
+    if display_name.trim().is_empty() || display_name.len() > 256 {
+        return Err("official plugin display name is invalid".to_string());
+    }
+    let marketplace_root = dirs::home_dir()
+        .ok_or_else(|| "cannot locate the personal marketplace directory".to_string())?
+        .join(".agents")
+        .join("plugins");
+    std::fs::create_dir_all(&marketplace_root)
+        .map_err(|error| format!("failed to create the personal marketplace directory: {error}"))?;
+    let temporary_root = marketplace_root.join(format!(
+        ".openagent-official-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&temporary_root).map_err(|error| {
+        format!("failed to create the official marketplace staging directory: {error}")
+    })?;
+    let marketplace_path = temporary_root.join("marketplace.json");
+    let document = serde_json::json!({
+        "name": "openagent-official",
+        "interface": { "displayName": "OpenAgent Official Plugins" },
+        "plugins": [{
+            "name": plugin_id,
+            "interface": { "displayName": display_name },
+            "source": { "source": "url", "url": source_url },
+            "policy": {
+                "installation": "AVAILABLE",
+                "authentication": "ON_INSTALL",
+                "products": ["CODEX"]
+            }
+        }]
+    });
+    let result = (|| {
+        let bytes = serde_json::to_vec(&document)
+            .map_err(|error| format!("failed to encode the official marketplace: {error}"))?;
+        std::fs::write(&marketplace_path, bytes)
+            .map_err(|error| format!("failed to write the official marketplace: {error}"))
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&temporary_root);
+        return Err(error);
+    }
+    let result = install_marketplace_agent_plugin(
+        state,
+        marketplace_path.to_string_lossy().into_owned(),
+        document["plugins"][0]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+    .await;
+    if let Err(error) = std::fs::remove_dir_all(&temporary_root) {
+        tracing::warn!(error = %error, "failed to remove temporary official marketplace");
+    }
+    result
+}
+
 pub async fn check_agent_plugin_updates(
     state: &AppState,
 ) -> Result<agent_plugins::AgentPluginUpdateReport, String> {
     let roots = roots(state)?;
-    let token = agent_plugins::github_token(&state.config.lock().await.github_token);
-    Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data, roots.cache, token).await)
+    Ok(agent_plugins::check_plugin_updates(roots.packages, roots.data, roots.cache).await)
 }
 
 pub async fn update_agent_plugin(
@@ -142,9 +244,7 @@ pub async fn update_agent_plugin(
     id: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
-    let token = agent_plugins::github_token(&state.config.lock().await.github_token);
-    let summary =
-        agent_plugins::update_plugin(id, roots.packages, roots.data, roots.cache, token).await?;
+    let summary = agent_plugins::update_plugin(id, roots.packages, roots.data, roots.cache).await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)

@@ -441,6 +441,10 @@ export interface DesktopProductCommandMap {
     request: { marketplace_path: string; plugin_name: string };
     response: AgentPluginSummary;
   };
+  install_official_agent_plugin: {
+    request: { plugin_id: string; display_name: string; source_url: string };
+    response: AgentPluginSummary;
+  };
   check_agent_plugin_updates: {
     request: Record<string, never>;
     response: AgentPluginUpdateReport;
@@ -643,6 +647,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "update_agent_plugin",
   "install_agent_plugin",
   "install_marketplace_agent_plugin",
+  "install_official_agent_plugin",
   "uninstall_agent_plugin",
   "read_agent_plugin_asset",
   "save_agent_role",

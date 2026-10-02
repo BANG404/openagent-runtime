@@ -707,6 +707,10 @@ pub struct Config {
     #[doc(hidden)]
     #[serde(default, skip_serializing, rename = "fetch")]
     pub removed_fetch: Option<toml::Value>,
+    /// Read-and-discard tombstone for the removed GitHub release token.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, rename = "github_token")]
+    pub removed_github_token: Option<toml::Value>,
     #[serde(default)]
     pub launch_on_startup: bool,
     /// Whether the user has completed the first-run product setup flow.
@@ -744,15 +748,6 @@ pub struct Config {
     pub remote_gateway: RemoteGatewayConfig,
     #[serde(default)]
     pub channels: ChannelConfig,
-    /// Optional GitHub token sent as `Authorization: Bearer` on Agent Plugin
-    /// release-metadata requests. Anonymous GitHub requests share a 60-per-hour
-    /// quota counted against the machine's IP address, so a shared or proxied
-    /// egress address can exhaust it through unrelated traffic; an
-    /// authenticated request allows 5000 per hour. Empty means unauthenticated.
-    /// Like every other credential in this file it is local plaintext, and it
-    /// is never placed in a plugin child's environment.
-    #[serde(default)]
-    pub github_token: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -986,7 +981,6 @@ pub fn normalize_config(config: &mut Config) {
     ) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
-    config.github_token = config.github_token.trim().to_string();
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
     config.agent_plugins_enabled.retain(|id, _| {
         let bytes = id.as_bytes();
@@ -1250,6 +1244,7 @@ impl Default for Config {
             removed_web_search: None,
             removed_html_preview: None,
             removed_fetch: None,
+            removed_github_token: None,
             launch_on_startup: false,
             onboarding_completed: false,
             diagnostic_log_collection_enabled: true,
@@ -1263,7 +1258,6 @@ impl Default for Config {
             recent_workspaces: Vec::new(),
             remote_gateway: RemoteGatewayConfig::default(),
             channels: ChannelConfig::default(),
-            github_token: String::new(),
         };
         normalize_config(&mut config);
         config
@@ -1564,26 +1558,19 @@ mod tests {
         assert_eq!(default_config_dir(), home.join(".openagent"));
     }
 
-    /// The token is additive: `Config` denies unknown fields, so a configuration
-    /// written before the field existed must still parse, and the field must
-    /// survive a round trip without moving the compatibility version.
+    /// Removed credentials remain readable through a tombstone and disappear
+    /// from the next serialized configuration.
     #[test]
-    fn github_token_is_optional_additive_configuration() {
-        let legacy: Config =
-            toml::from_str("theme = \"dark\"\n").expect("parse configuration without a token");
-        assert_eq!(legacy.github_token, "");
+    fn removed_github_token_is_migrated_without_serialization() {
+        let legacy: Config = toml::from_str("theme = \"dark\"\ngithub_token = \"ghp_legacy\"\n")
+            .expect("parse configuration with a removed token");
+        assert!(legacy.removed_github_token.is_some());
         assert_eq!(legacy.config_version, 0);
 
-        let mut config = Config::default();
-        config.github_token = "  ghp_example  ".to_string();
-        normalize_config(&mut config);
-        assert_eq!(config.github_token, "ghp_example");
-        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
-
-        let serialized = toml::to_string_pretty(&config).expect("serialize normalized config");
-        assert!(serialized.contains("github_token = \"ghp_example\""));
+        let serialized = toml::to_string_pretty(&legacy).expect("serialize migrated config");
+        assert!(!serialized.contains("github_token"));
         let parsed: Config = toml::from_str(&serialized).expect("parse serialized config");
-        assert_eq!(parsed.github_token, "ghp_example");
+        assert!(parsed.removed_github_token.is_none());
     }
 
     #[test]
