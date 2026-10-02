@@ -831,6 +831,12 @@ fn parse_openagent_extensions(
                 .to_string(),
         );
     }
+    if openagent.contains_key("flows") {
+        warnings.push(
+            "Ignored extensions.openagent field 'flows'; package workflows must use generic host capabilities"
+                .to_string(),
+        );
+    }
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
         Ok(values) => values,
@@ -2114,16 +2120,14 @@ pub(crate) fn plugin_child_environment(
     environment
 }
 
-/// Resolve the common package environment for an automation hook. Hooks are
-/// package processes too: they receive the same package root, writable data
-/// root, and authenticated host bridge as MCP servers, commands, and
-/// daemons. The executable path is revalidated inside the package root before
-/// this helper returns anything.
-pub(crate) fn plugin_hook_environment(
+/// Resolve the trusted process identity for one installed package hook. Hooks
+/// are package processes just like MCP servers and slash commands, so callers
+/// must resolve this identity before they can obtain either its environment or
+/// its session-derived process policy.
+pub(crate) fn plugin_hook_identity(
     roots: &AgentPluginRoots,
     plugin_id: &str,
-    bridge: Option<&crate::plugin_bridge::PluginBridgeConfig>,
-) -> Option<Vec<(String, String)>> {
+) -> Option<PluginProcessIdentity> {
     if !is_plugin_name(plugin_id) {
         return None;
     }
@@ -2132,8 +2136,7 @@ pub(crate) fn plugin_hook_environment(
     if package_root.parent() != Some(packages_root.as_path()) {
         return None;
     }
-    let identity = plugin_process_identity(plugin_id, &package_root, &roots.data, &[]).ok()?;
-    Some(plugin_child_environment(&identity, bridge))
+    plugin_process_identity(plugin_id, &package_root, &roots.data, &[]).ok()
 }
 
 fn parse_mcp_servers(
@@ -4206,6 +4209,7 @@ pub fn automation_hooks_from_installed_plugins(
                     .ok()?;
                     Some(AutomationHookConfig {
                         id: hook.id,
+                        plugin_id: Some(plugin_name.clone()),
                         name: format!("{} automation", plugin_name),
                         enabled: true,
                         event,
@@ -4997,7 +5001,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"legacy-binding","extensions":{{"openagent":{{"runtime":"graph","capabilities":["mcp"]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"legacy-binding","extensions":{{"openagent":{{"runtime":"graph","flows":{{"kind":"legacy"}},"capabilities":["mcp"]}}}}}}"#
             ),
         );
         let loaded = load_one(&root, &temp.path().join("data"));
@@ -5007,6 +5011,11 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("field 'runtime'")));
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("field 'flows'")));
         let encoded = serde_json::to_value(&loaded.summary).unwrap();
         assert!(encoded.get("runtime").is_none());
     }

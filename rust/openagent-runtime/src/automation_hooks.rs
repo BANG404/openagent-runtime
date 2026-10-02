@@ -104,42 +104,48 @@ async fn execute_hook(
     process_sandbox: Option<SharedProcessSandbox>,
     plugin_roots: Option<&AgentPluginRoots>,
     plugin_bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
+    plugin_launch: Option<crate::plugin_process_policy::PluginProcessLaunch>,
 ) -> Option<AutomationHookMessage> {
     let context = match &hook.action {
         AutomationHookAction::AgentMessage { message } => message.clone(),
         AutomationHookAction::Command { command } => {
             let started = std::time::Instant::now();
-            let plugin_env = hook
-                .id
-                .strip_prefix("plugin:")
-                .and_then(|value| value.split(':').next())
-                .filter(|plugin_id| !plugin_id.is_empty())
-                .map(|plugin_id| {
-                    plugin_roots
-                        .and_then(|roots| {
-                            crate::agent_plugins::plugin_hook_environment(
-                                roots,
-                                plugin_id,
-                                plugin_bridge.as_ref(),
-                            )
-                        })
-                        .or_else(|| {
-                            plugin_bridge
-                                .as_ref()
-                                .map(|bridge| bridge.environment(plugin_id))
-                        })
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
+            let (plugin_policy, plugin_env) = if let Some(plugin_id) = hook.plugin_id.as_deref() {
+                let Some(roots) = plugin_roots else {
+                    tracing::warn!(
+                        hook_id = hook.id,
+                        "plugin hook has no installed package roots"
+                    );
+                    return None;
+                };
+                let Some(launch) = plugin_launch.as_ref() else {
+                    tracing::warn!(hook_id = hook.id, "plugin hook has no launch policy");
+                    return None;
+                };
+                let Some(identity) = crate::agent_plugins::plugin_hook_identity(roots, plugin_id)
+                else {
+                    tracing::warn!(
+                        hook_id = hook.id,
+                        plugin = plugin_id,
+                        "plugin hook identity could not be resolved"
+                    );
+                    return None;
+                };
+                (
+                    Some(launch.resolve(&identity)),
+                    crate::agent_plugins::plugin_child_environment(
+                        &identity,
+                        plugin_bridge.as_ref(),
+                    ),
+                )
+            } else {
+                (None, Vec::new())
+            };
             let result = crate::terminal::run_automation_command(
                 &config,
                 &workspace,
                 process_sandbox.as_ref(),
-                // Hook commands are lifecycle configuration, so they keep
-                // inheriting the session profile; only the portable command
-                // catalog and the package daemon carry a resolved plugin
-                // policy.
-                None,
+                plugin_policy.as_ref(),
                 &plugin_env,
                 command,
                 payload.as_slice(),
@@ -284,12 +290,16 @@ pub(crate) async fn run_automation_hook_messages(
     if hooks.is_empty() {
         return Vec::new();
     }
-    let plugin_bridge = runtime_handle
-        .and_then(|handle| handle.get())
-        .and_then(|runtime| {
-            let bridge = runtime.state().plugin_bridge.clone();
-            bridge.ensure_started(Some(runtime))
-        });
+    let plugin_bridge = runtime_handle.and_then(|handle| handle.get());
+    let plugin_bridge_config = plugin_bridge.as_ref().and_then(|runtime| {
+        let bridge = runtime.state().plugin_bridge.clone();
+        bridge.ensure_started(Some(runtime.clone()))
+    });
+    let plugin_launch = if let Some(runtime) = plugin_bridge.as_ref() {
+        Some(runtime.state().plugin_process_launch().await)
+    } else {
+        None
+    };
 
     let payload = match serde_json::to_vec(&serde_json::json!({
         "hook_event_name": event_name(event),
@@ -310,7 +320,8 @@ pub(crate) async fn run_automation_hook_messages(
             workspace.clone(),
             process_sandbox.clone(),
             plugin_roots,
-            plugin_bridge.clone(),
+            plugin_bridge_config.clone(),
+            plugin_launch.clone(),
         )
     }))
     .await
@@ -353,6 +364,7 @@ mod tests {
     fn hook(matcher: &str) -> AutomationHookConfig {
         AutomationHookConfig {
             id: "hook".into(),
+            plugin_id: None,
             name: String::new(),
             enabled: true,
             event: AutomationHookEvent::BeforeTool,

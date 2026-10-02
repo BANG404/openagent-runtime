@@ -942,6 +942,14 @@ fn validate_plugin_event_payload(
     if payload_plugin != Some(plugin) {
         return Err("shared plugin event payload identity mismatch".to_string());
     }
+    let branch_id = object
+        .get("branch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if branch_id.is_none() {
+        return Err("shared plugin event payload requires branch_id".to_string());
+    }
     if let Some(state) = object
         .get("flow")
         .and_then(Value::as_object)
@@ -1017,8 +1025,14 @@ async fn resolve_plugin_branch_parent(
         .into_iter()
         .find(|branch| branch.id == branch_id)
         .ok_or_else(|| "agent request branch was not found".to_string())?;
-    request.parent_checkpoint_id = branch.head_checkpoint_id;
+    apply_branch_head(request, branch.head_checkpoint_id);
     Ok(())
+}
+
+fn apply_branch_head(request: &mut AgentInputRequest, branch_head: Option<String>) {
+    if request.parent_checkpoint_id.is_none() {
+        request.parent_checkpoint_id = branch_head;
+    }
 }
 
 fn next_busy_wake_retry(attempts: u32) -> Option<(u32, std::time::Duration)> {
@@ -1157,9 +1171,9 @@ pub fn append_environment(
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed, authenticated_plugin, bind_plugin_identity, next_busy_wake_retry,
-        parse_agent_input, plugin_event_name, validate_plugin_event_payload, PluginBridgeConfig,
-        BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR, MAX_WAKE_RETRIES,
+        allowed, apply_branch_head, authenticated_plugin, bind_plugin_identity,
+        next_busy_wake_retry, parse_agent_input, plugin_event_name, validate_plugin_event_payload,
+        PluginBridgeConfig, BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR, MAX_WAKE_RETRIES,
     };
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
@@ -1243,6 +1257,33 @@ mod tests {
         assert!(!wait, "wait=false must select the asynchronous wake path");
         assert!(!hidden);
         assert!(flow.is_none());
+    }
+
+    #[test]
+    fn branch_wake_uses_the_latest_head_only_when_parent_is_omitted() {
+        let mut request = openagent_protocol::AgentInputRequest {
+            conv_id: "conversation".into(),
+            text: "continue".into(),
+            parent_checkpoint_id: None,
+            branch_id: Some("branch".into()),
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: None,
+            assistant_message_id: None,
+        };
+        apply_branch_head(&mut request, Some("latest".into()));
+        assert_eq!(request.parent_checkpoint_id.as_deref(), Some("latest"));
+
+        let mut explicit = request.clone();
+        explicit.parent_checkpoint_id = Some("explicit".into());
+        apply_branch_head(&mut explicit, Some("newer".into()));
+        assert_eq!(explicit.parent_checkpoint_id.as_deref(), Some("explicit"));
+
+        let mut root = request;
+        root.parent_checkpoint_id = None;
+        apply_branch_head(&mut root, None);
+        assert!(root.parent_checkpoint_id.is_none());
     }
 
     #[test]
@@ -1348,6 +1389,7 @@ mod tests {
             "plugin-flow-updated",
             json!({
                 "plugin_id": "demo",
+                "branch_id": "branch",
                 "flow": { "kind": "plugin", "state": { "plugin_id": "demo", "opaque": true } }
             }),
         )
@@ -1357,16 +1399,25 @@ mod tests {
         let missing = validate_plugin_event_payload(
             "demo",
             "plugin-flow-updated",
-            json!({ "flow": { "kind": "plugin", "state": { "plugin_id": "demo" } } }),
+            json!({ "plugin_id": "demo" }),
+        )
+        .expect_err("shared events cannot omit their branch");
+        assert!(missing.contains("branch_id"));
+
+        let missing_plugin = validate_plugin_event_payload(
+            "demo",
+            "plugin-flow-updated",
+            json!({ "branch_id": "branch" }),
         )
         .expect_err("shared events cannot omit their owner");
-        assert!(missing.contains("identity"));
+        assert!(missing_plugin.contains("identity"));
 
         let nested = validate_plugin_event_payload(
             "demo",
             "plugin-flow-updated",
             json!({
                 "plugin_id": "demo",
+                "branch_id": "branch",
                 "flow": { "kind": "plugin", "state": { "plugin_id": "other" } }
             }),
         )

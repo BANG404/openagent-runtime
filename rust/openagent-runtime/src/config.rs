@@ -607,6 +607,12 @@ pub enum AutomationHookAction {
 #[serde(deny_unknown_fields)]
 pub struct AutomationHookConfig {
     pub id: String,
+    /// The installed package that contributed this hook. User-authored
+    /// lifecycle hooks leave this empty; package hooks use it to resolve the
+    /// package's own process policy and Host Bridge environment at invocation
+    /// time.
+    #[serde(default)]
+    pub plugin_id: Option<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default = "default_enabled")]
