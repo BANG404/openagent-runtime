@@ -100,7 +100,6 @@ export interface AgentPluginSummary {
   license: string | null;
   author: AgentPluginAuthorSummary | null;
   keywords: string[];
-  runtime?: string | null;
   capabilities: string[];
   commands: string[];
   command_specs: AgentPluginCommandSummary[];
