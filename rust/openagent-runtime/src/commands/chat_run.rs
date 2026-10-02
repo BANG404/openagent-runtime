@@ -784,6 +784,10 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         state.process_sandbox.clone(),
     )
     .with_plugin_roots(state.agent_plugin_roots.clone())
+    .with_conversation_context(
+        run_profile.parent_conv_id.clone(),
+        active_role.as_ref().map(|role| role.id.clone()),
+    )
     .with_mcp_app_context_store(state.mcp_app_model_context.clone());
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 

@@ -156,6 +156,8 @@ pub(crate) struct ChatLifecycleHook {
     runtime_handle: SharedRuntimeHandle,
     events: RuntimeEventEmitter,
     conv_id: String,
+    parent_conv_id: Option<String>,
+    role_id: Option<String>,
     checkpoint_writer: Option<PromptCheckpointWriter>,
     turn_control: Arc<ChatCancellation>,
     workspace: WorkspaceArc,
@@ -1356,6 +1358,8 @@ impl ChatLifecycleHook {
             runtime_handle,
             events,
             conv_id,
+            parent_conv_id: None,
+            role_id: None,
             checkpoint_writer,
             turn_control,
             workspace,
@@ -1386,6 +1390,16 @@ impl ChatLifecycleHook {
         plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
     ) -> Self {
         self.plugin_roots = plugin_roots;
+        self
+    }
+
+    pub(crate) fn with_conversation_context(
+        mut self,
+        parent_conv_id: Option<String>,
+        role_id: Option<String>,
+    ) -> Self {
+        self.parent_conv_id = parent_conv_id;
+        self.role_id = role_id;
         self
     }
 
@@ -1517,8 +1531,8 @@ impl ChatLifecycleHook {
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
                 branch_id: self.branch_id(),
-                parent_conv_id: None,
-                role_id: None,
+                parent_conv_id: self.parent_conv_id.as_deref(),
+                role_id: self.role_id.as_deref(),
                 run_id,
                 turn,
                 tool_name: None,
@@ -1667,8 +1681,8 @@ impl AgentHook for ChatLifecycleHook {
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
                     branch_id: self.branch_id(),
-                    parent_conv_id: None,
-                    role_id: None,
+                    parent_conv_id: self.parent_conv_id.as_deref(),
+                    role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: event.turn,
                     tool_name: None,
@@ -1728,8 +1742,8 @@ impl AgentHook for ChatLifecycleHook {
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
                     branch_id: self.branch_id(),
-                    parent_conv_id: None,
-                    role_id: None,
+                    parent_conv_id: self.parent_conv_id.as_deref(),
+                    role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -1752,8 +1766,8 @@ impl AgentHook for ChatLifecycleHook {
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
                     branch_id: self.branch_id(),
-                    parent_conv_id: None,
-                    role_id: None,
+                    parent_conv_id: self.parent_conv_id.as_deref(),
+                    role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -1881,8 +1895,8 @@ impl AgentHook for ChatLifecycleHook {
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
                     branch_id: self.branch_id(),
-                    parent_conv_id: None,
-                    role_id: None,
+                    parent_conv_id: self.parent_conv_id.as_deref(),
+                    role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
                     tool_name: Some(event.tool_name),
@@ -2075,8 +2089,8 @@ impl AgentHook for ChatLifecycleHook {
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
                     branch_id: self.branch_id(),
-                    parent_conv_id: None,
-                    role_id: None,
+                    parent_conv_id: self.parent_conv_id.as_deref(),
+                    role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: event.turn,
                     tool_name: None,
