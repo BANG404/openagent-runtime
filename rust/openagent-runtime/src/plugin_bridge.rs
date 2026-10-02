@@ -7,7 +7,7 @@
 //! than Goal, Graph, or Chat Groups APIs; the package decides how to compose
 //! them.
 
-use crate::checkpoint::{BranchMeta, ConvPatch, SerializableContent};
+use crate::checkpoint::{BranchMeta, CheckpointData, ConvPatch, SerializableContent};
 use crate::commands::OpenAgentFacade;
 use crate::state::OpenAgentRuntime;
 use axum::extract::State as AxumState;
@@ -269,6 +269,7 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "branch.list"
                 | "branch.head.set"
                 | "branch.active.set"
+                | "conversation.flow.set"
                 | "agent.submit"
                 | "agent.wake"
                 | "roles.list"
@@ -472,6 +473,166 @@ async fn branch_set_active(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Res
     Ok(json!({ "conv_id": conv_id, "checkpoint_id": checkpoint_id }))
 }
 
+async fn conversation_flow_set(
+    runtime: &Arc<OpenAgentRuntime>,
+    args: &Value,
+    plugin: &str,
+) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let branch_id = required_string(args, "branch_id")?;
+    let flow: crate::plugin_flow::FlowState = serde_json::from_value(
+        args.get("flow")
+            .cloned()
+            .ok_or_else(|| "conversation.flow.set requires flow".to_string())?,
+    )
+    .map_err(|error| format!("conversation.flow.set flow is invalid: {error}"))?;
+    let flow = validate_plugin_flow_projection(plugin, flow)?;
+
+    // A projection emitted by a tool belongs to the turn that is currently
+    // building its checkpoint. Merge it into that in-memory snapshot so the
+    // final checkpoint carries the latest package state atomically with its
+    // messages. The active branch map prevents a sibling branch from writing
+    // through the conversation-keyed live cache.
+    if runtime
+        .state()
+        .conversation_run_locks
+        .is_active(&conv_id)
+        .await
+    {
+        let active_branch = runtime
+            .state()
+            .active_run_branches
+            .lock()
+            .await
+            .get(&conv_id)
+            .cloned()
+            .flatten();
+        if active_branch.as_deref() != Some(branch_id.as_str()) {
+            return Err("conversation.flow.set branch is not the active run branch".to_string());
+        }
+        let mut snapshots = runtime.state().conversation_snapshots.lock().await;
+        let snapshot = snapshots
+            .entry(conv_id.clone())
+            .or_insert_with(|| CheckpointData {
+                messages: Vec::new(),
+                file_change_ids: Vec::new(),
+                phase: None,
+                flow: None,
+            });
+        snapshot.flow = Some(flow);
+        return Ok(json!({
+            "conv_id": conv_id,
+            "branch_id": branch_id,
+            "checkpoint_id": Value::Null,
+            "persisted_in_active_run": true,
+        }));
+    }
+
+    let memory_guard = runtime.state().conversation_memory.lock().await;
+    let Some(memory) = memory_guard.as_ref() else {
+        return Err("conversation storage is unavailable".to_string());
+    };
+    let branch = memory
+        .get_branches(conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "conversation branch was not found".to_string())?;
+    let active_tip = memory
+        .get_active_branch_tip(conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut data = if let Some(head) = branch.head_checkpoint_id.clone() {
+        memory
+            .get_checkpoint(head)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|(_, data)| data)
+            .ok_or_else(|| "conversation branch head was not found".to_string())?
+    } else {
+        CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        }
+    };
+    data.flow = Some(flow);
+    let selected_branch = active_tip == branch.head_checkpoint_id;
+    if let Some(head) = branch.head_checkpoint_id.clone() {
+        let changed = memory
+            .update_checkpoint_data(head.clone(), &data)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !changed {
+            return Err("conversation branch head disappeared while saving projection".to_string());
+        }
+        drop(memory_guard);
+        if selected_branch {
+            runtime
+                .state()
+                .conversation_snapshots
+                .lock()
+                .await
+                .insert(conv_id.clone(), data);
+        }
+        return Ok(json!({
+            "conv_id": conv_id,
+            "branch_id": branch_id,
+            "checkpoint_id": head,
+            "persisted_in_active_run": false,
+        }));
+    }
+    let checkpoint_id = uuid::Uuid::new_v4().to_string();
+    let metadata = serde_json::to_string(&json!({
+        "plugin_projection": true,
+        "plugin_id": plugin,
+        "step": data
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        "tools_used": [],
+    }))
+    .map_err(|error| error.to_string())?;
+    memory
+        .create_checkpoint(
+            conv_id.clone(),
+            checkpoint_id.clone(),
+            branch.head_checkpoint_id.clone(),
+            metadata,
+            &data,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    memory
+        .set_branch_head(branch_id.clone(), checkpoint_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    if selected_branch {
+        memory
+            .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    drop(memory_guard);
+    if selected_branch {
+        runtime
+            .state()
+            .conversation_snapshots
+            .lock()
+            .await
+            .insert(conv_id.clone(), data);
+    }
+    Ok(json!({
+        "conv_id": conv_id,
+        "branch_id": branch_id,
+        "checkpoint_id": checkpoint_id,
+        "persisted_in_active_run": false,
+    }))
+}
+
 async fn conversation_state(
     runtime: &Arc<OpenAgentRuntime>,
     args: &Value,
@@ -586,6 +747,7 @@ async fn conversation_state(
         "branch_id": branch_id,
         "checkpoint_id": checkpoint_id,
         "phase": snapshot.as_ref().and_then(|value| value.phase),
+        "flow": snapshot.as_ref().and_then(|value| value.flow.clone()),
         "messages": messages,
     }))
 }
@@ -908,6 +1070,7 @@ async fn dispatch(
         "branch.list" => branch_list(runtime, &args).await,
         "branch.head.set" => branch_set_head(runtime, &args).await,
         "branch.active.set" => branch_set_active(runtime, &args).await,
+        "conversation.flow.set" => conversation_flow_set(runtime, &args, &plugin).await,
         "agent.submit" | "agent.wake" => {
             let (request, wait, hidden, flow) = parse_agent_input(&args, &operation, &plugin)?;
             let conv_id = request.conv_id.clone();
@@ -1009,6 +1172,7 @@ mod tests {
         assert!(allowed("plugin-b", "roles.list"));
         assert!(allowed("plugin-c", "agent.wake"));
         assert!(allowed("plugin-d", "conversation.create"));
+        assert!(allowed("plugin-e", "conversation.flow.set"));
         assert!(!allowed("plugin-d", "filesystem.read"));
     }
 

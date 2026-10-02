@@ -20,8 +20,8 @@ persistence, cancellation, and permissions.
   recovery and terminal checkpoint.
 - The package, rather than Runtime, defines completion and dependency rules.
 - Treat an absent or blank `update_goal` To-Do result as no result. Models
-  should omit `result` until concrete evidence exists; the runtime trims and
-  persists only non-empty results so placeholder strings cannot reject the
+  should omit `result` until concrete evidence exists; the Goal package trims
+  and persists only non-empty results so placeholder strings cannot reject the
   surrounding atomic To-Do update.
 - Projection badges project the selected active-tip checkpoint. Events are transient
   notifications, never state authority.
@@ -29,6 +29,11 @@ persistence, cancellation, and permissions.
 `plugin-flow-updated` event. Emit after each package state update or serialized Graph
   reducer update so live clients can render progress; durable checkpoint
   restoration remains authoritative after streaming.
+- Persist the same complete projection with the generic
+  `conversation.flow.set` capability after each package mutation. The host
+  stores the opaque projection on the current branch checkpoint while idle or
+  merges it into the active run's final snapshot; `PLUGIN_DATA` remains the
+  package authority.
 
 ## Provider boundary and continuation
 

@@ -61,6 +61,17 @@ pub(super) async fn submit_agent_input_impl(
                 if expanded.is_empty() {
                     return Err("plugin command returned an empty prompt".to_string());
                 }
+                // A package command may persist its initial projection before
+                // returning the model prompt. Resolve the branch head again so
+                // the first turn restores that projection instead of using the
+                // stale head captured when the slash command was submitted.
+                let parent_checkpoint_id = if let Some(branch_id) = branch_id.as_deref() {
+                    latest_plugin_branch_head(state, &conv_id, branch_id)
+                        .await?
+                        .or(parent_checkpoint_id)
+                } else {
+                    parent_checkpoint_id
+                };
                 return run_plugin_chat_input(
                     runtime,
                     state,
@@ -116,6 +127,25 @@ pub(super) async fn submit_agent_input_impl(
             "slash command maps to a client action and cannot start an agent run: {action:?}"
         )),
     }
+}
+
+async fn latest_plugin_branch_head(
+    state: &AppState,
+    conv_id: &str,
+    branch_id: &str,
+) -> Result<Option<String>, String> {
+    let memory = state.conversation_memory.lock().await;
+    let Some(memory) = memory.as_ref() else {
+        return Err("conversation storage is unavailable".to_string());
+    };
+    memory
+        .get_branches(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .map(|branch| branch.head_checkpoint_id)
+        .ok_or_else(|| "plugin command branch was not found".to_string())
 }
 
 /// A package-owned wake request. The Runtime does not interpret the package's

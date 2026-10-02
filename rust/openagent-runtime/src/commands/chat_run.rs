@@ -247,6 +247,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .await
             .map_err(|_| "A chat run is already active for this conversation".to_string())?
     };
+    state
+        .active_run_branches
+        .lock()
+        .await
+        .insert(conv_id.clone(), branch_id.clone());
     // Register this turn's cancellation immediately after acquiring its run
     // guard. Stop can arrive as soon as submit_agent_input is dispatched; no
     // configuration, role, storage, or provider preflight may open a race in

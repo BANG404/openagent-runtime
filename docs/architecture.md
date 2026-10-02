@@ -98,7 +98,8 @@ persist terminal output beyond the owning Runtime process.
 
 Graph-like orchestration is package-owned. A plugin persists its topology and
 reducers under `PLUGIN_DATA`, creates child conversations and branches through
-the common host bridge, and wakes agents through `agent.wake`. The Runtime only
+the common host bridge, persists opaque projections through
+`conversation.flow.set`, and wakes agents through `agent.wake`. The Runtime only
 persists the package's optional display projection, applies inherited
 cancellation, and exposes the ordinary agent execution boundary. A plugin may
 offer its own polling or read operation; the host does not create a hidden

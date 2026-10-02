@@ -235,9 +235,9 @@ mod tests {
                 let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
                 let conn = Connection::open(&memory.db_path).unwrap();
                 conn.execute_batch(
-                    "DROP TABLE chat_group_messages;
-                     DROP TABLE chat_group_members;
-                     DROP TABLE chat_groups;
+                    "DROP TABLE IF EXISTS chat_group_messages;
+                     DROP TABLE IF EXISTS chat_group_members;
+                     DROP TABLE IF EXISTS chat_groups;
                      DROP TABLE new_conversation_suggestions;
                      PRAGMA user_version = 3;",
                 )
