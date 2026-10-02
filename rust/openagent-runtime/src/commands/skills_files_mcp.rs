@@ -2,7 +2,8 @@ use super::*;
 
 pub async fn list_skills(state: &AppState) -> Result<Vec<SkillMetadata>, String> {
     let workspace = state.current_workspace.lock().await.clone();
-    let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+    let config = state.config.lock().await.clone();
+    let enabled_plugins = crate::agent_plugins::enabled_plugin_map(&config);
     Ok(skills::load_all_skills_with_plugins(
         workspace.as_deref(),
         state.agent_plugin_roots.as_ref(),
@@ -432,7 +433,7 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
             if let Err(reason) = apply_reserved_plugin_executable(
                 state.agent_plugin_roots.as_ref(),
                 &installed,
-                &config.agent_plugins_enabled,
+                &crate::agent_plugins::enabled_plugin_map(config),
                 server,
             ) {
                 server.enabled = false;
@@ -447,12 +448,7 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
         .plugin_bridge
         .ensure_started(state.runtime_handle.get());
     for mut plugin in installed {
-        if !config
-            .agent_plugins_enabled
-            .get(&plugin.summary.id)
-            .copied()
-            .unwrap_or(true)
-        {
+        if !crate::config::agent_plugin_enabled(config, &plugin.summary.id) {
             continue;
         }
         if bridge.is_some() {
@@ -512,7 +508,8 @@ pub async fn test_mcp_server(
             }
             None => Vec::new(),
         };
-        let enabled_plugins = state.config.lock().await.agent_plugins_enabled.clone();
+        let config = state.config.lock().await.clone();
+        let enabled_plugins = crate::agent_plugins::enabled_plugin_map(&config);
         apply_reserved_plugin_executable(
             state.agent_plugin_roots.as_ref(),
             &installed,

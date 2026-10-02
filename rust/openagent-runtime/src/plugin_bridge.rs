@@ -2,12 +2,11 @@
 //!
 //! Product plugins are separate processes and own their state machines.  They
 //! still need a small, typed way to ask the Runtime to execute ordinary agent
-//! turns, create child conversations, and publish events.  This module is that
-//! boundary.  It deliberately exposes capability-shaped operations rather
-//! than Goal, Graph, or Chat Groups APIs; the package decides how to compose
-//! them.
+//! turns, create child conversations, and publish events. This module is that
+//! boundary. It deliberately exposes capability-shaped operations rather than
+//! domain APIs; every package decides how to compose them.
 
-use crate::checkpoint::{BranchMeta, ConvPatch, SerializableContent};
+use crate::checkpoint::{BranchMeta, CheckpointData, ConvPatch, SerializableContent};
 use crate::commands::OpenAgentFacade;
 use crate::state::OpenAgentRuntime;
 use axum::extract::State as AxumState;
@@ -28,6 +27,7 @@ const BRIDGE_ENV_ID: &str = "OPENAGENT_PLUGIN_ID";
 const MAX_PLUGIN_ID_BYTES: usize = 128;
 const MAX_EVENT_NAME_BYTES: usize = 128;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAX_WAKE_RETRIES: u32 = 80;
 const IDENTITY_MISMATCH_ERROR: &str = "plugin host bridge identity mismatch";
 
 #[derive(Clone, Debug)]
@@ -268,6 +268,7 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "branch.list"
                 | "branch.head.set"
                 | "branch.active.set"
+                | "conversation.flow.set"
                 | "agent.submit"
                 | "agent.wake"
                 | "roles.list"
@@ -358,7 +359,10 @@ async fn create_conversation(
             parent_conv_id: request.parent_conv_id,
             compacted_from_conv_id: None,
             flow_kind: None,
-            flow_status: Some("running".to_string()),
+            // Package-owned orchestration is represented by the package's
+            // checkpoint projection. A generic child conversation must not be
+            // marked as a Runtime flow or inherit a host-owned status.
+            flow_status: None,
             role_id: request.role_id,
         })
         .await
@@ -461,11 +465,203 @@ async fn branch_set_head(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Resul
 
 async fn branch_set_active(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
     let conv_id = required_string(args, "conv_id")?;
-    let checkpoint_id = required_string(args, "checkpoint_id")?;
+    let branch_id = args
+        .get("branch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let checkpoint_id = if let Some(branch_id) = branch_id.as_deref() {
+        let branch = OpenAgentFacade::new(runtime.clone())
+            .branches(conv_id.clone())
+            .await?
+            .into_iter()
+            .find(|branch| branch.id == branch_id)
+            .ok_or_else(|| "conversation branch was not found".to_string())?;
+        branch
+            .head_checkpoint_id
+            .ok_or_else(|| "cannot activate a branch without a checkpoint head".to_string())?
+    } else {
+        required_string(args, "checkpoint_id")?
+    };
     OpenAgentFacade::new(runtime.clone())
         .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
         .await?;
-    Ok(json!({ "conv_id": conv_id, "checkpoint_id": checkpoint_id }))
+    Ok(json!({
+        "conv_id": conv_id,
+        "branch_id": branch_id,
+        "checkpoint_id": checkpoint_id
+    }))
+}
+
+async fn conversation_flow_set(
+    runtime: &Arc<OpenAgentRuntime>,
+    args: &Value,
+    plugin: &str,
+) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let branch_id = required_string(args, "branch_id")?;
+    let flow: crate::plugin_flow::FlowState = serde_json::from_value(
+        args.get("flow")
+            .cloned()
+            .ok_or_else(|| "conversation.flow.set requires flow".to_string())?,
+    )
+    .map_err(|error| format!("conversation.flow.set flow is invalid: {error}"))?;
+    let flow = validate_plugin_flow_projection(plugin, flow)?;
+
+    // A projection emitted by a tool belongs to the turn that is currently
+    // building its checkpoint. Merge it into that in-memory snapshot so the
+    // final checkpoint carries the latest package state atomically with its
+    // messages. The active branch map prevents a sibling branch from writing
+    // through the conversation-keyed live cache.
+    if runtime
+        .state()
+        .conversation_run_locks
+        .is_active(&conv_id)
+        .await
+    {
+        let active_branch = runtime
+            .state()
+            .active_run_branches
+            .lock()
+            .await
+            .get(&conv_id)
+            .cloned()
+            .flatten();
+        if active_branch.as_deref() != Some(branch_id.as_str()) {
+            return Err("conversation.flow.set branch is not the active run branch".to_string());
+        }
+        let mut snapshots = runtime.state().conversation_snapshots.lock().await;
+        let snapshot = snapshots
+            .entry(conv_id.clone())
+            .or_insert_with(|| CheckpointData {
+                messages: Vec::new(),
+                file_change_ids: Vec::new(),
+                phase: None,
+                flow: None,
+            });
+        snapshot.flow = Some(flow);
+        return Ok(json!({
+            "conv_id": conv_id,
+            "branch_id": branch_id,
+            "checkpoint_id": Value::Null,
+            "persisted_in_active_run": true,
+        }));
+    }
+
+    let memory_guard = runtime.state().conversation_memory.lock().await;
+    let Some(memory) = memory_guard.as_ref() else {
+        return Err("conversation storage is unavailable".to_string());
+    };
+    let branch = memory
+        .get_branches(conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "conversation branch was not found".to_string())?;
+    let active_tip = memory
+        .get_active_branch_tip(conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut data = if let Some(head) = branch.head_checkpoint_id.clone() {
+        memory
+            .get_checkpoint(head)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|(_, data)| data)
+            .ok_or_else(|| "conversation branch head was not found".to_string())?
+    } else {
+        CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: None,
+            flow: None,
+        }
+    };
+    data.flow = Some(flow);
+    // A branch with no head cannot be identified by the active checkpoint
+    // alone: a newly-created package branch and the conversation's root branch
+    // both start empty. Only the root branch is selected while the
+    // conversation has no active tip; a package child must keep its first flow
+    // projection in the background branch until the package explicitly
+    // activates it.
+    let selected_branch = match active_tip.as_deref() {
+        Some(active) => branch.head_checkpoint_id.as_deref() == Some(active),
+        None => branch.parent_branch_id.is_none() && branch.forked_from_checkpoint_id.is_none(),
+    };
+    if let Some(head) = branch.head_checkpoint_id.clone() {
+        let changed = memory
+            .update_checkpoint_data(head.clone(), &data)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !changed {
+            return Err("conversation branch head disappeared while saving projection".to_string());
+        }
+        drop(memory_guard);
+        if selected_branch {
+            runtime
+                .state()
+                .conversation_snapshots
+                .lock()
+                .await
+                .insert(conv_id.clone(), data);
+        }
+        return Ok(json!({
+            "conv_id": conv_id,
+            "branch_id": branch_id,
+            "checkpoint_id": head,
+            "persisted_in_active_run": false,
+        }));
+    }
+    let checkpoint_id = uuid::Uuid::new_v4().to_string();
+    let parent_checkpoint_id = branch.forked_from_checkpoint_id.clone();
+    let metadata = serde_json::to_string(&json!({
+        "plugin_projection": true,
+        "plugin_id": plugin,
+        "step": data
+            .messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .count(),
+        "tools_used": [],
+    }))
+    .map_err(|error| error.to_string())?;
+    memory
+        .create_checkpoint(
+            conv_id.clone(),
+            checkpoint_id.clone(),
+            parent_checkpoint_id,
+            metadata,
+            &data,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    memory
+        .set_branch_head(branch_id.clone(), checkpoint_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    if selected_branch {
+        memory
+            .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    drop(memory_guard);
+    if selected_branch {
+        runtime
+            .state()
+            .conversation_snapshots
+            .lock()
+            .await
+            .insert(conv_id.clone(), data);
+    }
+    Ok(json!({
+        "conv_id": conv_id,
+        "branch_id": branch_id,
+        "checkpoint_id": checkpoint_id,
+        "persisted_in_active_run": false,
+    }))
 }
 
 async fn conversation_state(
@@ -473,6 +669,20 @@ async fn conversation_state(
     args: &Value,
 ) -> Result<Value, String> {
     let conv_id = required_string(args, "conv_id")?;
+    let requested_branch_id = match args.get("branch_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let branch_id = value
+                .as_str()
+                .ok_or_else(|| "plugin host argument 'branch_id' is invalid".to_string())?
+                .trim()
+                .to_string();
+            if branch_id.is_empty() {
+                return Err("plugin host argument 'branch_id' must be non-empty".to_string());
+            }
+            Some(branch_id)
+        }
+    };
     let (title, workspace, role_id, branch_id, durable) = {
         let memory = runtime.state().conversation_memory.lock().await;
         let Some(memory) = memory.as_ref() else {
@@ -494,30 +704,56 @@ async fn conversation_state(
             .get_branches(conv_id.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let branch_id = branches
-            .iter()
-            .find(|branch| branch.head_checkpoint_id == active_tip)
-            .or_else(|| branches.first())
-            .map(|branch| branch.id.clone());
-        let durable = match active_tip {
-            Some(checkpoint_id) => memory
-                .get_checkpoint(checkpoint_id)
+        let selected_branch = if let Some(requested) = requested_branch_id.as_deref() {
+            Some(
+                branches
+                    .iter()
+                    .find(|branch| branch.id == requested)
+                    .ok_or_else(|| "conversation branch was not found".to_string())?,
+            )
+        } else {
+            branches
+                .iter()
+                .find(|branch| branch.head_checkpoint_id == active_tip)
+                .or_else(|| branches.first())
+        };
+        let branch_id = selected_branch.map(|branch| branch.id.clone());
+        let durable = if let Some(branch) = selected_branch {
+            memory
+                .get_interrupt_resume_checkpoint(conv_id.clone(), Some(branch.id.clone()))
                 .await
-                .map_err(|error| error.to_string())?,
-            None => memory
-                .get_latest_checkpoint(conv_id.clone())
-                .await
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| error.to_string())?
+        } else if requested_branch_id.is_some() {
+            None
+        } else {
+            match active_tip {
+                Some(checkpoint_id) => memory
+                    .get_checkpoint(checkpoint_id)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                None => memory
+                    .get_latest_checkpoint(conv_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            }
         };
         (title, workspace, role_id, branch_id, durable)
     };
-    let live = runtime
-        .state()
-        .conversation_snapshots
-        .lock()
-        .await
-        .get(&conv_id)
-        .cloned();
+    // The live cache is keyed only by conversation for the provider's active
+    // run. Once a package asks for an explicit branch, that cache cannot prove
+    // it belongs to the requested branch, so use the branch head's durable
+    // checkpoint instead of combining sibling-branch state.
+    let live = if requested_branch_id.is_none() {
+        runtime
+            .state()
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&conv_id)
+            .cloned()
+    } else {
+        None
+    };
     let (checkpoint_id, snapshot) = match (durable, live) {
         (Some((meta, _)), Some(snapshot)) => (Some(meta.checkpoint_id), Some(snapshot)),
         (Some((meta, snapshot)), None) => (Some(meta.checkpoint_id), Some(snapshot)),
@@ -542,6 +778,7 @@ async fn conversation_state(
         "branch_id": branch_id,
         "checkpoint_id": checkpoint_id,
         "phase": snapshot.as_ref().and_then(|value| value.phase),
+        "flow": snapshot.as_ref().and_then(|value| value.flow.clone()),
         "messages": messages,
     }))
 }
@@ -594,35 +831,89 @@ struct PluginAgentInput {
     user_message_id: Option<String>,
     #[serde(default, alias = "assistantMessageId")]
     assistant_message_id: Option<String>,
+    /// A package-owned display projection. The Runtime stores and transports
+    /// it opaquely; it never applies domain semantics to this value.
+    #[serde(default)]
+    flow: Option<crate::plugin_flow::FlowState>,
+    /// Continuation prompts are model-visible but hidden from the normal
+    /// transcript. Only the authenticated package can request this boundary.
+    #[serde(default)]
+    hidden: bool,
 }
 
 impl PluginAgentInput {
-    fn into_request(self) -> Result<AgentInputRequest, String> {
+    fn into_request(
+        self,
+    ) -> Result<
+        (
+            AgentInputRequest,
+            bool,
+            Option<crate::plugin_flow::FlowState>,
+        ),
+        String,
+    > {
+        let hidden = self.hidden;
+        let flow = self.flow;
         let conv_id = self.conv_id.trim().to_string();
         let text = self.text.trim().to_string();
         if conv_id.is_empty() || text.is_empty() {
             return Err("agent request requires non-empty conv_id and text".to_string());
         }
-        Ok(AgentInputRequest {
-            conv_id,
-            text,
-            parent_checkpoint_id: self.parent_checkpoint_id,
-            branch_id: self.branch_id,
-            attachments: self.attachments,
-            contexts: self.contexts,
-            model_binding: self.model_binding,
-            user_message_id: self.user_message_id,
-            assistant_message_id: self.assistant_message_id,
-        })
+        Ok((
+            AgentInputRequest {
+                conv_id,
+                text,
+                parent_checkpoint_id: self.parent_checkpoint_id,
+                branch_id: self.branch_id,
+                attachments: self.attachments,
+                contexts: self.contexts,
+                model_binding: self.model_binding,
+                user_message_id: self.user_message_id,
+                assistant_message_id: self.assistant_message_id,
+            },
+            hidden,
+            flow,
+        ))
     }
 }
 
-fn parse_agent_input(args: &Value, operation: &str) -> Result<(AgentInputRequest, bool), String> {
+fn parse_agent_input(
+    args: &Value,
+    operation: &str,
+    plugin: &str,
+) -> Result<
+    (
+        AgentInputRequest,
+        bool,
+        bool,
+        Option<crate::plugin_flow::FlowState>,
+    ),
+    String,
+> {
     let source = args.get("request").cloned().unwrap_or_else(|| args.clone());
     let request: PluginAgentInput = serde_json::from_value(source)
         .map_err(|error| format!("{operation} request is invalid: {error}"))?;
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
-    Ok((request.into_request()?, wait))
+    let (request, hidden, flow) = request.into_request()?;
+    let flow = flow
+        .map(|flow| validate_plugin_flow_projection(plugin, flow))
+        .transpose()?;
+    Ok((request, wait, hidden, flow))
+}
+
+fn validate_plugin_flow_projection(
+    plugin: &str,
+    flow: crate::plugin_flow::FlowState,
+) -> Result<crate::plugin_flow::FlowState, String> {
+    match &flow {
+        crate::plugin_flow::FlowState::Plugin(state) if state.plugin_id == plugin => Ok(flow),
+        crate::plugin_flow::FlowState::Plugin(_) => {
+            Err("agent request flow projection belongs to another plugin".to_string())
+        }
+        crate::plugin_flow::FlowState::Legacy { .. } => {
+            Err("agent request flow projection must use kind 'plugin'".to_string())
+        }
+    }
 }
 
 fn plugin_event_name(plugin: &str, requested: &str) -> Result<String, String> {
@@ -654,6 +945,155 @@ fn plugin_event_name(plugin: &str, requested: &str) -> Result<String, String> {
             .ok_or_else(|| "event.emit name belongs to another plugin".to_string());
     }
     Ok(format!("{prefix}{name}"))
+}
+
+/// Shared lifecycle events are consumed by the host UI, so their payload must
+/// carry the same authenticated identity as the bearer token.  The nested
+/// projection identity is checked when present as well; the Runtime still
+/// leaves every other field opaque to the package.
+fn validate_plugin_event_payload(
+    plugin: &str,
+    event_name: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    if !matches!(
+        event_name,
+        "plugin-flow-updated" | "plugin-flow-iteration-started" | "subagent-started"
+    ) {
+        return Ok(payload);
+    }
+    let object = payload
+        .as_object()
+        .ok_or_else(|| "shared plugin event payload must be a JSON object".to_string())?;
+    let payload_plugin = object
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if payload_plugin != Some(plugin) {
+        return Err("shared plugin event payload identity mismatch".to_string());
+    }
+    let branch_id = object
+        .get("branch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if branch_id.is_none() {
+        return Err("shared plugin event payload requires branch_id".to_string());
+    }
+    if event_name == "plugin-flow-updated" {
+        for field in ["flow_id", "status"] {
+            let value = object
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if value.is_none() {
+                return Err(format!("plugin-flow-updated payload requires {field}"));
+            }
+        }
+        let flow = object
+            .get("flow")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "plugin-flow-updated payload requires flow".to_string())?;
+        if flow.get("kind").and_then(Value::as_str) != Some("plugin") {
+            return Err("plugin-flow-updated payload must use kind 'plugin'".to_string());
+        }
+        let state = flow
+            .get("state")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "plugin-flow-updated payload requires an object state".to_string())?;
+        let state_plugin = state
+            .get("plugin_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if state_plugin != Some(plugin) {
+            return Err("plugin flow event projection belongs to another plugin".to_string());
+        }
+    }
+    Ok(payload)
+}
+
+async fn submit_plugin_wake(
+    runtime: Arc<OpenAgentRuntime>,
+    request: AgentInputRequest,
+    plugin_id: String,
+    hidden: bool,
+    flow: Option<crate::plugin_flow::FlowState>,
+) -> Result<openagent_protocol::SubmissionOutcome, String> {
+    let mut attempts = 0u32;
+    loop {
+        let mut submission = request.clone();
+        resolve_plugin_branch_parent(&runtime, &mut submission).await?;
+        let result = OpenAgentFacade::new(runtime.clone())
+            .submit_plugin_agent_input(
+                submission,
+                crate::commands::PluginAgentOptions {
+                    plugin_id: plugin_id.clone(),
+                    hidden,
+                    flow: flow.clone(),
+                    display_text: None,
+                },
+            )
+            .await;
+        match result {
+            Err(error) if error.contains("already active") => {
+                let Some((next_attempt, delay)) = next_busy_wake_retry(attempts) else {
+                    return Err(error);
+                };
+                attempts = next_attempt;
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// A package may omit `parent_checkpoint_id` when it names a branch. Resolve
+/// that branch's current head at the last possible moment, after any busy-run
+/// retry, so a queued wake continues the turn that just finished instead of
+/// replaying an older branch tip. A branch without a head is a valid root turn.
+async fn resolve_plugin_branch_parent(
+    runtime: &Arc<OpenAgentRuntime>,
+    request: &mut AgentInputRequest,
+) -> Result<(), String> {
+    if request.parent_checkpoint_id.is_some() {
+        return Ok(());
+    }
+    let Some(branch_id) = request.branch_id.as_deref() else {
+        return Ok(());
+    };
+    let memory = runtime.state().conversation_memory.lock().await;
+    let Some(memory) = memory.as_ref() else {
+        return Err("conversation storage is unavailable".to_string());
+    };
+    let branch = memory
+        .get_branches(request.conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "agent request branch was not found".to_string())?;
+    apply_branch_head(request, branch.head_checkpoint_id);
+    Ok(())
+}
+
+fn apply_branch_head(request: &mut AgentInputRequest, branch_head: Option<String>) {
+    if request.parent_checkpoint_id.is_none() {
+        request.parent_checkpoint_id = branch_head;
+    }
+}
+
+fn next_busy_wake_retry(attempts: u32) -> Option<(u32, std::time::Duration)> {
+    if attempts >= MAX_WAKE_RETRIES {
+        return None;
+    }
+    let next_attempt = attempts + 1;
+    Some((
+        next_attempt,
+        std::time::Duration::from_millis((100 + next_attempt * 100).min(1500) as u64),
+    ))
 }
 
 async fn dispatch(
@@ -694,28 +1134,33 @@ async fn dispatch(
         "branch.list" => branch_list(runtime, &args).await,
         "branch.head.set" => branch_set_head(runtime, &args).await,
         "branch.active.set" => branch_set_active(runtime, &args).await,
+        "conversation.flow.set" => conversation_flow_set(runtime, &args, &plugin).await,
         "agent.submit" | "agent.wake" => {
-            let (request, wait) = parse_agent_input(&args, &operation)?;
+            let (request, wait, hidden, flow) = parse_agent_input(&args, &operation, &plugin)?;
             let conv_id = request.conv_id.clone();
+            let branch_id = request.branch_id.clone();
             if operation == "agent.wake" && !wait {
                 let runtime = runtime.clone();
                 let wake_conv_id = conv_id.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = OpenAgentFacade::new(runtime)
-                        .submit_agent_input(request)
-                        .await
+                    if let Err(error) =
+                        submit_plugin_wake(runtime, request, plugin, hidden, flow).await
                     {
                         tracing::warn!(%error, conv_id = %wake_conv_id, "plugin agent wake failed");
                     }
                 });
                 Ok(json!({ "accepted": true, "conv_id": conv_id }))
             } else {
-                let outcome = OpenAgentFacade::new(runtime.clone())
-                    .submit_agent_input(request)
-                    .await?;
+                let outcome =
+                    submit_plugin_wake(runtime.clone(), request, plugin.clone(), hidden, flow)
+                        .await?;
                 let state = conversation_state(
                     runtime,
-                    &json!({ "plugin_id": plugin, "conv_id": conv_id }),
+                    &json!({
+                        "plugin_id": plugin,
+                        "conv_id": conv_id,
+                        "branch_id": branch_id,
+                    }),
                 )
                 .await?;
                 Ok(json!({ "accepted": true, "outcome": outcome, "state": state }))
@@ -738,7 +1183,11 @@ async fn dispatch(
         "event.emit" => {
             let name: String = arg(&args, "name")?;
             let name = plugin_event_name(&plugin, &name)?;
-            let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+            let payload = validate_plugin_event_payload(
+                &plugin,
+                &name,
+                args.get("payload").cloned().unwrap_or(Value::Null),
+            )?;
             if serde_json::to_vec(&payload)
                 .map_err(|error| error.to_string())?
                 .len()
@@ -772,8 +1221,9 @@ pub fn append_environment(
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed, authenticated_plugin, bind_plugin_identity, parse_agent_input, plugin_event_name,
-        PluginBridgeConfig, BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR,
+        allowed, apply_branch_head, authenticated_plugin, bind_plugin_identity,
+        next_busy_wake_retry, parse_agent_input, plugin_event_name, validate_plugin_event_payload,
+        PluginBridgeConfig, BRIDGE_ENV_TOKEN, IDENTITY_MISMATCH_ERROR, MAX_WAKE_RETRIES,
     };
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
@@ -786,6 +1236,7 @@ mod tests {
         assert!(allowed("plugin-b", "roles.list"));
         assert!(allowed("plugin-c", "agent.wake"));
         assert!(allowed("plugin-d", "conversation.create"));
+        assert!(allowed("plugin-e", "conversation.flow.set"));
         assert!(!allowed("plugin-d", "filesystem.read"));
     }
 
@@ -838,7 +1289,7 @@ mod tests {
 
     #[test]
     fn bridge_accepts_snake_case_agent_wake_requests_and_async_wait() {
-        let (request, wait) = parse_agent_input(
+        let (request, wait, hidden, flow) = parse_agent_input(
             &json!({
                 "conv_id": "child",
                 "text": "continue",
@@ -847,12 +1298,121 @@ mod tests {
                 "wait": false,
             }),
             "agent.wake",
+            "demo",
         )
         .expect("snake_case requests are part of the plugin contract");
         assert_eq!(request.conv_id, "child");
         assert_eq!(request.branch_id.as_deref(), Some("branch"));
         assert_eq!(request.parent_checkpoint_id.as_deref(), Some("checkpoint"));
         assert!(!wait, "wait=false must select the asynchronous wake path");
+        assert!(!hidden);
+        assert!(flow.is_none());
+    }
+
+    #[test]
+    fn branch_wake_uses_the_latest_head_only_when_parent_is_omitted() {
+        let mut request = openagent_protocol::AgentInputRequest {
+            conv_id: "conversation".into(),
+            text: "continue".into(),
+            parent_checkpoint_id: None,
+            branch_id: Some("branch".into()),
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: None,
+            assistant_message_id: None,
+        };
+        apply_branch_head(&mut request, Some("latest".into()));
+        assert_eq!(request.parent_checkpoint_id.as_deref(), Some("latest"));
+
+        let mut explicit = request.clone();
+        explicit.parent_checkpoint_id = Some("explicit".into());
+        apply_branch_head(&mut explicit, Some("newer".into()));
+        assert_eq!(explicit.parent_checkpoint_id.as_deref(), Some("explicit"));
+
+        let mut root = request;
+        root.parent_checkpoint_id = None;
+        apply_branch_head(&mut root, None);
+        assert!(root.parent_checkpoint_id.is_none());
+    }
+
+    #[test]
+    fn bridge_accepts_hidden_owned_package_projections() {
+        let (request, wait, hidden, flow) = parse_agent_input(
+            &json!({
+                "request": {
+                    "conversation_id": "child",
+                    "text": "continue privately",
+                    "hidden": true,
+                    "flow": {
+                        "kind": "plugin",
+                        "state": {
+                            "plugin_id": "demo",
+                            "flow_id": "plugin:demo:run",
+                            "title": "Demo",
+                            "status": "running",
+                            "items": []
+                        }
+                    }
+                },
+                "wait": false
+            }),
+            "agent.wake",
+            "demo",
+        )
+        .expect("a package may carry its own hidden continuation projection");
+        assert_eq!(request.conv_id, "child");
+        assert!(!wait);
+        assert!(hidden);
+        assert!(flow.is_some());
+    }
+
+    #[test]
+    fn bridge_rejects_cross_package_and_legacy_projections() {
+        let cross_package = parse_agent_input(
+            &json!({
+                "conv_id": "child",
+                "text": "continue",
+                "flow": {
+                    "kind": "plugin",
+                    "state": {
+                        "plugin_id": "other",
+                        "flow_id": "plugin:other:run",
+                        "title": "Other",
+                        "status": "running"
+                    }
+                }
+            }),
+            "agent.submit",
+            "demo",
+        )
+        .expect_err("a package cannot project another package's state");
+        assert!(cross_package.contains("belongs to another plugin"));
+
+        let legacy = parse_agent_input(
+            &json!({
+                "conv_id": "child",
+                "text": "continue",
+                "flow": { "kind": "graph", "state": { "status": "running" } }
+            }),
+            "agent.submit",
+            "demo",
+        )
+        .expect_err("new package calls must use the generic projection shape");
+        assert!(legacy.contains("must use kind 'plugin'"));
+    }
+
+    #[test]
+    fn busy_wake_retry_stops_at_the_documented_boundary() {
+        let mut attempts = 0;
+        for expected in 1..=MAX_WAKE_RETRIES {
+            let (next, delay) = next_busy_wake_retry(attempts).expect("retry remains available");
+            assert_eq!(next, expected);
+            assert!(delay >= std::time::Duration::from_millis(200));
+            assert!(delay <= std::time::Duration::from_millis(1500));
+            attempts = next;
+        }
+        assert!(next_busy_wake_retry(attempts).is_none());
     }
 
     #[test]
@@ -870,6 +1430,53 @@ mod tests {
             plugin_event_name("demo", "subagent-started").unwrap(),
             "subagent-started"
         );
+    }
+
+    #[test]
+    fn shared_plugin_events_require_authenticated_payload_identity() {
+        let payload = validate_plugin_event_payload(
+            "demo",
+            "plugin-flow-updated",
+            json!({
+                "plugin_id": "demo",
+                "branch_id": "branch",
+                "flow_id": "plugin:demo:run",
+                "status": "running",
+                "flow": { "kind": "plugin", "state": { "plugin_id": "demo", "opaque": true } }
+            }),
+        )
+        .expect("matching identities are accepted");
+        assert_eq!(payload["plugin_id"], "demo");
+
+        let missing = validate_plugin_event_payload(
+            "demo",
+            "plugin-flow-updated",
+            json!({ "plugin_id": "demo" }),
+        )
+        .expect_err("shared events cannot omit their branch");
+        assert!(missing.contains("branch_id"));
+
+        let missing_plugin = validate_plugin_event_payload(
+            "demo",
+            "plugin-flow-updated",
+            json!({ "branch_id": "branch" }),
+        )
+        .expect_err("shared events cannot omit their owner");
+        assert!(missing_plugin.contains("identity"));
+
+        let nested = validate_plugin_event_payload(
+            "demo",
+            "plugin-flow-updated",
+            json!({
+                "plugin_id": "demo",
+                "branch_id": "branch",
+                "flow_id": "plugin:demo:run",
+                "status": "running",
+                "flow": { "kind": "plugin", "state": { "plugin_id": "other" } }
+            }),
+        )
+        .expect_err("a package cannot project another package's state");
+        assert!(nested.contains("another plugin"));
     }
 
     #[test]

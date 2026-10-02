@@ -9,7 +9,7 @@ not select Tauri commands, HTTP routes, or event sources.
 | Layer | Location | Responsibility |
 | --- | --- | --- |
 | Protocol contracts | `rust/openagent-protocol` | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies |
-| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, Goal/Graph, runtime events, development APIs, and remote gateway |
+| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, generic plugin capabilities, runtime events, development APIs, and remote gateway |
 | Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
 | Runtime sidecar | `rust/openagent-server` | Runs the application backend as the Tauri host's supervised authenticated HTTP/JSON process |
 | Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
@@ -60,8 +60,10 @@ The runtime composes built-in, MCP, and delegated-role Agent tools through one
 execution boundary. Non-terminal, non-interrupt tools expose an optional
 `execution_timeout_secs` argument (60 seconds by default, 600 seconds maximum),
 which the runtime removes before dispatch and enforces around the tool future.
-Background-start tools such as `create_goal_graph` omit this argument because
-their detached work has a separate lifecycle.
+Package-owned orchestration is started by the package command or MCP server and
+uses the authenticated host bridge for detached work. The Runtime does not
+register a Goal, Graph, Group, or other domain tool and does not run its loop;
+ordinary Runtime-owned tools keep the timeout contract above.
 
 Plugin-owned tools are mounted directly into the role-scoped Rig tool definition
 set. Ordinary MCP tools remain in a deferred candidate catalog and the initial
@@ -98,7 +100,8 @@ persist terminal output beyond the owning Runtime process.
 
 Graph-like orchestration is package-owned. A plugin persists its topology and
 reducers under `PLUGIN_DATA`, creates child conversations and branches through
-the common host bridge, and wakes agents through `agent.wake`. The Runtime only
+the common host bridge, persists opaque projections through
+`conversation.flow.set`, and wakes agents through `agent.wake`. The Runtime only
 persists the package's optional display projection, applies inherited
 cancellation, and exposes the ordinary agent execution boundary. A plugin may
 offer its own polling or read operation; the host does not create a hidden
@@ -206,7 +209,7 @@ loads the verified replacement into its live Runtime without process restart.
 
 The shared cross-transport surface currently covers:
 
-- raw Agent input, including canonical chat, package-owned commands/flows, and
+- raw Agent input, including canonical chat and package-owned commands, and
   `/compact` routing;
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
@@ -226,7 +229,7 @@ The shared cross-transport surface currently covers:
 
 | Product capability | Tauri transport | HTTP transport |
 | --- | --- | --- |
-| Chat, `/compact`, and package-owned flows | Typed command | Authenticated run endpoint |
+| Chat, `/compact`, and package-owned commands | Typed command | Authenticated run endpoint |
 | Live response and terminal state | Typed Tauri events | Conversation-scoped SSE |
 | Conversation create/list/update/delete/cancel | Typed commands | REST resources |
 | Durable history, branch switching, edit-and-fork | Typed commands | Conversation history and branch endpoints |
@@ -262,10 +265,11 @@ desktop access.
   lengths match the label count. Keep both English and Chinese prompt variants
   aligned whenever the rendered component grammar changes.
 - `submit_agent_input` remains the single raw-input route. Adapters never
-  choose a package flow or domain implementation themselves.
-- `chat_group_start` cannot create a member for the active role. The runtime
-  rejects that self-membership before creating the child conversation, while
-  a primary conversation or a different role may start the group.
+  choose a package command implementation or domain implementation themselves.
+- Group, Goal, and Graph operations are package-owned. Their reducers and
+  membership or dependency rules run in the package process; the Runtime only
+  validates the authenticated bridge request and persists generic conversation,
+  branch, checkpoint, cancellation, and event state.
 - Saved roles are global and may narrow their execution resources to selected
   global skills and MCP servers. The save boundary rejects non-global skill
   associations. Both associations are exhaustive allowlists for exactly what a

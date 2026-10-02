@@ -315,15 +315,18 @@ pub(super) async fn resume_interrupted_chat_impl(
             match crate::tools::ACTIVE_CONV_ID
                 .scope(
                     conv_id.clone(),
-                    crate::tools::ACTIVE_BRANCH_ID.scope(branch_id.clone(), async {
-                        let result = tool_server
-                            .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
-                            .await;
-                        match result.error() {
-                            Some(error) => Err(error.clone()),
-                            None => Ok(result.output().render()),
-                        }
-                    }),
+                    crate::tools::ACTIVE_BRANCH_ID.scope(
+                        branch_id.clone(),
+                        crate::tools::ACTIVE_WORKSPACE.scope(workspace.clone(), async {
+                            let result = tool_server
+                                .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
+                                .await;
+                            match result.error() {
+                                Some(error) => Err(error.clone()),
+                                None => Ok(result.output().render()),
+                            }
+                        }),
+                    ),
                 )
                 .await
             {
@@ -465,6 +468,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                 serde_json::json!({
                     "conv_id": conv_id,
                     "checkpoint_id": checkpoint_id,
+                    "branch_id": branch_id,
                     "metadata": metadata_fields,
                     "file_change_ids": []
                 }),
@@ -597,6 +601,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": approval_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": approval_metadata_fields,
                 "file_change_ids": approval_checkpoint_payload.file_change_ids
             }),
@@ -763,49 +768,52 @@ pub(super) async fn resume_interrupted_chat_impl(
             conv_id.clone(),
             crate::tools::ACTIVE_BRANCH_ID.scope(
                 branch_id.clone(),
-                crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
-                    prompt_checkpoint_writer.clone(),
-                    async {
-                        with_runtime_completion_model!(
-                            state,
-                            &chat_agent,
-                            Some(runtime.state().events.clone()),
-                            |model| {
-                                let agent_builder = rig::agent::AgentBuilder::new(model)
-                                    .preamble(system_prompt.as_str())
-                                    .add_hook(chat_lifecycle_hook.clone())
-                                    .tool_server_handle(tool_server_handle);
-                                let agent_builder = if let Some(params) =
-                                    chat_agent.reasoning_additional_params()
-                                {
-                                    agent_builder.additional_params(params)
-                                } else {
-                                    agent_builder
-                                };
-                                let agent = agent_builder.build();
-                                stream_chat_agent_tracked!(
-                                    runtime.as_ref(),
-                                    &conv_id,
-                                    agent,
-                                    prompt_message.clone(),
-                                    response.as_str(),
-                                    provider_history.iter().cloned(),
-                                    cancel_flag,
-                                    snapshot_q,
-                                    pending_fc,
-                                    tools_used,
-                                    &checkpoint_id,
-                                    config::configured_agent_max_turns(&config),
-                                    &config,
-                                    &chat_agent,
-                                    &system_prompt,
-                                    context_compaction_threshold,
-                                    prompt_checkpoint_writer,
-                                    chat_lifecycle_hook
-                                )
-                            }
-                        )
-                    },
+                crate::tools::ACTIVE_WORKSPACE.scope(
+                    workspace.clone(),
+                    crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
+                        prompt_checkpoint_writer.clone(),
+                        async {
+                            with_runtime_completion_model!(
+                                state,
+                                &chat_agent,
+                                Some(runtime.state().events.clone()),
+                                |model| {
+                                    let agent_builder = rig::agent::AgentBuilder::new(model)
+                                        .preamble(system_prompt.as_str())
+                                        .add_hook(chat_lifecycle_hook.clone())
+                                        .tool_server_handle(tool_server_handle);
+                                    let agent_builder = if let Some(params) =
+                                        chat_agent.reasoning_additional_params()
+                                    {
+                                        agent_builder.additional_params(params)
+                                    } else {
+                                        agent_builder
+                                    };
+                                    let agent = agent_builder.build();
+                                    stream_chat_agent_tracked!(
+                                        runtime.as_ref(),
+                                        &conv_id,
+                                        agent,
+                                        prompt_message.clone(),
+                                        response.as_str(),
+                                        provider_history.iter().cloned(),
+                                        cancel_flag,
+                                        snapshot_q,
+                                        pending_fc,
+                                        tools_used,
+                                        &checkpoint_id,
+                                        config::configured_agent_max_turns(&config),
+                                        &config,
+                                        &chat_agent,
+                                        &system_prompt,
+                                        context_compaction_threshold,
+                                        prompt_checkpoint_writer,
+                                        chat_lifecycle_hook
+                                    )
+                                }
+                            )
+                        },
+                    ),
                 ),
             ),
         )
@@ -895,6 +903,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": emitted_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": { "step": step, "tools_used": tools_used },
                 "file_change_ids": file_change_ids,
             }),

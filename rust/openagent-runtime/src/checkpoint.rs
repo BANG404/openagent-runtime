@@ -298,6 +298,8 @@ fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
             matches!(
                 tag,
                 AgentMessageTag::ContextCompaction
+                    | AgentMessageTag::PluginCommandInput
+                    | AgentMessageTag::QueuedUserMessage
                     | AgentMessageTag::ChatGroupMention
                     | AgentMessageTag::GoalContinuation
                     | AgentMessageTag::GraphContinuation
@@ -333,9 +335,9 @@ pub struct CheckpointData {
     pub file_change_ids: Vec<String>,
     /// Terminal or recovery status for this complete message snapshot.
     pub phase: Option<CheckpointPhase>,
-    /// Branch-local autonomous flow state. This snapshot field is the sole
-    /// authority for Goal and Graph progress; provider prompts and UI badges
-    /// are projections of it.
+    /// Branch-local package projection. The Runtime carries this opaque display
+    /// value for every plugin; it does not own a Goal, Graph, or other domain
+    /// reducer. Older Goal/Graph payloads remain readable for compatibility.
     pub flow: Option<crate::plugin_flow::FlowState>,
 }
 
@@ -565,16 +567,18 @@ impl CheckpointMessage {
     pub(crate) fn apply_builtin_plugin_policy(&mut self) {
         for tag in &self.tags {
             let raw_tag = tag.as_str();
-            let Some(owner) = crate::agent_plugins::builtin_message_owner(raw_tag) else {
-                continue;
-            };
-            let namespaced = format!("plugin:{owner}:{raw_tag}");
-            if !self.plugin_tags.contains(&namespaced) {
-                self.plugin_tags.push(namespaced);
+            let owner = crate::agent_plugins::builtin_message_owner(raw_tag);
+            if let Some(owner) = owner {
+                let namespaced = format!("plugin:{owner}:{raw_tag}");
+                if !self.plugin_tags.contains(&namespaced) {
+                    self.plugin_tags.push(namespaced);
+                }
             }
-            let visibility = tag.visibility();
-            self.plugin_user_visible &= visibility.user_visible;
-            self.plugin_model_visible &= visibility.model_visible;
+            if owner.is_some() || matches!(*tag, AgentMessageTag::PluginCommandInput) {
+                let visibility = tag.visibility();
+                self.plugin_user_visible &= visibility.user_visible;
+                self.plugin_model_visible &= visibility.model_visible;
+            }
         }
     }
 
@@ -590,6 +594,13 @@ impl CheckpointMessage {
                 self.tags.push(tag);
             }
         }
+        for tag in display.plugin_tags {
+            if !self.plugin_tags.contains(&tag) {
+                self.plugin_tags.push(tag);
+            }
+        }
+        self.plugin_user_visible &= display.plugin_user_visible;
+        self.plugin_model_visible &= display.plugin_model_visible;
         self.apply_builtin_plugin_policy();
     }
 }
@@ -647,6 +658,8 @@ pub(crate) fn append_serializable_message(
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageTag {
     ContextCompaction,
+    PluginCommandInput,
+    QueuedUserMessage,
     ChatGroupMention,
     TerminalPoll,
     PluginFlowBootstrap,
@@ -684,7 +697,12 @@ impl AgentMessageTag {
                 user_visible: true,
                 model_visible: true,
             },
+            Self::PluginCommandInput => AgentMessageVisibility {
+                user_visible: true,
+                model_visible: false,
+            },
             Self::ChatGroupMention
+            | Self::QueuedUserMessage
             | Self::PluginFlowContinuation
             | Self::GoalContinuation
             | Self::GraphContinuation
@@ -706,6 +724,8 @@ impl AgentMessageTag {
     fn as_str(self) -> &'static str {
         match self {
             Self::ContextCompaction => "context_compaction",
+            Self::PluginCommandInput => "plugin_command_input",
+            Self::QueuedUserMessage => "queued_user_message",
             Self::ChatGroupMention => "chat_group_mention",
             Self::TerminalPoll => "terminal_poll",
             Self::PluginFlowBootstrap => "plugin_flow_bootstrap",
@@ -2597,25 +2617,35 @@ mod checkpoint_message_tests {
             messages: Vec::new(),
             file_change_ids: Vec::new(),
             phase: Some(CheckpointPhase::BeforeCompletion),
-            flow: Some(crate::plugin_flow::plugin_state(
-                "goal",
-                "plugin:goal:goal",
-                "finish the migration",
-                "running",
-            )),
+            flow: Some(
+                crate::plugin_flow::plugin_projection(
+                    "demo-workflow",
+                    serde_json::json!({
+                        "plugin_id": "demo-workflow",
+                        "flow_id": "plugin:demo-workflow:run",
+                        "title": "finish the migration",
+                        "package_status": "running",
+                    }),
+                )
+                .unwrap(),
+            ),
         };
 
         let encoded = serde_json::to_string(&checkpoint).expect("serialize checkpoint");
         let decoded: CheckpointData =
             serde_json::from_str(&encoded).expect("deserialize checkpoint");
 
-        assert!(matches!(
-            decoded.flow,
-            Some(crate::plugin_flow::FlowState::Plugin(crate::plugin_flow::PluginFlowState {
-                title,
-                ..
-            })) if title == "finish the migration"
-        ));
+        assert_eq!(
+            decoded
+                .flow
+                .as_ref()
+                .and_then(|flow| match flow {
+                    crate::plugin_flow::FlowState::Plugin(state) => state.state().get("title"),
+                    crate::plugin_flow::FlowState::Legacy { .. } => None,
+                })
+                .and_then(serde_json::Value::as_str),
+            Some("finish the migration")
+        );
     }
 
     #[test]

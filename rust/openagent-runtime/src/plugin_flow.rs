@@ -1,71 +1,42 @@
-//! Generic checkpoint projection for package-owned Agent Plugin flows.
+//! Opaque checkpoint projection for package-owned Agent Plugin state.
 //!
-//! Goal and Graph are implemented by their packages. The Runtime only persists
-//! the package's display projection and carries unknown legacy flow payloads as
-//! opaque data so upgrading the host does not destroy older checkpoints.
+//! A plugin may attach any JSON object to an Agent turn so its UI can recover
+//! progress from a checkpoint.  The Runtime only authenticates the owning
+//! package id and carries the value through serialization.  It does not know
+//! the package's status vocabulary, reducer, item schema, or completion rule.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RunStatus {
-    Running,
-    Completed,
-    Failed,
-    Blocked,
-    Cancelled,
-}
-
-impl RunStatus {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "running" => Some(Self::Running),
-            "completed" => Some(Self::Completed),
-            "failed" => Some(Self::Failed),
-            "blocked" => Some(Self::Blocked),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Blocked => "blocked",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Running)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PluginFlowState {
+    /// The authenticated package identity copied from the projection object.
     pub plugin_id: String,
-    pub flow_id: String,
-    pub title: String,
-    pub status: String,
-    #[serde(default)]
-    pub items: Vec<PluginFlowItem>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
+    /// The complete package-owned projection, including `plugin_id`.
+    pub state: Value,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-pub struct PluginFlowItem {
-    pub id: String,
-    pub label: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+impl PluginFlowState {
+    fn from_value(state: Value) -> Result<Self, String> {
+        let object = state
+            .as_object()
+            .ok_or_else(|| "plugin flow state must be a JSON object".to_string())?;
+        let plugin_id = object
+            .get("plugin_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "plugin flow state requires a non-empty plugin_id".to_string())?
+            .to_string();
+        Ok(Self { plugin_id, state })
+    }
+
+    pub fn state(&self) -> &Value {
+        &self.state
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FlowState {
     Plugin(PluginFlowState),
     /// A flow written by an older host. Its schema is owned by the old package
@@ -77,23 +48,11 @@ pub enum FlowState {
 }
 
 impl FlowState {
-    pub fn status(&self) -> RunStatus {
-        RunStatus::parse(&self.status_string()).unwrap_or(RunStatus::Running)
-    }
-
-    pub fn status_string(&self) -> String {
+    pub fn plugin_id(&self) -> Option<&str> {
         match self {
-            Self::Plugin(plugin) => plugin.status.clone(),
-            Self::Legacy { state, .. } => state
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("running")
-                .to_string(),
+            Self::Plugin(state) => Some(&state.plugin_id),
+            Self::Legacy { .. } => None,
         }
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        self.status().is_terminal()
     }
 }
 
@@ -103,8 +62,14 @@ impl Serialize for FlowState {
         S: Serializer,
     {
         let value = match self {
-            Self::Plugin(state) => serde_json::json!({ "kind": "plugin", "state": state }),
-            Self::Legacy { kind, state } => serde_json::json!({ "kind": kind, "state": state }),
+            Self::Plugin(state) => serde_json::json!({
+                "kind": "plugin",
+                "state": state.state,
+            }),
+            Self::Legacy { kind, state } => serde_json::json!({
+                "kind": kind,
+                "state": state,
+            }),
         };
         value.serialize(serializer)
     }
@@ -126,7 +91,7 @@ impl<'de> Deserialize<'de> for FlowState {
             .to_string();
         let state = object.get("state").cloned().unwrap_or(Value::Null);
         if kind == "plugin" {
-            serde_json::from_value(state)
+            PluginFlowState::from_value(state)
                 .map(Self::Plugin)
                 .map_err(serde::de::Error::custom)
         } else {
@@ -135,21 +100,15 @@ impl<'de> Deserialize<'de> for FlowState {
     }
 }
 
-/// Build a package-owned display state without giving the host a domain model.
-pub fn plugin_state(
-    plugin_id: impl Into<String>,
-    flow_id: impl Into<String>,
-    title: impl Into<String>,
-    status: impl Into<String>,
-) -> FlowState {
-    FlowState::Plugin(PluginFlowState {
-        plugin_id: plugin_id.into(),
-        flow_id: flow_id.into(),
-        title: title.into(),
-        status: status.into(),
-        items: Vec::new(),
-        summary: None,
-    })
+/// Build an opaque package projection after checking that it carries the
+/// authenticated package identity.  The package owns every other field.
+pub fn plugin_projection(plugin_id: impl Into<String>, state: Value) -> Result<FlowState, String> {
+    let plugin_id = plugin_id.into();
+    let parsed = PluginFlowState::from_value(state)?;
+    if parsed.plugin_id != plugin_id {
+        return Err("plugin flow state belongs to another plugin".to_string());
+    }
+    Ok(FlowState::Plugin(parsed))
 }
 
 #[cfg(test)]
@@ -158,11 +117,26 @@ mod tests {
 
     #[test]
     fn package_projection_round_trips_without_host_domain_fields() {
-        let state = plugin_state("goal", "plugin:goal:goal", "Ship it", "running");
-        let value = serde_json::to_value(&state).unwrap();
+        let state = serde_json::json!({
+            "plugin_id": "demo",
+            "opaque_status": "queued-by-package",
+            "custom": { "nodes": ["a", "b"] }
+        });
+        let flow = plugin_projection("demo", state.clone()).unwrap();
+        let value = serde_json::to_value(&flow).unwrap();
         assert_eq!(value["kind"], "plugin");
-        assert_eq!(value["state"]["plugin_id"], "goal");
-        assert_eq!(serde_json::from_value::<FlowState>(value).unwrap(), state);
+        assert_eq!(value["state"], state);
+        assert_eq!(serde_json::from_value::<FlowState>(value).unwrap(), flow);
+    }
+
+    #[test]
+    fn projection_rejects_a_cross_package_identity() {
+        let error = plugin_projection(
+            "demo",
+            serde_json::json!({ "plugin_id": "other", "state": "opaque" }),
+        )
+        .unwrap_err();
+        assert!(error.contains("another plugin"));
     }
 
     #[test]

@@ -30,6 +30,12 @@ struct StructuredHookOutput {
 #[derive(Serialize)]
 pub(crate) struct AutomationHookInvocation<'a> {
     pub conversation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_conv_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<&'a str>,
     pub run_id: &'a str,
     pub turn: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,32 +104,48 @@ async fn execute_hook(
     process_sandbox: Option<SharedProcessSandbox>,
     plugin_roots: Option<&AgentPluginRoots>,
     plugin_bridge: Option<crate::plugin_bridge::PluginBridgeConfig>,
+    plugin_launch: Option<crate::plugin_process_policy::PluginProcessLaunch>,
 ) -> Option<AutomationHookMessage> {
     let context = match &hook.action {
         AutomationHookAction::AgentMessage { message } => message.clone(),
         AutomationHookAction::Command { command } => {
             let started = std::time::Instant::now();
-            let plugin_env = hook
-                .id
-                .strip_prefix("plugin:")
-                .and_then(|value| value.split(':').next())
-                .filter(|plugin_id| !plugin_id.is_empty())
-                .map(|plugin_id| {
-                    plugin_bridge
-                        .as_ref()
-                        .map(|bridge| bridge.environment(plugin_id))
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
+            let (plugin_policy, plugin_env) = if let Some(plugin_id) = hook.plugin_id.as_deref() {
+                let Some(roots) = plugin_roots else {
+                    tracing::warn!(
+                        hook_id = hook.id,
+                        "plugin hook has no installed package roots"
+                    );
+                    return None;
+                };
+                let Some(launch) = plugin_launch.as_ref() else {
+                    tracing::warn!(hook_id = hook.id, "plugin hook has no launch policy");
+                    return None;
+                };
+                let Some(identity) = crate::agent_plugins::plugin_hook_identity(roots, plugin_id)
+                else {
+                    tracing::warn!(
+                        hook_id = hook.id,
+                        plugin = plugin_id,
+                        "plugin hook identity could not be resolved"
+                    );
+                    return None;
+                };
+                (
+                    Some(launch.resolve(&identity)),
+                    crate::agent_plugins::plugin_child_environment(
+                        &identity,
+                        plugin_bridge.as_ref(),
+                    ),
+                )
+            } else {
+                (None, Vec::new())
+            };
             let result = crate::terminal::run_automation_command(
                 &config,
                 &workspace,
                 process_sandbox.as_ref(),
-                // Hook commands are lifecycle configuration, so they keep
-                // inheriting the session profile; only the portable command
-                // catalog and the package daemon carry a resolved plugin
-                // policy.
-                None,
+                plugin_policy.as_ref(),
                 &plugin_env,
                 command,
                 payload.as_slice(),
@@ -268,12 +290,16 @@ pub(crate) async fn run_automation_hook_messages(
     if hooks.is_empty() {
         return Vec::new();
     }
-    let plugin_bridge = runtime_handle
-        .and_then(|handle| handle.get())
-        .and_then(|runtime| {
-            let bridge = runtime.state().plugin_bridge.clone();
-            bridge.ensure_started(Some(runtime))
-        });
+    let plugin_bridge = runtime_handle.and_then(|handle| handle.get());
+    let plugin_bridge_config = plugin_bridge.as_ref().and_then(|runtime| {
+        let bridge = runtime.state().plugin_bridge.clone();
+        bridge.ensure_started(Some(runtime.clone()))
+    });
+    let plugin_launch = if let Some(runtime) = plugin_bridge.as_ref() {
+        Some(runtime.state().plugin_process_launch().await)
+    } else {
+        None
+    };
 
     let payload = match serde_json::to_vec(&serde_json::json!({
         "hook_event_name": event_name(event),
@@ -294,7 +320,8 @@ pub(crate) async fn run_automation_hook_messages(
             workspace.clone(),
             process_sandbox.clone(),
             plugin_roots,
-            plugin_bridge.clone(),
+            plugin_bridge_config.clone(),
+            plugin_launch.clone(),
         )
     }))
     .await
@@ -329,12 +356,15 @@ pub(crate) async fn run_automation_hooks(
 
 #[cfg(test)]
 mod tests {
-    use super::{matches_hook, truncate_context, MAX_AGENT_CONTEXT_BYTES};
+    use super::{
+        matches_hook, truncate_context, AutomationHookInvocation, MAX_AGENT_CONTEXT_BYTES,
+    };
     use crate::config::{AutomationHookAction, AutomationHookConfig, AutomationHookEvent};
 
     fn hook(matcher: &str) -> AutomationHookConfig {
         AutomationHookConfig {
             id: "hook".into(),
+            plugin_id: None,
             name: String::new(),
             enabled: true,
             event: AutomationHookEvent::BeforeTool,
@@ -361,5 +391,27 @@ mod tests {
         let context = truncate_context("界".repeat(MAX_AGENT_CONTEXT_BYTES));
         assert!(context.len() <= MAX_AGENT_CONTEXT_BYTES + 40);
         assert!(context.ends_with("[automation hook output truncated]"));
+    }
+
+    #[test]
+    fn hook_payload_carries_branch_context_without_model_data() {
+        let payload = serde_json::to_value(AutomationHookInvocation {
+            conversation_id: "conversation",
+            branch_id: Some("branch"),
+            parent_conv_id: Some("parent"),
+            role_id: Some("role"),
+            run_id: "run",
+            turn: 2,
+            tool_name: None,
+            tool_use_id: None,
+            tool_input: None,
+            tool_response: None,
+        })
+        .expect("hook payload serializes");
+        assert_eq!(payload["conversation_id"], "conversation");
+        assert_eq!(payload["branch_id"], "branch");
+        assert_eq!(payload["parent_conv_id"], "parent");
+        assert_eq!(payload["role_id"], "role");
+        assert!(payload.get("prompt").is_none());
     }
 }

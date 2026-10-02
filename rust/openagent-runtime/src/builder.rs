@@ -139,7 +139,7 @@ impl RuntimeBuilder {
     pub fn build(self) -> Result<RuntimeBootstrap, RuntimeBuilderError> {
         let mut config_value = self.config;
         if let Some(roots) = self.agent_plugin_roots.as_ref() {
-            let enabled_plugins = config_value.agent_plugins_enabled.clone();
+            let enabled_plugins = crate::agent_plugins::enabled_plugin_map(&config_value);
             config_value.automation_hooks.extend(
                 crate::agent_plugins::automation_hooks_from_installed_plugins(
                     &roots.packages,

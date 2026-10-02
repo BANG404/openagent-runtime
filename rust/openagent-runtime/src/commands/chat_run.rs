@@ -208,6 +208,54 @@ pub(super) async fn send_chat_message_inner(
     .await
 }
 
+async fn branch_should_select_active_tip(
+    state: &AppState,
+    conv_id: &str,
+    branch_id: Option<&str>,
+    plugin_owned: bool,
+) -> Result<bool, String> {
+    let Some(branch_id) = branch_id else {
+        return Ok(true);
+    };
+    let memory = state.conversation_memory.lock().await;
+    let Some(memory) = memory.as_ref() else {
+        return Err("Conversation storage is unavailable".to_string());
+    };
+    let active_tip = memory
+        .get_active_branch_tip(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    let branches = memory
+        .get_branches(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    let branch = branches
+        .iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "agent request branch was not found".to_string())?;
+
+    if !plugin_owned {
+        // A user-created fork is selected by the composer before submission;
+        // its first turn should become the visible head just like an ordinary
+        // active branch.
+        return Ok(true);
+    }
+
+    // A normal conversation starts with one root branch whose head and active
+    // tip are both empty. A package child branch also starts empty, but its
+    // fork metadata identifies it as a background branch and keeps it from
+    // taking over the selected parent tip.
+    Ok(match (&active_tip, &branch.head_checkpoint_id) {
+        (Some(active), Some(head)) => active == head,
+        (None, None) => {
+            branch.parent_branch_id.is_none()
+                && branch.forked_from_checkpoint_id.is_none()
+                && branches.len() == 1
+        }
+        _ => false,
+    })
+}
+
 #[tracing::instrument(name = "chat_run", skip_all, fields(
     conv_id = %conv_id,
     chat.run.kind = run_kind,
@@ -238,6 +286,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let conv_id = conv_id;
     let parent_checkpoint_id = parent_checkpoint_id;
     let branch_id = branch_id;
+    let select_active_tip = branch_should_select_active_tip(
+        state,
+        &conv_id,
+        branch_id.as_deref(),
+        run_profile.plugin_owned,
+    )
+    .await?;
     let _run_guard = if let Some(guard) = run_profile.run_guard.take() {
         guard
     } else {
@@ -247,6 +302,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .await
             .map_err(|_| "A chat run is already active for this conversation".to_string())?
     };
+    state
+        .active_run_branches
+        .lock()
+        .await
+        .insert(conv_id.clone(), branch_id.clone());
     // Register this turn's cancellation immediately after acquiring its run
     // guard. Stop can arrive as soon as submit_agent_input is dispatched; no
     // configuration, role, storage, or provider preflight may open a race in
@@ -628,6 +688,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .collect(),
     )
     .with_branch_id(branch_id.clone())
+    .with_select_active_tip(select_active_tip)
     .with_assistant_message_id(backend_persistence.assistant_msg_id.clone())
     .with_provider_roles(provider_roles.clone());
     let preflight_compaction_needed = if config.context_compaction_enabled {
@@ -666,6 +727,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         prompt_checkpoint_writer
             .seed_initial_prompt(prompt.durable_message)
             .await;
+        if let Some(plugin_message) = run_profile.plugin_message.clone() {
+            prompt_checkpoint_writer
+                .tag_latest_text_user_with_plugin(
+                    plugin_message.tag,
+                    plugin_message.user_visible,
+                    plugin_message.model_visible,
+                )
+                .await;
+        }
         prompt_checkpoint_writer
             .persist(&prompt.provider_message, &stored_history)
             .await
@@ -770,6 +840,10 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         state.process_sandbox.clone(),
     )
     .with_plugin_roots(state.agent_plugin_roots.clone())
+    .with_conversation_context(
+        run_profile.parent_conv_id.clone(),
+        active_role.as_ref().map(|role| role.id.clone()),
+    )
     .with_mcp_app_context_store(state.mcp_app_model_context.clone());
     // ── Per-turn file-tracking state ──────────────────────────────────────────
 
@@ -906,15 +980,14 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         if !restoring_checkpoint && !request_restored_from_compaction {
             if let Some(prompt) = request_messages.last().cloned() {
                 prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
-                let flow_tag = (run_kind == "plugin-flow").then_some(
-                    if backend_persistence.user_msg.is_some() {
-                        AgentMessageTag::PluginFlowBootstrap
-                    } else {
-                        AgentMessageTag::PluginFlowContinuation
-                    },
-                );
-                if let Some(tag) = flow_tag {
-                    prompt_checkpoint_writer.tag_latest_text_user(tag).await;
+                if let Some(plugin_message) = run_profile.plugin_message.clone() {
+                    prompt_checkpoint_writer
+                        .tag_latest_text_user_with_plugin(
+                            plugin_message.tag,
+                            plugin_message.user_visible,
+                            plugin_message.model_visible,
+                        )
+                        .await;
                 }
             }
         }
@@ -978,55 +1051,58 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 conv_id.clone(),
                 crate::tools::ACTIVE_BRANCH_ID.scope(
                     branch_id.clone(),
-                    crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
-                        prompt_checkpoint_writer.clone(),
-                        async {
-                            with_runtime_completion_model!(
-                                state,
-                                attempt_agent,
-                                Some(runtime.state().events.clone()),
-                                |model| {
-                                    let agent_builder = rig::agent::AgentBuilder::new(model)
-                                        .preamble(system_prompt.as_str())
-                                        .add_hook(chat_lifecycle_hook.clone())
-                                        .tool_server_handle(tool_server_handle.clone());
-                                    let agent_builder = if let Some(params) =
-                                        attempt_agent.reasoning_additional_params()
-                                    {
-                                        agent_builder.additional_params(params)
-                                    } else {
-                                        agent_builder
-                                    };
-                                    let agent_builder =
-                                        if let Some(tool_choice) = tool_choice.clone() {
-                                            agent_builder.tool_choice(tool_choice)
+                    crate::tools::ACTIVE_WORKSPACE.scope(
+                        workspace.clone(),
+                        crate::tools::ACTIVE_CHECKPOINT_WRITER.scope(
+                            prompt_checkpoint_writer.clone(),
+                            async {
+                                with_runtime_completion_model!(
+                                    state,
+                                    attempt_agent,
+                                    Some(runtime.state().events.clone()),
+                                    |model| {
+                                        let agent_builder = rig::agent::AgentBuilder::new(model)
+                                            .preamble(system_prompt.as_str())
+                                            .add_hook(chat_lifecycle_hook.clone())
+                                            .tool_server_handle(tool_server_handle.clone());
+                                        let agent_builder = if let Some(params) =
+                                            attempt_agent.reasoning_additional_params()
+                                        {
+                                            agent_builder.additional_params(params)
                                         } else {
                                             agent_builder
                                         };
-                                    let agent = agent_builder.build();
-                                    stream_chat_agent_tracked!(
-                                        runtime.as_ref(),
-                                        &conv_id,
-                                        agent,
-                                        prompt_message.clone(),
-                                        text.as_str(),
-                                        attempt_history.iter().cloned(),
-                                        cancel_flag.clone(),
-                                        snapshot_q,
-                                        pending_fc,
-                                        tools_used,
-                                        &checkpoint_id,
-                                        max_turns,
-                                        &config,
-                                        attempt_agent,
-                                        &system_prompt,
-                                        attempt.context_compaction_threshold,
-                                        prompt_checkpoint_writer,
-                                        chat_lifecycle_hook
-                                    )
-                                }
-                            )
-                        },
+                                        let agent_builder =
+                                            if let Some(tool_choice) = tool_choice.clone() {
+                                                agent_builder.tool_choice(tool_choice)
+                                            } else {
+                                                agent_builder
+                                            };
+                                        let agent = agent_builder.build();
+                                        stream_chat_agent_tracked!(
+                                            runtime.as_ref(),
+                                            &conv_id,
+                                            agent,
+                                            prompt_message.clone(),
+                                            text.as_str(),
+                                            attempt_history.iter().cloned(),
+                                            cancel_flag.clone(),
+                                            snapshot_q,
+                                            pending_fc,
+                                            tools_used,
+                                            &checkpoint_id,
+                                            max_turns,
+                                            &config,
+                                            attempt_agent,
+                                            &system_prompt,
+                                            attempt.context_compaction_threshold,
+                                            prompt_checkpoint_writer,
+                                            chat_lifecycle_hook
+                                        )
+                                    }
+                                )
+                            },
+                        ),
                     ),
                 ),
             )
@@ -1313,12 +1389,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     .set_branch_head(branch_id.clone(), emitted_checkpoint_id.clone())
                     .await;
             }
-            // Keep the durable selected tip in lockstep with the branch head.
-            // Terminal selection is backend-owned so a delayed client event
-            // cannot move the conversation back to an older checkpoint.
-            let _ = cm
-                .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
-                .await;
+            // Keep the durable selected tip in lockstep with the branch head
+            // only when this run started on the selected branch. Plugin-owned
+            // child branches update their own head without moving the
+            // conversation's visible branch underneath the user.
+            if select_active_tip {
+                let _ = cm
+                    .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
+                    .await;
+            }
 
             let _ = cm
                 .update_conversation(
@@ -1343,6 +1422,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             serde_json::json!({
                 "conv_id": conv_id,
                 "checkpoint_id": emitted_checkpoint_id,
+                "branch_id": branch_id,
                 "metadata": {
                     "step": step,
                     "tools_used": tools_used,
@@ -1756,22 +1836,14 @@ mod retry_delay_tests {
     }
 
     #[test]
-    fn plugin_flows_do_not_hide_package_tools() {
+    fn package_runs_do_not_hide_package_tools() {
         assert!(tool_available_for_run(
-            "plugin-flow",
-            "plugin:goal:update",
+            "plugin",
+            "plugin:alpha:update",
             false
         ));
-        assert!(tool_available_for_run(
-            "plugin-flow",
-            "plugin:graph:read",
-            false
-        ));
-        assert!(tool_available_for_run(
-            "chat",
-            "plugin:chat-groups:send",
-            false
-        ));
+        assert!(tool_available_for_run("plugin", "plugin:beta:read", false));
+        assert!(tool_available_for_run("chat", "plugin:gamma:send", false));
         assert!(!tool_available_for_run("chat", "view_image", false));
         assert!(tool_available_for_run("chat", "view_image", true));
     }

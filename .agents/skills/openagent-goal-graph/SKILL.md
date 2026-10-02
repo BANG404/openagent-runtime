@@ -1,6 +1,6 @@
 ---
 name: openagent-goal-graph
-description: Preserve OpenAgent Goal and Graph plugin integration invariants. Use for changes to /goal or /graph routing, plugin Flow checkpoints, package-owned Graph reducers, child conversations, flow badges, plugin MCP tools, subagent-started, or plugin-flow events.
+description: Preserve OpenAgent Goal and Graph plugin integration invariants. Use for changes to /goal or /graph routing, package projections, package-owned Graph reducers, child conversations, plugin MCP tools, subagent-started, or plugin progress events.
 ---
 
 # OpenAgent Goal and Graph
@@ -20,46 +20,38 @@ persistence, cancellation, and permissions.
   recovery and terminal checkpoint.
 - The package, rather than Runtime, defines completion and dependency rules.
 - Treat an absent or blank `update_goal` To-Do result as no result. Models
-  should omit `result` until concrete evidence exists; the runtime trims and
-  persists only non-empty results so placeholder strings cannot reject the
+  should omit `result` until concrete evidence exists; the Goal package trims
+  and persists only non-empty results so placeholder strings cannot reject the
   surrounding atomic To-Do update.
-- Flow badges project the selected active-tip checkpoint. Events are transient
+- Projection badges project the selected active-tip checkpoint. Events are transient
   notifications, never state authority.
-- Project the complete current plugin `FlowState` through every
-  `plugin-flow-updated` event. Emit after each package step or serialized Graph
+- Project the complete current package projection through every
+`plugin-flow-updated` event. Emit after each package state update or serialized Graph
   reducer update so live clients can render progress; durable checkpoint
   restoration remains authoritative after streaming.
+- Persist the same complete projection with the generic
+  `conversation.flow.set` capability after each package mutation. The host
+  stores the opaque projection on the current branch checkpoint while idle or
+  merges it into the active run's final snapshot; `PLUGIN_DATA` remains the
+  package authority.
 
 ## Provider boundary and continuation
 
-- Unknown slash input is passed through `submit_agent_input` and resolved only
-  when an enabled package owns the command or flow. A package named `goal` or
-  `graph` may expose a same-ID flow as `/goal` or `/graph` through the generic
-  short-alias rule; the alias selects that package entry point and never
-  selects a Runtime implementation. A missing package is an installation or
-  configuration error.
-- A Flow is only the package's declared process entry point. It is not an
-  internal Goal/Graph implementation or a permission grant: the package owns
-  the complete domain loop and may use the common plugin host bridge
-  (`conversation.*`, `branch.*`, `agent.submit`/`agent.wake`, `roles.list`, and
-  `event.emit`) to create children and wake agents. Runtime must not add a
-  builtin-specific bridge branch when another package needs the same host
-  capabilities.
-- Keep the original prefixed user text in checkpoints. The package step returns
-  each provider prompt and its own optional display projection.
-- Reuse the submitted turn's preallocated assistant message ID for the initial
-  plugin Flow bootstrap so Turn metadata, live streaming, and follow-up
-  suggestions share one stable response identity.
-- Continue an unfinished Flow with a new tagged, agent-visible user control
-  message that is durable but hidden from transcript rendering.
-- Every hidden continuation round emits `plugin-flow-iteration-started` with its
-  new preallocated assistant message ID.
+- Unknown slash input is passed through submit_agent_input and resolved only when an enabled package owns the command. A package named goal or graph may expose a same-ID command as /goal or /graph through the generic short-alias rule; the alias selects that package entry point and never selects a Runtime implementation. A missing package is an installation or configuration error.
+- The package command returns the first-turn prompt. The package then owns the complete domain loop in its MCP or daemon process and uses the common host bridge (conversation.*, branch.*, agent.submit/agent.wake, roles.list, and event.emit) to persist state, create children, and wake Agents. Runtime must not add a builtin-specific bridge branch when another package needs the same host capabilities.
+- Every package executable receives the same authenticated environment and generic lifecycle context as every other plugin, including the selected branch when one exists. Runtime must not add a Goal/Graph-specific hook payload or wake path.
+- Keep the original prefixed user text in checkpoints. Hidden continuation messages are ordinary package control records tagged through the generic plugin audience path; their visibility is package-selected and their content is never interpreted by Runtime.
 
 ## Graph execution
 
 - The package starts each graph node in its own child conversation/branch with
   its own package-owned prompt and hidden tagged bootstrap message, using
   `conversation.create`, `branch.create`, and `agent.wake`.
+- Background node branches update their own durable heads without selecting a
+  new conversation tip. Call `branch.active.set` with a branch id only when
+  the package intentionally wants that branch to become the visible branch;
+  the Runtime must never let a completed child wake move the parent selection
+  implicitly.
 - Register every node with the shared inherited child-cancellation path before
   emitting `subagent-started` or starting its run. Stopping the parent
   conversation must therefore cancel active nodes and nodes concurrently
@@ -101,7 +93,7 @@ persistence, cancellation, and permissions.
 
 Run focused Goal/Graph tests, then the relevant Rust/frontend checks. Inspect an
 affected conversation with `inspect-conversation-checkpoints`; verify parent
-and child tips, hidden control messages, and flow projection.
+and child tips, hidden control messages, and package projection.
 
 For Codex V2 child-agent semantics, read
 `references/multi-agent-v2.md`.

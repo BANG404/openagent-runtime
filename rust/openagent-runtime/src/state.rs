@@ -331,6 +331,10 @@ pub struct AppState {
     /// Authoritative in-memory checkpoint payloads. This mirrors the durable
     /// schema; provider and display histories are projections of this stream.
     pub conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
+    /// Branch identity for the currently running turn. Package projection
+    /// updates use this to merge into the active run's snapshot without
+    /// allowing a sibling branch to overwrite its in-memory state.
+    pub active_run_branches: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// Serializes every canonical conversation transition. Ordinary runs must
     /// not overlap because their checkpoint writers share one in-memory
     /// snapshot, while multiple approval cards still need to resume in order.
@@ -413,6 +417,7 @@ impl AppState {
             config_persistence_lock: Arc::new(Mutex::new(())),
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),
+            active_run_branches: Arc::new(Mutex::new(HashMap::new())),
             conversation_run_locks: ConversationRunLocks::default(),
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             current_workspace,
@@ -459,11 +464,7 @@ impl AppState {
                 crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
             for plugin in installed {
                 if plugin.summary.error.is_none()
-                    && config
-                        .agent_plugins_enabled
-                        .get(&plugin.summary.id)
-                        .copied()
-                        .unwrap_or(true)
+                    && crate::config::agent_plugin_enabled(&config, &plugin.summary.id)
                 {
                     self.plugin_bridge.register_plugin(&plugin.summary.id);
                 }

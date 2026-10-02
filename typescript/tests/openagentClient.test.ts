@@ -218,6 +218,7 @@ describe("OpenAgentClient", () => {
     const followUps = [];
     const newConversationSuggestions = [];
     const terminalEvents = [];
+    const checkpoints = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
       onRunStarted: (event) => starts.push(event),
@@ -228,6 +229,7 @@ describe("OpenAgentClient", () => {
       onDone: (...args) => terminalEvents.push(["done", ...args]),
       onFollowUpSuggestions: (...args) => followUps.push(args),
       onNewConversationSuggestions: (...args) => newConversationSuggestions.push(args),
+      onCheckpoint: (...args) => checkpoints.push(args),
       onInterrupted: (...args) => terminalEvents.push(["interrupted", ...args]),
       onCancelled: (...args) => terminalEvents.push(["cancelled", ...args]),
     }));
@@ -271,6 +273,11 @@ describe("OpenAgentClient", () => {
       model: "model-a",
       error: "retrying",
       restored_checkpoint: true,
+    });
+    transport.emit("chat.checkpoint", {
+      conv_id: "conversation-1",
+      checkpoint_id: "checkpoint-1",
+      branch_id: "branch-1",
     });
     transport.emit("chat.follow_up_suggestions", {
       conv_id: "conversation-1",
@@ -321,6 +328,7 @@ describe("OpenAgentClient", () => {
     expect(retries).toEqual([
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
+    expect(checkpoints).toEqual([["conversation-1", "checkpoint-1", "branch-1"]]);
     expect(followUps).toEqual([
       ["conversation-1", "assistant-1", ["one", "two", "three"]],
     ]);

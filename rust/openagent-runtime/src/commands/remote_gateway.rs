@@ -931,61 +931,6 @@ async fn desktop_product_operation(
                     super::kill_background_terminal(runtime_state, session_id).await?,
                 )
             }
-            "list_chat_groups" => {
-                let workspace = desktop_operation_arg(&request.args, "workspace")?;
-                desktop_operation_value(super::list_chat_groups(runtime_state, workspace).await?)
-            }
-            "create_chat_group" => {
-                let title = desktop_operation_arg(&request.args, "title")?;
-                desktop_operation_value(super::create_chat_group(runtime_state, title).await?)
-            }
-            "list_chat_group_members" => {
-                let group_id = desktop_operation_arg(&request.args, "groupId")?;
-                desktop_operation_value(
-                    super::list_chat_group_members(runtime_state, group_id).await?,
-                )
-            }
-            "add_chat_group_member" => {
-                let group_id = desktop_operation_arg(&request.args, "groupId")?;
-                let conversation_id = desktop_operation_arg(&request.args, "conversationId")?;
-                let role_id = desktop_operation_arg(&request.args, "roleId")?;
-                let role_name = desktop_operation_arg(&request.args, "roleName")?;
-                desktop_operation_value(
-                    super::add_chat_group_member(
-                        runtime_state,
-                        group_id,
-                        conversation_id,
-                        role_id,
-                        role_name,
-                    )
-                    .await?,
-                )
-            }
-            "send_chat_group_message" => {
-                let group_id = desktop_operation_arg(&request.args, "groupId")?;
-                let content = desktop_operation_arg(&request.args, "content")?;
-                let mentions = desktop_operation_arg(&request.args, "mentions")?;
-                desktop_operation_value(
-                    super::send_chat_group_message(runtime_state, group_id, content, mentions)
-                        .await?,
-                )
-            }
-            "read_chat_group_messages" => {
-                let group_id = desktop_operation_arg(&request.args, "groupId")?;
-                let from_seq = desktop_operation_arg(&request.args, "fromSeq")?;
-                let wait_secs = desktop_operation_arg(&request.args, "waitSecs")?;
-                let limit = desktop_operation_arg(&request.args, "limit")?;
-                desktop_operation_value(
-                    super::read_chat_group_messages(
-                        runtime_state,
-                        group_id,
-                        from_seq,
-                        wait_secs,
-                        limit,
-                    )
-                    .await?,
-                )
-            }
             "get_workspace_launch_context" => {
                 desktop_operation_value(super::get_workspace_launch_context())
             }

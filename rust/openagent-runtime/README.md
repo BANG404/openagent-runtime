@@ -3,8 +3,9 @@
 This crate is the reusable, Tauri-independent OpenAgent execution engine. It
 owns chat and flash-agent execution, Rig providers and tools, canonical
 conversation snapshots, checkpoints, compaction, interrupts and approvals,
-Goal/Graph, MCP, terminal sessions, memory, configuration and the transport-
-neutral application facade.
+the generic Agent Plugin bridge, MCP, terminal sessions, memory, configuration
+and the transport-neutral application facade. Package domain workflows are
+implemented by plugins and are never registered as Runtime features.
 
 Native MCP configuration supports a persisted per-server `disabled_tools`
 policy. MCP servers retain their own live Rig registries so list-change

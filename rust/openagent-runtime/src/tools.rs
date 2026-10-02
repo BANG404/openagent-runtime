@@ -70,6 +70,9 @@ tokio::task_local! {
     /// branch": callers that cannot supply a branch leave the session
     /// unattributed rather than mislabelling it.
     pub static ACTIVE_BRANCH_ID: Option<String>;
+    /// Workspace selected for the in-flight chat turn. Plugin MCP tools receive
+    /// this through the generic `_openagent` context envelope.
+    pub static ACTIVE_WORKSPACE: Option<String>;
     /// Checkpoint writer for the in-flight outer run. Long-running tools can
     /// durably advance checkpoint-owned state before performing nested work.
     pub static ACTIVE_CHECKPOINT_WRITER: crate::chat_lifecycle::PromptCheckpointWriter;
@@ -103,7 +106,7 @@ mod tool_call_error_tests {
 
     #[test]
     fn raw_diagnostic_is_the_model_visible_tool_result() {
-        let diagnostic = "The active checkpoint already has a running Goal or Graph";
+        let diagnostic = "The active checkpoint already has a running package workflow";
         let mapped = ToolExecutionError::from_error(ToolCallError(diagnostic.to_string()));
 
         assert_eq!(mapped.kind(), ToolErrorKind::Other);

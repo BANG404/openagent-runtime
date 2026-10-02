@@ -574,6 +574,17 @@ struct McpToolSource {
 }
 
 impl McpConnectionHandle {
+    /// Stable server identity used by role/plugin composition. Exposing the
+    /// identity keeps callers generic; they need not know a product plugin's
+    /// name to decide which declared MCP servers a child may use.
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    pub fn is_plugin_owned(&self) -> bool {
+        self.plugin_owned || self.server_id.starts_with("plugin:")
+    }
+
     async fn ui_tool(&self, exposed_name: &str) -> Option<McpUiToolEntry> {
         self.ui_tools.lock().await.get(exposed_name).cloned()
     }
@@ -1215,12 +1226,17 @@ fn proxy_tool_with_source_name(
                         .try_with(Clone::clone)
                         .ok()
                         .flatten();
-                    if conversation_id.is_some() || branch_id.is_some() {
+                    let workspace = crate::tools::ACTIVE_WORKSPACE
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten();
+                    if conversation_id.is_some() || branch_id.is_some() || workspace.is_some() {
                         object.insert(
                             "_openagent".to_string(),
                             serde_json::json!({
                                 "conversation_id": conversation_id,
                                 "branch_id": branch_id,
+                                "workspace": workspace,
                             }),
                         );
                     }
@@ -2389,6 +2405,9 @@ mod tests {
             .expect("a user-authored entry is not a plugin process")
             .is_none());
 
+        // The persisted Cua entry is plugin-owned. Its package mount supplies
+        // the identity at launch; a bare stored entry must fail closed like any
+        // other plugin process rather than start without a policy.
         let reserved = stdio_entry("cua-driver", true);
         let error = confinement_error(&reserved, None);
         assert!(error.contains("no kernel process identity"), "{error}");

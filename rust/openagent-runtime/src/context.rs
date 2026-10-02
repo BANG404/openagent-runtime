@@ -271,7 +271,7 @@ print('hello')\n\
     let mut loaded_skills = skills::load_all_skills_with_plugins(
         workspace_path,
         plugin_roots,
-        Some(&config.agent_plugins_enabled),
+        Some(&crate::agent_plugins::enabled_plugin_map(config)),
     )
     .await;
     skills::retain_role_skills(

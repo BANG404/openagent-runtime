@@ -12,7 +12,7 @@ fn roots(state: &AppState) -> Result<agent_plugins::AgentPluginRoots, String> {
 pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
     let roots = roots(state)?;
     let mut config = state.config.lock().await;
-    let enabled_plugins = config.agent_plugins_enabled.clone();
+    let enabled_plugins = agent_plugins::enabled_plugin_map(&config);
     let mut hooks =
         agent_plugins::automation_hooks_from_installed_plugins(&roots.packages, &roots.data);
     hooks.retain(|hook| {
@@ -32,7 +32,9 @@ pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<
 pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSummary>, String> {
     let roots = roots(state)?;
     let config = state.config.lock().await.clone();
-    let builtins = agent_plugins::builtin_agent_plugin_catalog();
+    // Product behavior is supplied only by installed packages. The Runtime
+    // does not synthesize Goal, Graph, Group, or other domain cards.
+    let builtins = Vec::new();
     let installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
         .await
         .into_iter()
@@ -44,65 +46,20 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     ))
 }
 
-/// Merge the trusted capability registry projection with installed packages.
-///
-/// A runtime-bound package is the product capability's public implementation,
-/// so it replaces the registry-only card instead of being merged into a
-/// `builtin: true` projection. The registry remains an internal ownership and
-/// lifecycle table; the settings surface must be able to uninstall and update
-/// the package that supplies the behavior. Installed packages without a claim
-/// follow the capability cards, sorted by name.
-///
-/// `builtins` is the registry projection, so claiming overlays by walking it
-/// covers every product capability. A second hardcoded id list would silently
-/// drop a newly registered builtin instead.
+/// Return the installed package cards in a stable order. The `builtins`
+/// parameter remains for callers compiled against the old helper, but is
+/// intentionally ignored: a Runtime registry entry must never become a
+/// second implementation or a fake card for an ordinary plugin.
 fn merge_builtin_and_installed_plugins(
-    mut builtins: Vec<AgentPluginSummary>,
+    _builtins: Vec<AgentPluginSummary>,
     mut installed: Vec<AgentPluginSummary>,
     config: &Config,
 ) -> Vec<AgentPluginSummary> {
-    for plugin in &mut builtins {
+    for plugin in &mut installed {
         plugin.enabled = crate::config::agent_plugin_enabled(config, &plugin.id);
     }
-    for plugin in &mut installed {
-        plugin.enabled = config
-            .agent_plugins_enabled
-            .get(&plugin.id)
-            .copied()
-            .unwrap_or(true);
-    }
     installed.sort_by(|left, right| left.name.cmp(&right.name));
-
-    let mut plugins = Vec::with_capacity(builtins.len() + installed.len());
-    for mut builtin in builtins {
-        let claimed = installed.iter().position(|plugin| {
-            plugin.id == builtin.id && plugin.runtime.as_deref() == Some(builtin.id.as_str())
-        });
-        if let Some(index) = claimed {
-            let mut package = installed.remove(index);
-            package.enabled = config
-                .agent_plugins_enabled
-                .get(&package.id)
-                .copied()
-                .unwrap_or(builtin.enabled);
-            // A package may omit descriptive provenance while still claiming a
-            // trusted product identity. Keep the registry's repository and
-            // description as display fallbacks without importing any runtime
-            // component or marking the package as builtin.
-            package.repository = package.repository.or(builtin.repository);
-            package.description = package.description.or(builtin.description);
-            plugins.push(package);
-            continue;
-        }
-        builtin.enabled = config
-            .agent_plugins_enabled
-            .get(&builtin.id)
-            .copied()
-            .unwrap_or(builtin.enabled);
-        plugins.push(builtin);
-    }
-    plugins.append(&mut installed);
-    plugins
+    installed
 }
 
 pub async fn list_agent_plugin_marketplaces(
@@ -257,9 +214,7 @@ pub async fn read_agent_plugin_asset(
 mod tests {
     use super::*;
 
-    /// An installed package summary. Runtime-bound packages declare the builtin
-    /// id they overlay; ordinary packages declare no runtime binding.
-    fn installed_plugin(id: &str, runtime: Option<&str>) -> AgentPluginSummary {
+    fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
             id: id.to_string(),
             name: id.to_string(),
@@ -277,11 +232,9 @@ mod tests {
                 url: None,
             }),
             keywords: vec![id.to_string()],
-            runtime: runtime.map(str::to_string),
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
@@ -303,198 +256,16 @@ mod tests {
     }
 
     #[test]
-    fn every_runtime_bound_builtin_claims_its_overlay_once() {
-        // Each product capability ships a published package. The merge must
-        // claim every overlay, not just the first.
-        let ids = [
-            "chat-groups",
-            "goal",
-            "graph",
-            "multi-agent-v2",
-            "cua-driver",
-        ];
-        let overlays = ids
-            .iter()
-            .map(|id| installed_plugin(id, Some(id)))
-            .collect::<Vec<_>>();
-        let plugins = merged(overlays, &Config::default());
-
-        assert_eq!(plugins.len(), ids.len());
-        for (index, id) in ids.iter().enumerate() {
-            let plugin = &plugins[index];
-            assert_eq!(plugin.id, *id, "registry order is the card order");
-            assert!(!plugin.builtin, "the installed package owns the card");
-            assert_eq!(plugin.path, format!("package://{id}"), "the package wins");
-            assert!(
-                plugin
-                    .capabilities
-                    .iter()
-                    .any(|value| value == &format!("{id}-overlay")),
-                "overlay capabilities extend the builtin's"
-            );
-            assert!(
-                plugin
-                    .commands
-                    .iter()
-                    .any(|value| value == &format!("{id}:portable")),
-                "overlay commands extend the builtin's"
-            );
-            assert!(
-                plugins.iter().filter(|entry| entry.id == *id).count() == 1,
-                "a claimed overlay must not also appear as a standalone package"
-            );
-        }
-    }
-
-    #[test]
-    fn a_claimed_package_keeps_its_declared_capabilities() {
-        // The package card exposes the package declaration directly. The
-        // trusted registry remains internal and is not merged into the card.
-        let mut overlay = installed_plugin("chat-groups", Some("chat-groups"));
-        overlay.capabilities = vec!["chat-groups".to_string(), "skills".to_string()];
-        let plugins = merged(vec![overlay], &Config::default());
-        let chat_groups = plugins
-            .iter()
-            .find(|plugin| plugin.id == "chat-groups")
-            .expect("the builtin stays present");
-        assert_eq!(
-            chat_groups.capabilities,
-            vec!["chat-groups".to_string(), "skills".to_string()]
-        );
-    }
-
-    #[test]
-    fn a_claimed_overlay_replaces_rather_than_extends_package_lists() {
-        // The registry-only Cua card carries a compatibility MCP entry. An
-        // installed package owns the card, so an empty package list stays empty.
+    fn ordinary_packages_remain_independent_of_runtime_registry() {
         let plugins = merged(
-            vec![installed_plugin("cua-driver", Some("cua-driver"))],
-            &Config::default(),
-        );
-        let cua = plugins
-            .iter()
-            .find(|plugin| plugin.id == "cua-driver")
-            .expect("the package stays present");
-        assert!(!cua.builtin);
-        assert!(
-            cua.mcp_servers.is_empty(),
-            "package-owned component lists replace the builtin's"
-        );
-    }
-
-    #[test]
-    fn a_claimed_overlay_supplies_the_package_provenance() {
-        // The installed package is the source of published provenance: the card
-        // must show its homepage, license, author, and keywords directly.
-        let plugins = merged(
-            vec![installed_plugin("goal", Some("goal"))],
-            &Config::default(),
-        );
-        let goal = plugins
-            .iter()
-            .find(|plugin| plugin.id == "goal")
-            .expect("the builtin stays present");
-        assert_eq!(
-            goal.homepage.as_deref(),
-            Some("https://example.invalid/goal")
-        );
-        assert_eq!(goal.license.as_deref(), Some("MIT"));
-        assert_eq!(
-            goal.author
-                .as_ref()
-                .and_then(|author| author.name.as_deref()),
-            Some("goal maintainers")
-        );
-        assert_eq!(goal.keywords, vec!["goal".to_string()]);
-    }
-
-    #[test]
-    fn an_installed_package_without_a_runtime_binding_stays_separate() {
-        // A package that only shares the builtin id is an ordinary plugin: it
-        // must remain its own card instead of being absorbed or dropped.
-        let plugins = merged(vec![installed_plugin("goal", None)], &Config::default());
-        assert_eq!(
-            plugins.iter().filter(|plugin| plugin.id == "goal").count(),
-            2
-        );
-        let package = plugins
-            .iter()
-            .find(|plugin| plugin.path == "package://goal")
-            .expect("the package keeps its own card");
-        assert!(!package.builtin);
-
-        // The runtime binding, not the id, is what claims an overlay.
-        let mismatched = merged(
-            vec![installed_plugin("goal-tools", Some("goal"))],
-            &Config::default(),
-        );
-        assert!(mismatched.iter().any(|plugin| plugin.id == "goal-tools"));
-    }
-
-    #[test]
-    fn product_settings_and_the_shared_map_resolve_lifecycle_separately() {
-        let mut config = Config::default();
-        config.chat_groups_enabled = false;
-        let plugins = merged(Vec::new(), &config);
-        let enabled = |id: &str| {
-            plugins
-                .iter()
-                .find(|plugin| plugin.id == id)
-                .is_some_and(|plugin| plugin.enabled)
-        };
-        assert!(
-            !enabled("chat-groups"),
-            "the legacy product setting applies"
-        );
-        assert!(enabled("goal"), "other builtins stay enabled");
-
-        config
-            .agent_plugins_enabled
-            .insert("chat-groups".to_string(), true);
-        let plugins = merged(Vec::new(), &config);
-        assert!(
-            plugins
-                .iter()
-                .find(|plugin| plugin.id == "chat-groups")
-                .is_some_and(|plugin| plugin.enabled),
-            "the shared map overrides the legacy product setting"
-        );
-
-        let mut config = Config::default();
-        config
-            .agent_plugins_enabled
-            .insert("demo-plugin".to_string(), false);
-        let plugins = merged(vec![installed_plugin("demo-plugin", None)], &config);
-        let demo = plugins
-            .iter()
-            .find(|plugin| plugin.id == "demo-plugin")
-            .expect("installed packages keep their own card");
-        assert!(!demo.enabled);
-    }
-
-    #[test]
-    fn installed_packages_sort_after_the_builtin_cards() {
-        let plugins = merged(
-            vec![
-                installed_plugin("zeta", None),
-                installed_plugin("alpha", None),
-            ],
+            vec![installed_plugin("zeta"), installed_plugin("alpha")],
             &Config::default(),
         );
         let ids = plugins
             .iter()
             .map(|plugin| plugin.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            &ids[..5],
-            &[
-                "chat-groups",
-                "goal",
-                "graph",
-                "multi-agent-v2",
-                "cua-driver"
-            ]
-        );
-        assert_eq!(&ids[5..], &["alpha", "zeta"]);
+        assert_eq!(ids, vec!["alpha", "zeta"]);
+        assert!(plugins.iter().all(|plugin| !plugin.builtin));
     }
 }

@@ -22,20 +22,15 @@ use walkdir::WalkDir;
 pub const PLUGIN_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 pub const MCP_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 
-/// Product capability ids. Each one names a builtin registry entry, the
-/// `extensions.openagent.runtime` value a package may bind to, and the
-/// published package that may overlay that entry.
+/// Stable ids retained for host compatibility. Goal, Graph, and Chat Groups
+/// are ordinary installed plugins; they are deliberately absent from the
+/// Runtime registry below. Cua remains a host-reserved MCP id until its
+/// native desktop integration is fully package-owned.
 pub const CHAT_GROUPS_ID: &str = "chat-groups";
 pub const GOAL_ID: &str = "goal";
 pub const GRAPH_ID: &str = "graph";
 pub const MULTI_AGENT_V2_ID: &str = "multi-agent-v2";
 pub const CUA_DRIVER_ID: &str = "cua-driver";
-
-/// The largest autonomous turn count a package flow may declare. Validation
-/// bounds the manifest so a package cannot ask for an unbounded loop, and the
-/// Runtime stops the flow at the declared limit even when the package never
-/// reports completion.
-pub const MAX_FLOW_ITERATIONS: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPluginRoots {
@@ -45,6 +40,25 @@ pub struct AgentPluginRoots {
     /// cache rather than durable state: every value in it is one request away
     /// from being rebuilt, so it is never migrated and may always be deleted.
     pub cache: PathBuf,
+}
+
+/// Project legacy product switches into the shared plugin enablement map.
+/// These two entries are migration compatibility for older settings. New
+/// plugin ids come from the installed package manifest and default to enabled.
+pub fn enabled_plugin_map(config: &crate::config::Config) -> BTreeMap<String, bool> {
+    let mut enabled = config.agent_plugins_enabled.clone();
+    enabled
+        .entry(CHAT_GROUPS_ID.to_string())
+        .or_insert_with(|| chat_groups_legacy_enabled(config));
+    enabled
+        .entry(CUA_DRIVER_ID.to_string())
+        .or_insert_with(|| cua_driver_legacy_enabled(config));
+    for plugin in builtin_plugin_registry() {
+        enabled
+            .entry(plugin.id.to_string())
+            .or_insert_with(|| (plugin.legacy_enabled)(config));
+    }
+    enabled
 }
 
 impl AgentPluginRoots {
@@ -154,6 +168,12 @@ pub struct AgentPluginDaemonLaunch {
     /// The package's own writable directory, so the daemon can keep durable
     /// state without writing into the immutable package it was loaded from.
     pub data_root: String,
+    /// The package environment resolved by the trusted loader, including the
+    /// authenticated Host Bridge variables when the bridge is available.
+    /// Daemon supervisors must pass this through unchanged alongside their
+    /// daemon-specific variables.
+    #[serde(skip_serializing)]
+    pub environment: Vec<(String, String)>,
     /// The kernel policy resolved for this daemon at launch time. Serialization
     /// deliberately omits it: the policy is a runtime decision, and a consumer
     /// that only read a serialized launch would not have resolved one.
@@ -226,39 +246,13 @@ pub struct AgentPluginCommand {
     pub summary: AgentPluginCommandSummary,
 }
 
-/// A package-declared execution flow: the Runtime runs the autonomous turn loop
-/// and the package owns every decision inside it. The step executable receives
-/// the current state and the previous turn's output and returns the next
-/// prompt, so the prompt text, the completion rule, and the state shape are
-/// package behavior rather than Runtime code.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct AgentPluginFlowSummary {
-    pub id: String,
-    pub name: String,
-    pub argument: String,
-    pub label: String,
-    pub description: String,
-    pub max_iterations: u32,
-    #[serde(skip_serializing)]
-    pub step: String,
-    #[serde(skip_serializing)]
-    pub timeout_secs: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct AgentPluginFlow {
-    pub summary: AgentPluginFlowSummary,
-}
-
 /// The parsed `extensions.openagent` object. A struct rather than a tuple
 /// because every projection field the Runtime exposes is one more component
 /// type here, and a positional list stops being readable at this length.
 #[derive(Debug, Default)]
 struct OpenAgentExtensions {
-    runtime: Option<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
-    flows: Vec<AgentPluginFlowSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
@@ -295,15 +289,6 @@ pub struct BuiltinMessagePolicy {
     pub model_visible: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinPluginRuntime {
-    /// A product package whose domain implementation is supplied by the
-    /// installed plugin. The Runtime only keeps identity and lifecycle data.
-    Package,
-    MultiAgentV2,
-    CuaDriver,
-}
-
 // No `PartialEq`: a registration holds a function pointer, and Rust does not
 // guarantee that two references to the same function item share an address, so
 // a derived comparison would be unpredictably wrong rather than merely unused.
@@ -317,8 +302,6 @@ pub struct BuiltinAgentPluginRegistration {
     pub commands: &'static [&'static str],
     pub tools: &'static [&'static str],
     pub message_policies: &'static [BuiltinMessagePolicy],
-    pub mcp_server: Option<&'static str>,
-    pub runtime: BuiltinPluginRuntime,
     /// Resolves this capability's lifecycle switch in a configuration that has
     /// no shared `agent_plugins_enabled` entry. Product settings predate that
     /// map and remain the fallback, so existing configs keep working.
@@ -342,10 +325,6 @@ fn cua_driver_legacy_enabled(config: &crate::config::Config) -> bool {
         .iter()
         .find(|server| server.id == CUA_DRIVER_ID)
         .is_some_and(|server| server.enabled)
-}
-
-fn always_enabled(_config: &crate::config::Config) -> bool {
-    true
 }
 
 const CHAT_GROUP_POLICIES: &[BuiltinMessagePolicy] = &[BuiltinMessagePolicy {
@@ -389,86 +368,24 @@ const GRAPH_POLICIES: &[BuiltinMessagePolicy] = &[
 ];
 
 pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
-    &[
-        BuiltinAgentPluginRegistration {
-            id: CHAT_GROUPS_ID,
-            name: "Chat Groups",
-            description: "Mention-aware group conversations.",
-            repository: "https://github.com/BANG404/openagent-chat-groups",
-            capabilities: &[CHAT_GROUPS_ID],
-            commands: &[],
-            // Chat Groups owns these tools in its MCP server. The host only
-            // keeps this entry as trusted package identity/lifecycle metadata.
-            tools: &[],
-            message_policies: CHAT_GROUP_POLICIES,
-            mcp_server: None,
-            runtime: BuiltinPluginRuntime::Package,
-            legacy_enabled: chat_groups_legacy_enabled,
-        },
-        BuiltinAgentPluginRegistration {
-            id: GOAL_ID,
-            name: "Goal Mode",
-            description: "Persistent goal execution through checkpoints.",
-            repository: "https://github.com/BANG404/openagent-goal",
-            capabilities: &["command", "checkpoint"],
-            // The package contributes the actual slash command/flow. This
-            // registry entry is identity and lifecycle metadata only.
-            commands: &[],
-            tools: &[],
-            message_policies: GOAL_POLICIES,
-            mcp_server: None,
-            runtime: BuiltinPluginRuntime::Package,
-            legacy_enabled: always_enabled,
-        },
-        BuiltinAgentPluginRegistration {
-            id: GRAPH_ID,
-            name: "Graph Mode",
-            description: "Dependency graph execution through checkpoints.",
-            repository: "https://github.com/BANG404/openagent-graph",
-            capabilities: &["command", "checkpoint"],
-            // The package contributes the actual slash command/flow. This
-            // registry entry is identity and lifecycle metadata only.
-            commands: &[],
-            tools: &[],
-            message_policies: GRAPH_POLICIES,
-            mcp_server: None,
-            runtime: BuiltinPluginRuntime::Package,
-            legacy_enabled: always_enabled,
-        },
-        BuiltinAgentPluginRegistration {
-            id: MULTI_AGENT_V2_ID,
-            name: "Multi-Agent V2",
-            description: "Codex V2 child-agent delegation and coordination.",
-            repository: "https://github.com/openai/codex",
-            capabilities: &["multi-agent"],
-            commands: &[],
-            tools: &[
-                "spawn_agent",
-                "list_agents",
-                "wait_agent",
-                "interrupt_agent",
-                "send_message",
-                "followup_task",
-            ],
-            message_policies: &[],
-            mcp_server: None,
-            runtime: BuiltinPluginRuntime::MultiAgentV2,
-            legacy_enabled: multi_agent_v2_legacy_enabled,
-        },
-        BuiltinAgentPluginRegistration {
-            id: CUA_DRIVER_ID,
-            name: "Cua Driver",
-            description: "Desktop control through the Cua Driver MCP server.",
-            repository: "https://github.com/BANG404/openagent-cua-driver",
-            capabilities: &["mcp", "desktop-control"],
-            commands: &[],
-            tools: &[],
-            message_policies: &[],
-            mcp_server: Some(CUA_DRIVER_ID),
-            runtime: BuiltinPluginRuntime::CuaDriver,
-            legacy_enabled: cua_driver_legacy_enabled,
-        },
-    ]
+    &[BuiltinAgentPluginRegistration {
+        id: MULTI_AGENT_V2_ID,
+        name: "Multi-Agent V2",
+        description: "Codex V2 child-agent delegation and coordination.",
+        repository: "https://github.com/openai/codex",
+        capabilities: &["multi-agent"],
+        commands: &[],
+        tools: &[
+            "spawn_agent",
+            "list_agents",
+            "wait_agent",
+            "interrupt_agent",
+            "send_message",
+            "followup_task",
+        ],
+        message_policies: &[],
+        legacy_enabled: multi_agent_v2_legacy_enabled,
+    }]
 }
 
 pub fn builtin_plugin(id: &str) -> Option<&'static BuiltinAgentPluginRegistration> {
@@ -567,26 +484,32 @@ pub fn extend_advertised_tool_names(
 }
 
 pub fn builtin_message_policy(tag: &str) -> Option<(bool, bool)> {
-    builtin_plugin_registry()
+    // These names are retained only to read checkpoints written before
+    // package-owned namespaced tags existed. New plugins declare their own
+    // policies in the manifest and are resolved through
+    // `installed_plugin_message_policy`.
+    CHAT_GROUP_POLICIES
         .iter()
-        .flat_map(|plugin| plugin.message_policies)
+        .chain(GOAL_POLICIES)
+        .chain(GRAPH_POLICIES)
         .find(|policy| policy.tag == tag)
         .map(|policy| (policy.user_visible, policy.model_visible))
 }
 
-/// Return the builtin plugin that owns a checkpoint tag. Keeping ownership in
-/// the registry lets checkpoint persistence use the same namespace as
-/// portable plugin messages instead of maintaining a second audience table.
+/// Return the legacy package owner for a checkpoint tag. This mapping exists
+/// only to read old Goal/Graph/Group checkpoints; new package messages use
+/// namespaced manifest policies and never enter this table.
 pub fn builtin_message_owner(tag: &str) -> Option<&'static str> {
-    builtin_plugin_registry()
-        .iter()
-        .find(|plugin| {
-            plugin
-                .message_policies
-                .iter()
-                .any(|policy| policy.tag == tag)
-        })
-        .map(|plugin| plugin.id)
+    if CHAT_GROUP_POLICIES.iter().any(|policy| policy.tag == tag) {
+        return Some(CHAT_GROUPS_ID);
+    }
+    if GOAL_POLICIES.iter().any(|policy| policy.tag == tag) {
+        return Some(GOAL_ID);
+    }
+    if GRAPH_POLICIES.iter().any(|policy| policy.tag == tag) {
+        return Some(GRAPH_ID);
+    }
+    None
 }
 
 /// Resolve a portable plugin's audience policy through the validated manifest.
@@ -735,18 +658,13 @@ pub struct AgentPluginSummary {
     pub description: Option<String>,
     pub path: String,
     pub repository: Option<String>,
-    /// Package provenance from the validated manifest. The Runtime never treats
-    /// it as authority for capabilities or trust.
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub author: Option<AgentPluginAuthorSummary>,
     pub keywords: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub runtime: Option<String>,
     pub capabilities: Vec<String>,
     pub commands: Vec<String>,
     pub command_specs: Vec<AgentPluginCommandSummary>,
-    pub flows: Vec<AgentPluginFlowSummary>,
     pub message_policies: Vec<AgentPluginMessagePolicy>,
     pub skills: Vec<AgentPluginSkillSummary>,
     pub mcp_servers: Vec<AgentPluginMcpSummary>,
@@ -763,7 +681,6 @@ pub struct AgentPluginSummary {
 pub struct LoadedAgentPlugin {
     pub summary: AgentPluginSummary,
     pub commands: Vec<AgentPluginCommand>,
-    pub flows: Vec<AgentPluginFlow>,
     pub skills: Vec<SkillMetadata>,
     pub mcp_servers: Vec<McpServerConfig>,
 }
@@ -778,11 +695,9 @@ struct Manifest {
     license: Option<String>,
     author: Option<AgentPluginAuthorSummary>,
     keywords: Vec<String>,
-    runtime: Option<String>,
     warnings: Vec<String>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
-    flows: Vec<AgentPluginFlowSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
     sidebar_views: Vec<AgentPluginSidebarViewSummary>,
     automation_hooks: Vec<AgentPluginAutomationHookSummary>,
@@ -811,11 +726,9 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             license: None,
             author: None,
             keywords: Vec::new(),
-            runtime: None,
             capabilities: Vec::new(),
             commands: Vec::new(),
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: Vec::new(),
             skills: Vec::new(),
             mcp_servers: Vec::new(),
@@ -827,7 +740,6 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
             error: Some(error.into()),
         },
         commands: Vec::new(),
-        flows: Vec::new(),
         skills: Vec::new(),
         mcp_servers: Vec::new(),
     }
@@ -895,34 +807,6 @@ fn is_message_tag(value: &str) -> bool {
         && !value.contains("..")
 }
 
-/// Resolve `extensions.openagent.runtime` to a declared product capability.
-///
-/// The registry is the only list of capability names, so a newly registered
-/// builtin becomes bindable without a second table. The returned diagnostic
-/// names the accepted values when the declaration is unusable.
-fn resolve_runtime_binding(value: Option<&Value>) -> (Option<String>, Option<String>) {
-    let Some(value) = value else {
-        return (None, None);
-    };
-    if let Some(value) = value
-        .as_str()
-        .filter(|value| builtin_plugin(value).is_some())
-    {
-        return (Some(value.to_string()), None);
-    }
-    let expected = builtin_plugin_registry()
-        .iter()
-        .map(|plugin| plugin.id)
-        .collect::<Vec<_>>()
-        .join(", ");
-    (
-        None,
-        Some(format!(
-            "Ignored plugin runtime binding: expected one of {expected}"
-        )),
-    )
-}
-
 fn parse_openagent_extensions(
     object: &Map<String, Value>,
     plugin_name: &str,
@@ -941,10 +825,17 @@ fn parse_openagent_extensions(
         warnings.push("Ignored non-object extensions.openagent".to_string());
         return OpenAgentExtensions::default();
     };
-
-    let (runtime, runtime_warning) = resolve_runtime_binding(openagent.get("runtime"));
-    if let Some(warning) = runtime_warning {
-        warnings.push(warning);
+    if openagent.contains_key("runtime") {
+        warnings.push(
+            "Ignored extensions.openagent field 'runtime'; packages do not bind Runtime implementations"
+                .to_string(),
+        );
+    }
+    if openagent.contains_key("flows") {
+        warnings.push(
+            "Ignored extensions.openagent field 'flows'; package workflows must use generic host capabilities"
+                .to_string(),
+        );
     }
 
     let capabilities = match string_array(openagent.get("capabilities"), "capabilities") {
@@ -1017,84 +908,6 @@ fn parse_openagent_extensions(
                 label: label.to_string(),
                 description: description.to_string(),
                 command: command.to_string(),
-                timeout_secs,
-            });
-        }
-    }
-    let mut flows = Vec::new();
-    if let Some(value) = openagent.get("flows") {
-        let entries = match value.as_array() {
-            Some(entries) => entries.as_slice(),
-            None => {
-                warnings.push("Disabled plugin flows: 'flows' must be an array".to_string());
-                &[]
-            }
-        };
-        for (index, value) in entries.iter().enumerate() {
-            let Some(entry) = value.as_object() else {
-                warnings.push(format!(
-                    "Skipped plugin flow {index}: entry must be an object"
-                ));
-                continue;
-            };
-            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
-            let label = entry
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let description = entry
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let argument = entry
-                .get("argument")
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            let step = entry
-                .get("step")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let timeout_secs = entry
-                .get("timeout_secs")
-                .and_then(Value::as_u64)
-                .unwrap_or(60);
-            let max_iterations = entry
-                .get("max_iterations")
-                .and_then(Value::as_u64)
-                .unwrap_or(MAX_FLOW_ITERATIONS as u64);
-            let unknown = entry.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "id" | "label"
-                        | "description"
-                        | "argument"
-                        | "step"
-                        | "timeout_secs"
-                        | "max_iterations"
-                )
-            });
-            if unknown
-                || !is_plugin_name(id)
-                || label.trim().is_empty()
-                || description.trim().is_empty()
-                || !matches!(argument, "none" | "required_text")
-                || !component_path(step)
-                || !(1..=300).contains(&timeout_secs)
-                || !(1..=MAX_FLOW_ITERATIONS as u64).contains(&max_iterations)
-            {
-                warnings.push(format!(
-                    "Skipped plugin flow {index}: invalid id, argument, step, timeout, or iteration limit"
-                ));
-                continue;
-            }
-            flows.push(AgentPluginFlowSummary {
-                id: format!("plugin:{plugin_name}:{id}"),
-                name: format!("{plugin_name}:{id}"),
-                argument: argument.to_string(),
-                label: label.to_string(),
-                description: description.to_string(),
-                max_iterations: max_iterations as u32,
-                step: step.to_string(),
                 timeout_secs,
             });
         }
@@ -1291,10 +1104,8 @@ fn parse_openagent_extensions(
             let Some(entry) = value.as_object() else {
                 warnings.push("Disabled plugin daemon: expected an object".to_string());
                 return OpenAgentExtensions {
-                    runtime,
                     capabilities,
                     commands,
-                    flows,
                     message_policies,
                     sidebar_views,
                     automation_hooks,
@@ -1355,10 +1166,8 @@ fn parse_openagent_extensions(
         }
     };
     OpenAgentExtensions {
-        runtime,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -1888,10 +1697,8 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
 
     let mut extension_warnings = Vec::new();
     let OpenAgentExtensions {
-        runtime,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         mut automation_hooks,
@@ -1975,11 +1782,9 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
                     .collect()
             })
             .unwrap_or_default(),
-        runtime,
         warnings,
         capabilities,
         commands,
-        flows,
         message_policies,
         sidebar_views,
         automation_hooks,
@@ -2294,7 +2099,7 @@ fn plugin_process_identity(
 /// writable state.
 ///
 /// MCP servers and daemons get these from their declared entry; a portable
-/// command or flow step is launched from a bare path, so the Runtime supplies
+/// command is launched from a bare path, so the Runtime supplies
 /// the same two names. Both values come from the trusted walk's identity, so a
 /// package cannot influence either.
 pub(crate) fn plugin_child_environment(
@@ -2313,6 +2118,25 @@ pub(crate) fn plugin_child_environment(
     ];
     crate::plugin_bridge::append_environment(&mut environment, identity.plugin_id(), bridge);
     environment
+}
+
+/// Resolve the trusted process identity for one installed package hook. Hooks
+/// are package processes just like MCP servers and slash commands, so callers
+/// must resolve this identity before they can obtain either its environment or
+/// its session-derived process policy.
+pub(crate) fn plugin_hook_identity(
+    roots: &AgentPluginRoots,
+    plugin_id: &str,
+) -> Option<PluginProcessIdentity> {
+    if !is_plugin_name(plugin_id) {
+        return None;
+    }
+    let packages_root = std::fs::canonicalize(&roots.packages).ok()?;
+    let package_root = std::fs::canonicalize(packages_root.join(plugin_id)).ok()?;
+    if package_root.parent() != Some(packages_root.as_path()) {
+        return None;
+    }
+    plugin_process_identity(plugin_id, &package_root, &roots.data, &[]).ok()
 }
 
 fn parse_mcp_servers(
@@ -2635,26 +2459,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             Some(AgentPluginCommand { summary })
         })
         .collect::<Vec<_>>();
-    let flows = manifest
-        .flows
-        .into_iter()
-        .filter_map(|summary| {
-            let path = root.join(&summary.step);
-            let valid = contained_existing(&root, &path)
-                .ok()
-                .is_some_and(|resolved| {
-                    std::fs::metadata(resolved).is_ok_and(|meta| meta.is_file())
-                });
-            if !valid {
-                warnings.push(format!(
-                    "Skipped plugin flow '{}': step is missing or outside the plugin root",
-                    summary.name
-                ));
-                return None;
-            }
-            Some(AgentPluginFlow { summary })
-        })
-        .collect::<Vec<_>>();
     let daemon = manifest.daemon.filter(|daemon| {
         if contained_file(&root, &root.join(&daemon.command)) {
             true
@@ -2679,7 +2483,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         license: manifest.license,
         author: manifest.author,
         keywords: manifest.keywords,
-        runtime: manifest.runtime,
         capabilities: manifest.capabilities,
         commands: commands
             .iter()
@@ -2689,7 +2492,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             .iter()
             .map(|command| command.summary.clone())
             .collect(),
-        flows: flows.iter().map(|flow| flow.summary.clone()).collect(),
         message_policies: manifest.message_policies,
         skills: skills
             .iter()
@@ -2724,7 +2526,6 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     LoadedAgentPlugin {
         summary,
         commands,
-        flows,
         skills,
         mcp_servers,
     }
@@ -2742,14 +2543,10 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             description: Some(plugin.description.to_string()),
             path: format!("builtin://{}", plugin.id),
             repository: Some(plugin.repository.to_string()),
-            // Builtin registrations are product code, not distributed packages:
-            // they carry no manifest provenance of their own. An installed package
-            // that claims the runtime binding supplies it through the merge.
             homepage: None,
             license: None,
             author: None,
             keywords: Vec::new(),
-            runtime: Some(plugin.id.to_string()),
             capabilities: plugin
                 .capabilities
                 .iter()
@@ -2761,7 +2558,6 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                 .map(|value| (*value).to_string())
                 .collect(),
             command_specs: Vec::new(),
-            flows: Vec::new(),
             message_policies: plugin
                 .message_policies
                 .iter()
@@ -2772,24 +2568,10 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
                 })
                 .collect(),
             skills: Vec::new(),
-            mcp_servers: plugin
-                .mcp_server
-                .map(|name| AgentPluginMcpSummary {
-                    name: name.to_string(),
-                    transport: "stdio".to_string(),
-                })
-                .into_iter()
-                .collect(),
+            mcp_servers: Vec::new(),
             sidebar_views: Vec::new(),
             automation_hooks: Vec::new(),
-            daemon: (plugin.runtime == BuiltinPluginRuntime::CuaDriver).then(|| {
-                AgentPluginDaemonSummary {
-                    command: CUA_DRIVER_ID.to_string(),
-                    args: vec!["serve".to_string(), "--embedded".to_string()],
-                    transport: "socket".to_string(),
-                    capabilities: vec!["desktop-control".to_string()],
-                }
-            }),
+            daemon: None,
             openai: None,
             warnings: Vec::new(),
             error: None,
@@ -2797,15 +2579,12 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
         .collect()
 }
 
-/// Return only builtins that are exposed as user-manageable Agent Plugins.
-/// Runtime-owned capabilities such as Multi-Agent V2 still remain in
-/// `builtin_plugin_registry` for tool ownership and admission, but they are
-/// not installable packages and must not appear in the plugin catalog.
+/// No product domain package is synthesized by the Runtime. Runtime-owned
+/// capabilities such as Multi-Agent V2 remain in `builtin_plugin_registry` for
+/// tool ownership and admission, but ordinary plugin catalog entries always
+/// come from installed package manifests.
 pub fn builtin_agent_plugin_catalog() -> Vec<AgentPluginSummary> {
-    builtin_agent_plugins()
-        .into_iter()
-        .filter(|plugin| plugin.id != MULTI_AGENT_V2_ID)
-        .collect()
+    Vec::new()
 }
 
 fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentPlugin> {
@@ -3483,7 +3262,7 @@ fn scripted_entry(command: &Path) -> bool {
 /// The shell command that runs one resolved package file.
 ///
 /// A declared path gives no interpreter field, so the same extension heuristic
-/// the daemon launch uses applies to portable commands and flow steps: a
+/// the daemon launch uses applies to portable commands: a
 /// JavaScript entry point runs under the interpreter rule, and the file is run
 /// directly otherwise. Applying it here is what lets one manifest work on every
 /// platform, instead of a package shipping a separate `.cmd` shim for Windows
@@ -3535,16 +3314,15 @@ pub async fn resolve_installed_plugin_daemon(
         transport: resolved.daemon.transport,
         capabilities: resolved.daemon.capabilities,
         data_root: resolved.executable.data_root.clone(),
+        environment: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
 }
 
-/// Build the Runtime command projection for enabled portable plugins. Package
-/// flows join the catalog as ordinary namespaced commands, because a flow is
-/// addressed the same way one is: the composer offers `/plugin-id:flow-id` and
-/// the submit path decides what owning that name means. The returned catalog
-/// intentionally contains only display and routing metadata; executable paths
-/// remain inside `LoadedAgentPlugin` for the submit path.
+/// Build the Runtime command projection for enabled portable plugins. A
+/// command whose id matches its package id gets the same generic short alias
+/// as every other package entry point, so `/plugin` and `/plugin:plugin` route
+/// to one package command while the catalog exposes only `/plugin`.
 pub async fn installed_plugin_command_specs(
     packages_root: &Path,
     data_root: &Path,
@@ -3562,26 +3340,15 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
-            let mut entries = plugin
+            let entries = plugin
                 .summary
                 .command_specs
                 .into_iter()
                 .map(|command| {
-                    (
-                        command.name,
-                        command.argument,
-                        command.label,
-                        command.description,
-                    )
+                    let name = command_catalog_name(&plugin_id, &command.name);
+                    (name, command.argument, command.label, command.description)
                 })
                 .collect::<Vec<_>>();
-            entries.extend(plugin.summary.flows.into_iter().map(|flow| {
-                // A package may use its own id as the public entry
-                // point. This generic alias rule applies equally to
-                // every package and never needs a Goal/Graph branch.
-                let name = flow_short_alias(&plugin_id, &flow.name).unwrap_or(flow.name);
-                (name, flow.argument, flow.label, flow.description)
-            }));
             let mut names = BTreeSet::new();
             entries
                 .into_iter()
@@ -3604,12 +3371,26 @@ pub async fn installed_plugin_command_specs(
         .collect()
 }
 
-/// Return the package id as a short command when a flow's id matches it.
-/// Namespaced flows remain routable by their full `<plugin>:<flow>` name.
-fn flow_short_alias(plugin_id: &str, flow_name: &str) -> Option<String> {
-    let prefix = format!("{plugin_id}:");
-    let flow_id = flow_name.strip_prefix(&prefix)?;
-    (flow_id == plugin_id).then(|| plugin_id.to_string())
+/// Return the one catalog spelling for a package command. The parser emits
+/// `<plugin>:<command>`, but old installed manifests may have persisted the
+/// package id alone. Both forms are normalized before they reach any catalog
+/// consumer; the resolver still accepts the fully-qualified route.
+fn command_catalog_name(plugin_id: &str, command_name: &str) -> String {
+    let command_name = command_name.trim_start_matches('/');
+    if command_name == plugin_id || command_name == format!("{plugin_id}:{plugin_id}") {
+        plugin_id.to_string()
+    } else {
+        command_name.to_string()
+    }
+}
+
+fn command_matches_name(plugin_id: &str, command_name: &str, requested: &str) -> bool {
+    let requested = requested.trim_start_matches('/');
+    let command_name = command_name.trim_start_matches('/');
+    command_name == requested
+        || command_catalog_name(plugin_id, command_name) == requested
+        || (command_catalog_name(plugin_id, command_name) == plugin_id
+            && requested == format!("{plugin_id}:{plugin_id}"))
 }
 
 /// Resolve one user-facing namespaced command to a contained executable.
@@ -3634,15 +3415,14 @@ pub async fn resolve_installed_plugin_command(
             .copied()
             .unwrap_or(true)
             && plugin.summary.error.is_none()
-            && plugin
-                .commands
-                .iter()
-                .any(|command| command.summary.name == name)
+            && plugin.commands.iter().any(|command| {
+                command_matches_name(&plugin.summary.id, &command.summary.name, name)
+            })
     })?;
     let command = plugin
         .commands
         .into_iter()
-        .find(|command| command.summary.name == name)?;
+        .find(|command| command_matches_name(&plugin.summary.id, &command.summary.name, name))?;
     let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
     let executable = std::fs::canonicalize(root.join(&command.summary.command)).ok()?;
     if !executable.starts_with(&root) || !std::fs::metadata(&executable).ok()?.is_file() {
@@ -3670,91 +3450,6 @@ pub async fn resolve_installed_plugin_command(
         argument: command.summary.argument,
         command: shell_command_for(&executable),
         timeout_secs: command.summary.timeout_secs,
-        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
-        process_policy: launch.resolve(&process_identity),
-    })
-}
-
-/// A resolved package flow, ready for the Runtime's autonomous loop.
-///
-/// The Runtime owns the loop mechanics; the step executable owns every
-/// decision inside it. The carried policy is the one resolved for the running
-/// session, so the flow's process is confined exactly as the package's other
-/// processes are.
-#[derive(Debug, Clone)]
-pub struct InstalledPluginFlow {
-    /// The installed package name, e.g. `goal`.
-    pub plugin_id: String,
-    /// Namespaced catalog name, e.g. `goal:goal`.
-    pub name: String,
-    /// Namespaced catalog id, e.g. `plugin:goal:goal`; the step receives it back
-    /// as `flow_id` and the UI names the flow by it.
-    pub flow_id: String,
-    pub argument: String,
-    pub step: String,
-    pub timeout_secs: u64,
-    pub max_iterations: u32,
-    /// `PLUGIN_ROOT` and `PLUGIN_DATA` for the step, so a step and the
-    /// package's own MCP server share one state directory.
-    pub env: Vec<(String, String)>,
-    pub process_policy: crate::plugin_process_policy::PluginProcessPolicy,
-}
-
-/// Resolve one user-facing namespaced flow to a contained step executable.
-/// Symlinks are canonicalized again at dispatch time so an installed package
-/// cannot redirect flow execution outside its package root.
-pub async fn resolve_installed_plugin_flow(
-    packages_root: &Path,
-    data_root: &Path,
-    enabled_plugins: &std::collections::BTreeMap<String, bool>,
-    launch: &PluginProcessLaunch,
-    name: &str,
-) -> Option<InstalledPluginFlow> {
-    let plugins = load_installed_plugins(packages_root, data_root).await;
-    let plugin = plugins.into_iter().find(|plugin| {
-        enabled_plugins
-            .get(&plugin.summary.id)
-            .copied()
-            .unwrap_or(true)
-            && plugin.summary.error.is_none()
-            && plugin.flows.iter().any(|flow| {
-                flow.summary.name == name
-                    || flow_short_alias(&plugin.summary.id, &flow.summary.name)
-                        .is_some_and(|alias| alias == name)
-            })
-    })?;
-    let flow = plugin.flows.into_iter().find(|flow| {
-        flow.summary.name == name
-            || flow_short_alias(&plugin.summary.id, &flow.summary.name)
-                .is_some_and(|alias| alias == name)
-    })?;
-    let root = std::fs::canonicalize(&plugin.summary.path).ok()?;
-    let step = std::fs::canonicalize(root.join(&flow.summary.step)).ok()?;
-    if !step.starts_with(&root) || !std::fs::metadata(&step).ok()?.is_file() {
-        return None;
-    }
-    let process_identity = plugin_process_identity(
-        &plugin.summary.id,
-        &root,
-        data_root,
-        &plugin.summary.capabilities,
-    )
-    .map_err(|error| {
-        tracing::warn!(
-            plugin = %plugin.summary.id,
-            %error,
-            "plugin flow cannot run because its process policy cannot be resolved"
-        );
-    })
-    .ok()?;
-    Some(InstalledPluginFlow {
-        plugin_id: plugin.summary.id,
-        name: flow.summary.name,
-        flow_id: flow.summary.id,
-        argument: flow.summary.argument,
-        step: shell_command_for(&step),
-        timeout_secs: flow.summary.timeout_secs,
-        max_iterations: flow.summary.max_iterations,
         env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
     })
@@ -4392,20 +4087,6 @@ async fn check_plugin_updates_at(
         if plugin.summary.id == MULTI_AGENT_V2_ID {
             continue;
         }
-        if let Some(index) = plugins
-            .iter()
-            .position(|builtin| builtin.id == plugin.summary.id)
-        {
-            if plugin.summary.runtime.as_deref() == Some(plugin.summary.id.as_str()) {
-                if plugin.summary.version.is_some() {
-                    plugins[index].version = plugin.summary.version.clone();
-                }
-                if plugin.summary.repository.is_some() {
-                    plugins[index].repository = plugin.summary.repository.clone();
-                }
-                continue;
-            }
-        }
         plugins.push(plugin.summary);
     }
     let token_configured = token.is_some();
@@ -4536,6 +4217,7 @@ pub fn automation_hooks_from_installed_plugins(
                     .ok()?;
                     Some(AutomationHookConfig {
                         id: hook.id,
+                        plugin_id: Some(plugin_name.clone()),
                         name: format!("{} automation", plugin_name),
                         enabled: true,
                         event,
@@ -5110,22 +4792,12 @@ pub async fn update_plugin(
         .await
         .into_iter()
         .find(|plugin| plugin.summary.id == id);
-    let builtin = builtin_agent_plugins()
-        .into_iter()
-        .find(|plugin| plugin.id == id);
-    if installed.is_none() && builtin.is_none() {
-        return Err(format!(
-            "Agent Plugin '{id}' is not installed or subscribed"
-        ));
+    if installed.is_none() {
+        return Err(format!("Agent Plugin '{id}' is not installed"));
     }
     let repository = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.repository.as_deref())
-        .or_else(|| {
-            builtin
-                .as_ref()
-                .and_then(|plugin| plugin.repository.as_deref())
-        })
         .ok_or_else(|| "Agent Plugin does not declare a GitHub repository".to_string())?;
     let repository_path = github_repository_path(repository)
         .ok_or_else(|| "repository is not a supported GitHub URL".to_string())?;
@@ -5166,11 +4838,6 @@ pub async fn update_plugin(
     let current_version = installed
         .as_ref()
         .and_then(|plugin| plugin.summary.version.as_deref())
-        .or_else(|| {
-            builtin
-                .as_ref()
-                .and_then(|plugin| plugin.version.as_deref())
-        })
         .unwrap_or("0.0.0");
     if !version_is_newer(current_version, &release.tag_name) {
         return Err("Agent Plugin is already up to date".to_string());
@@ -5178,7 +4845,6 @@ pub async fn update_plugin(
     let asset = select_plugin_asset(&release)
         .ok_or_else(|| "latest release has no verified .zip or .tar.gz asset".to_string())?;
     let bytes = download_plugin_asset(&client, &asset).await?;
-    let runtime_binding = builtin.as_ref().map(|plugin| plugin.id.to_string());
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&packages_root)
             .map_err(|error| format!("failed to create plugins directory: {error}"))?;
@@ -5209,14 +4875,6 @@ pub async fn update_plugin(
             if validated.summary.id != id || validated.summary.name != id {
                 return Err(
                     "updated plugin manifest name does not match installed plugin".to_string(),
-                );
-            }
-            if runtime_binding
-                .as_deref()
-                .is_some_and(|runtime| validated.summary.runtime.as_deref() != Some(runtime))
-            {
-                return Err(
-                    "updated plugin does not declare the subscribed Runtime binding".to_string(),
                 );
             }
             let backup = packages_root.join(format!(".{id}.{}.backup", uuid::Uuid::new_v4()));
@@ -5331,11 +4989,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_builtin_registration_names_its_own_runtime_binding() {
-        // An installed package claims a builtin card by declaring the same id
-        // and runtime binding, and the manifest validator accepts a runtime
-        // only when the registry declares it. Both rely on the id naming the
-        // capability exactly once.
+    fn shared_enablement_map_projects_legacy_switches() {
+        let mut config = crate::config::Config::default();
+        config.chat_groups_enabled = false;
+        config
+            .agent_plugins_enabled
+            .insert(GOAL_ID.to_string(), false);
+
+        let enabled = enabled_plugin_map(&config);
+        assert_eq!(enabled.get(CHAT_GROUPS_ID), Some(&false));
+        assert_eq!(enabled.get(GOAL_ID), Some(&false));
+        assert_eq!(enabled.get(GRAPH_ID), None);
+    }
+
+    #[test]
+    fn package_runtime_field_is_ignored_without_a_summary_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("legacy-binding");
+        write(
+            &root.join("plugin.json"),
+            &format!(
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"legacy-binding","extensions":{{"openagent":{{"runtime":"graph","flows":{{"kind":"legacy"}},"capabilities":["mcp"]}}}}}}"#
+            ),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("field 'runtime'")));
+        assert!(loaded
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("field 'flows'")));
+        let encoded = serde_json::to_value(&loaded.summary).unwrap();
+        assert!(encoded.get("runtime").is_none());
+    }
+
+    #[test]
+    fn runtime_registry_is_limited_to_runtime_owned_capabilities() {
         let cards = builtin_agent_plugins();
         let mut ids = builtin_plugin_registry()
             .iter()
@@ -5352,29 +5046,7 @@ mod tests {
                 .find(|card| card.id == plugin.id)
                 .expect("every registration projects a card");
             assert!(card.builtin);
-            assert_eq!(card.runtime.as_deref(), Some(plugin.id));
-
-            let (runtime, warning) =
-                resolve_runtime_binding(Some(&Value::String(plugin.id.to_string())));
-            assert_eq!(
-                runtime.as_deref(),
-                Some(plugin.id),
-                "a registered capability name is a valid runtime binding"
-            );
-            assert!(warning.is_none());
         }
-
-        let (runtime, warning) = resolve_runtime_binding(Some(&Value::String("unknown".into())));
-        assert!(runtime.is_none());
-        let warning = warning.expect("an unknown binding is reported");
-        assert!(
-            warning.contains(CHAT_GROUPS_ID) && warning.contains(CUA_DRIVER_ID),
-            "the diagnostic names the registered capabilities: {warning}"
-        );
-        assert_eq!(resolve_runtime_binding(None), (None, None));
-        assert!(resolve_runtime_binding(Some(&Value::Bool(true)))
-            .0
-            .is_none());
     }
 
     fn write(path: &Path, content: &str) {
@@ -5660,20 +5332,14 @@ mod tests {
     }
 
     #[test]
-    fn exposes_builtin_features_through_the_plugin_descriptor() {
+    fn runtime_registry_does_not_project_product_plugin_cards() {
         let plugins = builtin_agent_plugins();
         assert_eq!(
             plugins
                 .iter()
                 .map(|plugin| plugin.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "chat-groups",
-                "goal",
-                "graph",
-                "multi-agent-v2",
-                "cua-driver",
-            ]
+            vec!["multi-agent-v2"]
         );
         assert!(plugins.iter().all(|plugin| plugin.builtin));
         assert_eq!(
@@ -5681,23 +5347,8 @@ mod tests {
                 .iter()
                 .map(|plugin| plugin.repository.as_deref())
                 .collect::<Vec<_>>(),
-            vec![
-                Some("https://github.com/BANG404/openagent-chat-groups"),
-                Some("https://github.com/BANG404/openagent-goal"),
-                Some("https://github.com/BANG404/openagent-graph"),
-                Some("https://github.com/openai/codex"),
-                Some("https://github.com/BANG404/openagent-cua-driver"),
-            ]
+            vec![Some("https://github.com/openai/codex")]
         );
-        assert_eq!(plugins[0].runtime.as_deref(), Some("chat-groups"));
-        assert_eq!(plugins[1].runtime.as_deref(), Some("goal"));
-        assert_eq!(plugins[2].runtime.as_deref(), Some("graph"));
-        assert!(plugins[1].commands.is_empty());
-        assert!(plugins[2]
-            .message_policies
-            .iter()
-            .any(|policy| policy.tag == "graph_node_continuation" && !policy.user_visible));
-        assert_eq!(plugins[4].mcp_servers[0].name, "cua-driver");
         assert!(builtin_plugin_for_command("/goal").is_none());
         assert!(builtin_plugin_for_command("/graph").is_none());
         assert!(builtin_plugin_for_tool("create_goal").is_none());
@@ -5774,6 +5425,18 @@ mod tests {
         let mut disabled_portable = vec![portable_spec()];
         retain_enabled_commands(&mut disabled_portable, &config);
         assert!(disabled_portable.is_empty());
+    }
+
+    #[test]
+    fn package_command_aliases_share_one_catalog_key_but_keep_both_routes() {
+        assert_eq!(command_catalog_name("goal", "goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "goal:goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "/goal:goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "goal:run"), "goal:run");
+        assert!(command_matches_name("goal", "goal:goal", "goal"));
+        assert!(command_matches_name("goal", "goal:goal", "goal:goal"));
+        assert!(command_matches_name("goal", "goal", "goal:goal"));
+        assert!(!command_matches_name("goal", "goal:run", "goal"));
     }
 
     #[test]
@@ -5929,138 +5592,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn loads_portable_flows_without_exposing_package_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("flow-plugin");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"flow-plugin","extensions":{{"openagent":{{"flows":[{{"id":"goal","label":"Goal","description":"Persistent goal execution","argument":"required_text","step":"bin/goal-flow.mjs","timeout_secs":45,"max_iterations":7}}]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/goal-flow.mjs"), "export {};\n");
-
-        let loaded = load_one(&root, &temp.path().join("data"));
-        assert!(loaded.summary.error.is_none());
-        assert_eq!(loaded.summary.flows.len(), 1);
-        let flow = &loaded.summary.flows[0];
-        assert_eq!(flow.id, "plugin:flow-plugin:goal");
-        assert_eq!(flow.name, "flow-plugin:goal");
-        assert_eq!(flow.label, "Goal");
-        assert_eq!(flow.argument, "required_text");
-        assert_eq!(flow.max_iterations, 7);
-        assert_eq!(loaded.flows.len(), 1);
-        assert!(loaded.flows[0].summary.step.contains("goal-flow.mjs"));
-
-        // The step path and timeout stay inside the Runtime: a frontend
-        // descriptor must never carry package filesystem details.
-        let serialized = serde_json::to_value(flow).unwrap();
-        assert!(serialized.get("step").is_none());
-        assert!(serialized.get("timeout_secs").is_none());
-    }
-
     #[tokio::test]
-    async fn resolves_a_package_flow_through_its_generic_short_alias() {
+    async fn package_id_command_has_one_short_catalog_entry_and_two_routes() {
         let temp = tempfile::tempdir().unwrap();
         let packages = temp.path().join("plugins");
         let data = temp.path().join("plugin-data");
-        let root = packages.join("demo-flow");
+        let root = packages.join("goal");
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"commands":[{{"id":"goal","label":"Goal","description":"Run a package-owned goal","argument":"required_text","command":"bin/goal.mjs"}}]}}}}}}"#
             ),
         );
-        write(&root.join("bin/demo-step.mjs"), "export {};\n");
+        write(
+            &root.join("bin/goal.mjs"),
+            "process.stdout.write('prompt');\n",
+        );
+
+        let enabled = std::collections::BTreeMap::from([("goal".to_string(), true)]);
+        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
+        assert_eq!(
+            specs.len(),
+            1,
+            "the short alias must not duplicate the command"
+        );
+        assert_eq!(specs[0].name, "goal");
+        assert_eq!(specs[0].plugin_id.as_deref(), Some("goal"));
+
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
         let launch = PluginProcessLaunch::new(
             crate::permissions::PermissionProfile::workspace_write(),
             Some(workspace),
             None,
         );
-
-        let resolved =
-            resolve_installed_plugin_flow(&packages, &data, &enabled, &launch, "demo-flow")
-                .await
-                .expect("a package flow whose id matches the package should own its short alias");
-        assert_eq!(resolved.plugin_id, "demo-flow");
-        assert_eq!(resolved.name, "demo-flow:demo-flow");
-        assert_eq!(resolved.flow_id, "plugin:demo-flow:demo-flow");
-        assert!(resolved.step.contains("demo-step.mjs"));
-    }
-
-    #[tokio::test]
-    async fn exposes_only_the_generic_short_alias_for_same_id_flow_catalogs() {
-        let temp = tempfile::tempdir().unwrap();
-        let packages = temp.path().join("plugins");
-        let data = temp.path().join("plugin-data");
-        let root = packages.join("demo-flow");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"demo-flow","extensions":{{"openagent":{{"flows":[{{"id":"demo-flow","label":"Demo flow","description":"Run a package-owned flow","argument":"required_text","step":"bin/demo-step.mjs"}}]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/demo-step.mjs"), "export {{}};\n");
-
-        let enabled = std::collections::BTreeMap::from([("demo-flow".to_string(), true)]);
-        let specs = installed_plugin_command_specs(&packages, &data, &enabled).await;
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].name, "demo-flow");
-    }
-
-    #[test]
-    fn rejects_invalid_portable_flow_descriptors_but_keeps_valid_siblings() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("broken-flow-plugin");
-        write(
-            &root.join("plugin.json"),
-            &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"broken-flow-plugin","extensions":{{"openagent":{{"flows":[
-                    {{"id":"escaping","label":"Escaping","description":"Outside the package","argument":"none","step":"../evil.mjs"}},
-                    {{"id":"bad-argument","label":"Bad","description":"Unsupported mode","argument":"optional","step":"bin/fine.mjs"}},
-                    {{"id":"unknown-field","label":"Extra","description":"Carries junk","argument":"none","step":"bin/fine.mjs","extra":true}},
-                    {{"id":"zero-iterations","label":"Zero","description":"No turns","argument":"none","step":"bin/fine.mjs","max_iterations":0}},
-                    {{"id":"huge-iterations","label":"Huge","description":"Unbounded","argument":"none","step":"bin/fine.mjs","max_iterations":100000}},
-                    {{"id":"missing-step","label":"Missing","description":"No executable","argument":"none","step":"bin/absent.mjs"}},
-                    {{"id":"valid","label":"Valid","description":"Runs","argument":"none","step":"bin/fine.mjs"}}
-                ]}}}}}}"#
-            ),
-        );
-        write(&root.join("bin/fine.mjs"), "export {};\n");
-        write(&temp.path().join("evil.mjs"), "export {};\n");
-
-        let loaded = load_one(&root, &temp.path().join("data"));
-        assert!(loaded.summary.error.is_none());
-        assert_eq!(
-            loaded.summary.flows.len(),
-            1,
-            "only the conforming flow survives"
-        );
-        assert_eq!(loaded.summary.flows[0].name, "broken-flow-plugin:valid");
-        assert_eq!(
-            loaded.summary.flows[0].max_iterations, MAX_FLOW_ITERATIONS,
-            "an omitted iteration limit falls back to the Runtime ceiling"
-        );
-        assert!(
-            loaded
-                .summary
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("Skipped plugin flow 0")),
-            "an escaping step is rejected by validation"
-        );
-        assert!(
-            loaded
-                .summary
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("step is missing or outside")),
-            "a step that resolves outside the package is dropped at load"
-        );
+        for route in ["goal", "goal:goal"] {
+            let resolved =
+                resolve_installed_plugin_command(&packages, &data, &enabled, &launch, route)
+                    .await
+                    .expect("both the short and namespaced route should resolve");
+            assert_eq!(resolved.plugin_id, "goal");
+            assert_eq!(resolved.name, "goal:goal");
+        }
     }
 
     #[tokio::test]
@@ -6089,6 +5662,14 @@ mod tests {
                 .expect("the reserved daemon must resolve");
         assert_eq!(resolved.plugin_id, "cua-driver");
         assert!(resolved.command.contains("driver.cmd"));
+        assert!(resolved
+            .environment
+            .iter()
+            .any(|(name, _)| name == "PLUGIN_ROOT"));
+        assert!(resolved
+            .environment
+            .iter()
+            .any(|(name, value)| name == "PLUGIN_DATA" && value.ends_with("cua-driver")));
 
         assert_eq!(resolved.process_policy.exemption_reason(), None);
         let managed = resolved
@@ -6107,6 +5688,10 @@ mod tests {
                 .is_none(),
             "a resolved policy is a runtime decision, not part of the launch contract"
         );
+        assert!(serde_json::to_value(&resolved)
+            .unwrap()
+            .get("environment")
+            .is_none());
     }
 
     #[tokio::test]

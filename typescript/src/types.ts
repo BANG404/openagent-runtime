@@ -54,15 +54,6 @@ export interface AgentPluginCommandSummary {
   description: string;
 }
 
-export interface AgentPluginFlowSummary {
-  id: string;
-  name: string;
-  argument: "none" | "required_text";
-  label: string;
-  description: string;
-  max_iterations: number;
-}
-
 export interface AgentPluginOpenAiSummary {
   display_name: string | null;
   short_description: string | null;
@@ -109,11 +100,9 @@ export interface AgentPluginSummary {
   license: string | null;
   author: AgentPluginAuthorSummary | null;
   keywords: string[];
-  runtime?: string | null;
   capabilities: string[];
   commands: string[];
   command_specs: AgentPluginCommandSummary[];
-  flows: AgentPluginFlowSummary[];
   message_policies: AgentPluginMessagePolicy[];
   skills: AgentPluginSkillSummary[];
   mcp_servers: AgentPluginMcpSummary[];
@@ -227,6 +216,8 @@ export type ContextCompactionStage =
 
 export type AgentMessageTag =
   | "context_compaction"
+  | "plugin_command_input"
+  | "queued_user_message"
   | "chat_group_mention"
   | "terminal_poll"
   | "goal_bootstrap"
@@ -308,7 +299,8 @@ export interface CheckpointData {
   file_change_ids: string[];
   phase: "before_completion" | "interrupted" | "final_completed" | "final_cancelled" | "final_failed" | null;
   flow?: {
-    kind: "goal" | "graph";
+    /** Legacy Goal/Graph values remain readable; new packages use `plugin`. */
+    kind: "goal" | "graph" | "plugin";
     state: Record<string, unknown>;
   };
 }
@@ -362,42 +354,6 @@ export interface AgentRole {
   created_at: number;
   updated_at: number;
   last_used_at: number;
-}
-
-export interface ChatGroup {
-  id: string;
-  workspace: string;
-  title: string;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface ChatGroupMember {
-  id: string;
-  group_id: string;
-  conversation_id: string;
-  /** Dedicated branch used for this group's role wake-ups. */
-  branch_id?: string | null;
-  role_id: string | null;
-  role_name: string;
-  joined_at: number;
-}
-
-export interface ChatGroupMessage {
-  id: string;
-  group_id: string;
-  seq: number;
-  sender_type: string;
-  sender_id: string | null;
-  content: string;
-  mentions: string[];
-  created_at: number;
-}
-
-export interface ChatGroupReadResult {
-  messages: ChatGroupMessage[];
-  next_seq: number;
-  temporary: boolean;
 }
 
 export interface AgentMemoryEntry {

@@ -26,10 +26,6 @@ import type {
 import type {
   AgentRole,
   ChatAttachment,
-  ChatGroup,
-  ChatGroupMember,
-  ChatGroupMessage,
-  ChatGroupReadResult,
   ConvPatch,
 } from "./types";
 import type { OpenAgentTransport, Unsubscribe } from "./transport";
@@ -76,54 +72,6 @@ export class OpenAgentClient {
 
   killBackgroundTerminal(sessionId: string): Promise<BackgroundTerminalKillResult> {
     return this.invokeProduct("kill_background_terminal", { sessionId });
-  }
-
-  listChatGroups(workspace?: string | null): Promise<ChatGroup[]> {
-    return this.invokeProduct("list_chat_groups", { workspace });
-  }
-
-  createChatGroup(title: string): Promise<ChatGroup> {
-    return this.invokeProduct("create_chat_group", { title });
-  }
-
-  listChatGroupMembers(groupId: string): Promise<ChatGroupMember[]> {
-    return this.invokeProduct("list_chat_group_members", { groupId });
-  }
-
-  addChatGroupMember(
-    groupId: string,
-    conversationId: string,
-    roleId?: string | null,
-    roleName?: string | null,
-  ): Promise<ChatGroupMember> {
-    return this.invokeProduct("add_chat_group_member", {
-      groupId,
-      conversationId,
-      roleId,
-      roleName,
-    });
-  }
-
-  sendChatGroupMessage(
-    groupId: string,
-    content: string,
-    mentions: string[] = [],
-  ): Promise<ChatGroupMessage> {
-    return this.invokeProduct("send_chat_group_message", { groupId, content, mentions });
-  }
-
-  readChatGroupMessages(
-    groupId: string,
-    fromSeq?: number,
-    waitSecs?: number,
-    limit?: number,
-  ): Promise<ChatGroupReadResult> {
-    return this.invokeProduct("read_chat_group_messages", {
-      groupId,
-      fromSeq,
-      waitSecs,
-      limit,
-    });
   }
 
   submitInput(request: SubmitAgentInputRequest): Promise<SubmitAgentInputOutcome> {
@@ -377,8 +325,8 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.file_change", ({ conv_id, change }) =>
         handlers.onFileChange(conv_id, change),
       ),
-      this.transport.subscribe("chat.checkpoint", ({ conv_id, checkpoint_id }) =>
-        handlers.onCheckpoint(conv_id, checkpoint_id),
+      this.transport.subscribe("chat.checkpoint", ({ conv_id, checkpoint_id, branch_id }) =>
+        handlers.onCheckpoint(conv_id, checkpoint_id, branch_id),
       ),
       this.transport.subscribe(
         "chat.retry",
@@ -428,20 +376,4 @@ export class OpenAgentClient {
     };
   }
 
-  async subscribeToChatGroupEvents(handlers: {
-    onMessage?: (message: ChatGroupMessage) => void;
-    onUpdated?: (group: ChatGroup) => void;
-    onMemberChanged?: (member: ChatGroupMember) => void;
-  }): Promise<Unsubscribe> {
-    const subscriptions = await Promise.all([
-      this.transport.subscribe("chat.group_message", (message) => handlers.onMessage?.(message)),
-      this.transport.subscribe("chat.group_updated", (group) => handlers.onUpdated?.(group)),
-      this.transport.subscribe("chat.group_member_changed", (member) =>
-        handlers.onMemberChanged?.(member),
-      ),
-    ]);
-    return () => {
-      for (const unsubscribe of subscriptions) unsubscribe();
-    };
-  }
 }

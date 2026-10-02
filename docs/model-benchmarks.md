@@ -89,10 +89,12 @@ The default `benchmark` profile registers only deterministic tools:
 | `ask_user` | Measure whether the model requests missing user input |
 | `render_mermaid` | Construct valid Mermaid source for inline rendering |
 
-`tool_profile: "production"` keeps OpenAgent's real base registry. Use it for
-repository tools, multimodal projection, and Goal/Graph
-execution. Every case still receives a new temporary workspace and SQLite
-store. Production-profile prompts must keep their intended effects within that
+`tool_profile: "production"` keeps OpenAgent's real Runtime-owned registry.
+Use it for repository tools and multimodal projection. Package-owned Goal,
+Graph, and Group workflows are validated by their package integration suites,
+because the Runtime benchmark does not install or execute a domain package.
+Every case still receives a new temporary workspace and SQLite store.
+Production-profile prompts must keep their intended effects within that
 workspace.
 
 ## Complete Chat matrix
@@ -117,8 +119,6 @@ required:
 | Quoted prior response | `chat_quoted_context` | correct reference handling |
 | Multi-turn recall | `chat_multi_turn` | retained value in the next model turn |
 | HTML and Mermaid rendering | `chat_render_tools` | exact render tool selection and arguments |
-| Goal mode | `chat_goal_mode` | `update_goal` selection |
-| Graph/subagent mode | `chat_graph_mode` | `create_goal_graph` selection |
 
 Adding a model feature requires a new deterministic suite or an explicit
 mapping to an existing row. Removing one of these suites fails the benchmark
