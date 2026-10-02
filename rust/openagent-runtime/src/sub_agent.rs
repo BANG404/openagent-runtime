@@ -203,7 +203,7 @@ impl Tool for CreateRoleTool {
     type Output = AgentRole;
 
     fn description(&self) -> String {
-        "Create or update a reusable global role. Provide a stable role name and the complete workflow that should be appended to role agents' system prompts. Call this before chat_group_start when the role does not already exist.".to_string()
+        "Create or update a reusable global role. Provide a stable role name and the complete workflow that should be appended to role agents' system prompts. Package-owned orchestration tools can use this role when the role does not already exist.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -634,6 +634,7 @@ impl Tool for DispatchRoleTool {
                     reasoning_effort_override: None,
                     run_guard: None,
                     plugin_message: None,
+                    plugin_owned: false,
                 },
             )
             .await

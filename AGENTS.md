@@ -10,7 +10,7 @@ diagnostics, and runtime invariants in this repository.
 | Change area | Required skill |
 | --- | --- |
 | Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime` |
-| `/goal`, `/graph`, package projection integration, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
+| Package-owned orchestration, generic flow projections, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
 | Debugging conversation/checkpoint records | `inspect-conversation-checkpoints` |
 | Driving or diagnosing the running debug app/API | `openagent-dev-chat` |
 
@@ -105,34 +105,14 @@ touches the host application's transcript UI, read the host repository's
 ## Runtime and transport rules
 
 - `submit_agent_input` is the single route for ordinary chat, `/compact`, and
-  package-owned commands such as a plugin-provided `/goal` or `/graph`.
+  every package-provided slash command. The Runtime resolves a package command
+  only from the installed manifest and never selects a domain implementation.
   Adapters must not choose the package implementation themselves.
-- Agent chat-group sends persist explicit member IDs from the `mentions`
-  parameter; their message content is never parsed for wake targets. The
-  special `all` value expands to every member, and target order is preserved
-  for sequential wake-ups. User-authored group messages retain the composer
-  `@role` wake behavior. `chat_group_start.roles` persists a saved role roster
-  but creates no conversation, branch, or group member, while the first group
-  message remains non-waking. The first explicit role target or `all` in
-  `chat_group_send_message` materializes the selected roles and starts their
-  wake-up; manually created groups still require members to be added before
-  Agent messages can target them. Later mentions always continue that member branch
-  with its latest checkpoint as the parent. Legacy or manually added members
-  without a branch receive one lazily on their first wake-up.
-  A role that sends a group message is never included in that message's wake
-  targets, even when it mentions itself. A woken role's final answer is visible
-  in the group only after it explicitly calls `chat_group_send_message`; sending
-  a group reply is optional. Wake-up turns still expose the tool-capable model
-  request, and queued wake-ups retain that capability for their next model
-  round, but the model may finish with private assistant text when no group
-  reply is useful.
-  Agent `@role` text remains ordinary group content and does not create
-  children or wake roles. A successful `chat_group_send_message` call records
-  the message and its explicit wake targets before dispatching the delayed role
-  turns.
-  Reading members also reconciles role conversations that already authored group
-  messages, so older groups remain inspectable without rewriting their message
-  log.
+- Package schedulers use the authenticated Host Bridge for conversation and
+  branch ownership, `agent.submit`/`agent.wake`, role discovery, opaque flow
+  projections, and namespaced events. A package keeps its reducer, wake target
+  rules, child-message model, and completion policy in its own process; the
+  Runtime provides no group, graph, or goal-specific operation.
 - Each desktop window owns one supervised Runtime and one mutable
   `current_workspace`. Ordinary workspace- and conversation-targeted navigation
   switches that Runtime and current shell in place. Only an explicit user-created

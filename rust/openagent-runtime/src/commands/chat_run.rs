@@ -208,6 +208,54 @@ pub(super) async fn send_chat_message_inner(
     .await
 }
 
+async fn branch_should_select_active_tip(
+    state: &AppState,
+    conv_id: &str,
+    branch_id: Option<&str>,
+    plugin_owned: bool,
+) -> Result<bool, String> {
+    let Some(branch_id) = branch_id else {
+        return Ok(true);
+    };
+    let memory = state.conversation_memory.lock().await;
+    let Some(memory) = memory.as_ref() else {
+        return Err("Conversation storage is unavailable".to_string());
+    };
+    let active_tip = memory
+        .get_active_branch_tip(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    let branches = memory
+        .get_branches(conv_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    let branch = branches
+        .iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "agent request branch was not found".to_string())?;
+
+    if !plugin_owned {
+        // A user-created fork is selected by the composer before submission;
+        // its first turn should become the visible head just like an ordinary
+        // active branch.
+        return Ok(true);
+    }
+
+    // A normal conversation starts with one root branch whose head and active
+    // tip are both empty. A package child branch also starts empty, but its
+    // fork metadata identifies it as a background branch and keeps it from
+    // taking over the selected parent tip.
+    Ok(match (&active_tip, &branch.head_checkpoint_id) {
+        (Some(active), Some(head)) => active == head,
+        (None, None) => {
+            branch.parent_branch_id.is_none()
+                && branch.forked_from_checkpoint_id.is_none()
+                && branches.len() == 1
+        }
+        _ => false,
+    })
+}
+
 #[tracing::instrument(name = "chat_run", skip_all, fields(
     conv_id = %conv_id,
     chat.run.kind = run_kind,
@@ -238,6 +286,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     let conv_id = conv_id;
     let parent_checkpoint_id = parent_checkpoint_id;
     let branch_id = branch_id;
+    let select_active_tip = branch_should_select_active_tip(
+        state,
+        &conv_id,
+        branch_id.as_deref(),
+        run_profile.plugin_owned,
+    )
+    .await?;
     let _run_guard = if let Some(guard) = run_profile.run_guard.take() {
         guard
     } else {
@@ -633,6 +688,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .collect(),
     )
     .with_branch_id(branch_id.clone())
+    .with_select_active_tip(select_active_tip)
     .with_assistant_message_id(backend_persistence.assistant_msg_id.clone())
     .with_provider_roles(provider_roles.clone());
     let preflight_compaction_needed = if config.context_compaction_enabled {
@@ -1333,12 +1389,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     .set_branch_head(branch_id.clone(), emitted_checkpoint_id.clone())
                     .await;
             }
-            // Keep the durable selected tip in lockstep with the branch head.
-            // Terminal selection is backend-owned so a delayed client event
-            // cannot move the conversation back to an older checkpoint.
-            let _ = cm
-                .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
-                .await;
+            // Keep the durable selected tip in lockstep with the branch head
+            // only when this run started on the selected branch. Plugin-owned
+            // child branches update their own head without moving the
+            // conversation's visible branch underneath the user.
+            if select_active_tip {
+                let _ = cm
+                    .set_active_branch_tip(conv_id.clone(), emitted_checkpoint_id.clone())
+                    .await;
+            }
 
             let _ = cm
                 .update_conversation(

@@ -47,6 +47,11 @@ persistence, cancellation, and permissions.
 - The package starts each graph node in its own child conversation/branch with
   its own package-owned prompt and hidden tagged bootstrap message, using
   `conversation.create`, `branch.create`, and `agent.wake`.
+- Background node branches update their own durable heads without selecting a
+  new conversation tip. Call `branch.active.set` with a branch id only when
+  the package intentionally wants that branch to become the visible branch;
+  the Runtime must never let a completed child wake move the parent selection
+  implicitly.
 - Register every node with the shared inherited child-cancellation path before
   emitting `subagent-started` or starting its run. Stopping the parent
   conversation must therefore cancel active nodes and nodes concurrently

@@ -2,10 +2,9 @@
 //!
 //! Product plugins are separate processes and own their state machines.  They
 //! still need a small, typed way to ask the Runtime to execute ordinary agent
-//! turns, create child conversations, and publish events.  This module is that
-//! boundary.  It deliberately exposes capability-shaped operations rather
-//! than Goal, Graph, or Chat Groups APIs; the package decides how to compose
-//! them.
+//! turns, create child conversations, and publish events. This module is that
+//! boundary. It deliberately exposes capability-shaped operations rather than
+//! domain APIs; every package decides how to compose them.
 
 use crate::checkpoint::{BranchMeta, CheckpointData, ConvPatch, SerializableContent};
 use crate::commands::OpenAgentFacade;
@@ -466,11 +465,33 @@ async fn branch_set_head(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Resul
 
 async fn branch_set_active(runtime: &Arc<OpenAgentRuntime>, args: &Value) -> Result<Value, String> {
     let conv_id = required_string(args, "conv_id")?;
-    let checkpoint_id = required_string(args, "checkpoint_id")?;
+    let branch_id = args
+        .get("branch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let checkpoint_id = if let Some(branch_id) = branch_id.as_deref() {
+        let branch = OpenAgentFacade::new(runtime.clone())
+            .branches(conv_id.clone())
+            .await?
+            .into_iter()
+            .find(|branch| branch.id == branch_id)
+            .ok_or_else(|| "conversation branch was not found".to_string())?;
+        branch
+            .head_checkpoint_id
+            .ok_or_else(|| "cannot activate a branch without a checkpoint head".to_string())?
+    } else {
+        required_string(args, "checkpoint_id")?
+    };
     OpenAgentFacade::new(runtime.clone())
         .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
         .await?;
-    Ok(json!({ "conv_id": conv_id, "checkpoint_id": checkpoint_id }))
+    Ok(json!({
+        "conv_id": conv_id,
+        "branch_id": branch_id,
+        "checkpoint_id": checkpoint_id
+    }))
 }
 
 async fn conversation_flow_set(
@@ -559,7 +580,16 @@ async fn conversation_flow_set(
         }
     };
     data.flow = Some(flow);
-    let selected_branch = active_tip == branch.head_checkpoint_id;
+    // A branch with no head cannot be identified by the active checkpoint
+    // alone: a newly-created package branch and the conversation's root branch
+    // both start empty. Only the root branch is selected while the
+    // conversation has no active tip; a package child must keep its first flow
+    // projection in the background branch until the package explicitly
+    // activates it.
+    let selected_branch = match active_tip.as_deref() {
+        Some(active) => branch.head_checkpoint_id.as_deref() == Some(active),
+        None => branch.parent_branch_id.is_none() && branch.forked_from_checkpoint_id.is_none(),
+    };
     if let Some(head) = branch.head_checkpoint_id.clone() {
         let changed = memory
             .update_checkpoint_data(head.clone(), &data)
@@ -585,6 +615,7 @@ async fn conversation_flow_set(
         }));
     }
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
+    let parent_checkpoint_id = branch.forked_from_checkpoint_id.clone();
     let metadata = serde_json::to_string(&json!({
         "plugin_projection": true,
         "plugin_id": plugin,
@@ -600,7 +631,7 @@ async fn conversation_flow_set(
         .create_checkpoint(
             conv_id.clone(),
             checkpoint_id.clone(),
-            branch.head_checkpoint_id.clone(),
+            parent_checkpoint_id,
             metadata,
             &data,
         )
@@ -801,7 +832,7 @@ struct PluginAgentInput {
     #[serde(default, alias = "assistantMessageId")]
     assistant_message_id: Option<String>,
     /// A package-owned display projection. The Runtime stores and transports
-    /// it opaquely; it never applies Goal/Graph semantics to this value.
+    /// it opaquely; it never applies domain semantics to this value.
     #[serde(default)]
     flow: Option<crate::plugin_flow::FlowState>,
     /// Continuation prompts are model-visible but hidden from the normal
@@ -950,16 +981,35 @@ fn validate_plugin_event_payload(
     if branch_id.is_none() {
         return Err("shared plugin event payload requires branch_id".to_string());
     }
-    if let Some(state) = object
-        .get("flow")
-        .and_then(Value::as_object)
-        .and_then(|flow| flow.get("state"))
-        .and_then(Value::as_object)
-    {
-        if let Some(state_plugin) = state.get("plugin_id").and_then(Value::as_str) {
-            if state_plugin.trim() != plugin {
-                return Err("plugin flow event projection belongs to another plugin".to_string());
+    if event_name == "plugin-flow-updated" {
+        for field in ["flow_id", "status"] {
+            let value = object
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if value.is_none() {
+                return Err(format!("plugin-flow-updated payload requires {field}"));
             }
+        }
+        let flow = object
+            .get("flow")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "plugin-flow-updated payload requires flow".to_string())?;
+        if flow.get("kind").and_then(Value::as_str) != Some("plugin") {
+            return Err("plugin-flow-updated payload must use kind 'plugin'".to_string());
+        }
+        let state = flow
+            .get("state")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "plugin-flow-updated payload requires an object state".to_string())?;
+        let state_plugin = state
+            .get("plugin_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if state_plugin != Some(plugin) {
+            return Err("plugin flow event projection belongs to another plugin".to_string());
         }
     }
     Ok(payload)
@@ -1390,6 +1440,8 @@ mod tests {
             json!({
                 "plugin_id": "demo",
                 "branch_id": "branch",
+                "flow_id": "plugin:demo:run",
+                "status": "running",
                 "flow": { "kind": "plugin", "state": { "plugin_id": "demo", "opaque": true } }
             }),
         )
@@ -1418,6 +1470,8 @@ mod tests {
             json!({
                 "plugin_id": "demo",
                 "branch_id": "branch",
+                "flow_id": "plugin:demo:run",
+                "status": "running",
                 "flow": { "kind": "plugin", "state": { "plugin_id": "other" } }
             }),
         )

@@ -257,10 +257,6 @@ pub fn start_dev_api(runtime: Arc<OpenAgentRuntime>) -> Result<(), String> {
                 post(context_compaction_diagnostic),
             )
             .route(
-                "/v1/diagnostics/chat-group-conversation",
-                post(chat_group_conversation_diagnostic),
-            )
-            .route(
                 "/v1/diagnostics/mcp-app-conversation",
                 post(mcp_app_conversation_diagnostic),
             )
@@ -391,21 +387,6 @@ async fn chat(
         .await
         .map_err(ApiError::bad_request)?;
     Ok(Json(run_result(&api.runtime, conv_id).await))
-}
-
-/// Seed an isolated conversation whose durable transcript already completed a
-/// chat-group tool round. Unlike the compaction diagnostic this never calls a
-/// provider, so a committed black-box scenario can verify the chat-group
-/// sidebar deterministically.
-async fn chat_group_conversation_diagnostic(
-    AxumState(api): AxumState<DevApiState>,
-    headers: HeaderMap,
-) -> Result<Json<super::chat_entry::ChatGroupConversationDiagnostic>, ApiError> {
-    authorize(&headers, &api)?;
-    super::chat_entry::create_chat_group_conversation_diagnostic(api.runtime.state())
-        .await
-        .map(Json)
-        .map_err(ApiError::bad_request)
 }
 
 /// Seed an isolated conversation whose live stream carries a real MCP Apps tool

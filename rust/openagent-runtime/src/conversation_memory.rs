@@ -1870,14 +1870,17 @@ impl ConversationMemory {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
-            let checkpoint_json = conn.query_row(
-                "SELECT checkpoint FROM checkpoints WHERE checkpoint_id = ?1",
+            let (thread_id, checkpoint_json) = conn.query_row(
+                "SELECT thread_id, checkpoint FROM checkpoints WHERE checkpoint_id = ?1",
                 params![checkpoint_id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )?;
+            if thread_id != conv_id {
+                bail!("checkpoint does not belong to conversation");
+            }
             let checkpoint: CheckpointData = serde_json::from_str(&checkpoint_json)?;
             let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE conversations
                  SET active_tip_checkpoint_id = ?1,
                      flow_kind = CASE
@@ -1891,6 +1894,9 @@ impl ConversationMemory {
                  WHERE id = ?4",
                 params![checkpoint_id, flow_kind, flow_status, conv_id],
             )?;
+            if changed != 1 {
+                bail!("conversation was not found");
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -1917,6 +1923,40 @@ impl ConversationMemory {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
+            let conversation_exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM conversations WHERE id = ?1",
+                    params![branch.conv_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if conversation_exists.is_none() {
+                bail!("conversation was not found");
+            }
+            if let Some(parent_branch_id) = branch.parent_branch_id.as_deref() {
+                let parent_conv_id: Option<String> = conn
+                    .query_row(
+                        "SELECT conv_id FROM branches WHERE id = ?1",
+                        params![parent_branch_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if parent_conv_id.as_deref() != Some(branch.conv_id.as_str()) {
+                    bail!("parent branch does not belong to conversation");
+                }
+            }
+            if let Some(forked_from_checkpoint_id) = branch.forked_from_checkpoint_id.as_deref() {
+                let checkpoint_conv_id: Option<String> = conn
+                    .query_row(
+                        "SELECT thread_id FROM checkpoints WHERE checkpoint_id = ?1",
+                        params![forked_from_checkpoint_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if checkpoint_conv_id.as_deref() != Some(branch.conv_id.as_str()) {
+                    bail!("fork checkpoint does not belong to conversation");
+                }
+            }
             conn.execute(
                 "INSERT INTO branches (id, conv_id, parent_branch_id, forked_from_checkpoint_id, forked_from_message_id, head_checkpoint_id, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1950,10 +1990,20 @@ impl ConversationMemory {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
-            conn.execute(
-                "UPDATE branches SET head_checkpoint_id = ?1, updated_at = ?2 WHERE id = ?3",
+            let changed = conn.execute(
+                "UPDATE branches
+                 SET head_checkpoint_id = ?1, updated_at = ?2
+                 WHERE id = ?3
+                   AND EXISTS (
+                     SELECT 1 FROM checkpoints c
+                     WHERE c.checkpoint_id = ?1
+                       AND c.thread_id = branches.conv_id
+                   )",
                 params![checkpoint_id, now_secs(), branch_id],
             )?;
+            if changed != 1 {
+                bail!("branch or checkpoint was not found for this conversation");
+            }
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -3604,6 +3654,88 @@ mod tests {
             usage,
             created_at,
         }
+    }
+
+    #[tokio::test]
+    async fn branch_mutations_reject_checkpoints_from_another_conversation() {
+        let dir = std::env::temp_dir().join(format!(
+            "openagent-branch-isolation-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+        for conv_id in ["conversation-a", "conversation-b"] {
+            memory
+                .create_conversation(test_conversation(conv_id, conv_id, 1, false))
+                .await
+                .unwrap();
+        }
+        memory
+            .create_branch(BranchMeta {
+                id: "branch-b".into(),
+                conv_id: "conversation-b".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        memory
+            .create_checkpoint(
+                "conversation-a".into(),
+                "checkpoint-a".into(),
+                None,
+                "{}".into(),
+                &CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
+                    flow: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(memory
+            .create_branch(BranchMeta {
+                id: "cross-parent".into(),
+                conv_id: "conversation-a".into(),
+                parent_branch_id: Some("branch-b".into()),
+                forked_from_checkpoint_id: None,
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .is_err());
+        assert!(memory
+            .create_branch(BranchMeta {
+                id: "cross-fork".into(),
+                conv_id: "conversation-b".into(),
+                parent_branch_id: None,
+                forked_from_checkpoint_id: Some("checkpoint-a".into()),
+                forked_from_message_id: None,
+                head_checkpoint_id: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .is_err());
+
+        assert!(memory
+            .set_branch_head("branch-b".into(), "checkpoint-a".into())
+            .await
+            .is_err());
+        assert!(memory
+            .set_active_branch_tip("conversation-b".into(), "checkpoint-a".into())
+            .await
+            .is_err());
+
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5603,8 +5735,8 @@ mod tests {
         let memory = ConversationMemory::try_new(dir.clone()).unwrap();
         memory
             .create_conversation(ConversationMeta {
-                id: "goal-conv".into(),
-                title: "checkpoint goal".into(),
+                id: "plugin-conv".into(),
+                title: "checkpoint plugin".into(),
                 workspace: String::new(),
                 created_at: 1,
                 updated_at: 1,
@@ -5624,10 +5756,10 @@ mod tests {
             phase: Some(crate::checkpoint::CheckpointPhase::FinalCompleted),
             flow: Some(
                 crate::plugin_flow::plugin_projection(
-                    "goal",
+                    "demo-workflow",
                     serde_json::json!({
-                        "plugin_id": "goal",
-                        "flow_id": "plugin:goal:goal",
+                        "plugin_id": "demo-workflow",
+                        "flow_id": "plugin:demo-workflow:run",
                         "title": "project me",
                         "package_status": "running",
                     }),
@@ -5637,8 +5769,8 @@ mod tests {
         };
         memory
             .create_checkpoint(
-                "goal-conv".into(),
-                "goal-tip".into(),
+                "plugin-conv".into(),
+                "plugin-tip".into(),
                 None,
                 "{}".into(),
                 &checkpoint,
@@ -5646,30 +5778,30 @@ mod tests {
             .await
             .unwrap();
         memory
-            .set_active_branch_tip("goal-conv".into(), "goal-tip".into())
+            .set_active_branch_tip("plugin-conv".into(), "plugin-tip".into())
             .await
             .unwrap();
 
         let conversation = memory
-            .get_conversation("goal-conv".into())
+            .get_conversation("plugin-conv".into())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(conversation.flow_kind.as_deref(), Some("goal"));
+        assert_eq!(conversation.flow_kind.as_deref(), Some("demo-workflow"));
         assert_eq!(
             conversation.flow_status, None,
             "new plugin projection state stays opaque to conversation metadata"
         );
 
         let conn = Connection::open(&memory.db_path).unwrap();
-        let goal_table_count: i64 = conn
+        let legacy_domain_table_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'goal_runs'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(goal_table_count, 0);
+        assert_eq!(legacy_domain_table_count, 0);
 
         drop(conn);
         drop(memory);

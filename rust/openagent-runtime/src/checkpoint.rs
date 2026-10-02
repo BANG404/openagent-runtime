@@ -299,6 +299,7 @@ fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
                 tag,
                 AgentMessageTag::ContextCompaction
                     | AgentMessageTag::PluginCommandInput
+                    | AgentMessageTag::QueuedUserMessage
                     | AgentMessageTag::ChatGroupMention
                     | AgentMessageTag::GoalContinuation
                     | AgentMessageTag::GraphContinuation
@@ -658,6 +659,7 @@ pub(crate) fn append_serializable_message(
 pub enum AgentMessageTag {
     ContextCompaction,
     PluginCommandInput,
+    QueuedUserMessage,
     ChatGroupMention,
     TerminalPoll,
     PluginFlowBootstrap,
@@ -700,6 +702,7 @@ impl AgentMessageTag {
                 model_visible: false,
             },
             Self::ChatGroupMention
+            | Self::QueuedUserMessage
             | Self::PluginFlowContinuation
             | Self::GoalContinuation
             | Self::GraphContinuation
@@ -722,6 +725,7 @@ impl AgentMessageTag {
         match self {
             Self::ContextCompaction => "context_compaction",
             Self::PluginCommandInput => "plugin_command_input",
+            Self::QueuedUserMessage => "queued_user_message",
             Self::ChatGroupMention => "chat_group_mention",
             Self::TerminalPoll => "terminal_poll",
             Self::PluginFlowBootstrap => "plugin_flow_bootstrap",
@@ -2615,10 +2619,10 @@ mod checkpoint_message_tests {
             phase: Some(CheckpointPhase::BeforeCompletion),
             flow: Some(
                 crate::plugin_flow::plugin_projection(
-                    "goal",
+                    "demo-workflow",
                     serde_json::json!({
-                        "plugin_id": "goal",
-                        "flow_id": "plugin:goal:goal",
+                        "plugin_id": "demo-workflow",
+                        "flow_id": "plugin:demo-workflow:run",
                         "title": "finish the migration",
                         "package_status": "running",
                     }),

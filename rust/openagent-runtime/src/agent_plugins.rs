@@ -3321,8 +3321,8 @@ pub async fn resolve_installed_plugin_daemon(
 
 /// Build the Runtime command projection for enabled portable plugins. A
 /// command whose id matches its package id gets the same generic short alias
-/// as every other package entry point, so `/goal` and `/goal:goal` route to one
-/// package command while the catalog exposes only `/goal`.
+/// as every other package entry point, so `/plugin` and `/plugin:plugin` route
+/// to one package command while the catalog exposes only `/plugin`.
 pub async fn installed_plugin_command_specs(
     packages_root: &Path,
     data_root: &Path,
@@ -3345,8 +3345,7 @@ pub async fn installed_plugin_command_specs(
                 .command_specs
                 .into_iter()
                 .map(|command| {
-                    let name =
-                        command_short_alias(&plugin_id, &command.name).unwrap_or(command.name);
+                    let name = command_catalog_name(&plugin_id, &command.name);
                     (name, command.argument, command.label, command.description)
                 })
                 .collect::<Vec<_>>();
@@ -3372,17 +3371,26 @@ pub async fn installed_plugin_command_specs(
         .collect()
 }
 
-/// Return the package id as a short command when a command id matches it.
-/// The full `<plugin>:<command>` name remains routable by the resolver.
-fn command_short_alias(plugin_id: &str, command_name: &str) -> Option<String> {
-    let prefix = format!("{plugin_id}:");
-    let command_id = command_name.strip_prefix(&prefix)?;
-    (command_id == plugin_id).then(|| plugin_id.to_string())
+/// Return the one catalog spelling for a package command. The parser emits
+/// `<plugin>:<command>`, but old installed manifests may have persisted the
+/// package id alone. Both forms are normalized before they reach any catalog
+/// consumer; the resolver still accepts the fully-qualified route.
+fn command_catalog_name(plugin_id: &str, command_name: &str) -> String {
+    let command_name = command_name.trim_start_matches('/');
+    if command_name == plugin_id || command_name == format!("{plugin_id}:{plugin_id}") {
+        plugin_id.to_string()
+    } else {
+        command_name.to_string()
+    }
 }
 
 fn command_matches_name(plugin_id: &str, command_name: &str, requested: &str) -> bool {
+    let requested = requested.trim_start_matches('/');
+    let command_name = command_name.trim_start_matches('/');
     command_name == requested
-        || command_short_alias(plugin_id, command_name).as_deref() == Some(requested)
+        || command_catalog_name(plugin_id, command_name) == requested
+        || (command_catalog_name(plugin_id, command_name) == plugin_id
+            && requested == format!("{plugin_id}:{plugin_id}"))
 }
 
 /// Resolve one user-facing namespaced command to a contained executable.
@@ -5417,6 +5425,18 @@ mod tests {
         let mut disabled_portable = vec![portable_spec()];
         retain_enabled_commands(&mut disabled_portable, &config);
         assert!(disabled_portable.is_empty());
+    }
+
+    #[test]
+    fn package_command_aliases_share_one_catalog_key_but_keep_both_routes() {
+        assert_eq!(command_catalog_name("goal", "goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "goal:goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "/goal:goal"), "goal");
+        assert_eq!(command_catalog_name("goal", "goal:run"), "goal:run");
+        assert!(command_matches_name("goal", "goal:goal", "goal"));
+        assert!(command_matches_name("goal", "goal:goal", "goal:goal"));
+        assert!(command_matches_name("goal", "goal", "goal:goal"));
+        assert!(!command_matches_name("goal", "goal:run", "goal"));
     }
 
     #[test]

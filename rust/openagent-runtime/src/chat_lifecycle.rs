@@ -222,6 +222,11 @@ pub(crate) struct PromptCheckpointWriter {
     conversation_snapshots: Arc<Mutex<HashMap<String, CheckpointData>>>,
     conv_id: String,
     branch_id: Option<String>,
+    /// Only the branch that was active when the run started may move the
+    /// conversation's selected tip. Package-owned child branches still get a
+    /// durable head, but their background wake must not steal the parent's
+    /// visible branch.
+    select_active_tip: bool,
     assistant_message_id: Option<String>,
     turn_response_message_id: Option<String>,
     provider_roles: Arc<Vec<ProviderRoleReference>>,
@@ -271,6 +276,7 @@ impl PromptCheckpointWriter {
             conversation_snapshots,
             conv_id,
             branch_id: None,
+            select_active_tip: true,
             assistant_message_id: None,
             turn_response_message_id: None,
             provider_roles: Arc::new(Vec::new()),
@@ -285,6 +291,11 @@ impl PromptCheckpointWriter {
 
     pub(crate) fn with_branch_id(mut self, branch_id: Option<String>) -> Self {
         self.branch_id = branch_id;
+        self
+    }
+
+    pub(crate) fn with_select_active_tip(mut self, select_active_tip: bool) -> Self {
+        self.select_active_tip = select_active_tip;
         self
     }
 
@@ -477,7 +488,7 @@ impl PromptCheckpointWriter {
     /// Attach a package-owned control tag to the prompt that was just seeded.
     /// The tag has already been authenticated and namespaced by the host
     /// bridge. Keeping this operation generic lets every plugin hide its own
-    /// continuation messages without adding a Goal/Graph branch here.
+    /// continuation messages without adding a package-specific branch here.
     pub(crate) async fn tag_latest_text_user_with_plugin(
         &self,
         tag: String,
@@ -920,10 +931,13 @@ impl PromptCheckpointWriter {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        memory
-            .set_active_branch_tip(self.conv_id.clone(), checkpoint_id)
-            .await
-            .map_err(|error| error.to_string())
+        if self.select_active_tip {
+            memory
+                .set_active_branch_tip(self.conv_id.clone(), checkpoint_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     async fn snapshot_agent_messages(&self) -> Vec<SerializableMessage> {
@@ -2042,13 +2056,13 @@ impl AgentHook for ChatLifecycleHook {
                 content: vec![crate::checkpoint::SerializableContent::Text {
                     text: message.clone(),
                 }],
-                tag: Some(crate::checkpoint::AgentMessageTag::ChatGroupMention),
+                tag: Some(crate::checkpoint::AgentMessageTag::QueuedUserMessage),
             };
             if let Some(writer) = &self.checkpoint_writer {
                 writer.append_stream_message(queued.clone()).await;
             }
             request_patch = RequestPatch::new().context(rig::completion::Document {
-                id: format!("chat-group-mention-{}", event.turn),
+                id: format!("queued-user-message-{}", event.turn),
                 text: message,
                 additional_props: HashMap::new(),
             });
@@ -2670,7 +2684,7 @@ mod tests {
         memory
             .create_conversation(ConversationMeta {
                 id: "conversation".into(),
-                title: "graph".into(),
+                title: "plugin workflow".into(),
                 workspace: String::new(),
                 created_at: 1,
                 updated_at: 1,
@@ -2706,11 +2720,11 @@ mod tests {
                 phase: None,
                 flow: Some(
                     crate::plugin_flow::plugin_projection(
-                        "graph",
+                        "demo-workflow",
                         serde_json::json!({
-                            "plugin_id": "graph",
-                            "flow_id": "plugin:graph:graph",
-                            "title": "run graph",
+                            "plugin_id": "demo-workflow",
+                            "flow_id": "plugin:demo-workflow:run",
+                            "title": "run package workflow",
                             "package_status": "running",
                         }),
                     )
@@ -3193,7 +3207,7 @@ mod tests {
             conv_id: "conversation".into(),
             checkpoint_id: None,
             role: "user".into(),
-            content: "/goal ship the release".into(),
+            content: "/demo-workflow ship the release".into(),
             items: None,
             aborted: false,
             timestamp: 10,
@@ -3218,13 +3232,13 @@ mod tests {
         writer
             .seed_initial_prompt(SerializableMessage::User {
                 content: vec![SerializableContent::Text {
-                    text: "Execute the Goal plugin for: ship the release".into(),
+                    text: "Execute the package workflow for: ship the release".into(),
                 }],
                 tag: None,
             })
             .await;
         writer
-            .tag_latest_text_user_with_plugin("plugin:goal:control".into(), false, true)
+            .tag_latest_text_user_with_plugin("plugin:demo-workflow:control".into(), false, true)
             .await;
 
         let snapshot = snapshots
@@ -3236,11 +3250,11 @@ mod tests {
         assert_eq!(snapshot.messages.len(), 2);
         assert_eq!(
             checkpoint_message_display_text(&snapshot.messages[0]),
-            "/goal ship the release"
+            "/demo-workflow ship the release"
         );
         assert_eq!(
             checkpoint_message_display_text(&snapshot.messages[1]),
-            "Execute the Goal plugin for: ship the release"
+            "Execute the package workflow for: ship the release"
         );
         assert!(snapshot.messages[0]
             .tags
@@ -3249,7 +3263,7 @@ mod tests {
         assert!(snapshot.messages[1]
             .plugin_tags
             .iter()
-            .any(|tag| tag == "plugin:goal:control"));
+            .any(|tag| tag == "plugin:demo-workflow:control"));
         assert!(!snapshot.messages[1].plugin_user_visible);
 
         let provider = checkpoint_agent_messages(&snapshot.messages);
@@ -3258,7 +3272,7 @@ mod tests {
             checkpoint_message_display_text(&CheckpointMessage::from_provider(
                 provider.into_iter().next().expect("provider prompt"),
             )),
-            "Execute the Goal plugin for: ship the release"
+            "Execute the package workflow for: ship the release"
         );
     }
 

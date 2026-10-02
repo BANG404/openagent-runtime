@@ -217,6 +217,7 @@ export type ContextCompactionStage =
 export type AgentMessageTag =
   | "context_compaction"
   | "plugin_command_input"
+  | "queued_user_message"
   | "chat_group_mention"
   | "terminal_poll"
   | "goal_bootstrap"
@@ -353,42 +354,6 @@ export interface AgentRole {
   created_at: number;
   updated_at: number;
   last_used_at: number;
-}
-
-export interface ChatGroup {
-  id: string;
-  workspace: string;
-  title: string;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface ChatGroupMember {
-  id: string;
-  group_id: string;
-  conversation_id: string;
-  /** Dedicated branch used for this group's role wake-ups. */
-  branch_id?: string | null;
-  role_id: string | null;
-  role_name: string;
-  joined_at: number;
-}
-
-export interface ChatGroupMessage {
-  id: string;
-  group_id: string;
-  seq: number;
-  sender_type: string;
-  sender_id: string | null;
-  content: string;
-  mentions: string[];
-  created_at: number;
-}
-
-export interface ChatGroupReadResult {
-  messages: ChatGroupMessage[];
-  next_seq: number;
-  temporary: boolean;
 }
 
 export interface AgentMemoryEntry {

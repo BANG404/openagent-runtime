@@ -1473,6 +1473,10 @@ pub(crate) struct ChatRunProfile {
     /// when a continuation is needed; the Runtime only records its message
     /// with the declared audience projection and runs the ordinary Agent turn.
     pub(crate) plugin_message: Option<PluginMessageProfile>,
+    /// Marks a turn submitted through the generic plugin bridge. Package-owned
+    /// child branches remain background branches unless the package explicitly
+    /// activates one through `branch.active.set`.
+    pub(crate) plugin_owned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1494,6 +1498,7 @@ impl Default for ChatRunProfile {
             reasoning_effort_override: None,
             run_guard: None,
             plugin_message: None,
+            plugin_owned: false,
         }
     }
 }

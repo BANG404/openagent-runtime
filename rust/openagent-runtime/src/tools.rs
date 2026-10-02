@@ -106,7 +106,7 @@ mod tool_call_error_tests {
 
     #[test]
     fn raw_diagnostic_is_the_model_visible_tool_result() {
-        let diagnostic = "The active checkpoint already has a running Goal or Graph";
+        let diagnostic = "The active checkpoint already has a running package workflow";
         let mapped = ToolExecutionError::from_error(ToolCallError(diagnostic.to_string()));
 
         assert_eq!(mapped.kind(), ToolErrorKind::Other);
