@@ -1259,8 +1259,6 @@ mod tests {
             "chat_quoted_context",
             "chat_multi_turn",
             "chat_render_tools",
-            "chat_goal_mode",
-            "chat_graph_mode",
         ] {
             assert!(
                 suites.contains(required),

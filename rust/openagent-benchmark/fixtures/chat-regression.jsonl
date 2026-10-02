@@ -31,6 +31,3 @@
 # Render-tool selection and argument construction
 {"id":"chat-render-mermaid-en-001","suite":"chat_render_tools","locale":"en","input":{"kind":"chat","turns":[{"text":"Render a Mermaid flowchart from Start to Done by calling render_mermaid exactly once. Do not use a fenced code block."}]},"checks":[{"type":"json_array_len","path":"/benchmark_calls/render_mermaid","len":1},{"type":"json_contains","path":"/benchmark_calls/render_mermaid/0/source","value":"flowchart"}]}
 
-# Advanced autonomous modes use the production tool registry and canonical slash-command router
-{"id":"chat-goal-mode-en-001","suite":"chat_goal_mode","locale":"en","input":{"kind":"chat","tool_profile":"production","turns":[{"text":"/goal Create goal-state evidence only: make one todo, mark it complete, and do not modify files."}]},"checks":[{"type":"json_array_contains","path":"/tools_used","value":"update_goal"}]}
-{"id":"chat-graph-mode-en-001","suite":"chat_graph_mode","locale":"en","input":{"kind":"chat","tool_profile":"production","turns":[{"text":"/graph Create two independent read-only nodes. Each node should make and complete one todo, then answer with its node id. Do not modify files."}]},"checks":[{"type":"json_array_contains","path":"/tools_used","value":"create_goal_graph"}]}

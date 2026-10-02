@@ -60,8 +60,10 @@ The runtime composes built-in, MCP, and delegated-role Agent tools through one
 execution boundary. Non-terminal, non-interrupt tools expose an optional
 `execution_timeout_secs` argument (60 seconds by default, 600 seconds maximum),
 which the runtime removes before dispatch and enforces around the tool future.
-Background-start tools such as `create_goal_graph` omit this argument because
-their detached work has a separate lifecycle.
+Package-owned orchestration is started by the package command or MCP server and
+uses the authenticated host bridge for detached work. The Runtime does not
+register a Goal, Graph, Group, or other domain tool and does not run its loop;
+ordinary Runtime-owned tools keep the timeout contract above.
 
 Plugin-owned tools are mounted directly into the role-scoped Rig tool definition
 set. Ordinary MCP tools remain in a deferred candidate catalog and the initial
@@ -275,9 +277,10 @@ desktop access.
   aligned whenever the rendered component grammar changes.
 - `submit_agent_input` remains the single raw-input route. Adapters never
   choose a package command implementation or domain implementation themselves.
-- `chat_group_start` cannot create a member for the active role. The runtime
-  rejects that self-membership before creating the child conversation, while
-  a primary conversation or a different role may start the group.
+- Group, Goal, and Graph operations are package-owned. Their reducers and
+  membership or dependency rules run in the package process; the Runtime only
+  validates the authenticated bridge request and persists generic conversation,
+  branch, checkpoint, cancellation, and event state.
 - Saved roles are global and may narrow their execution resources to selected
   global skills and MCP servers. The save boundary rejects non-global skill
   associations. Both associations are exhaustive allowlists for exactly what a
