@@ -39,6 +39,8 @@ pub(crate) struct AutomationHookInvocation<'a> {
     pub run_id: &'a str,
     pub turn: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::checkpoint::CheckpointPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<&'a str>,
@@ -402,6 +404,7 @@ mod tests {
             role_id: Some("role"),
             run_id: "run",
             turn: 2,
+            phase: Some(crate::checkpoint::CheckpointPhase::Interrupted),
             tool_name: None,
             tool_use_id: None,
             tool_input: None,
@@ -412,6 +415,7 @@ mod tests {
         assert_eq!(payload["branch_id"], "branch");
         assert_eq!(payload["parent_conv_id"], "parent");
         assert_eq!(payload["role_id"], "role");
+        assert_eq!(payload["phase"], "interrupted");
         assert!(payload.get("prompt").is_none());
     }
 }

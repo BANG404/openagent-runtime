@@ -297,7 +297,9 @@ macro_rules! with_provider_completion_model {
                     builder.base_url($base_url.trim())
                 };
                 let client = builder.build().map_err(|error| error.to_string())?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
+                let $model = $crate::model::IdentifiedOllamaModel(
+                    rig::client::CompletionClient::completion_model(&client, $model_name),
+                );
                 $body
             }
             "llamafile" => {
@@ -1391,6 +1393,63 @@ mod tests {
     use rig::completion::{CompletionModel, ToolDefinition};
     use rig::message::{AssistantContent, Reasoning, ReasoningContent};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn ollama_tool_ids_survive_stream_and_checkpoint_approval() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(|| async {
+            let response = serde_json::json!({
+                "model": "test-model", "created_at": "2026-01-01T00:00:00Z",
+                "message": { "role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "update_goal", "arguments": {"run": "first"}}},
+                    {"function": {"name": "update_goal", "arguments": {"run": "second"}}}
+                ] },
+                "done": true, "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 2
+            });
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                format!("{response}\n"),
+            )
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = rig::providers::ollama::Client::builder()
+            .api_key("")
+            .base_url(&base_url)
+            .build()
+            .unwrap();
+        let model = crate::model::IdentifiedOllamaModel(
+            rig::client::CompletionClient::completion_model(&client, "test-model"),
+        );
+        let request = model
+            .completion_request(rig::completion::Message::user("update goal"))
+            .build();
+        let mut stream = model.stream(request).await.unwrap();
+        let mut emitted = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let rig::streaming::StreamedAssistantContent::ToolCall { tool_call, .. } =
+                item.unwrap()
+            {
+                assert!(!tool_call.id.trim().is_empty());
+                emitted.push(tool_call.id);
+            }
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_ne!(emitted[0], emitted[1]);
+        let durable = stream
+            .choice
+            .iter()
+            .filter_map(|item| match item {
+                AssistantContent::ToolCall(call) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(emitted, durable);
+        assert_eq!(stream.usage().input_tokens, 3);
+        server.abort();
+    }
 
     /// Serve the captured MiniMax Responses frame order over loopback and return
     /// the provider base URL.

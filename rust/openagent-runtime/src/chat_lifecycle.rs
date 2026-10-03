@@ -1540,6 +1540,17 @@ impl ChatLifecycleHook {
         run_id: &str,
         turn: usize,
     ) -> Vec<String> {
+        self.run_terminal_automation_event(event, run_id, turn, None)
+            .await
+    }
+
+    pub(crate) async fn run_terminal_automation_event(
+        &self,
+        event: AutomationHookEvent,
+        run_id: &str,
+        turn: usize,
+        phase: Option<CheckpointPhase>,
+    ) -> Vec<String> {
         self.run_automation_invocation(
             event,
             crate::automation_hooks::AutomationHookInvocation {
@@ -1549,6 +1560,7 @@ impl ChatLifecycleHook {
                 role_id: self.role_id.as_deref(),
                 run_id,
                 turn,
+                phase,
                 tool_name: None,
                 tool_use_id: None,
                 tool_input: None,
@@ -1699,6 +1711,7 @@ impl AgentHook for ChatLifecycleHook {
                     role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: event.turn,
+                    phase: None,
                     tool_name: None,
                     tool_use_id: None,
                     tool_input: None,
@@ -1760,6 +1773,7 @@ impl AgentHook for ChatLifecycleHook {
                     role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
+                    phase: None,
                     tool_name: Some(event.tool_name),
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
@@ -1784,6 +1798,7 @@ impl AgentHook for ChatLifecycleHook {
                     role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
+                    phase: None,
                     tool_name: Some(event.tool_name),
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
@@ -1913,6 +1928,7 @@ impl AgentHook for ChatLifecycleHook {
                     role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: ctx.turn(),
+                    phase: None,
                     tool_name: Some(event.tool_name),
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
@@ -2107,6 +2123,7 @@ impl AgentHook for ChatLifecycleHook {
                     role_id: self.role_id.as_deref(),
                     run_id: &run_id,
                     turn: event.turn,
+                    phase: None,
                     tool_name: None,
                     tool_use_id: None,
                     tool_input: None,

@@ -31,6 +31,12 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Sources of truth
 
+- Ollama omits provider tool-call IDs. Its completion-model adapter assigns
+  unique IDs before Rig accumulates the response; live approval requests,
+  checkpoint tool uses, and tool results must retain that same ID. Empty IDs
+  cannot address the supervised HTTP interrupt route, and multiple calls must
+  never share an approval identity.
+
 - `CheckpointData.messages` is the durable application-owned message stream.
   Every checkpoint stores a complete snapshot, never a parent-relative delta.
 - `conversation_snapshots` is the sole in-memory authority. Frontend rendering
@@ -810,6 +816,17 @@ state transition over reconciliation or reconstruction heuristics.
   version instead of guessing how to restore it.
 
 ## Lifecycle automation
+
+- Portable plugin command execution holds the conversation run guard and
+  registers its cancellation handle before awaiting the command process. Pass
+  both into the model turn without resetting cancellation so Stop during
+  command startup still reaches terminal cancellation and package hooks.
+
+- Stop, Interrupt, and SessionEnd hooks receive the terminal checkpoint phase.
+  Materialize the live terminal phase before hooks, then persist their tagged
+  messages and flow changes in the same final snapshot. Approval resumes use
+  this lifecycle too. Hidden plugin control messages never synthesize user
+  denial results for outstanding approvals and never restart a cancelled run.
 
 - Persist user-authored lifecycle rules in `Config.automation_hooks`. Runtime
   commands execute in the active workspace and inherit the managed process

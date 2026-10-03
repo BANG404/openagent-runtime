@@ -144,3 +144,104 @@ impl CompletionModel for RuntimeCompletionModel {
         self.backend.stream(&self.model, request).await
     }
 }
+
+/// Ollama does not supply tool-call IDs. Assign them before Rig accumulates
+/// history so approval routes, checkpoints, and results share one identity.
+#[derive(Clone)]
+pub(crate) struct IdentifiedOllamaModel(pub rig::providers::ollama::CompletionModel);
+
+impl CompletionModel for IdentifiedOllamaModel {
+    type Response = <rig::providers::ollama::CompletionModel as CompletionModel>::Response;
+    type StreamingResponse =
+        <rig::providers::ollama::CompletionModel as CompletionModel>::StreamingResponse;
+    type Client = <rig::providers::ollama::CompletionModel as CompletionModel>::Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>) -> Self {
+        Self(rig::providers::ollama::CompletionModel::make(client, model))
+    }
+
+    async fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        let mut response = self.0.completion(request).await?;
+        for item in response.choice.iter_mut() {
+            if let rig::message::AssistantContent::ToolCall(call) = item {
+                if call.id.trim().is_empty() {
+                    call.id = uuid::Uuid::new_v4().to_string();
+                }
+            }
+        }
+        Ok(response)
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+        use futures::StreamExt;
+        use rig::streaming::{
+            RawStreamingChoice as Raw, RawStreamingToolCall, StreamedAssistantContent as Item,
+        };
+        let stream = self.0.stream(request).await?;
+        let normalized = stream.flat_map(|item| {
+            let choices = match item {
+                Err(error) => vec![Err(error)],
+                Ok(Item::Text(text)) => vec![Ok(Raw::Message(text.text))],
+                Ok(Item::ToolCall {
+                    tool_call,
+                    internal_call_id,
+                }) => {
+                    let id = if tool_call.id.trim().is_empty() {
+                        internal_call_id.clone()
+                    } else {
+                        tool_call.id
+                    };
+                    vec![Ok(Raw::ToolCall(
+                        RawStreamingToolCall::new(
+                            id,
+                            tool_call.function.name,
+                            tool_call.function.arguments,
+                        )
+                        .with_internal_call_id(internal_call_id)
+                        .with_signature(tool_call.signature)
+                        .with_additional_params(tool_call.additional_params),
+                    ))]
+                }
+                Ok(Item::ToolCallDelta {
+                    id,
+                    internal_call_id,
+                    content,
+                }) => {
+                    let id = if id.trim().is_empty() {
+                        internal_call_id.clone()
+                    } else {
+                        id
+                    };
+                    vec![Ok(Raw::ToolCallDelta {
+                        id,
+                        internal_call_id,
+                        content,
+                    })]
+                }
+                Ok(Item::Reasoning(reasoning)) => reasoning
+                    .content
+                    .into_iter()
+                    .map(|content| {
+                        Ok(Raw::Reasoning {
+                            id: reasoning.id.clone(),
+                            content,
+                        })
+                    })
+                    .collect(),
+                Ok(Item::ReasoningDelta { id, reasoning }) => {
+                    vec![Ok(Raw::ReasoningDelta { id, reasoning })]
+                }
+                Ok(Item::Final(response)) => vec![Ok(Raw::FinalResponse(response))],
+                Ok(Item::Unknown(value)) => vec![Ok(Raw::Unknown(value))],
+            };
+            futures::stream::iter(choices)
+        });
+        Ok(StreamingCompletionResponse::stream(Box::pin(normalized)))
+    }
+}

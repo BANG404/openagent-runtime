@@ -28,6 +28,55 @@ pub(super) async fn submit_agent_input_impl(
     if matches!(&resolved, ResolvedInput::Chat { .. }) {
         match resolve_plugin_invocation(state, &text).await? {
             Some(ResolvedPluginInvocation::Command(plugin_command)) => {
+                // The command can await a sandbox process before the model turn
+                // starts. Keep Stop attached to this same submission throughout.
+                let run_guard = state
+                    .conversation_run_locks
+                    .try_acquire(&conv_id)
+                    .await
+                    .map_err(|_| {
+                        "A chat run is already active for this conversation".to_string()
+                    })?;
+                let cancellation = Arc::new(crate::state::ChatCancellation::new());
+                state
+                    .cancel_flags
+                    .lock()
+                    .await
+                    .insert(conv_id.clone(), cancellation.clone());
+                state
+                    .active_run_branches
+                    .lock()
+                    .await
+                    .insert(conv_id.clone(), branch_id.clone());
+                // Flow publications during command startup now belong to this
+                // guarded turn. Seed the selected branch and carry its updated
+                // flow into the model's normal checkpoint restoration.
+                let command_head = if let Some(branch) = branch_id.as_deref() {
+                    latest_plugin_branch_head(state, &conv_id, branch).await?
+                } else {
+                    parent_checkpoint_id.clone()
+                };
+                let initial = {
+                    let memory = state.conversation_memory.lock().await;
+                    if let (Some(memory), Some(head)) = (memory.as_ref(), command_head) {
+                        memory
+                            .get_checkpoint(head)
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map(|(_, data)| data)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(data) = initial {
+                    state
+                        .conversation_snapshots
+                        .lock()
+                        .await
+                        .insert(conv_id.clone(), data);
+                } else {
+                    state.conversation_snapshots.lock().await.remove(&conv_id);
+                }
                 let payload = serde_json::to_vec(&serde_json::json!({
                     "conversation_id": &conv_id,
                     "branch_id": &branch_id,
@@ -61,6 +110,12 @@ pub(super) async fn submit_agent_input_impl(
                 if expanded.is_empty() {
                     return Err("plugin command returned an empty prompt".to_string());
                 }
+                let command_flow = state
+                    .conversation_snapshots
+                    .lock()
+                    .await
+                    .get(&conv_id)
+                    .and_then(|data| data.flow.clone());
                 // A package command may persist its initial projection before
                 // returning the model prompt. Resolve the branch head again so
                 // the first turn restores that projection instead of using the
@@ -89,8 +144,10 @@ pub(super) async fn submit_agent_input_impl(
                     PluginAgentOptions {
                         plugin_id: plugin_command.plugin_id,
                         hidden: true,
-                        flow: None,
+                        flow: command_flow,
                         display_text: Some(text),
+                        run_guard: Some(run_guard),
+                        cancellation: Some(cancellation),
                     },
                 )
                 .await
@@ -151,7 +208,6 @@ async fn latest_plugin_branch_head(
 /// A package-owned wake request. The Runtime does not interpret the package's
 /// state or schedule its loop; it only applies generic message visibility and
 /// checkpoint projection while executing one ordinary Agent turn.
-#[derive(Clone, Debug)]
 pub(crate) struct PluginAgentOptions {
     pub(crate) plugin_id: String,
     pub(crate) hidden: bool,
@@ -159,6 +215,8 @@ pub(crate) struct PluginAgentOptions {
     /// The original slash input for a portable command. The package's stdout
     /// is the model prompt, while this value remains the user-visible record.
     pub(crate) display_text: Option<String>,
+    pub(crate) run_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
 }
 
 pub(crate) async fn submit_plugin_agent_input_impl(
@@ -442,9 +500,15 @@ async fn run_chat_input_with_options(
         },
         plugin_tags: Vec::new(),
     };
-    let run_profile = child_run_profile(state, &conv_id).await;
+    let mut run_profile = child_run_profile(state, &conv_id).await;
     let (plugin_message, flow_override) = plugin_options
         .map(|options| {
+            if options.run_guard.is_some() {
+                run_profile.run_guard = options.run_guard;
+            }
+            if options.cancellation.is_some() {
+                run_profile.cancellation = options.cancellation;
+            }
             (
                 options.hidden.then(|| PluginMessageProfile {
                     tag: format!("plugin:{}:control", options.plugin_id),

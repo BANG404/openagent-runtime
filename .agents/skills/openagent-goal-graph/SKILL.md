@@ -37,6 +37,14 @@ persistence, cancellation, and permissions.
 
 ## Provider boundary and continuation
 
+- Hidden package continuations cannot abandon an interrupted turn or reset a
+  cancelled conversation. Apply this generic execution boundary under the
+  conversation run guard before changing checkpoints or cancellation state.
+- Terminal automation receives the turn's `phase`, including approval resumes.
+  Package Stop hooks wait on `interrupted`, stop on `final_cancelled`, and decide
+  normal continuation only from current, serialized package state. A progress
+  tool must not queue a competing turn before the owning turn finishes.
+
 - Unknown slash input is passed through submit_agent_input and resolved only when an enabled package owns the command. A package named goal or graph may expose a same-ID command as /goal or /graph through the generic short-alias rule; the alias selects that package entry point and never selects a Runtime implementation. A missing package is an installation or configuration error.
 - The package command returns the first-turn prompt. The package then owns the complete domain loop in its MCP or daemon process and uses the common host bridge (conversation.*, branch.*, agent.submit/agent.wake, roles.list, and event.emit) to persist state, create children, and wake Agents. Runtime must not add a builtin-specific bridge branch when another package needs the same host capabilities.
 - Every package executable receives the same authenticated environment and generic lifecycle context as every other plugin, including the selected branch when one exists. Runtime must not add a Goal/Graph-specific hook payload or wake path.

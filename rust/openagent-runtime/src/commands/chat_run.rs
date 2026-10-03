@@ -302,6 +302,34 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .await
             .map_err(|_| "A chat run is already active for this conversation".to_string())?
     };
+    // Package control input cannot abandon approval or restart a stopped run.
+    // Inspect the selected branch under the ordinary conversation run guard.
+    if run_profile.plugin_owned && run_profile.plugin_message.is_some() {
+        if state
+            .cancel_flags
+            .lock()
+            .await
+            .get(&conv_id)
+            .is_some_and(|flag| flag.is_cancelled())
+        {
+            return Err("Plugin continuation cannot restart a cancelled chat run".to_string());
+        }
+        let memory = state.conversation_memory.lock().await;
+        if let Some(memory) = memory.as_ref() {
+            if let Some((_, snapshot)) = memory
+                .get_interrupt_resume_checkpoint(conv_id.clone(), branch_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                if snapshot.phase == Some(CheckpointPhase::Interrupted) {
+                    return Err(
+                        "Plugin continuation is waiting for the interrupted turn to be resolved"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
     state
         .active_run_branches
         .lock()
@@ -1334,28 +1362,32 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 .await;
         }
     }
+    prompt_checkpoint_writer.snapshot_live_messages(phase).await;
     let lifecycle_run_id = conv_id.clone();
     if interrupt.is_some() {
         let _ = chat_lifecycle_hook
-            .run_automation_event(
+            .run_terminal_automation_event(
                 crate::config::AutomationHookEvent::Interrupt,
                 &lifecycle_run_id,
                 final_attempt_history.len(),
+                Some(phase),
             )
             .await;
     }
     let _ = chat_lifecycle_hook
-        .run_automation_event(
+        .run_terminal_automation_event(
             crate::config::AutomationHookEvent::Stop,
             &lifecycle_run_id,
             final_attempt_history.len(),
+            Some(phase),
         )
         .await;
     let _ = chat_lifecycle_hook
-        .run_automation_event(
+        .run_terminal_automation_event(
             crate::config::AutomationHookEvent::SessionEnd,
             &lifecycle_run_id,
             final_attempt_history.len(),
+            Some(phase),
         )
         .await;
     let (emitted_checkpoint_id, checkpoint_data, step) = prompt_checkpoint_writer
@@ -1588,6 +1620,118 @@ pub struct BackgroundChatHookResult {
     pub conv_id: String,
     pub title: String,
     pub triggered_at: i64,
+}
+
+#[cfg(test)]
+mod plugin_continuation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hidden_wake_preserves_approval_checkpoint_and_cancelled_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .sqlite_store(root.path())
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        let conv_id = "waiting-plugin".to_string();
+        runtime
+            .facade()
+            .create_conversation(openagent_protocol::CreateConversationRequest {
+                id: conv_id.clone(),
+                title: "Waiting".to_string(),
+                workspace: String::new(),
+                parent_conv_id: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        let snapshot = CheckpointData {
+            messages: Vec::new(),
+            file_change_ids: Vec::new(),
+            phase: Some(CheckpointPhase::Interrupted),
+            flow: None,
+        };
+        {
+            let memory = runtime.state().conversation_memory.lock().await;
+            let memory = memory.as_ref().unwrap();
+            memory
+                .create_checkpoint(
+                    conv_id.clone(),
+                    "approval".to_string(),
+                    None,
+                    "{}".to_string(),
+                    &snapshot,
+                )
+                .await
+                .unwrap();
+            memory
+                .set_active_branch_tip(conv_id.clone(), "approval".to_string())
+                .await
+                .unwrap();
+        }
+        for cancelled in [false, true] {
+            let flag = Arc::new(crate::state::ChatCancellation::new());
+            if cancelled {
+                flag.cancel();
+            }
+            runtime
+                .state()
+                .cancel_flags
+                .lock()
+                .await
+                .insert(conv_id.clone(), flag.clone());
+            let result = send_chat_message_inner_with_profile(
+                runtime.clone(),
+                runtime.state(),
+                conv_id.clone(),
+                "chat",
+                "hidden wake".to_string(),
+                Some("approval".to_string()),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                BackendChatMessagePersistence {
+                    user_msg: None,
+                    assistant_msg_id: None,
+                },
+                None,
+                None,
+                None,
+                ChatRunProfile {
+                    plugin_owned: true,
+                    plugin_message: Some(PluginMessageProfile {
+                        tag: "plugin:fixture:control".to_string(),
+                        user_visible: false,
+                        model_visible: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(result.unwrap_err().contains(if cancelled {
+                "cancelled"
+            } else {
+                "interrupted"
+            }));
+            assert_eq!(flag.is_cancelled(), cancelled);
+            let memory = runtime.state().conversation_memory.lock().await;
+            let memory = memory.as_ref().unwrap();
+            assert_eq!(
+                memory.get_active_branch_tip(conv_id.clone()).await.unwrap(),
+                Some("approval".to_string())
+            );
+            let (_, unchanged) = memory
+                .get_checkpoint("approval".to_string())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unchanged.messages.is_empty());
+            assert_eq!(unchanged.phase, Some(CheckpointPhase::Interrupted));
+        }
+    }
 }
 
 pub async fn run_background_chat_hook(

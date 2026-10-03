@@ -878,6 +878,24 @@ pub(super) async fn resume_interrupted_chat_impl(
                 .await;
         }
     }
+    prompt_checkpoint_writer.snapshot_live_messages(phase).await;
+    // Approval resumes finish through the same package lifecycle as a normal
+    // turn. The durable phase lets packages pause on a new approval or stop
+    // permanently after user cancellation.
+    for event in [
+        crate::config::AutomationHookEvent::Stop,
+        crate::config::AutomationHookEvent::SessionEnd,
+    ] {
+        chat_lifecycle_hook
+            .run_terminal_automation_event(
+                event,
+                &conv_id,
+                checkpoint_data.messages.len(),
+                Some(phase),
+            )
+            .await;
+    }
+
     let (emitted_checkpoint_id, checkpoint_payload, step) = prompt_checkpoint_writer
         .persist_terminal_snapshot(
             phase,

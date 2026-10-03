@@ -1030,6 +1030,8 @@ async fn submit_plugin_wake(
             .submit_plugin_agent_input(
                 submission,
                 crate::commands::PluginAgentOptions {
+                    run_guard: None,
+                    cancellation: None,
                     plugin_id: plugin_id.clone(),
                     hidden,
                     flow: flow.clone(),
