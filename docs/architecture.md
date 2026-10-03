@@ -265,6 +265,13 @@ desktop access.
   is synthesized. `complete` follows package activation and component refresh.
   Clients subscribe before invoking an install and use the command result as
   the authoritative success/failure boundary.
+  Installs and updates hold a shared OS lock on `plugins/.transactions.lock`
+  while writing staging directories and activating packages. Distinct packages
+  may stage concurrently, including from different desktop processes. Catalog
+  reads attempt exclusive orphan recovery without waiting; if any transaction
+  is active they skip recovery, and never expose dot-prefixed staging or backup
+  directories as installed packages. A crash releases the OS lock so a later
+  catalog read can recover abandoned transactions.
   Marketplace Git runs without an interactive console or credential prompt;
   cancellation kills the launched command instead of leaving it running after
   the install timeout.

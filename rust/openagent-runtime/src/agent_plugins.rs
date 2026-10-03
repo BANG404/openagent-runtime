@@ -2605,6 +2605,9 @@ fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentP
     };
     let mut plugins = entries
         .flatten()
+        // Transaction directories are never installed packages, including when
+        // another process still owns them or cleanup could not remove them.
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter(|entry| std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()))
         .map(|entry| load_one(&entry.path(), data_root))
         .collect::<Vec<_>>();
@@ -2612,7 +2615,34 @@ fn load_all_blocking(packages_root: &Path, data_root: &Path) -> Vec<LoadedAgentP
     plugins
 }
 
+fn plugin_transaction_lock(packages_root: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(packages_root.join(".transactions.lock"))
+        .map_err(|error| format!("failed to open plugin transaction lock: {error}"))
+}
+
+/// Shared across installers and processes; only orphan recovery is exclusive.
+/// Dropping the file releases the OS lock, including after a crash.
+fn active_plugin_transaction(packages_root: &Path) -> Result<std::fs::File, String> {
+    let lock = plugin_transaction_lock(packages_root)?;
+    FileExt::lock_shared(&lock)
+        .map_err(|error| format!("failed to lock plugin transaction: {error}"))?;
+    Ok(lock)
+}
+
 fn recover_plugin_transactions(packages_root: &Path) {
+    // A catalog read must never delete a concurrent install/update's staging
+    // directory or restore its backup. Do not wait for downloads or copies.
+    let Ok(lock) = plugin_transaction_lock(packages_root) else {
+        return;
+    };
+    if FileExt::try_lock_exclusive(&lock).is_err() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(packages_root) else {
         return;
     };
@@ -4849,6 +4879,7 @@ pub async fn update_plugin(
             .map_err(|error| format!("failed to create plugins directory: {error}"))?;
         let packages_root = std::fs::canonicalize(&packages_root)
             .map_err(|error| format!("failed to resolve plugins directory: {error}"))?;
+        let _transaction = active_plugin_transaction(&packages_root)?;
         let destination = packages_root.join(&id);
         let installed = if destination.exists() {
             let installed = std::fs::canonicalize(&destination)
@@ -4939,11 +4970,12 @@ pub async fn install_plugin_with_progress(
         if let Some(error) = validated.summary.error {
             return Err(error);
         }
-        progress(&validated.summary.id, PluginInstallStage::Installing);
         std::fs::create_dir_all(&packages_root)
             .map_err(|error| format!("failed to create plugins directory: {error}"))?;
         std::fs::create_dir_all(&data_root)
             .map_err(|error| format!("failed to create plugin data directory: {error}"))?;
+        let _transaction = active_plugin_transaction(&packages_root)?;
+        progress(&validated.summary.id, PluginInstallStage::Installing);
         let destination = packages_root.join(&validated.summary.name);
         if destination.exists() {
             return Err(format!(
@@ -6591,6 +6623,46 @@ mod tests {
             command.starts_with("& '"),
             "PowerShell prints a bare quoted path instead of running it: {command}"
         );
+    }
+
+    #[test]
+    fn catalog_preserves_active_transactions_and_recovers_after_their_locks_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let packages = temp.path().join("plugins");
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&packages).unwrap();
+        let first = active_plugin_transaction(&packages).unwrap();
+        let second = active_plugin_transaction(&packages).unwrap();
+        let staging = packages.join(".first.1234.installing");
+        let updating = packages.join(".second.5678.updating");
+        let backup = packages.join(".second.5678.backup");
+        for (directory, name) in [
+            (&staging, "first"),
+            (&updating, "second"),
+            (&backup, "second"),
+        ] {
+            write(
+                &directory.join("plugin.json"),
+                &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"{name}"}}"#),
+            );
+        }
+        assert!(load_all_blocking(&packages, &data).is_empty());
+        assert!(staging.exists());
+        assert!(updating.exists());
+        assert!(backup.exists());
+        drop(second);
+        assert!(load_all_blocking(&packages, &data).is_empty());
+        assert!(
+            staging.exists(),
+            "one finished task must not expose the other's staging to recovery"
+        );
+        drop(first);
+        let plugins = load_all_blocking(&packages, &data);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].summary.id, "second");
+        assert!(!staging.exists());
+        assert!(!updating.exists());
+        assert!(!backup.exists());
     }
 
     #[test]
