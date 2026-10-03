@@ -352,6 +352,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_plugin_text_accepts_bare_and_parameterized_input() {
+        assert!(validate_plugin_argument("demo", "optional_text", "").is_ok());
+        assert!(validate_plugin_argument("demo", "optional_text", "pause").is_ok());
+        assert!(validate_plugin_argument("demo", "required_text", "").is_err());
+        assert!(validate_plugin_argument("demo", "none", "pause").is_err());
+        assert_eq!(
+            serde_json::to_value(openagent_protocol::CommandArgument::OptionalText).unwrap(),
+            serde_json::json!("optional_text")
+        );
+    }
+
+    #[test]
     fn hides_disabled_builtin_plugin_commands_through_the_registry() {
         let mut config = Config::default();
         config

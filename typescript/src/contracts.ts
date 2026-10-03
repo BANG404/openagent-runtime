@@ -33,7 +33,7 @@ export type UserMessageContext = {
 export interface AgentCommandSpec {
   name: string;
   owner: "runtime" | "client";
-  argument: "none" | "required_text";
+  argument: "none" | "required_text" | "optional_text";
   label_key: string;
   description_key: string;
   plugin_id: string | null;

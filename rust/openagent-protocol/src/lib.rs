@@ -22,6 +22,7 @@ pub enum CommandOwner {
 pub enum CommandArgument {
     None,
     RequiredText,
+    OptionalText,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,9 @@ persistence, cancellation, and permissions.
   normal continuation only from current, serialized package state. A progress
   tool must not queue a competing turn before the owning turn finishes.
 
+- Portable command argument contracts support `none`, `required_text`, and
+  `optional_text`. Optional text admits both bare and parameterized input; the
+  package interprets subcommands and Runtime passes the argument unchanged.
 - Unknown slash input is passed through submit_agent_input and resolved only when an enabled package owns the command. A package named goal or graph may expose a same-ID command as /goal or /graph through the generic short-alias rule; the alias selects that package entry point and never selects a Runtime implementation. A missing package is an installation or configuration error.
 - The package command returns the first-turn prompt. The package then owns the complete domain loop in its MCP or daemon process and uses the common host bridge (conversation.*, branch.*, agent.submit/agent.wake, roles.list, and event.emit) to persist state, create children, and wake Agents. Runtime must not add a builtin-specific bridge branch when another package needs the same host capabilities.
 - Every package executable receives the same authenticated environment and generic lifecycle context as every other plugin, including the selected branch when one exists. Runtime must not add a Goal/Graph-specific hook payload or wake path.

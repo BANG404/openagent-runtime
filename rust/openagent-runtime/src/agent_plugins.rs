@@ -901,7 +901,7 @@ fn parse_openagent_extensions(
                 || !is_plugin_name(id)
                 || label.trim().is_empty()
                 || description.trim().is_empty()
-                || !matches!(argument, "none" | "required_text")
+                || !matches!(argument, "none" | "required_text" | "optional_text")
                 || !component_path(command)
                 || !(1..=300).contains(&timeout_secs)
             {
@@ -3417,6 +3417,7 @@ pub async fn installed_plugin_command_specs(
                     owner: CommandOwner::Runtime,
                     argument: match argument.as_str() {
                         "required_text" => CommandArgument::RequiredText,
+                        "optional_text" => CommandArgument::OptionalText,
                         _ => CommandArgument::None,
                     },
                     label_key: String::new(),
@@ -5648,7 +5649,7 @@ mod tests {
         write(
             &root.join("plugin.json"),
             &format!(
-                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"commands":[{{"id":"goal","label":"Goal","description":"Run a package-owned goal","argument":"required_text","command":"bin/goal.mjs"}}]}}}}}}"#
+                r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"goal","extensions":{{"openagent":{{"commands":[{{"id":"goal","label":"Goal","description":"Run a package-owned goal","argument":"optional_text","command":"bin/goal.mjs"}}]}}}}}}"#
             ),
         );
         write(
@@ -5664,6 +5665,7 @@ mod tests {
             "the short alias must not duplicate the command"
         );
         assert_eq!(specs[0].name, "goal");
+        assert_eq!(specs[0].argument, CommandArgument::OptionalText);
         assert_eq!(specs[0].plugin_id.as_deref(), Some("goal"));
 
         let workspace = temp.path().join("workspace");
