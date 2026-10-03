@@ -326,7 +326,9 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     let mut connection_handles = state.mcp_join_handles.lock().await;
     let old_handles: Vec<_> = connection_handles.drain(..).collect();
     for handle in old_handles {
-        handle.shutdown().await;
+        if let Err(error) = handle.shutdown().await {
+            tracing::error!(%error, "MCP process shutdown failed");
+        }
     }
 
     let new_server = mcp::build_base_tool_server(
@@ -389,6 +391,19 @@ fn apply_reserved_plugin_executable(
         crate::agent_plugins::CUA_DRIVER_ID,
         &roots.data,
     )?;
+    let plugin = installed
+        .iter()
+        .find(|plugin| plugin.summary.id == crate::agent_plugins::CUA_DRIVER_ID)
+        .ok_or_else(|| "reserved MCP package is not installed".to_string())?;
+    server.plugin_owned = true;
+    server.plugin_process = Some(
+        crate::plugin_process_policy::PluginProcessIdentity::new(
+            plugin.summary.id.clone(),
+            executable.root.clone().into(),
+            executable.data_root.clone().into(),
+        )
+        .with_declared_capabilities(plugin.summary.capabilities.iter().cloned()),
+    );
     server.command = executable.program;
     server.args = executable
         .args
@@ -576,9 +591,12 @@ pub async fn call_agent_plugin_tool(
                 .or_insert_with(|| serde_json::Value::String(workspace.unwrap_or_default()));
         }
     }
-    let server_id = format!("plugin:{plugin_id}:{plugin_id}");
-    let connections = state.mcp_join_handles.lock().await;
-    mcp::call_tool_for_server(&connections, &server_id, &tool_name, arguments).await
+    let server_id = if plugin_id == crate::agent_plugins::CUA_DRIVER_ID {
+        plugin_id
+    } else {
+        format!("plugin:{plugin_id}:{plugin_id}")
+    };
+    mcp::call_tool_for_server(&state.mcp_join_handles, &server_id, &tool_name, arguments).await
 }
 
 pub async fn read_mcp_ui_resource(
@@ -884,6 +902,24 @@ mod tests {
 
         apply_reserved_plugin_executable(Some(&roots), &installed, &enabled, &mut server)
             .expect("the installed package supplies the client executable");
+
+        let identity = server
+            .plugin_process
+            .as_ref()
+            .expect("reserved clients need a trusted identity just like package MCP entries");
+        assert_eq!(identity.plugin_id(), CUA_DRIVER_ID);
+        assert_eq!(
+            identity.package_root(),
+            std::fs::canonicalize(roots.packages.join(CUA_DRIVER_ID)).unwrap()
+        );
+        assert_eq!(
+            identity.data_root(),
+            std::fs::canonicalize(roots.data.join(CUA_DRIVER_ID)).unwrap()
+        );
+        assert!(serde_json::to_value(&server)
+            .unwrap()
+            .get("plugin_process")
+            .is_none());
 
         assert_eq!(
             server.command, "node",

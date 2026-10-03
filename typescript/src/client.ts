@@ -25,6 +25,7 @@ import type {
 } from "./contracts";
 import type {
   AgentRole,
+  AgentPluginInstallProgress,
   ChatAttachment,
   ConvPatch,
 } from "./types";
@@ -32,6 +33,12 @@ import type { OpenAgentTransport, Unsubscribe } from "./transport";
 
 export class OpenAgentClient {
   constructor(private readonly transport: OpenAgentTransport) {}
+
+  onAgentPluginInstallProgress(
+    handler: (progress: AgentPluginInstallProgress) => void,
+  ): Promise<Unsubscribe> {
+    return this.transport.subscribe("plugin.install_progress", handler);
+  }
 
   getStartupBootstrap<Response>(): Promise<Response> {
     return this.transport.request("product.get_startup_bootstrap", {}) as Promise<Response>;

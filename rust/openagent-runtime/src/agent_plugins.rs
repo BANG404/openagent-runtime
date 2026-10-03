@@ -32,6 +32,21 @@ pub const GRAPH_ID: &str = "graph";
 pub const MULTI_AGENT_V2_ID: &str = "multi-agent-v2";
 pub const CUA_DRIVER_ID: &str = "cua-driver";
 
+/// Installation phases describe work actually entered, not estimated download
+/// percentages. The reporter is shared with blocking package validation/copy.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginInstallStage {
+    Preparing,
+    Downloading,
+    Validating,
+    Installing,
+    Connecting,
+    Complete,
+}
+
+pub type PluginInstallReporter = std::sync::Arc<dyn Fn(&str, PluginInstallStage) + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPluginRoots {
     pub packages: PathBuf,
@@ -3051,6 +3066,24 @@ pub async fn install_marketplace_plugin(
     packages_root: PathBuf,
     data_root: PathBuf,
 ) -> Result<AgentPluginSummary, String> {
+    install_marketplace_plugin_with_progress(
+        marketplace_path,
+        plugin_name,
+        packages_root,
+        data_root,
+        std::sync::Arc::new(|_, _| {}),
+    )
+    .await
+}
+
+pub async fn install_marketplace_plugin_with_progress(
+    marketplace_path: PathBuf,
+    plugin_name: String,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    progress: PluginInstallReporter,
+) -> Result<AgentPluginSummary, String> {
+    progress(&plugin_name, PluginInstallStage::Preparing);
     if !is_plugin_name(&plugin_name) {
         return Err("invalid marketplace plugin name".to_string());
     }
@@ -3095,10 +3128,12 @@ pub async fn install_marketplace_plugin(
         }
         source
     } else {
+        progress(&plugin_name, PluginInstallStage::Downloading);
         let (staging, source) = materialize_marketplace_source(&entry.source).await?;
         staging_guard = Some(staging);
         source
     };
+    progress(&plugin_name, PluginInstallStage::Validating);
     let validated = load_one(&source, &data_root);
     if let Some(error) = validated.summary.error {
         return Err(error);
@@ -3109,7 +3144,7 @@ pub async fn install_marketplace_plugin(
             validated.summary.name
         ));
     }
-    let result = install_plugin(source, packages_root, data_root).await;
+    let result = install_plugin_with_progress(source, packages_root, data_root, progress).await;
     drop(staging_guard);
     result
 }
@@ -4499,13 +4534,25 @@ fn validate_git_selector(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn marketplace_git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "Never")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
+
 async fn clone_marketplace_repository(
     url: &str,
     reference: Option<&str>,
     root: &Path,
 ) -> Result<PathBuf, String> {
     let repository = root.join("repository");
-    let mut command = Command::new("git");
+    let mut command = marketplace_git_command();
     command
         .arg("-c")
         .arg("protocol.file.allow=never")
@@ -4529,7 +4576,7 @@ async fn clone_marketplace_repository(
         ));
     }
     if let Some(reference) = reference.filter(|value| git_selector_is_sha(value)) {
-        let fetch = Command::new("git")
+        let fetch = marketplace_git_command()
             .arg("-c")
             .arg("protocol.file.allow=never")
             .arg("-C")
@@ -4550,7 +4597,7 @@ async fn clone_marketplace_repository(
                 String::from_utf8_lossy(&fetch.stderr).trim()
             ));
         }
-        let checkout = Command::new("git")
+        let checkout = marketplace_git_command()
             .arg("-C")
             .arg(&repository)
             .arg("checkout")
@@ -4867,6 +4914,21 @@ pub async fn install_plugin(
     packages_root: PathBuf,
     data_root: PathBuf,
 ) -> Result<AgentPluginSummary, String> {
+    install_plugin_with_progress(
+        source,
+        packages_root,
+        data_root,
+        std::sync::Arc::new(|_, _| {}),
+    )
+    .await
+}
+
+pub async fn install_plugin_with_progress(
+    source: PathBuf,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    progress: PluginInstallReporter,
+) -> Result<AgentPluginSummary, String> {
     tokio::task::spawn_blocking(move || {
         if !std::fs::metadata(&source).is_ok_and(|metadata| metadata.is_dir()) {
             return Err("Agent Plugin source must be a directory".to_string());
@@ -4877,6 +4939,7 @@ pub async fn install_plugin(
         if let Some(error) = validated.summary.error {
             return Err(error);
         }
+        progress(&validated.summary.id, PluginInstallStage::Installing);
         std::fs::create_dir_all(&packages_root)
             .map_err(|error| format!("failed to create plugins directory: {error}"))?;
         std::fs::create_dir_all(&data_root)
@@ -6544,6 +6607,57 @@ mod tests {
         recover_plugin_transactions(&packages);
         assert!(packages.join("portable-plugin/plugin.json").is_file());
         assert!(!packages.join(".portable-plugin.5678.updating").exists());
+    }
+
+    #[tokio::test]
+    async fn marketplace_progress_precedes_package_activation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let packages = temp.path().join("installed");
+        let manifest = temp.path().join("marketplace.json");
+        write(
+            &source.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"progress-demo"}}"#,),
+        );
+        write(
+            &manifest,
+            r#"{"name":"test","plugins":[{"name":"progress-demo","source":"./source"}]}"#,
+        );
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let destination = packages.join("progress-demo");
+        let progress: PluginInstallReporter = std::sync::Arc::new(move |id, stage| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((id.to_string(), stage, destination.exists()));
+        });
+        let installed = install_marketplace_plugin_with_progress(
+            manifest,
+            "progress-demo".into(),
+            packages.clone(),
+            temp.path().join("data"),
+            progress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.id, "progress-demo");
+        assert!(packages.join("progress-demo/plugin.json").is_file());
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|(_, phase, _)| *phase)
+                .collect::<Vec<_>>(),
+            vec![
+                PluginInstallStage::Preparing,
+                PluginInstallStage::Validating,
+                PluginInstallStage::Installing,
+            ]
+        );
+        assert!(events
+            .iter()
+            .all(|(id, _, active)| id == "progress-demo" && !active));
     }
 
     #[tokio::test]

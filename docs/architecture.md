@@ -259,6 +259,38 @@ desktop access.
 
 ## Runtime invariants
 
+- Plugin installs emit `agent-plugin-install-progress` with `plugin_id` and a
+  `stage` (`preparing`, `downloading`, `validating`, `installing`, `connecting`,
+  `complete`). A phase is emitted when that work starts; no time-based percentage
+  is synthesized. `complete` follows package activation and component refresh.
+  Clients subscribe before invoking an install and use the command result as
+  the authoritative success/failure boundary.
+  Marketplace Git runs without an interactive console or credential prompt;
+  cancellation kills the launched command instead of leaving it running after
+  the install timeout.
+- Uninstall drains and awaits only the target package's MCP connections before
+  touching its files. Stdio cleanup has a separately awaited process completion
+  signal, including cancelled initialization and aborted connection tasks; a
+  finished connection task alone does not prove Windows file locks were released.
+  It holds the MCP reload lock through deletion so a settings
+  refresh cannot remount that package between shutdown and removal. A failed
+  removal refreshes connections so a remaining package can recover. Persistent
+  `plugin-data` is retained. Hosts stop their own declared daemons before sending
+  a package removal or replacement to Runtime.
+  Direct plugin tool calls clone their live peer and release the connection
+  registry before invoking package code. Holding that lock across a Host Bridge
+  submission deadlocks the Agent's tool assembly and prevents uninstall.
+- The native desktop alone can resolve a daemon's OS launch descriptor through
+  `/api/desktop/plugin-daemon-launch`. It requires the supervisor Bearer token;
+  paired-browser cookies do not authorize it. The response may include a package
+  Host Bridge credential and must not be projected to the WebView. Runtime resolves
+  package containment, live enablement and process policy; Cua additionally needs
+  its explicit per-plugin host-access grant. Managed daemons are rejected by this
+  native ambient-process adapter rather than silently losing their sandbox.
+  Reserved MCP clients receive a trusted package process identity when their
+  executable is resolved, for both normal mounting and explicit connection tests.
+  That identity is never accepted from persisted configuration or frontend input.
+
 - The stable system prompt's compact AGUI contract must mirror the frontend
   parser grammar: string values are double-quoted, positive numbers omit a
   leading `+`, and multi-series charts use `{name, data}` objects whose data

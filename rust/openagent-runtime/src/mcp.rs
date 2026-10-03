@@ -27,7 +27,7 @@ use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rmcp::model::{ClientCapabilities, ClientInfo, ExtensionCapabilities, ResourceContents};
 use rmcp::service::{Peer, RoleClient};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess, Transport};
 use rmcp::ServiceExt;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -490,10 +490,89 @@ fn resolve_stdio_confinement<'a>(
     }
 }
 
+// rmcp drops connecting transports by spawning unjoined process cleanup. Keep
+// our own completion signal so shutdown also reaps a cancelled handshake.
+#[derive(Clone)]
+struct StdioCleanup(tokio::sync::watch::Sender<Option<Result<(), String>>>);
+
+impl Default for StdioCleanup {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(Some(Ok(()))).0)
+    }
+}
+
+impl StdioCleanup {
+    async fn wait(&self) -> Result<(), String> {
+        let mut result = self.0.subscribe();
+        loop {
+            if let Some(result) = result.borrow_and_update().clone() {
+                return result;
+            }
+            result.changed().await.map_err(|error| error.to_string())?;
+        }
+    }
+}
+
+struct ReapedStdioTransport {
+    inner: Option<TokioChildProcess>,
+    cleanup: StdioCleanup,
+}
+
+impl ReapedStdioTransport {
+    fn start_cleanup(&mut self) {
+        let Some(transport) = self.inner.take() else {
+            return;
+        };
+        // Taking the child drops its pipes immediately, signalling stdin EOF.
+        // The independent task survives cancellation of rmcp's close future.
+        let child = transport.into_inner();
+        let cleanup = self.cleanup.clone();
+        tokio::spawn(async move {
+            let result = if let Some(mut child) = child {
+                match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+                    Ok(result) => result.map(|_| ()),
+                    Err(_) => Box::into_pin(child.kill()).await,
+                }
+                .map_err(|error| format!("failed to reap MCP process: {error}"))
+            } else {
+                Ok(())
+            };
+            cleanup.0.send_replace(Some(result));
+        });
+    }
+}
+
+impl Drop for ReapedStdioTransport {
+    fn drop(&mut self) {
+        self.start_cleanup();
+    }
+}
+
+impl Transport<RoleClient> for ReapedStdioTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.as_mut().expect("open MCP transport").send(item)
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
+        self.inner.as_mut()?.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.start_cleanup();
+        self.cleanup.wait().await.map_err(std::io::Error::other)
+    }
+}
+
 async fn build_stdio_transport(
     cfg: &McpServerConfig,
     launch: Option<&PluginProcessLaunch>,
-) -> Result<TokioChildProcess, String> {
+    cleanup: &StdioCleanup,
+) -> Result<ReapedStdioTransport, String> {
     if cfg.command.trim().is_empty() {
         return Err("command is empty".to_string());
     }
@@ -537,7 +616,13 @@ async fn build_stdio_transport(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    TokioChildProcess::new(cmd).map_err(|e| format!("Failed to spawn '{}': {e}", cfg.command))
+    let inner = TokioChildProcess::new(cmd)
+        .map_err(|e| format!("Failed to spawn '{}': {e}", cfg.command))?;
+    cleanup.0.send_replace(None);
+    Ok(ReapedStdioTransport {
+        inner: Some(inner),
+        cleanup: cleanup.clone(),
+    })
 }
 
 /// Working directory for a stdio server.
@@ -564,6 +649,7 @@ pub struct McpConnectionHandle {
     ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,
     peer: Arc<Mutex<Option<Peer<RoleClient>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    process_cleanup: StdioCleanup,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -589,7 +675,7 @@ impl McpConnectionHandle {
         self.ui_tools.lock().await.get(exposed_name).cloned()
     }
 
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) -> Result<(), String> {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
@@ -602,6 +688,7 @@ impl McpConnectionHandle {
             task.abort();
             let _ = task.await;
         }
+        self.process_cleanup.wait().await
     }
 }
 
@@ -799,24 +886,26 @@ pub async fn call_ui_tool(
 /// MCP Apps resource declaration, so a native frontend panel can use the same
 /// package-owned tools as the model.
 pub async fn call_tool_for_server(
-    connections: &[McpConnectionHandle],
+    connections: &Mutex<Vec<McpConnectionHandle>>,
     server_id: &str,
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let connection = connections
-        .iter()
-        .find(|connection| connection.server_id == server_id)
-        .ok_or_else(|| "unknown MCP server".to_string())?;
-    if !connection.plugin_owned && !server_id.starts_with("plugin:") {
-        return Err("application plugin calls require a plugin-owned MCP server".to_string());
-    }
-    let peer = connection
-        .peer
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| "MCP server is not connected".to_string())?;
+    // Clone the live peer while holding the registry, then release the registry
+    // before calling package code. A tool may submit an Agent through the Host
+    // Bridge, which needs the same registry to assemble that Agent's tools.
+    let peer = {
+        let connections = connections.lock().await;
+        let connection = connections
+            .iter()
+            .find(|connection| connection.server_id == server_id)
+            .ok_or_else(|| "unknown MCP server".to_string())?;
+        if !connection.plugin_owned && !server_id.starts_with("plugin:") {
+            return Err("application plugin calls require a plugin-owned MCP server".to_string());
+        }
+        let peer = connection.peer.lock().await.clone();
+        peer.ok_or_else(|| "MCP server is not connected".to_string())?
+    };
     let arguments = arguments
         .as_object()
         .cloned()
@@ -1001,6 +1090,8 @@ pub fn connect_mcp_servers(
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
             let task_ui_tools = ui_tools.clone();
             let task_peer = peer.clone();
+            let process_cleanup = StdioCleanup::default();
+            let task_cleanup = process_cleanup.clone();
 
             let task = tokio::spawn(async move {
                 let name = cfg.name.clone();
@@ -1023,7 +1114,8 @@ pub fn connect_mcp_servers(
                             handler.connect(transport).await.map_err(|e| e.to_string())
                         }
                         McpTransport::Stdio => {
-                            match build_stdio_transport(&cfg, launch.as_ref()).await {
+                            match build_stdio_transport(&cfg, launch.as_ref(), &task_cleanup).await
+                            {
                                 Ok(transport) => {
                                     handler.connect(transport).await.map_err(|e| e.to_string())
                                 }
@@ -1114,6 +1206,7 @@ pub fn connect_mcp_servers(
                 ui_tools,
                 peer,
                 shutdown_tx: Some(shutdown_tx),
+                process_cleanup,
                 task,
             }
         })
@@ -2019,6 +2112,7 @@ pub async fn probe_mcp_server(
     cfg: &McpServerConfig,
     launch: Option<&PluginProcessLaunch>,
 ) -> Result<McpProbeResult, String> {
+    let cleanup = StdioCleanup::default();
     let service = match cfg.transport {
         McpTransport::Http => {
             if cfg.url.trim().is_empty() {
@@ -2035,7 +2129,7 @@ pub async fn probe_mcp_server(
                 .map_err(|e| format!("Connection failed: {e}"))?
         }
         McpTransport::Stdio => {
-            let transport = build_stdio_transport(cfg, launch).await?;
+            let transport = build_stdio_transport(cfg, launch, &cleanup).await?;
             mcp_apps_client_info()
                 .serve(transport)
                 .await
@@ -2070,6 +2164,7 @@ pub async fn probe_mcp_server(
         Vec::new()
     };
     let _ = service.cancel().await;
+    cleanup.wait().await?;
     let fingerprint = discovery_fingerprint(&tools, &resources);
     Ok(McpProbeResult {
         tools,
@@ -2153,7 +2248,7 @@ mod tests {
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
         compose_tool_server_for_role_with_embedding_and_mounts, discovery_fingerprint,
         load_tool_metadata_from_result, resolve_stdio_confinement, resolve_stdio_cwd,
-        McpConnectionHandle, McpProbeOutcome, McpProbeResult, McpToolSource,
+        McpConnectionHandle, McpProbeOutcome, McpProbeResult, McpToolSource, StdioCleanup,
         EXECUTION_TIMEOUT_PARAMETER, TOOL_LOAD_NAME,
     };
     use crate::config::{Config, McpServerConfig};
@@ -2169,6 +2264,40 @@ mod tests {
     };
     use rmcp::service::{RequestContext, RoleServer};
     use rmcp::{ErrorData, ServerHandler, ServiceExt};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shutdown_reaps_a_process_during_the_mcp_handshake() {
+        let temp = tempfile::tempdir().unwrap();
+        let held = temp.path().join("held.txt");
+        let ready = temp.path().join("ready.txt");
+        let script = format!(
+            "$f=[IO.File]::Open('{}', 'Create', 'Write', 'None'); \
+             [IO.File]::WriteAllText('{}', 'ready'); Start-Sleep -Seconds 60",
+            held.display(),
+            ready.display()
+        );
+        let cfg: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "id": "handshake-fixture", "name": "handshake-fixture",
+            "command": "powershell.exe", "args": ["-NoProfile", "-Command", script],
+            "enabled": true, "transport": "stdio"
+        }))
+        .unwrap();
+        let mut connections = super::connect_mcp_servers(&[cfg], None);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !ready.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            std::fs::remove_file(&held).is_err(),
+            "fixture must hold a Windows file lock"
+        );
+        connections.pop().unwrap().shutdown().await.unwrap();
+        std::fs::remove_file(held).expect("shutdown must release the process's file locks");
+    }
 
     #[test]
     fn discovery_fingerprint_is_order_independent() {
@@ -2535,6 +2664,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_tool_can_reenter_the_connection_registry() {
+        struct ReentrantTool(Arc<Mutex<Vec<McpConnectionHandle>>>);
+        impl ServerHandler for ReentrantTool {
+            fn get_info(&self) -> ServerInfo {
+                SingleToolServer.get_info()
+            }
+
+            async fn call_tool(
+                &self,
+                _request: rmcp::model::CallToolRequestParams,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+                let registry = self.0.lock().await;
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(registry.len().to_string()),
+                ]))
+            }
+        }
+        let registry = Arc::new(Mutex::new(Vec::new()));
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let server_registry = registry.clone();
+        let server = tokio::spawn(async move {
+            ReentrantTool(server_registry)
+                .serve(server_io)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap();
+        });
+        let client = ().serve(client_io).await.unwrap();
+        registry.lock().await.push(McpConnectionHandle {
+            server_id: "plugin:fixture:fixture".into(),
+            plugin_owned: true,
+            tool_source: McpToolSource {
+                tool_server: ToolServer::new().run(),
+                disabled_tools: HashSet::new(),
+            },
+            ui_tools: Arc::new(Mutex::new(HashMap::new())),
+            peer: Arc::new(Mutex::new(Some(client.peer().clone()))),
+            shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
+            task: tokio::spawn(async {}),
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::call_tool_for_server(
+                &registry,
+                "plugin:fixture:fixture",
+                "reenter",
+                serde_json::json!({}),
+            ),
+        )
+        .await
+        .expect("plugin callbacks must not deadlock tool assembly or uninstall")
+        .unwrap();
+        assert_eq!(result["content"][0]["text"], "1");
+        client.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_dispatch() {
         let base = ToolServer::new()
             .dynamic_tool(DynamicTool::new(
@@ -2574,6 +2765,7 @@ mod tests {
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
             task: tokio::spawn(async {}),
         };
 
@@ -2702,6 +2894,7 @@ mod tests {
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
             task: tokio::spawn(async {}),
         };
         let role_tools = compose_tool_server_for_role(
@@ -2756,6 +2949,7 @@ mod tests {
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
             task: tokio::spawn(async {}),
         };
 
@@ -2813,6 +3007,7 @@ mod tests {
             ui_tools,
             peer: Arc::new(Mutex::new(None)),
             shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
             task: tokio::spawn(async {}),
         };
 
@@ -2853,6 +3048,7 @@ mod tests {
                 ui_tools,
                 peer: Arc::new(Mutex::new(None)),
                 shutdown_tx: None,
+                process_cleanup: StdioCleanup::default(),
                 task: tokio::spawn(async {}),
             }
         }
@@ -2912,6 +3108,7 @@ mod tests {
                 ui_tools: Arc::new(Mutex::new(HashMap::new())),
                 peer: Arc::new(Mutex::new(None)),
                 shutdown_tx: None,
+                process_cleanup: StdioCleanup::default(),
                 task: tokio::spawn(async {}),
             }
         }

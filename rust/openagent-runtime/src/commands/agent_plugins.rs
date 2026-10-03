@@ -2,6 +2,19 @@ use crate::agent_plugins::{self, AgentPluginSummary};
 use crate::config::Config;
 use crate::state::AppState;
 
+fn install_reporter(state: &AppState) -> agent_plugins::PluginInstallReporter {
+    let events = state.events.clone();
+    std::sync::Arc::new(move |plugin_id, stage| {
+        let _ = events.emit(
+            "agent-plugin-install-progress",
+            serde_json::json!({
+                "plugin_id": plugin_id,
+                "stage": stage,
+            }),
+        );
+    })
+}
+
 fn roots(state: &AppState) -> Result<agent_plugins::AgentPluginRoots, String> {
     state
         .agent_plugin_roots
@@ -108,14 +121,17 @@ pub async fn install_marketplace_agent_plugin(
                 .to_string(),
         );
     }
-    let summary = agent_plugins::install_marketplace_plugin(
+    let progress = install_reporter(state);
+    let summary = agent_plugins::install_marketplace_plugin_with_progress(
         resolved,
         plugin_name,
         roots.packages,
         roots.data,
+        progress.clone(),
     )
     .await?;
     let plugin_id = summary.id.clone();
+    progress(&plugin_id, agent_plugins::PluginInstallStage::Connecting);
     super::settings::update_config(state, move |config| {
         config
             .agent_plugins_enabled
@@ -126,6 +142,7 @@ pub async fn install_marketplace_agent_plugin(
     .await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
+    progress(&summary.id, agent_plugins::PluginInstallStage::Complete);
     Ok(summary)
 }
 
@@ -261,8 +278,16 @@ pub async fn install_agent_plugin(
     source: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
-    let summary = agent_plugins::install_plugin(source.into(), roots.packages, roots.data).await?;
+    let progress = install_reporter(state);
+    let summary = agent_plugins::install_plugin_with_progress(
+        source.into(),
+        roots.packages,
+        roots.data,
+        progress.clone(),
+    )
+    .await?;
     let plugin_id = summary.id.clone();
+    progress(&plugin_id, agent_plugins::PluginInstallStage::Connecting);
     super::settings::update_config(state, move |config| {
         config
             .agent_plugins_enabled
@@ -273,13 +298,39 @@ pub async fn install_agent_plugin(
     .await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
+    progress(&summary.id, agent_plugins::PluginInstallStage::Complete);
     Ok(summary)
 }
 
 pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), String> {
     let roots = roots(state)?;
     let removed_id = id.clone();
-    agent_plugins::uninstall_plugin(id, roots.packages).await?;
+    // Hold the same lock as MCP reload until removal finishes. A concurrent
+    // settings refresh must not remount the package between stop and delete.
+    let mut connections = state.mcp_join_handles.lock().await;
+    let mut retained = Vec::new();
+    let mut shutdown_result = Ok(());
+    let prefix = format!("plugin:{id}:");
+    for connection in connections.drain(..) {
+        if connection.server_id().starts_with(&prefix)
+            || (id == agent_plugins::CUA_DRIVER_ID && connection.server_id() == id)
+        {
+            if let Err(error) = connection.shutdown().await {
+                shutdown_result = Err(error);
+            }
+        } else {
+            retained.push(connection);
+        }
+    }
+    *connections = retained;
+    shutdown_result?;
+    let result = agent_plugins::uninstall_plugin(id, roots.packages).await;
+    drop(connections);
+    if let Err(error) = result {
+        // A failed deletion must leave the installed package usable again.
+        super::skills_files_mcp::refresh_mcp_servers(state).await?;
+        return Err(error);
+    }
     super::settings::update_config(state, move |config| {
         config.agent_plugins_enabled.remove(&removed_id);
         Ok(())
@@ -316,9 +367,127 @@ pub async fn read_agent_plugin_asset(
     agent_plugins::read_plugin_asset(roots.packages, plugin_id, entry).await
 }
 
+/// Native-host-only launch descriptor. Never expose its bridge environment via
+/// the WebView product operation map or a paired browser session.
+pub async fn resolve_host_plugin_daemon(
+    state: &AppState,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let roots = roots(state)?;
+    let config = state.config.lock().await.clone();
+    if id == agent_plugins::CUA_DRIVER_ID
+        && !config
+            .agent_plugins_host_access
+            .get(&id)
+            .copied()
+            .unwrap_or(false)
+    {
+        return Err(format!(
+            "Plugin '{id}' requires explicit host access before its desktop daemon can start"
+        ));
+    }
+    let enabled = agent_plugins::enabled_plugin_map(&config);
+    let policy = state.plugin_process_launch().await;
+    let launch = agent_plugins::resolve_installed_plugin_daemon(
+        &roots.packages,
+        &roots.data,
+        &enabled,
+        &policy,
+        &id,
+    )
+    .await?;
+    let crate::plugin_process_policy::PluginProcessPolicy::Unmanaged { reason, .. } =
+        &launch.process_policy
+    else {
+        return Err(format!(
+            "Plugin '{id}' requires explicit host access before its desktop daemon can start"
+        ));
+    };
+    let mut descriptor = serde_json::to_value(&launch).map_err(|error| error.to_string())?;
+    descriptor["authorization_reason"] = serde_json::json!(reason);
+    descriptor["environment"] = serde_json::json!(launch.environment);
+    Ok(descriptor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_daemon_resolution_requires_live_grant_and_enablement() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = agent_plugins::AgentPluginRoots::under(temp.path());
+        let package = roots.packages.join(agent_plugins::CUA_DRIVER_ID);
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("bin/driver.mjs"), "export {};\n").unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            serde_json::json!({
+                "name": "cua-driver",
+                "extensions": {"openagent": {"daemon": {
+                    "command": "bin/driver.mjs", "transport": "socket", "args": ["serve"],
+                    "capabilities": ["desktop-control"]
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.permission_profile = crate::permissions::PermissionProfile::disabled();
+        config
+            .agent_plugins_enabled
+            .insert("cua-driver".into(), true);
+        let runtime = crate::OpenAgentRuntime::builder(config)
+            .agent_plugin_roots(roots)
+            .build()
+            .unwrap()
+            .runtime;
+        let resolve = || resolve_host_plugin_daemon(runtime.state(), "cua-driver".into());
+        assert!(resolve()
+            .await
+            .unwrap_err()
+            .contains("explicit host access"));
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_host_access
+            .insert("cua-driver".into(), true);
+        let launch = resolve().await.unwrap();
+        assert_eq!(launch["command"], "node");
+        assert!(launch["authorization_reason"]
+            .as_str()
+            .unwrap()
+            .contains("user explicitly authorized"));
+        assert!(launch["environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pair| pair[0] == "PLUGIN_DATA"));
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_enabled
+            .insert("cua-driver".into(), false);
+        assert!(resolve()
+            .await
+            .unwrap_err()
+            .contains("not installed or enabled"));
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_host_access
+            .remove("cua-driver");
+        assert!(resolve()
+            .await
+            .unwrap_err()
+            .contains("explicit host access"));
+    }
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {

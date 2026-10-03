@@ -87,6 +87,11 @@ export interface AgentPluginAuthorSummary {
   url: string | null;
 }
 
+export interface AgentPluginInstallProgress {
+  plugin_id: string;
+  stage: "preparing" | "downloading" | "validating" | "installing" | "connecting" | "complete";
+}
+
 export interface AgentPluginSummary {
   id: string;
   name: string;

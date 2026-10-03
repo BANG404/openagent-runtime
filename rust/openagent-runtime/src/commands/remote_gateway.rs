@@ -544,6 +544,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/desktop/health", get(desktop_health))
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/desktop/operations", post(desktop_product_operation))
+        .route(
+            "/api/desktop/plugin-daemon-launch",
+            post(desktop_plugin_daemon_launch),
+        )
         .route("/api/desktop/drain", post(desktop_drain))
         .route("/api/desktop/resume", post(desktop_resume))
         .route("/api/events", get(runtime_events))
@@ -3626,6 +3630,23 @@ async fn desktop_health(
         status: "ok",
         pid: std::process::id(),
     }))
+}
+
+#[derive(Deserialize)]
+struct DesktopPluginDaemonRequest {
+    id: String,
+}
+
+async fn desktop_plugin_daemon_launch(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    Json(request): Json<DesktopPluginDaemonRequest>,
+) -> Result<Json<serde_json::Value>, GatewayError> {
+    authorize_bearer(&state, &headers)?;
+    super::agent_plugins::resolve_host_plugin_daemon(state.runtime.state(), request.id)
+        .await
+        .map(Json)
+        .map_err(GatewayError::unavailable)
 }
 
 async fn desktop_drain(

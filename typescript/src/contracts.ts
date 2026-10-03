@@ -1,6 +1,7 @@
 import type {
   AgentRole,
   AgentPluginSummary,
+  AgentPluginInstallProgress,
   AgentPluginUpdateReport,
   AgentPluginMarketplaceSummary,
   AgentMemoryEntry,
@@ -824,6 +825,7 @@ export interface OpenAgentOperationMap {
 }
 
 export interface OpenAgentEventMap {
+  "plugin.install_progress": AgentPluginInstallProgress;
   "conversation.state": RemoteConversationState;
   "chat.run_started": ChatRunStartedEvent;
   "chat.response_started": { conv_id: string };

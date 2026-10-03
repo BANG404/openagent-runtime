@@ -25,6 +25,7 @@ const commandNames = {
 } as const satisfies Partial<Record<OpenAgentOperation, string>>;
 
 const eventNames = {
+  "plugin.install_progress": "agent-plugin-install-progress",
   "chat.run_started": "chat-run-started",
   "chat.response_started": "chat-response-started",
   "chat.model_usage": "chat-model-usage",
