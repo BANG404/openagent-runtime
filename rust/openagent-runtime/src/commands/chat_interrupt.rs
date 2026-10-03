@@ -298,20 +298,24 @@ pub(super) async fn resume_interrupted_chat_impl(
             let args = serde_json::to_string(&tool_call.arguments)
                 .map_err(|error| format!("Failed to serialize approved tool arguments: {error}"))?;
             let base = state.tool_server.lock().await.clone();
-            let connections = state.mcp_join_handles.lock().await;
             let allowed_mcp = active_role
                 .as_ref()
                 .map(|role| role.mcp_server_ids.as_slice());
             let restored_tool_mounts =
                 persisted_tool_loads(&checkpoint_agent_messages(&checkpoint_data.messages));
-            let tool_server = crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
-                base,
-                &connections,
-                allowed_mcp,
-                state.embedding_model.clone(),
-                &restored_tool_mounts,
-            )
-            .await;
+            let tool_server = {
+                let connections = state.mcp_join_handles.lock().await;
+                crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
+                    base,
+                    &connections,
+                    allowed_mcp,
+                    state.embedding_model.clone(),
+                    &restored_tool_mounts,
+                )
+                .await
+            };
+            // Approved tools may call back into the MCP registry. Only tool
+            // composition may retain its guard, never tool execution.
             match crate::tools::ACTIVE_CONV_ID
                 .scope(
                     conv_id.clone(),
@@ -670,21 +674,25 @@ pub(super) async fn resume_interrupted_chat_impl(
     } else {
         state.tool_server.lock().await.clone()
     };
-    let connections = state.mcp_join_handles.lock().await;
     let allowed_mcp = active_role
         .as_ref()
         .map(|role| role.mcp_server_ids.as_slice());
     let restored_tool_mounts = persisted_tool_loads(&checkpoint_agent_messages(
         &approval_checkpoint_payload.messages,
     ));
-    let tool_server_handle = crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
-        base_tool_server,
-        &connections,
-        allowed_mcp,
-        state.embedding_model.clone(),
-        &restored_tool_mounts,
-    )
-    .await;
+    let tool_server_handle = {
+        let connections = state.mcp_join_handles.lock().await;
+        crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
+            base_tool_server,
+            &connections,
+            allowed_mcp,
+            state.embedding_model.clone(),
+            &restored_tool_mounts,
+        )
+        .await
+    };
+    // Streamed tool UI lookup re-enters the MCP registry. Release the guard
+    // before polling the model so it cannot block this or another conversation.
     let prompt_checkpoint_writer = crate::chat_lifecycle::PromptCheckpointWriter::new(
         state.conversation_memory.clone(),
         state.conversation_histories.clone(),

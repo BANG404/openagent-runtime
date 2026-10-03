@@ -448,6 +448,11 @@ state transition over reconciliation or reconstruction heuristics.
 - Serialize resumes per conversation. Advance one selected checkpoint chain,
   reject stale request IDs, and persist the new branch tip before emitting its
   result or starting another provider request.
+- Scope the MCP connection-registry guard to tool-server composition. Release
+  it before executing an approved tool or polling the resumed model stream:
+  tool callbacks and streamed tool UI lookup can re-enter that registry, and
+  ordinary conversations also need it to compose their tools. Cover a second
+  tool call after approval and another conversation during a pending resume.
 - Resume from the explicit frontend branch head, otherwise from the durable
   active tip; never choose by global checkpoint creation time.
 - Messaging channels must derive `ask_user` and approval state from the selected

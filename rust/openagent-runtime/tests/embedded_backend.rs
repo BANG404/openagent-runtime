@@ -867,7 +867,39 @@ async fn automatic_approval_classifies_one_model_turn_in_one_batch() {
     assert!(saw_done);
 }
 
-async fn run_manual_approval(approved: bool) -> (usize, Vec<CheckpointPhase>) {
+struct RegistryEchoTool {
+    echo: HostEchoTool,
+    registry: Arc<tokio::sync::Mutex<Vec<openagent_runtime::mcp::McpConnectionHandle>>>,
+}
+
+impl RuntimeTool for RegistryEchoTool {
+    const NAME: &'static str = HostEchoTool::NAME;
+    type Args = HostEchoArgs;
+    type Output = String;
+    type Error = Infallible;
+
+    fn description(&self) -> String {
+        self.echo.description()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        self.echo.parameters()
+    }
+
+    async fn call(
+        &self,
+        context: &mut RuntimeToolContext,
+        args: HostEchoArgs,
+    ) -> Result<String, Infallible> {
+        let _registry = self.registry.lock().await;
+        self.echo.call(context, args).await
+    }
+}
+
+async fn run_manual_approval(
+    approved: bool,
+    reenter_registry: bool,
+) -> (usize, Vec<CheckpointPhase>) {
     let backend = HostModel::default();
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let primary_tools = RuntimeToolRegistry::new()
@@ -887,6 +919,16 @@ async fn run_manual_approval(approved: bool) -> (usize, Vec<CheckpointPhase>) {
         .build()
         .expect("runtime")
         .runtime;
+    if reenter_registry {
+        *runtime.state().tool_server.lock().await = RuntimeToolRegistry::new()
+            .tool(RegistryEchoTool {
+                echo: HostEchoTool {
+                    calls: tool_calls.clone(),
+                },
+                registry: runtime.state().mcp_join_handles.clone(),
+            })
+            .run();
+    }
     let mut events = runtime.subscribe();
     let facade = runtime.facade();
     let conv_id = format!("manual-approval-{approved}");
@@ -959,16 +1001,216 @@ async fn run_manual_approval(approved: bool) -> (usize, Vec<CheckpointPhase>) {
 
 #[tokio::test]
 async fn manual_approval_allow_executes_the_tool_once() {
-    let (tool_calls, phases) = run_manual_approval(true).await;
+    let (tool_calls, phases) = run_manual_approval(true, false).await;
     assert_eq!(tool_calls, 1);
     assert!(phases.contains(&CheckpointPhase::FinalCompleted));
 }
 
 #[tokio::test]
 async fn manual_approval_deny_never_executes_the_tool() {
-    let (tool_calls, phases) = run_manual_approval(false).await;
+    let (tool_calls, phases) = run_manual_approval(false, false).await;
     assert_eq!(tool_calls, 0);
     assert!(phases.contains(&CheckpointPhase::FinalCompleted));
+}
+
+#[tokio::test]
+async fn manual_approval_tool_can_reenter_the_connection_registry() {
+    let (tool_calls, phases) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        run_manual_approval(true, true),
+    )
+    .await
+    .expect("approved tool callbacks must not deadlock the MCP registry");
+    assert_eq!(tool_calls, 1);
+    assert!(phases.contains(&CheckpointPhase::FinalCompleted));
+}
+
+#[derive(Clone, Default)]
+struct ApprovalContinuationModel {
+    requests: Arc<AtomicUsize>,
+    continuation_started: Arc<Notify>,
+    release_continuation: Option<Arc<Notify>>,
+}
+
+#[model_backend]
+impl ModelBackend for ApprovalContinuationModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        unreachable!("approval continuation uses streaming")
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
+        if request_number == 1 {
+            self.continuation_started.notify_one();
+            if let Some(release) = &self.release_continuation {
+                release.notified().await;
+            }
+        }
+        let choice = if request_number < 2 {
+            ModelStreamChoice::ToolCall(ModelToolCall::new(
+                format!("approval-call-{request_number}"),
+                "host_echo".to_string(),
+                serde_json::json!({"value": format!("round-{request_number}")}),
+            ))
+        } else {
+            ModelStreamChoice::Message("approval continuation completed".to_string())
+        };
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(vec![
+                Ok(choice),
+                Ok(ModelStreamChoice::FinalResponse(
+                    ModelResponse::without_usage(serde_json::json!({"host": true})),
+                )),
+            ]),
+        )))
+    }
+}
+
+async fn run_approval_continuation(approved: bool, probe_other_conversation: bool) {
+    let backend = ApprovalContinuationModel {
+        release_continuation: probe_other_conversation.then(|| Arc::new(Notify::new())),
+        ..Default::default()
+    };
+    let started = backend.continuation_started.clone();
+    let release = backend.release_continuation.clone();
+    let requests = backend.requests.clone();
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let storage = tempfile::tempdir().expect("approval storage");
+    let workspace = tempfile::tempdir().expect("approval workspace");
+    let mut config = embedded_config();
+    config.approval_mode = ApprovalMode::Manual;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(
+            RuntimeToolRegistry::new()
+                .tool(HostEchoTool {
+                    calls: tool_calls.clone(),
+                })
+                .run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(workspace.path().to_string_lossy())
+        .sqlite_store(storage.path())
+        .expect("approval SQLite store")
+        .build()
+        .expect("approval runtime")
+        .runtime;
+    let facade = runtime.facade();
+    for id in ["approval-continuation", "other-conversation"] {
+        facade
+            .create_conversation(CreateConversationRequest {
+                id: id.to_string(),
+                title: id.to_string(),
+                workspace: workspace.path().to_string_lossy().into_owned(),
+                parent_conv_id: None,
+                role_id: None,
+            })
+            .await
+            .expect("conversation");
+    }
+    let input = |conv_id: &str| AgentInputRequest {
+        conv_id: conv_id.to_string(),
+        text: "continue the approval workflow".to_string(),
+        parent_checkpoint_id: None,
+        branch_id: None,
+        attachments: Vec::new(),
+        contexts: Vec::new(),
+        model_binding: None,
+        user_message_id: None,
+        assistant_message_id: None,
+    };
+    facade
+        .submit_agent_input(input("approval-continuation"))
+        .await
+        .expect("initial approval turn");
+    let resume = |call_number: usize, approved: bool| ResumeInterruptRequest {
+        conv_id: "approval-continuation".to_string(),
+        interrupt_id: format!("approval-call-{call_number}"),
+        response: serde_json::json!({"values": {"approved": approved}}).to_string(),
+        branch_id: None,
+        assistant_message_id: format!("approval-resume-{call_number}"),
+        model_binding: None,
+    };
+    let first_resume = tokio::spawn({
+        let facade = runtime.facade();
+        let request = resume(0, approved);
+        async move { facade.resume_interrupt(request).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+        .await
+        .expect("approval continuation started");
+    if let Some(release) = release {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            facade.submit_agent_input(input("other-conversation")),
+        )
+        .await
+        .expect("another conversation must run while approval continuation waits")
+        .expect("other conversation turn");
+        release.notify_one();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), first_resume)
+        .await
+        .expect("a tool emitted after approval must not deadlock")
+        .expect("approval continuation join")
+        .expect("first approval resume");
+    let interrupted = facade
+        .renderable_checkpoints("approval-continuation".to_string())
+        .await
+        .expect("continued approval checkpoints");
+    assert_eq!(
+        interrupted
+            .last()
+            .and_then(|checkpoint| checkpoint.data.phase.clone()),
+        Some(CheckpointPhase::Interrupted)
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        facade.resume_interrupt(resume(1, true)),
+    )
+    .await
+    .expect("second approval must complete")
+    .expect("second approval resume");
+    assert_eq!(tool_calls.load(Ordering::SeqCst), usize::from(approved) + 1);
+    let completed = facade
+        .renderable_checkpoints("approval-continuation".to_string())
+        .await
+        .expect("completed approval checkpoints");
+    assert_eq!(
+        completed
+            .last()
+            .and_then(|checkpoint| checkpoint.data.phase.clone()),
+        Some(CheckpointPhase::FinalCompleted)
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        facade.submit_agent_input(input("approval-continuation")),
+    )
+    .await
+    .expect("follow-up turn must acquire the released run guard")
+    .expect("follow-up turn");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        if probe_other_conversation { 5 } else { 4 }
+    );
+}
+
+#[tokio::test]
+async fn manual_approval_resume_can_request_another_tool_and_finish() {
+    run_approval_continuation(true, false).await;
+}
+
+#[tokio::test]
+async fn manual_approval_deny_resume_does_not_block_other_conversations() {
+    run_approval_continuation(false, true).await;
 }
 
 #[derive(Clone)]
