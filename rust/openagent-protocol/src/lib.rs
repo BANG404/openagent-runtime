@@ -10,6 +10,15 @@ use std::fmt;
 
 pub const SDK_PROTOCOL_VERSION: u32 = 2;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginI18n {
+    pub supported_locales: Vec<String>,
+    pub default_locale: String,
+    pub translations:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandOwner {
@@ -27,6 +36,8 @@ pub enum CommandArgument {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_i18n: Option<PluginI18n>,
     pub name: String,
     pub owner: CommandOwner,
     pub argument: CommandArgument,
@@ -352,6 +363,7 @@ fn runtime_spec(
     argument: CommandArgument,
 ) -> CommandSpec {
     CommandSpec {
+        plugin_i18n: None,
         name: name.to_string(),
         owner: CommandOwner::Runtime,
         argument,
@@ -365,6 +377,7 @@ fn runtime_spec(
 
 fn client_spec(name: &str, label_key: &str, description_key: &str) -> CommandSpec {
     CommandSpec {
+        plugin_i18n: None,
         name: name.to_string(),
         owner: CommandOwner::Client,
         argument: CommandArgument::None,

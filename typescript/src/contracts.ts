@@ -31,6 +31,7 @@ export type UserMessageContext = {
 };
 
 export interface AgentCommandSpec {
+  plugin_i18n?: import("./types").AgentPluginI18n | null;
   name: string;
   owner: "runtime" | "client";
   argument: "none" | "required_text" | "optional_text";

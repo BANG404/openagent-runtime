@@ -273,6 +273,7 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "agent.wake"
                 | "roles.list"
                 | "event.emit"
+                | "locale.get"
         )
 }
 
@@ -1114,6 +1115,12 @@ async fn dispatch(
         ));
     }
     match operation.as_str() {
+        "locale.get" => {
+            let config = runtime.state().config.lock().await;
+            Ok(
+                json!({"version": 1, "locale": crate::plugin_i18n::application_locale(&config.language)}),
+            )
+        }
         "conversation.create" => create_conversation(runtime, &args).await,
         "conversation.state" => conversation_state(runtime, &args).await,
         "conversation.children" => conversation_children(runtime, &args).await,
@@ -1239,6 +1246,7 @@ mod tests {
         assert!(allowed("plugin-c", "agent.wake"));
         assert!(allowed("plugin-d", "conversation.create"));
         assert!(allowed("plugin-e", "conversation.flow.set"));
+        assert!(allowed("plugin-f", "locale.get"));
         assert!(!allowed("plugin-d", "filesystem.read"));
     }
 

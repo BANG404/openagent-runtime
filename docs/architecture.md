@@ -462,6 +462,10 @@ as the legacy payload.
 
 ## Adding a transport
 
+Plugin presentation metadata and the live process locale operation are specified
+in [plugin i18n](plugin-i18n.md). Keep the Runtime validator, typed descriptor,
+public plugin-kit and host cards aligned when changing that contract.
+
 1. Implement `OpenAgentTransport.request` and `subscribe`.
 2. Map stable SDK operation and event names to the transport protocol.
 3. Reject unsupported operations explicitly; do not add compatibility routing

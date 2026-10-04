@@ -655,11 +655,18 @@ pub struct McpConnectionHandle {
 
 #[derive(Clone)]
 struct McpToolSource {
+    locale_config: Option<Arc<Mutex<Config>>>,
     tool_server: ToolServerHandle,
     disabled_tools: HashSet<String>,
 }
 
 impl McpConnectionHandle {
+    pub(crate) fn with_application_config(mut self, config: Arc<Mutex<Config>>) -> Self {
+        if self.is_plugin_owned() {
+            self.tool_source.locale_config = Some(config);
+        }
+        self
+    }
     /// Stable server identity used by role/plugin composition. Exposing the
     /// identity keeps callers generic; they need not know a product plugin's
     /// name to decide which declared MCP servers a child may use.
@@ -1084,6 +1091,7 @@ pub fn connect_mcp_servers(
             let ui_tools = Arc::new(Mutex::new(HashMap::new()));
             let peer = Arc::new(Mutex::new(None));
             let tool_source = McpToolSource {
+                locale_config: None,
                 tool_server: tool_server.clone(),
                 disabled_tools: cfg.disabled_tools.iter().cloned().collect(),
             };
@@ -1281,7 +1289,7 @@ fn proxy_tool(
     definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
 ) -> Result<DynamicTool, String> {
-    proxy_tool_with_source_name(definition, source, None, false)
+    proxy_tool_with_source_name(definition, source, None, false, None)
 }
 
 fn proxy_tool_with_source_name(
@@ -1289,6 +1297,7 @@ fn proxy_tool_with_source_name(
     source: ToolServerHandle,
     source_name: Option<String>,
     validate_arguments: bool,
+    locale_config: Option<Arc<Mutex<Config>>>,
 ) -> Result<DynamicTool, String> {
     add_execution_timeout_parameter(&mut definition)?;
     let exposed_name = definition.name.clone();
@@ -1304,6 +1313,7 @@ fn proxy_tool_with_source_name(
             let exposed_name = exposed_name.clone();
             let source_name = source_name.clone();
             let parameters = parameters.clone();
+            let locale_config = locale_config.clone();
             Box::pin(async move {
                 if validate_arguments {
                     validate_tool_arguments(&parameters, &arguments)?;
@@ -1323,13 +1333,24 @@ fn proxy_tool_with_source_name(
                         .try_with(Clone::clone)
                         .ok()
                         .flatten();
-                    if conversation_id.is_some() || branch_id.is_some() || workspace.is_some() {
+                    let locale = match locale_config {
+                        Some(config) => Some(crate::plugin_i18n::application_locale(
+                            &config.lock().await.language,
+                        )),
+                        None => None,
+                    };
+                    if conversation_id.is_some()
+                        || branch_id.is_some()
+                        || workspace.is_some()
+                        || locale.is_some()
+                    {
                         object.insert(
                             "_openagent".to_string(),
                             serde_json::json!({
                                 "conversation_id": conversation_id,
                                 "branch_id": branch_id,
                                 "workspace": workspace,
+                                "locale": locale,
                             }),
                         );
                     }
@@ -1519,6 +1540,7 @@ fn validate_tool_arguments(
 
 #[derive(Clone)]
 struct DeferredTool {
+    locale_config: Option<Arc<Mutex<Config>>>,
     definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
     server_id: String,
@@ -1661,6 +1683,7 @@ async fn mount_deferred_tools(
                     tool.source.clone(),
                     Some(source_name.clone()),
                     true,
+                    tool.locale_config.clone(),
                 ) {
                     Ok(dynamic_tool) => {
                         server.add_dynamic_tool(dynamic_tool).await;
@@ -1814,6 +1837,7 @@ async fn build_deferred_catalog(
             let search_text = search_text(&definition, &connection.server_id);
             let embedding = embed_text(embedding_model, &search_text).await;
             tools.push(DeferredTool {
+                locale_config: connection.tool_source.locale_config.clone(),
                 definition,
                 source: connection.tool_source.tool_server.clone(),
                 server_id: connection.server_id.clone(),
@@ -2083,7 +2107,13 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
             if !exposed.insert(definition.name.clone()) {
                 continue;
             }
-            match proxy_tool(definition, connection.tool_source.tool_server.clone()) {
+            match proxy_tool_with_source_name(
+                definition,
+                connection.tool_source.tool_server.clone(),
+                None,
+                false,
+                connection.tool_source.locale_config.clone(),
+            ) {
                 Ok(tool) => composed.add_dynamic_tool(tool).await,
                 Err(error) => tracing::warn!(error, "skipping invalid plugin tool definition"),
             }
@@ -2703,6 +2733,7 @@ mod tests {
             server_id: "plugin:fixture:fixture".into(),
             plugin_owned: true,
             tool_source: McpToolSource {
+                locale_config: None,
                 tool_server: ToolServer::new().run(),
                 disabled_tools: HashSet::new(),
             },
@@ -2763,6 +2794,7 @@ mod tests {
             server_id: "test-server".into(),
             plugin_owned: false,
             tool_source: McpToolSource {
+                locale_config: None,
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
             },
@@ -2892,6 +2924,7 @@ mod tests {
             server_id: "plugin:example:tools".into(),
             plugin_owned: false,
             tool_source: McpToolSource {
+                locale_config: None,
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
             },
@@ -2926,6 +2959,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_proxy_reads_live_locale_without_process_network_access() {
+        let config = Arc::new(Mutex::new(Config::default()));
+        config.lock().await.language = "zh".into();
+        let source = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "locale_probe",
+                "Locale probe",
+                serde_json::json!({"type":"object"}),
+                |_context, arguments| {
+                    Box::pin(async move {
+                        Ok(ToolOutput::text(
+                            arguments["_openagent"]["locale"]
+                                .as_str()
+                                .unwrap_or("missing"),
+                        ))
+                    })
+                },
+            ))
+            .run();
+        let proxy = super::proxy_tool_with_source_name(
+            rig::completion::ToolDefinition {
+                name: "locale_probe".into(),
+                description: "Locale probe".into(),
+                parameters: serde_json::json!({"type":"object"}),
+            },
+            source,
+            None,
+            false,
+            Some(config.clone()),
+        )
+        .unwrap();
+        let server = ToolServer::new().dynamic_tool(proxy).run();
+        for language in ["zh", "en", "zh"] {
+            config.lock().await.language = language.into();
+            let result = server
+                .execute("locale_probe", "{}", &mut ToolContext::new())
+                .await;
+            assert!(result.is_success());
+            assert_eq!(result.output().render(), language);
+        }
+    }
+
+    #[tokio::test]
     async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
         let base = ToolServer::new()
             .dynamic_tool(DynamicTool::new(
@@ -2947,6 +3023,7 @@ mod tests {
             server_id: "plugin:goal:goal".into(),
             plugin_owned: false,
             tool_source: McpToolSource {
+                locale_config: None,
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
             },
@@ -3005,6 +3082,7 @@ mod tests {
             server_id: "ui-server".into(),
             plugin_owned: false,
             tool_source: McpToolSource {
+                locale_config: None,
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::new(),
             },
@@ -3046,6 +3124,7 @@ mod tests {
                 server_id: "ui-server".into(),
                 plugin_owned: false,
                 tool_source: McpToolSource {
+                    locale_config: None,
                     tool_server: ToolServer::new().run(),
                     disabled_tools: HashSet::new(),
                 },
@@ -3106,6 +3185,7 @@ mod tests {
                 server_id: server_id.into(),
                 plugin_owned,
                 tool_source: McpToolSource {
+                    locale_config: None,
                     tool_server: tools,
                     disabled_tools: HashSet::new(),
                 },

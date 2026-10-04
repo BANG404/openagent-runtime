@@ -93,6 +93,7 @@ export interface AgentPluginInstallProgress {
 }
 
 export interface AgentPluginSummary {
+  i18n?: AgentPluginI18n | null;
   id: string;
   name: string;
   builtin: boolean;
@@ -117,6 +118,12 @@ export interface AgentPluginSummary {
   openai?: AgentPluginOpenAiSummary | null;
   warnings: string[];
   error: string | null;
+}
+
+export interface AgentPluginI18n {
+  supported_locales: string[];
+  default_locale: string;
+  translations: Record<string, Record<string, string>>;
 }
 
 /**

@@ -389,6 +389,7 @@ mod tests {
             .agent_plugins_enabled
             .insert("demo".to_string(), false);
         let mut commands = vec![CommandSpec {
+            plugin_i18n: None,
             name: "demo:run".to_string(),
             owner: openagent_protocol::CommandOwner::Runtime,
             argument: openagent_protocol::CommandArgument::RequiredText,

@@ -49,6 +49,7 @@ export type {
   AgentPluginSidebarViewSummary,
   AgentPluginSkillSummary,
   AgentPluginSummary,
+  AgentPluginI18n,
   AgentPluginUpdateCheck,
   AgentPluginUpdateCheckStatus,
   AgentPluginUpdateErrorKind,

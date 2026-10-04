@@ -364,7 +364,10 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     *state.recall_tool_server.lock().await = new_recall_server.clone();
     let servers = effective_mcp_servers(state, config).await;
     let launch = state.plugin_process_launch().await;
-    *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch));
+    *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch))
+        .into_iter()
+        .map(|connection| connection.with_application_config(state.config.clone()))
+        .collect();
 }
 
 /// Point a reserved product capability entry at the executable its installed
@@ -586,6 +589,10 @@ pub async fn call_agent_plugin_tool(
             .entry("_openagent".to_string())
             .or_insert_with(|| serde_json::json!({}));
         if let Some(context) = context.as_object_mut() {
+            context.insert(
+                "locale".into(),
+                serde_json::Value::String(crate::plugin_i18n::application_locale(&config.language)),
+            );
             context
                 .entry("workspace".to_string())
                 .or_insert_with(|| serde_json::Value::String(workspace.unwrap_or_default()));

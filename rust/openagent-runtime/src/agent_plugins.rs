@@ -659,6 +659,7 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    pub i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     pub id: String,
     pub name: String,
     pub builtin: bool,
@@ -696,6 +697,7 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     name: String,
     version: Option<String>,
     description: Option<String>,
@@ -723,6 +725,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            i18n: None,
             id: id.clone(),
             name: id,
             builtin: false,
@@ -1757,6 +1760,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        i18n: crate::plugin_i18n::parse_manifest_i18n(&value)?,
         name,
         version: string_field(object, "version")?,
         description: string_field(object, "description")?,
@@ -2480,6 +2484,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        i18n: manifest.i18n,
         id: manifest.name.clone(),
         name: manifest.name.clone(),
         builtin: false,
@@ -2544,6 +2549,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
     builtin_plugin_registry()
         .iter()
         .map(|plugin| AgentPluginSummary {
+            i18n: None,
             id: plugin.id.to_string(),
             name: plugin.name.to_string(),
             builtin: true,
@@ -3399,6 +3405,7 @@ pub async fn installed_plugin_command_specs(
         })
         .flat_map(|plugin| {
             let plugin_id = plugin.summary.id.clone();
+            let plugin_i18n = plugin.summary.i18n.clone();
             let entries = plugin
                 .summary
                 .command_specs
@@ -3413,6 +3420,7 @@ pub async fn installed_plugin_command_specs(
                 .into_iter()
                 .filter(|(name, _, _, _)| names.insert(name.clone()))
                 .map(move |(name, argument, label, description)| CommandSpec {
+                    plugin_i18n: plugin_i18n.clone(),
                     name,
                     owner: CommandOwner::Runtime,
                     argument: match argument.as_str() {
@@ -5455,6 +5463,7 @@ mod tests {
         // Portable specs keep their own owner tag and are filtered by the same
         // projection so every catalog consumer shares one admission rule.
         let portable_spec = || CommandSpec {
+            plugin_i18n: None,
             name: "summarize".to_string(),
             owner: CommandOwner::Runtime,
             argument: CommandArgument::None,

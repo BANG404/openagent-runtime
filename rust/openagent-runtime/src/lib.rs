@@ -17,6 +17,7 @@ pub mod multi_agent_v2;
 pub mod permissions;
 pub(crate) mod plugin_bridge;
 pub mod plugin_flow;
+pub mod plugin_i18n;
 pub mod plugin_process_policy;
 pub mod process_sandbox;
 pub mod skills;
