@@ -206,6 +206,13 @@ state transition over reconciliation or reconstruction heuristics.
   the role-scoped ToolServer and remount only entries still present in the
   current connection catalog and role/disabled-tool policy. The metadata is
   runtime-only and must never be sent to the model provider.
+  Approved calls execute outside the streamed result reducer, so approval
+  recovery must attach the same metadata before persisting either an
+  intermediate interrupted batch or the final before-completion snapshot.
+  Rebuild approved-call and continuation registries from that snapshot; keep
+  each result's original provider `call_id`. Verify `load_tool` as both the
+  first and last approval in a batch, then approve a loaded tool in the
+  continuation. Denied or failed loads must not persist a mount.
 - Do not restore the removed built-in webpage search or fetching tools, their
   provider configuration, or their base and delegated-role registrations.
 

@@ -345,7 +345,19 @@ pub(super) async fn resume_interrupted_chat_impl(
         };
     }
 
-    let prompt_message = tool_result_message(&tool_call, resolved_tool_output.clone());
+    // Approved calls execute outside Rig's streamed result reducer. Preserve
+    // the same durable load metadata here before rebuilding the next registry.
+    let prompt_message = SerializableMessage::User {
+        content: vec![SerializableContent::ToolResult {
+            tool_use_id: tool_call.id.clone(),
+            call_id: tool_call.call_id.clone(),
+            content: vec![ToolResultContent::text(resolved_tool_output.clone())],
+            meta: (tool_call.name == "load_tool")
+                .then(|| crate::mcp::load_tool_metadata_from_result(&resolved_tool_output))
+                .flatten(),
+        }],
+        tag: None,
+    };
 
     // A provider may have emitted several tool calls in one assistant message.
     // Resolve exactly the call the user selected, persist its result, and leave
@@ -358,10 +370,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         .collect::<Vec<_>>();
     if !remaining_calls.is_empty() {
         let mut checkpoint_payload = checkpoint_data.clone();
-        append_serializable_message(
-            &mut checkpoint_payload.messages,
-            to_serializable(&prompt_message),
-        );
+        append_serializable_message(&mut checkpoint_payload.messages, prompt_message);
         checkpoint_payload.phase = Some(CheckpointPhase::Interrupted);
         let checkpoint_id = uuid::Uuid::new_v4().to_string();
         let step = checkpoint_payload
@@ -501,10 +510,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     // has been approved, Rig receives all results from that tool-call batch as
     // one prompt; the same result messages must not also remain in history.
     let mut approval_checkpoint_payload = checkpoint_data.clone();
-    append_serializable_message(
-        &mut approval_checkpoint_payload.messages,
-        to_serializable(&prompt_message),
-    );
+    append_serializable_message(&mut approval_checkpoint_payload.messages, prompt_message);
     approval_checkpoint_payload.phase = Some(CheckpointPhase::BeforeCompletion);
     let (mut provider_history, prompt_message) = request_for_provider_from_checkpoint_with_roles(
         &approval_checkpoint_payload.messages,

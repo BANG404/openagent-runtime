@@ -2243,6 +2243,10 @@ pub async fn probe_mcp_server_outcome(
 }
 
 #[cfg(test)]
+#[path = "mcp_approval_tests.rs"]
+mod approval_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
