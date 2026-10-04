@@ -35,6 +35,11 @@ package data or authenticated agent identity. The host's system-language
 resolution and the platform locale set must change together when adding a
 platform language.
 
+Saving or externally reloading a configuration whose only changes are language
+and/or theme keeps MCP connections and plugin automation mounted. Every other
+configuration change retains the normal refresh path. The process locale handle
+reads the new configuration live; locale switching must not force a reconnect.
+
 Qualification covers invalid declarations, complete component keys, descriptor
 projection, command labels, live process notices, base/default fallback, and
 unchanged data across locale changes. The public plugin-kit mirrors these rules

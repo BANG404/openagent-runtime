@@ -90,12 +90,23 @@ fn merge_config(base: &Config, current: &Config, incoming: &Config) -> Result<Co
     serde_json::from_value(merged).map_err(|error| error.to_string())
 }
 
+fn presentation_only_change(previous: &Config, next: &Config) -> bool {
+    if previous.language == next.language && previous.theme == next.theme {
+        return false;
+    }
+    let mut comparable = previous.clone();
+    comparable.language.clone_from(&next.language);
+    comparable.theme.clone_from(&next.theme);
+    matches!((serde_json::to_value(&comparable), serde_json::to_value(next)), (Ok(previous), Ok(next)) if previous == next)
+}
+
 pub async fn save_settings(
     state: &AppState,
     config: Config,
     base_config: Option<Config>,
 ) -> Result<Config, String> {
-    let (saved, ()) = update_config(state, move |current| {
+    let (saved, presentation_only) = update_config(state, move |current| {
+        let previous = current.clone();
         let mut incoming = config;
         normalize_config(&mut incoming);
         *current = match base_config {
@@ -105,12 +116,15 @@ pub async fn save_settings(
             }
             None => incoming,
         };
-        Ok(())
+        Ok(presentation_only_change(&previous, current))
     })
     .await?;
     crate::tracing_setup::set_diagnostic_log_collection_enabled(
         saved.diagnostic_log_collection_enabled,
     );
+    if presentation_only {
+        return Ok(saved);
+    }
     let workspace = state.current_workspace.lock().await.clone();
     super::memory_drafts_agents::spawn_skill_category_persistence(
         state.events.clone(),
@@ -209,6 +223,11 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
         );
         *runtime.state().config.lock().await = reloaded.clone();
         drop(_persistence);
+
+        if presentation_only_change(&current, &reloaded) {
+            let _ = runtime.state().events.emit("settings-changed", ());
+            continue;
+        }
 
         let workspace = runtime.state().current_workspace.lock().await.clone();
         super::memory_drafts_agents::spawn_skill_category_persistence(
@@ -391,6 +410,27 @@ pub async fn get_active_conv_id(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_changes_preserve_connections_but_process_changes_refresh() {
+        let previous = Config::default();
+        let mut next = previous.clone();
+        next.language = if previous.language == "en" {
+            "zh"
+        } else {
+            "en"
+        }
+        .into();
+        assert!(presentation_only_change(&previous, &next));
+        next.theme = "dark".into();
+        assert!(presentation_only_change(&previous, &next));
+        next.agent_plugins_enabled.insert("example".into(), false);
+        assert!(!presentation_only_change(&previous, &next));
+        next = previous.clone();
+        next.language = "fr".into();
+        next.workspace = "another-workspace".into();
+        assert!(!presentation_only_change(&previous, &next));
+        assert!(!presentation_only_change(&previous, &previous));
+    }
     use super::*;
 
     #[test]
