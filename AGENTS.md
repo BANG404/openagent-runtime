@@ -191,8 +191,10 @@ bun scripts/test-agent-runtime-model.mjs --base origin/main
 
 The last command checks the Git diff and runs ignored real-provider tests only
 when a path under `rust/openagent-runtime/` changed. Configure the local test
-model with `OPENAGENT_TEST_MODEL`, optional `OPENAGENT_TEST_PROVIDER`, and
-`OPENAGENT_TEST_API_KEY` / `OPENAGENT_TEST_BASE_URL`. Changes outside the agent
+model with explicit `OPENAGENT_TEST_MODEL` overrides, or automatically use the
+configured dev Flash model from `~/.openagent-dev/config.toml`. Selection,
+credentials and API-mode rules live in [docs/runtime-model-tests.md](docs/runtime-model-tests.md).
+Changes outside the agent
 runtime print an explicit skip and consume no model resources.
 
 For changes to the Tauri adapter, also run the authenticated host checkout:

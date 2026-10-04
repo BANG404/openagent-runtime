@@ -1,10 +1,64 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+function readDevConfig(path) {
+  if (!globalThis.Bun?.TOML?.parse) throw new Error("run the real-model gate with Bun");
+  try {
+    return globalThis.Bun.TOML.parse(readFileSync(path, "utf8"));
+  } catch {
+    // TOML parser diagnostics can contain the source line, including credentials.
+    throw new Error(
+      "cannot read or parse the dev test configuration; configure the dev Flash model or set OPENAGENT_TEST_MODEL explicitly",
+    );
+  }
+}
+
+export function resolveTestModelEnvironment(environment = process.env, readConfig = readDevConfig) {
+  const env = { ...environment };
+  if (env.OPENAGENT_TEST_MODEL?.trim()) return { env, source: "explicit environment" };
+  const configPath =
+    env.OPENAGENT_TEST_CONFIG?.trim() || join(homedir(), ".openagent-dev", "config.toml");
+  const config = readConfig(configPath);
+  const flash = config?.defaults?.flash_model;
+  const binding = flash?.provider_id && flash?.model ? flash : config?.defaults?.chat_model;
+  const provider = config?.providers?.find((entry) => entry.id === binding?.provider_id);
+  if (
+    !binding?.model?.trim() ||
+    !provider ||
+    provider.enabled === false ||
+    !provider.models?.includes(binding.model)
+  ) {
+    throw new Error("dev configuration has no enabled default Flash/Chat model binding");
+  }
+  if (!["openai", "anthropic"].includes(provider.provider))
+    throw new Error(
+      "dev test provider must be openai or anthropic; set OPENAGENT_TEST_MODEL explicitly to select another test binding",
+    );
+  if (
+    env.OPENAGENT_TEST_PROVIDER?.trim() &&
+    env.OPENAGENT_TEST_PROVIDER.trim().toLowerCase() !== provider.provider
+  )
+    throw new Error(
+      "OPENAGENT_TEST_PROVIDER does not match the selected dev provider; also set OPENAGENT_TEST_MODEL explicitly",
+    );
+  const apiKey = env.OPENAGENT_TEST_API_KEY?.trim() || provider.api_key?.trim();
+  if (!apiKey) throw new Error("selected dev test provider has no API credential");
+  env.OPENAGENT_TEST_MODEL = binding.model;
+  env.OPENAGENT_TEST_PROVIDER = provider.provider;
+  env.OPENAGENT_TEST_API_KEY = apiKey;
+  env.OPENAGENT_TEST_BASE_URL = env.OPENAGENT_TEST_BASE_URL?.trim() || provider.base_url || "";
+  env.OPENAGENT_TEST_OPENAI_API_MODE =
+    env.OPENAGENT_TEST_OPENAI_API_MODE?.trim() || provider.openai_api_mode || "responses";
+  if (!["responses", "chat_completions"].includes(env.OPENAGENT_TEST_OPENAI_API_MODE))
+    throw new Error("invalid dev OpenAI API mode");
+  return { env, source: "dev configuration" };
+}
 
 export function shouldRunAgentRuntimeModel(files) {
-  return files.some((file) =>
-    file.replaceAll("\\", "/").startsWith("rust/openagent-runtime/"),
-  );
+  return files.some((file) => file.replaceAll("\\", "/").startsWith("rust/openagent-runtime/"));
 }
 
 function gitLines(args) {
@@ -40,16 +94,12 @@ export function main(argv = process.argv.slice(2)) {
     );
     return 0;
   }
-  if (!process.env.OPENAGENT_TEST_MODEL?.trim()) {
-    throw new Error(
-      "OPENAGENT_TEST_MODEL is required because rust/openagent-runtime changed",
-    );
-  }
+  const { env, source } = resolveTestModelEnvironment();
   console.log(
     `[agent-runtime-model] running: ${files.filter((file) => file.replaceAll("\\", "/").startsWith("rust/openagent-runtime/")).length} runtime file(s) changed`,
   );
   console.log(
-    `[agent-runtime-model] model=${process.env.OPENAGENT_TEST_MODEL}; provider=${process.env.OPENAGENT_TEST_PROVIDER || "openai"}`,
+    `[agent-runtime-model] source=${source}; model=${env.OPENAGENT_TEST_MODEL}; provider=${env.OPENAGENT_TEST_PROVIDER || "openai"}`,
   );
   const cargo = spawnSync(
     "cargo",
@@ -57,19 +107,20 @@ export function main(argv = process.argv.slice(2)) {
       "test",
       "-p",
       "openagent-runtime",
+      "--lib",
       "local_test_model",
       "--",
       "--ignored",
       "--test-threads=1",
       "--nocapture",
     ],
-    { stdio: "inherit" },
+    { stdio: "inherit", env },
   );
   if (cargo.error) throw cargo.error;
   if (cargo.status !== 0) {
     throw new Error(`agent runtime real-model tests failed with status ${cargo.status}`);
   }
-  console.log("[agent-runtime-model] passed; runtime trace remained in the isolated test store");
+  console.log("[agent-runtime-model] passed; dev configuration and conversations were not modified");
   return 0;
 }
 

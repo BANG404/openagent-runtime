@@ -3704,7 +3704,9 @@ pub(super) async fn run_hook_flash_agent(
 #[cfg(test)]
 mod local_test_model_tests {
     use super::*;
-    use crate::context_compaction::{build_summary_task, CompactionSummaryResponse};
+    use crate::context_compaction::{
+        build_summary_instruction, estimate_text_tokens, parse_summary_response,
+    };
     use serde::de::DeserializeOwned;
     use std::path::Path;
 
@@ -3713,6 +3715,23 @@ mod local_test_model_tests {
         model: String,
         api_key: String,
         base_url: String,
+        openai_api_mode: crate::config::OpenAiApiMode,
+    }
+
+    impl LocalTestModelConfig {
+        fn agent_config(&self) -> AgentConfig {
+            AgentConfig {
+                provider_id: self.provider.clone(),
+                provider: self.provider.clone(),
+                model: self.model.clone(),
+                api_key: self.api_key.clone(),
+                base_url: self.base_url.clone(),
+                openai_api_mode: self.openai_api_mode,
+                reasoning_effort: None,
+                supports_reasoning_effort: false,
+                supports_vision: false,
+            }
+        }
     }
 
     fn load_dotenv_for_tests() {
@@ -3751,12 +3770,18 @@ mod local_test_model_tests {
             "OPENAI_API_BASE",
         ])
         .unwrap_or_default();
+        let openai_api_mode = match env_var(&["OPENAGENT_TEST_OPENAI_API_MODE"]).as_deref() {
+            None | Some("responses") => crate::config::OpenAiApiMode::Responses,
+            Some("chat_completions") => crate::config::OpenAiApiMode::ChatCompletions,
+            Some(_) => return Err("invalid OPENAGENT_TEST_OPENAI_API_MODE".to_string()),
+        };
 
         Ok(LocalTestModelConfig {
             provider,
             model,
             api_key,
             base_url,
+            openai_api_mode,
         })
     }
 
@@ -3772,17 +3797,7 @@ mod local_test_model_tests {
         T: DeserializeOwned + Send + Sync + 'static,
         ToolT: Tool + Clone + 'static,
     {
-        let agent_config = AgentConfig {
-            provider_id: config.provider.clone(),
-            provider: config.provider.clone(),
-            model: config.model.clone(),
-            api_key: config.api_key.clone(),
-            base_url: config.base_url.clone(),
-            openai_api_mode: crate::config::OpenAiApiMode::default(),
-            reasoning_effort: None,
-            supports_reasoning_effort: false,
-            supports_vision: false,
-        };
+        let agent_config = config.agent_config();
         request_structured_tool_output(&agent_config, preamble, prompt, tool, tool_name, validate)
             .await
     }
@@ -3890,25 +3905,47 @@ mod local_test_model_tests {
         .await?;
         validate_suggestions_response(&suggestions)?;
 
-        let summary: CompactionSummaryResponse = request_structured_output(
-            &config,
-            crate::context_compaction::build_summary_preamble("en"),
-            &build_summary_task(
-                "[user]\nAdd structured-output tests.\n\n[assistant]\nImplemented an env-driven integration test.\n\n",
-                "en",
-                "",
-            ),
-            crate::context_compaction::SubmitCompactionSummaryTool {
-                max_summary_tokens: 1_000,
-            },
-            crate::context_compaction::SubmitCompactionSummaryTool::NAME,
-            crate::context_compaction::validate_compaction_summary_response,
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENAGENT_TEST_MODEL and provider credentials"]
+    async fn local_test_model_supports_tool_free_chat_compaction() -> Result<(), String> {
+        let config = local_test_model_config()?;
+        let history = vec![
+            user("Add structured-output tests in scripts/runtime-model.test.mjs. Preserve case-id TEST-734C."),
+            assistant("Implemented an env-driven integration test; real-provider verification remains pending."),
+        ];
+        let instruction = format!(
+            "{}\n\nMaximum summary size: 1000 estimated tokens.\nReturn the summary directly as Markdown; do not call tools or add commentary.",
+            build_summary_instruction("en", "")
+        );
+        let output = crate::commands::request_chat_compaction_summary(
+            &config.agent_config(),
+            "You are a helpful coding assistant.",
+            &history,
+            &instruction,
         )
         .await?;
-        if summary.summary.trim().is_empty() {
-            return Err("compaction task returned an empty summary".to_string());
+        let summary =
+            parse_summary_response(&output).ok_or("compaction task returned no summary")?;
+        let headings = summary
+            .lines()
+            .filter(|line| line.starts_with("## "))
+            .collect::<Vec<_>>();
+        if headings
+            != [
+                "## Current progress",
+                "## Key decisions",
+                "## Constraints and user preferences",
+                "## Next steps",
+            ]
+            || !summary.contains("TEST-734C")
+            || !summary.contains("scripts/runtime-model.test.mjs")
+            || estimate_text_tokens(&summary) > 1000
+        {
+            return Err("Chat compaction did not preserve the required sections, identifiers or size budget".into());
         }
-
         Ok(())
     }
 
