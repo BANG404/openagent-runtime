@@ -262,6 +262,11 @@ state transition over reconciliation or reconstruction heuristics.
   underlying tool future. `ask_user` and `render_mermaid` are interrupt tools;
   every `terminal_*` tool keeps its own execution and waiting contract. Apply
   the same composition to primary, resumed, MCP, and delegated-role registries.
+- Only external MCP/plugin tool proxies inject the reserved `_openagent`
+  conversation, branch, workspace, and locale envelope, after provider argument
+  validation. Built-in tool proxies forward only business arguments after
+  removing the execution timeout; keep their strict unknown-field rejection.
+  Preserve this boundary for both directly mounted and deferred MCP tools.
 - Keep the built-in coding surface compact and consistent with the host agent:
   expose `exec_command` plus `write_stdin` for foreground/background terminal
   work, `apply_patch` for exact-context file mutation, and `view_image` for

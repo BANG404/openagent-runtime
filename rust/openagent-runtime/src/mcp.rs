@@ -1285,11 +1285,19 @@ fn take_execution_timeout(
     Ok(Duration::from_secs(seconds))
 }
 
+#[derive(Clone)]
+enum ToolProxyContext {
+    BuiltIn,
+    Mcp {
+        locale_config: Option<Arc<Mutex<Config>>>,
+    },
+}
+
 fn proxy_tool(
     definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
 ) -> Result<DynamicTool, String> {
-    proxy_tool_with_source_name(definition, source, None, false, None)
+    proxy_tool_with_source_name(definition, source, None, false, ToolProxyContext::BuiltIn)
 }
 
 fn proxy_tool_with_source_name(
@@ -1297,7 +1305,7 @@ fn proxy_tool_with_source_name(
     source: ToolServerHandle,
     source_name: Option<String>,
     validate_arguments: bool,
-    locale_config: Option<Arc<Mutex<Config>>>,
+    proxy_context: ToolProxyContext,
 ) -> Result<DynamicTool, String> {
     add_execution_timeout_parameter(&mut definition)?;
     let exposed_name = definition.name.clone();
@@ -1313,7 +1321,7 @@ fn proxy_tool_with_source_name(
             let exposed_name = exposed_name.clone();
             let source_name = source_name.clone();
             let parameters = parameters.clone();
-            let locale_config = locale_config.clone();
+            let proxy_context = proxy_context.clone();
             Box::pin(async move {
                 if validate_arguments {
                     validate_tool_arguments(&parameters, &arguments)?;
@@ -1323,7 +1331,9 @@ fn proxy_tool_with_source_name(
                 // that identity in a reserved envelope after provider
                 // validation so a standard plugin can scope its own state
                 // without learning any Runtime-internal task locals.
-                if let Some(object) = arguments.as_object_mut() {
+                if let (ToolProxyContext::Mcp { locale_config }, Some(object)) =
+                    (proxy_context, arguments.as_object_mut())
+                {
                     let conversation_id = crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok();
                     let branch_id = crate::tools::ACTIVE_BRANCH_ID
                         .try_with(Clone::clone)
@@ -1683,7 +1693,9 @@ async fn mount_deferred_tools(
                     tool.source.clone(),
                     Some(source_name.clone()),
                     true,
-                    tool.locale_config.clone(),
+                    ToolProxyContext::Mcp {
+                        locale_config: tool.locale_config.clone(),
+                    },
                 ) {
                     Ok(dynamic_tool) => {
                         server.add_dynamic_tool(dynamic_tool).await;
@@ -2112,7 +2124,9 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                 connection.tool_source.tool_server.clone(),
                 None,
                 false,
-                connection.tool_source.locale_config.clone(),
+                ToolProxyContext::Mcp {
+                    locale_config: connection.tool_source.locale_config.clone(),
+                },
             ) {
                 Ok(tool) => composed.add_dynamic_tool(tool).await,
                 Err(error) => tracing::warn!(error, "skipping invalid plugin tool definition"),
@@ -2959,45 +2973,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_proxy_reads_live_locale_without_process_network_access() {
+    async fn builtin_proxy_preserves_strict_spawn_arguments_with_active_context() {
+        let source = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "spawn_agent",
+                "Strict spawn argument probe",
+                serde_json::json!({"type":"object"}),
+                |_context, arguments| {
+                    Box::pin(async move {
+                        let args = serde_json::from_value::<crate::multi_agent_v2::SpawnAgentArgs>(
+                            arguments,
+                        )
+                        .map_err(|error| {
+                            rig::tool::ToolExecutionError::invalid_args(error.to_string())
+                        })?;
+                        Ok(ToolOutput::text(args.task_name))
+                    })
+                },
+            ))
+            .run();
+        let server = compose_tool_server(source, &[]).await;
+        crate::tools::ACTIVE_CONV_ID
+            .scope(
+                "parent-conversation".into(),
+                crate::tools::ACTIVE_BRANCH_ID.scope(
+                    Some("parent-branch".into()),
+                    crate::tools::ACTIVE_WORKSPACE.scope(Some("workspace".into()), async {
+                        let result = server
+                            .execute(
+                                "spawn_agent",
+                                r#"{"message":"Inspect the workspace","task_name":"research","execution_timeout_secs":5}"#,
+                                &mut ToolContext::new(),
+                            )
+                            .await;
+                        assert!(result.is_success(), "{result:?}");
+                        assert_eq!(result.output().render(), "research");
+                        let rejected = server
+                            .execute(
+                                "spawn_agent",
+                                r#"{"message":"Inspect the workspace","task_name":"research","unexpected":true}"#,
+                                &mut ToolContext::new(),
+                            )
+                            .await;
+                        assert!(!rejected.is_success());
+                        assert!(rejected.error().unwrap().to_string().contains("unexpected"));
+                    }),
+                ),
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mcp_proxy_preserves_active_context_and_live_locale_for_direct_and_deferred_tools() {
         let config = Arc::new(Mutex::new(Config::default()));
         config.lock().await.language = "zh".into();
         let source = ToolServer::new()
             .dynamic_tool(DynamicTool::new(
                 "locale_probe",
                 "Locale probe",
-                serde_json::json!({"type":"object"}),
+                serde_json::json!({
+                    "type":"object", "additionalProperties": false,
+                    "properties": {"value": {"type":"string"}}, "required": ["value"]
+                }),
                 |_context, arguments| {
-                    Box::pin(async move {
-                        Ok(ToolOutput::text(
-                            arguments["_openagent"]["locale"]
-                                .as_str()
-                                .unwrap_or("missing"),
-                        ))
-                    })
+                    Box::pin(async move { Ok(ToolOutput::text(arguments.to_string())) })
                 },
             ))
             .run();
-        let proxy = super::proxy_tool_with_source_name(
-            rig::completion::ToolDefinition {
-                name: "locale_probe".into(),
-                description: "Locale probe".into(),
-                parameters: serde_json::json!({"type":"object"}),
-            },
-            source,
-            None,
-            false,
-            Some(config.clone()),
-        )
-        .unwrap();
-        let server = ToolServer::new().dynamic_tool(proxy).run();
-        for language in ["zh", "en", "zh"] {
-            config.lock().await.language = language.into();
-            let result = server
-                .execute("locale_probe", "{}", &mut ToolContext::new())
+        for (plugin_owned, locale_config) in [
+            (true, Some(config.clone())),
+            (false, Some(config.clone())),
+            (true, None),
+            (false, None),
+        ] {
+            let connection = McpConnectionHandle {
+                server_id: "context-fixture".into(),
+                plugin_owned,
+                tool_source: McpToolSource {
+                    locale_config: locale_config.clone(),
+                    tool_server: source.clone(),
+                    disabled_tools: HashSet::new(),
+                },
+                ui_tools: Arc::new(Mutex::new(HashMap::new())),
+                peer: Arc::new(Mutex::new(None)),
+                shutdown_tx: None,
+                process_cleanup: StdioCleanup::default(),
+                task: tokio::spawn(async {}),
+            };
+            let server = compose_tool_server_for_role_with_embedding_and_mounts(
+                ToolServer::new().run(),
+                &[connection],
+                None,
+                Arc::new(Mutex::new(None)),
+                &[crate::checkpoint::ToolLoadServerMetadata {
+                    server_id: "context-fixture".into(),
+                    tools: vec!["locale_probe".into()],
+                }],
+            )
+            .await;
+            crate::tools::ACTIVE_CONV_ID
+                .scope(
+                    "parent-conversation".into(),
+                    crate::tools::ACTIVE_BRANCH_ID.scope(
+                        Some("parent-branch".into()),
+                        crate::tools::ACTIVE_WORKSPACE.scope(Some("workspace".into()), async {
+                            for language in ["zh", "en", "zh"] {
+                                config.lock().await.language = language.into();
+                                let result = server
+                                    .execute(
+                                        "locale_probe",
+                                        r#"{"value":"payload","execution_timeout_secs":5}"#,
+                                        &mut ToolContext::new(),
+                                    )
+                                    .await;
+                                assert!(result.is_success(), "{result:?}");
+                                let arguments: serde_json::Value =
+                                    serde_json::from_str(&result.output().render()).unwrap();
+                                assert_eq!(
+                                    arguments,
+                                    serde_json::json!({
+                                        "value": "payload",
+                                        "_openagent": {
+                                            "conversation_id": "parent-conversation",
+                                            "branch_id": "parent-branch",
+                                            "workspace": "workspace",
+                                            "locale": locale_config.as_ref().map(|_| language),
+                                        }
+                                    })
+                                );
+                            }
+                        }),
+                    ),
+                )
                 .await;
-            assert!(result.is_success());
-            assert_eq!(result.output().render(), language);
         }
     }
 
