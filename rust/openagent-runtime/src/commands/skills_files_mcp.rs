@@ -399,6 +399,8 @@ fn apply_reserved_plugin_executable(
         .find(|plugin| plugin.summary.id == crate::agent_plugins::CUA_DRIVER_ID)
         .ok_or_else(|| "reserved MCP package is not installed".to_string())?;
     server.plugin_owned = true;
+    // The reserved daemon client uses the installed package's mounting policy.
+    server.tool_mode = Some(plugin.summary.mcp_tool_mode);
     server.plugin_process = Some(
         crate::plugin_process_policy::PluginProcessIdentity::new(
             plugin.summary.id.clone(),
@@ -417,6 +419,12 @@ fn apply_reserved_plugin_executable(
         .env
         .insert("PLUGIN_DATA".to_string(), executable.data_root);
     Ok(())
+}
+
+fn apply_plugin_mcp_override(config: &Config, plugin_id: &str, server: &mut McpServerConfig) {
+    if let Some(mode) = config.agent_plugins_mcp_tool_modes.get(plugin_id) {
+        server.tool_mode = Some(*mode);
+    }
 }
 
 pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<McpServerConfig> {
@@ -462,6 +470,12 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
             }
         }
     }
+    for server in servers
+        .iter_mut()
+        .filter(|server| server.id == crate::agent_plugins::CUA_DRIVER_ID)
+    {
+        apply_plugin_mcp_override(config, crate::agent_plugins::CUA_DRIVER_ID, server);
+    }
     let bridge = state
         .plugin_bridge
         .ensure_started(state.runtime_handle.get());
@@ -473,6 +487,7 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
             state.plugin_bridge.register_plugin(&plugin.summary.id);
         }
         for server in &mut plugin.mcp_servers {
+            apply_plugin_mcp_override(config, &plugin.summary.id, server);
             if let Some(bridge) = bridge.as_ref() {
                 let mut environment = server
                     .env
@@ -859,11 +874,13 @@ pub(super) async fn list_workspace_files_from_root(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_reserved_plugin_executable, workspace_media_mime};
+    use super::{
+        apply_plugin_mcp_override, apply_reserved_plugin_executable, workspace_media_mime,
+    };
     use crate::agent_plugins::{
         AgentPluginRoots, LoadedAgentPlugin, CUA_DRIVER_ID, PLUGIN_SCHEMA_1_0,
     };
-    use crate::config::McpServerConfig;
+    use crate::config::{Config, McpServerConfig, McpToolMode};
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -899,6 +916,30 @@ mod tests {
         crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await
     }
 
+    #[test]
+    fn mounting_override_wins_without_mutating_plugin_ownership_or_authorization() {
+        let mut config = Config::default();
+        let mut server = persisted_reserved_entry();
+        server.tool_mode = Some(McpToolMode::Direct);
+        apply_plugin_mcp_override(&config, CUA_DRIVER_ID, &mut server);
+        assert_eq!(server.tool_mode, Some(McpToolMode::Direct));
+        config
+            .agent_plugins_mcp_tool_modes
+            .insert(CUA_DRIVER_ID.into(), McpToolMode::Relay);
+        apply_plugin_mcp_override(&config, CUA_DRIVER_ID, &mut server);
+        assert_eq!(server.tool_mode, Some(McpToolMode::Relay));
+        assert!(server.plugin_owned);
+        assert_eq!(server.id, CUA_DRIVER_ID);
+        assert_eq!(server.command, CUA_DRIVER_ID);
+        assert!(config.agent_plugins_enabled.is_empty());
+        assert!(config.agent_plugins_host_access.is_empty());
+        config
+            .agent_plugins_mcp_tool_modes
+            .insert("fixture".into(), McpToolMode::Direct);
+        apply_plugin_mcp_override(&config, "fixture", &mut server);
+        assert_eq!(server.tool_mode, Some(McpToolMode::Direct));
+    }
+
     #[tokio::test]
     async fn a_reserved_entry_runs_the_executable_its_package_ships() {
         let temp = tempfile::tempdir().unwrap();
@@ -916,11 +957,11 @@ mod tests {
             .expect("reserved clients need a trusted identity just like package MCP entries");
         assert_eq!(identity.plugin_id(), CUA_DRIVER_ID);
         assert_eq!(
-            identity.package_root(),
+            std::fs::canonicalize(identity.package_root()).unwrap(),
             std::fs::canonicalize(roots.packages.join(CUA_DRIVER_ID)).unwrap()
         );
         assert_eq!(
-            identity.data_root(),
+            std::fs::canonicalize(identity.data_root()).unwrap(),
             std::fs::canonicalize(roots.data.join(CUA_DRIVER_ID)).unwrap()
         );
         assert!(serde_json::to_value(&server)
@@ -947,13 +988,8 @@ mod tests {
             "the client topology the entry persists survives after the launcher"
         );
         assert_eq!(
-            server.env.get("PLUGIN_DATA"),
-            Some(
-                &std::fs::canonicalize(roots.data.join(CUA_DRIVER_ID))
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            ),
+            std::fs::canonicalize(server.env.get("PLUGIN_DATA").unwrap()).unwrap(),
+            std::fs::canonicalize(roots.data.join(CUA_DRIVER_ID)).unwrap(),
             "a launcher that has to fetch its program caches it outside the package"
         );
     }

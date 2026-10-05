@@ -14,6 +14,7 @@ export interface AgentPluginSkillSummary {
 export interface AgentPluginMcpSummary {
   name: string;
   transport: "stdio" | "streamable-http";
+  tool_mode?: "direct" | "relay";
 }
 
 export interface AgentPluginSidebarViewSummary {
@@ -93,6 +94,7 @@ export interface AgentPluginInstallProgress {
 }
 
 export interface AgentPluginSummary {
+  mcp_tool_mode?: "direct" | "relay";
   i18n?: AgentPluginI18n | null;
   id: string;
   name: string;

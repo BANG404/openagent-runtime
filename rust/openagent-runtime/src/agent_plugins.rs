@@ -1,5 +1,6 @@
 use crate::config::{
-    AutomationHookAction, AutomationHookConfig, AutomationHookEvent, McpServerConfig, McpTransport,
+    AutomationHookAction, AutomationHookConfig, AutomationHookEvent, McpServerConfig, McpToolMode,
+    McpTransport,
 };
 use crate::plugin_process_policy::{
     PluginProcessIdentity, PluginProcessLaunch, PluginProcessPolicy,
@@ -110,6 +111,7 @@ pub struct AgentPluginSkillSummary {
 pub struct AgentPluginMcpSummary {
     pub name: String,
     pub transport: String,
+    pub tool_mode: McpToolMode,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -659,6 +661,7 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    pub mcp_tool_mode: McpToolMode,
     pub i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     pub id: String,
     pub name: String,
@@ -697,6 +700,8 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    mcp_tool_mode: McpToolMode,
+    mcp_tool_modes: BTreeMap<String, McpToolMode>,
     i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     name: String,
     version: Option<String>,
@@ -725,6 +730,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: id.clone(),
             name: id,
@@ -757,7 +763,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
     }
 }
 
-fn is_plugin_name(value: &str) -> bool {
+pub(crate) fn is_plugin_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes.iter().all(|byte| {
@@ -1760,6 +1766,12 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        mcp_tool_mode: value
+            .pointer("/extensions/openagent/mcp_tool_mode")
+            .map(|mode| parse_mcp_tool_mode(mode, "mcp_tool_mode"))
+            .transpose()?
+            .unwrap_or(McpToolMode::Direct),
+        mcp_tool_modes: parse_mcp_tool_modes(&value)?,
         i18n: crate::plugin_i18n::parse_manifest_i18n(&value)?,
         name,
         version: string_field(object, "version")?,
@@ -1805,6 +1817,35 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         openai,
         mcp_file,
     })
+}
+
+fn parse_mcp_tool_modes(value: &Value) -> Result<BTreeMap<String, McpToolMode>, String> {
+    let Some(modes) = value.pointer("/extensions/openagent/mcp_tool_modes") else {
+        return Ok(BTreeMap::new());
+    };
+    let modes = modes.as_object().ok_or_else(|| {
+        "extensions.openagent.mcp_tool_modes must be a server-name object".to_string()
+    })?;
+    modes
+        .iter()
+        .map(|(name, mode)| {
+            if name.is_empty() {
+                return Err("mcp_tool_modes server name must not be empty".to_string());
+            }
+            let mode = parse_mcp_tool_mode(mode, &format!("mcp_tool_modes.{name}"))?;
+            Ok((name.clone(), mode))
+        })
+        .collect()
+}
+
+fn parse_mcp_tool_mode(value: &Value, field: &str) -> Result<McpToolMode, String> {
+    match value.as_str() {
+        Some("direct") => Ok(McpToolMode::Direct),
+        Some("relay") => Ok(McpToolMode::Relay),
+        _ => Err(format!(
+            "extensions.openagent.{field} must be 'direct' or 'relay'"
+        )),
+    }
 }
 
 fn contained_existing(root: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -2326,6 +2367,7 @@ fn parse_mcp_servers(
                         cwd: plugin_process_path(&cwd),
                         disabled_tools: Vec::new(),
                         plugin_owned: true,
+                        tool_mode: Some(McpToolMode::Direct),
                         plugin_process: Some(process_identity.clone()),
                         catalog: None,
                     })
@@ -2393,6 +2435,7 @@ fn parse_mcp_servers(
                         cwd: String::new(),
                         disabled_tools: Vec::new(),
                         plugin_owned: true,
+                        tool_mode: Some(McpToolMode::Direct),
                         // An HTTP entry starts no process, so it carries no identity.
                         plugin_process: None,
                         catalog: None,
@@ -2423,7 +2466,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
     };
     let mut warnings = manifest.warnings;
     let skills = discover_skills(&root, &manifest.name, &mut warnings);
-    let mcp_servers = parse_mcp_servers(
+    let mut mcp_servers = parse_mcp_servers(
         &root,
         data_root,
         &manifest.name,
@@ -2431,6 +2474,19 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         manifest.mcp_file.as_deref(),
         &mut warnings,
     );
+    for server in &mut mcp_servers {
+        server.tool_mode = Some(manifest.mcp_tool_mode);
+    }
+    for (name, mode) in &manifest.mcp_tool_modes {
+        let id = format!("plugin:{}:{name}", manifest.name);
+        if let Some(server) = mcp_servers.iter_mut().find(|server| server.id == id) {
+            server.tool_mode = Some(*mode);
+        } else {
+            warnings.push(format!(
+                "mcp_tool_modes.{name} does not name a loaded MCP server"
+            ));
+        }
+    }
     let sidebar_views = manifest
         .sidebar_views
         .into_iter()
@@ -2493,6 +2549,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        mcp_tool_mode: manifest.mcp_tool_mode,
         i18n: manifest.i18n,
         id: manifest.name.clone(),
         name: manifest.name.clone(),
@@ -2526,6 +2583,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         mcp_servers: mcp_servers
             .iter()
             .map(|server| AgentPluginMcpSummary {
+                tool_mode: server.tool_mode.unwrap_or(McpToolMode::Direct),
                 name: server
                     .name
                     .rsplit(" / ")
@@ -2558,6 +2616,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
     builtin_plugin_registry()
         .iter()
         .map(|plugin| AgentPluginSummary {
+            mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: plugin.id.to_string(),
             name: plugin.name.to_string(),
@@ -5313,6 +5372,60 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).trim(),
             "plugin-started"
         );
+    }
+
+    #[test]
+    fn plugin_mcp_tool_modes_validate_and_project_transport_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("mode-plugin");
+        let mut manifest = serde_json::json!({
+            "$schema": PLUGIN_SCHEMA_1_0, "name":"mode-plugin",
+            "extensions":{"openagent":{"mcp_tool_mode":"relay","mcp_tool_modes":{"local":"direct"}}}
+        });
+        write(&root.join("plugin.json"), &manifest.to_string());
+        write(
+            &root.join("mcp.json"),
+            &serde_json::json!({
+                "$schema": MCP_SCHEMA_1_0, "mcpServers": {
+                    "local":{"type":"stdio","command":"node"},
+                    "remote":{"type":"streamable-http","url":"https://example.com/mcp"}
+                }
+            })
+            .to_string(),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none(), "{:?}", loaded.summary);
+        assert!(
+            loaded.summary.warnings.is_empty(),
+            "{:?}",
+            loaded.summary.warnings
+        );
+        assert_eq!(loaded.summary.mcp_tool_mode, McpToolMode::Relay);
+        assert_eq!(loaded.mcp_servers[0].tool_mode, Some(McpToolMode::Direct));
+        assert!(loaded.mcp_servers[0].plugin_owned);
+        assert!(loaded.mcp_servers[0].plugin_process.is_some());
+        assert_eq!(loaded.summary.mcp_servers[1].tool_mode, McpToolMode::Relay);
+        manifest["extensions"]["openagent"]["mcp_tool_modes"] =
+            serde_json::json!({"missing":"relay"});
+        write(&root.join("plugin.json"), &manifest.to_string());
+        assert!(load_one(&root, &temp.path().join("data"))
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("mcp_tool_modes.missing")));
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!("lazy"),
+        ] {
+            manifest["extensions"]["openagent"]["mcp_tool_mode"] = invalid;
+            write(&root.join("plugin.json"), &manifest.to_string());
+            assert!(load_one(&root, &temp.path().join("data"))
+                .summary
+                .error
+                .unwrap()
+                .contains("mcp_tool_mode"));
+        }
     }
 
     #[test]

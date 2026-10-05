@@ -2198,6 +2198,7 @@ pub(crate) async fn run_flash_benchmark_task(
                 cwd: String::new(),
                 disabled_tools: Vec::new(),
                 plugin_owned: false,
+                tool_mode: None,
                 plugin_process: None,
                 catalog: None,
             };

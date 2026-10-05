@@ -201,6 +201,9 @@ state transition over reconciliation or reconstruction heuristics.
   retry budget resending the original projection, and do not classify unrelated
   provider failures as context-limit errors.
 - UI-only records are durable but must be filtered from provider projection.
+- Plugin mounting policy and settings precedence live in
+  `docs/plugin-mcp-tool-modes.md`. Relay mounting retains plugin ownership and
+  live locale; changing to direct must not restore a second deferred copy.
 - A successful `load_tool` result persists its selected server and source tool
   names in tool-result metadata. New turns read that metadata before composing
   the role-scoped ToolServer and remount only entries still present in the

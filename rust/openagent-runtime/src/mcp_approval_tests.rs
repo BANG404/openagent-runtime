@@ -169,6 +169,7 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
         .push(McpConnectionHandle {
             server_id: "fixture".into(),
             plugin_owned: false,
+            tool_mode: None,
             tool_source: McpToolSource {
                 locale_config: None,
                 tool_server: source,

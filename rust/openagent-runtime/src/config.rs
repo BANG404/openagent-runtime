@@ -305,6 +305,14 @@ pub struct McpServerCatalog {
     pub resources: Vec<String>,
 }
 
+/// How tools enter the model's registry, independently of transport and ownership.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolMode {
+    Direct,
+    Relay,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct McpServerConfig {
     pub id: String,
@@ -358,6 +366,9 @@ pub struct McpServerConfig {
     /// capabilities, such as the Cua Driver plugin.
     #[serde(default)]
     pub plugin_owned: bool,
+    /// Unspecified plugin entries mount directly; ordinary MCP entries use load_tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_mode: Option<McpToolMode>,
     /// Plugin identity stamped by the trusted package loader for entries that
     /// came from a plugin's `mcp.json`. It is never persisted: the confinement
     /// policy is resolved from the running session when the process starts, and
@@ -688,6 +699,9 @@ pub struct Config {
     /// Per-plugin grants to use the real host environment. Missing entries are denied.
     #[serde(default)]
     pub agent_plugins_host_access: BTreeMap<String, bool>,
+    /// User mounting overrides; absence follows the installed package declaration.
+    #[serde(default)]
+    pub agent_plugins_mcp_tool_modes: BTreeMap<String, McpToolMode>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default = "default_language")]
@@ -982,6 +996,9 @@ pub fn normalize_config(config: &mut Config) {
         config.workspace_open_mode = default_workspace_open_mode();
     }
     config.flash_agents.tool_approval.enabled = config.approval_mode == ApprovalMode::Auto;
+    config
+        .agent_plugins_mcp_tool_modes
+        .retain(|id, _| crate::agent_plugins::is_plugin_name(id));
     config.agent_plugins_enabled.retain(|id, _| {
         let bytes = id.as_bytes();
         id != crate::agent_plugins::MULTI_AGENT_V2_ID
@@ -1239,6 +1256,7 @@ impl Default for Config {
             multi_agent_v2: MultiAgentV2Config::default(),
             agent_plugins_enabled: BTreeMap::new(),
             agent_plugins_host_access: BTreeMap::new(),
+            agent_plugins_mcp_tool_modes: BTreeMap::new(),
             theme: "system".to_string(),
             language: "zh".to_string(),
             removed_web_search: None,
@@ -1544,7 +1562,7 @@ mod tests {
         migrate_legacy_config_dir, normalize_config, normalize_openai_base_url, openai_request_url,
         provider_default_base_url, provider_display_name, provider_requires_api_key, AgentConfig,
         ApprovalMode, AutomationHookAction, AutomationHookEvent, Config, DefaultModelBinding,
-        McpServerConfig, McpTransport, OpenAiApiMode, ProviderConfig, ReasoningEffort,
+        McpServerConfig, McpToolMode, McpTransport, OpenAiApiMode, ProviderConfig, ReasoningEffort,
         CURRENT_CONFIG_VERSION, SUPPORTED_PROVIDER_TYPES,
     };
     use crate::permissions::{
@@ -1977,6 +1995,35 @@ network = "restricted"
     }
 
     #[test]
+    fn plugin_mcp_overrides_roundtrip_and_follow_package_when_absent() {
+        let legacy: Config = toml::from_str("").unwrap();
+        assert!(legacy.agent_plugins_mcp_tool_modes.is_empty());
+        let mut config: Config = toml::from_str(
+            "[agent_plugins_mcp_tool_modes]\ngoal = 'relay'\ngraph = 'direct'\n'../escape' = 'relay'\n",
+        ).unwrap();
+        normalize_config(&mut config);
+        assert_eq!(config.agent_plugins_mcp_tool_modes.len(), 2);
+        assert_eq!(
+            config.agent_plugins_mcp_tool_modes["goal"],
+            McpToolMode::Relay
+        );
+        assert_eq!(
+            config.agent_plugins_mcp_tool_modes["graph"],
+            McpToolMode::Direct
+        );
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            restored.agent_plugins_mcp_tool_modes,
+            config.agent_plugins_mcp_tool_modes
+        );
+        assert!(
+            toml::from_str::<Config>("[agent_plugins_mcp_tool_modes]\ngoal = 'lazy'\n").is_err()
+        );
+        assert!(config.agent_plugins_enabled.is_empty());
+        assert!(config.agent_plugins_host_access.is_empty());
+    }
+
+    #[test]
     fn plugin_enablement_defaults_to_enabled_and_drops_invalid_ids() {
         let missing: Config = toml::from_str("").expect("empty config should use defaults");
         assert!(missing.agent_plugins_enabled.is_empty());
@@ -2151,6 +2198,7 @@ network = "restricted"
             cwd: String::new(),
             disabled_tools: vec!["zeta".into(), " alpha ".into(), "alpha".into()],
             plugin_owned: false,
+            tool_mode: None,
             plugin_process: None,
             catalog: None,
         }];

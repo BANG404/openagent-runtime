@@ -491,6 +491,7 @@ mod tests {
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
+            mcp_tool_mode: crate::config::McpToolMode::Direct,
             i18n: None,
             id: id.to_string(),
             name: id.to_string(),
