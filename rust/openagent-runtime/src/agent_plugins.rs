@@ -1974,8 +1974,23 @@ fn discover_skills(
 
 fn expand_plugin_variables(value: &str, plugin_root: &Path, plugin_data: &Path) -> String {
     value
-        .replace("${PLUGIN_ROOT}", &plugin_root.to_string_lossy())
-        .replace("${PLUGIN_DATA}", &plugin_data.to_string_lossy())
+        .replace("${PLUGIN_ROOT}", &plugin_process_path(plugin_root))
+        .replace("${PLUGIN_DATA}", &plugin_process_path(plugin_data))
+}
+
+/// Keep canonical paths for containment and render ordinary Windows paths at
+/// the child-process boundary. Portable placeholders append slash-separated
+/// suffixes, which are not valid separators in a Windows verbatim path.
+fn plugin_process_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        strip_verbatim_prefix(&value).into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        value.into_owned()
+    }
 }
 
 fn path_from_portable_cwd(
@@ -2122,11 +2137,11 @@ pub(crate) fn plugin_child_environment(
     let mut environment = vec![
         (
             "PLUGIN_ROOT".to_string(),
-            identity.package_root().to_string_lossy().into_owned(),
+            plugin_process_path(identity.package_root()),
         ),
         (
             "PLUGIN_DATA".to_string(),
-            identity.data_root().to_string_lossy().into_owned(),
+            plugin_process_path(identity.data_root()),
         ),
     ];
     crate::plugin_bridge::append_environment(&mut environment, identity.plugin_id(), bridge);
@@ -2265,7 +2280,7 @@ fn parse_mcp_servers(
                                 "plugin-relative command must resolve to a file".to_string()
                             );
                         }
-                        resolved.to_string_lossy().into_owned()
+                        plugin_process_path(&resolved)
                     } else {
                         if Path::new(command).components().count() != 1 {
                             return Err("command must be bare or begin with './'".to_string());
@@ -2282,14 +2297,8 @@ fn parse_mcp_servers(
                     for value in env.values_mut() {
                         *value = expand_plugin_variables(value, root, &plugin_data);
                     }
-                    env.insert(
-                        "PLUGIN_ROOT".to_string(),
-                        root.to_string_lossy().into_owned(),
-                    );
-                    env.insert(
-                        "PLUGIN_DATA".to_string(),
-                        plugin_data.to_string_lossy().into_owned(),
-                    );
+                    env.insert("PLUGIN_ROOT".to_string(), plugin_process_path(root));
+                    env.insert("PLUGIN_DATA".to_string(), plugin_process_path(&plugin_data));
                     let args = string_array(entry.get("args"), "args")?
                         .into_iter()
                         .map(|value| expand_plugin_variables(&value, root, &plugin_data))
@@ -2314,7 +2323,7 @@ fn parse_mcp_servers(
                         command,
                         args,
                         env,
-                        cwd: cwd.to_string_lossy().into_owned(),
+                        cwd: plugin_process_path(&cwd),
                         disabled_tools: Vec::new(),
                         plugin_owned: true,
                         plugin_process: Some(process_identity.clone()),
@@ -3304,7 +3313,7 @@ fn package_executable(
 /// driver are the same thing, and no package can reach a different interpreter by
 /// naming one.
 fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPluginExecutable {
-    let command = command.to_string_lossy().into_owned();
+    let command = plugin_process_path(command);
     let scripted = scripted_entry(Path::new(&command));
     AgentPluginExecutable {
         program: if scripted {
@@ -3313,8 +3322,8 @@ fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPlug
             command.clone()
         },
         args: if scripted { vec![command] } else { Vec::new() },
-        root: root.to_string_lossy().into_owned(),
-        data_root: data_root.to_string_lossy().into_owned(),
+        root: plugin_process_path(root),
+        data_root: plugin_process_path(data_root),
     }
 }
 
@@ -4346,6 +4355,14 @@ fn copy_package(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn archive_relative_path(path: &Path) -> Result<PathBuf, String> {
+    // Archives are portable: reject Windows separators and drive/stream syntax
+    // on every host before the host-specific Path parser interprets the name.
+    if path.to_string_lossy().contains(['\\', ':']) {
+        return Err(format!(
+            "archive path escapes package root: {}",
+            path.display()
+        ));
+    }
     let mut relative = PathBuf::new();
     for component in path.components() {
         match component {
@@ -5247,6 +5264,55 @@ mod tests {
         assert_eq!(loaded.mcp_servers.len(), 1);
         assert_eq!(loaded.mcp_servers[0].transport, McpTransport::Http);
         assert_eq!(loaded.mcp_servers[0].url, "https://mcp.example.com/mcp");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_mcp_paths_are_usable_by_windows_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("portable-plugin");
+        write(
+            &root.join("plugin.json"),
+            &format!(r#"{{"$schema":"{PLUGIN_SCHEMA_1_0}","name":"portable-plugin"}}"#),
+        );
+        write(
+            &root.join("bin/report.mjs"),
+            "console.log('plugin-started');\n",
+        );
+        write(
+            &root.join("mcp.json"),
+            &format!(
+                r#"{{"$schema":"{MCP_SCHEMA_1_0}","mcpServers":{{"report":{{"type":"stdio","command":"node","args":["${{PLUGIN_ROOT}}/bin/report.mjs"],"env":{{"CACHE":"${{PLUGIN_DATA}}/cache"}},"cwd":"${{PLUGIN_DATA}}/cwd"}}}}}}"#
+            ),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(loaded.mcp_servers.len(), 1, "{:?}", loaded.summary.warnings);
+        let server = &loaded.mcp_servers[0];
+        let identity = server.plugin_process.as_ref().unwrap();
+        assert!(identity
+            .package_root()
+            .to_string_lossy()
+            .starts_with(r"\\?\"));
+        for value in server
+            .args
+            .iter()
+            .chain(server.env.values())
+            .chain([&server.cwd])
+        {
+            assert!(!value.starts_with(r"\\?\"), "{value}");
+        }
+        let output = std::process::Command::new(&server.command)
+            .args(&server.args)
+            .envs(&server.env)
+            .current_dir(&server.cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "plugin-started"
+        );
     }
 
     #[test]
@@ -6527,8 +6593,18 @@ mod tests {
 
     #[test]
     fn rejects_archive_path_traversal() {
-        assert!(archive_relative_path(Path::new("../outside")).is_err());
-        assert!(archive_relative_path(Path::new("C:/outside")).is_err());
+        for path in [
+            "../outside",
+            "/outside",
+            "C:/outside",
+            "C:outside",
+            r"C:\outside",
+            r"..\outside",
+            r"\\server\share\outside",
+            "nested/file:stream",
+        ] {
+            assert!(archive_relative_path(Path::new(path)).is_err(), "{path}");
+        }
         assert_eq!(
             archive_relative_path(Path::new("nested/plugin.json")).unwrap(),
             PathBuf::from("nested/plugin.json")

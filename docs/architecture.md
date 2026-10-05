@@ -263,6 +263,9 @@ desktop access.
   `stage` (`preparing`, `downloading`, `validating`, `installing`, `connecting`,
   `complete`). A phase is emitted when that work starts; no time-based percentage
   is synthesized. `complete` follows package activation and component refresh.
+  Archive member names use portable forward-slash relative paths. Reject drive
+  prefixes, backslashes, alternate streams, absolute paths, and parent traversal
+  on every host before extraction, including Windows syntax on Unix.
   Clients subscribe before invoking an install and use the command result as
   the authoritative success/failure boundary.
   Installs and updates hold a shared OS lock on `plugins/.transactions.lock`
@@ -297,6 +300,10 @@ desktop access.
   Reserved MCP clients receive a trusted package process identity when their
   executable is resolved, for both normal mounting and explicit connection tests.
   That identity is never accepted from persisted configuration or frontend input.
+  Package containment and sandbox identity retain canonical paths. Child launch
+  descriptors, `PLUGIN_ROOT`/`PLUGIN_DATA`, placeholder expansion, and MCP working
+  directories render ordinary Windows paths without the canonical verbatim
+  prefix, so portable forward-slash suffixes work in Node and other children.
 
 - The stable system prompt's compact AGUI contract must mirror the frontend
   parser grammar: string values are double-quoted, positive numbers omit a
