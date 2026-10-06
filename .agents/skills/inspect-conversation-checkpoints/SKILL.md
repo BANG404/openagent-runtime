@@ -18,7 +18,7 @@ bun .agents/skills/inspect-conversation-checkpoints/scripts/inspect-conversation
 ```
 
 Add `--json` for machine-readable output, `--include-content` only when payload-level inspection is necessary, or `--db <path>` for a nonstandard database. Use the development Inspector (`?dev-inspector`) when an interactive timeline is more useful.
-- For a source-level question, inspect `sdk/rust/openagent-app/src/conversation_memory.rs`, `checkpoint.rs`, and `commands/conversation_store.rs`. Do not infer storage semantics from frontend rendering alone.
+- For a source-level question, inspect `rust/openagent-runtime/src/conversation_memory.rs` and its domain modules, `checkpoint.rs`, and `commands/conversation_store.rs`. Do not infer storage semantics from frontend rendering alone.
 
 ## Investigation workflow
 

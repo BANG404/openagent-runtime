@@ -111,6 +111,16 @@ cancellation, and exposes the ordinary agent execution boundary. A plugin may
 offer its own polling or read operation; the host does not create a hidden
 Graph run state or reducer.
 
+The gateway facade in `commands/remote_gateway.rs` keeps shared request/response
+types and the single gateway state. Its `remote_gateway/` owners separate
+service routing, network admission, authorization, pairing, frontend serving,
+catalogs, conversations, attachments, runs, workspace assets/actions, branches,
+conversation routing/projection, interrupt validation, and desktop operations
+and lifecycle. Every handler shares the same sessions, pairing lock, drain
+barrier, asset grants, and Runtime; module boundaries do not introduce another
+workspace or execution owner. Domain test modules retain authentication,
+confinement, branch recovery, interrupt projection, and frontend proxy coverage.
+
 The supervised desktop process uses a loopback-only server with a process-scoped
 Bearer token. Bearer-authenticated product reads and writes use the typed
 `/api/desktop/*` operation boundary; they do not create a browser session and do
@@ -477,6 +487,14 @@ desktop access.
   selecting a separate external-isolation profile.
 
 ## Persistence compatibility
+
+`conversation_memory.rs` is the storage facade and shared database-path handle.
+The `conversation_memory/` directory separates schema initialization and
+migrations, conversations, branches, checkpoint queries, orphan recovery,
+attachment blobs, file changes, suggestions, task usage, memories, roles,
+hybrid search, and MCP app state. Each domain implements the same handle and
+retains its existing transaction boundaries. The facade re-exports schema
+inspection and backup operations; callers keep their existing module paths.
 
 `rust/openagent-runtime` owns the SQLite schema and checkpoint payload formats.
 SQLite `user_version` records the schema version. Existing databases without a

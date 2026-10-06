@@ -1,5 +1,24 @@
 # Plugin MCP tool mounting
 
+`agent_plugins.rs` keeps the public plugin contracts and composes private
+package domains under `agent_plugins/`. Manifest and extension validation,
+path containment, skill discovery, MCP declarations, process identity and
+launches, catalog loading, marketplace sources, archive validation, installation
+transactions, release selection, update cache, and update reporting each have
+one implementation owner. Extracted domains share the same trusted package
+identity and transaction/cache locks; a host must continue calling the public
+facade rather than repeating package validation or process-policy decisions.
+Regression tests are grouped by those responsibilities under
+`agent_plugins/tests/`, with shared filesystem and release-server fixtures.
+
+`mcp.rs` retains public transport types and each connection's shared handle.
+Its `mcp/` domains own HTTP/OAuth preparation, stdio confinement and reaping,
+connection startup, MCP App resources, explicit server operations, argument
+validation, execution proxies, deferred discovery/mounting, tool composition,
+and probing. Direct, deferred, and app calls consume the same live mount gate;
+extraction must never create an independent registry or relax ownership checks.
+The transport's cleanup signal remains joined by probe and connection shutdown.
+
 Config `agent_plugins_mcp_tool_modes` stores user overrides keyed by plugin ID.
 An override wins over package defaults and server overrides; deleting it restores
 the package policy. The additive map defaults to empty for version 1 config and

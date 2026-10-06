@@ -815,6 +815,14 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Persistence evolution
 
+- `conversation_memory.rs` exposes storage types and one database-path handle.
+  Its child modules own schema opening/migrations, conversation and branch
+  queries, checkpoints and orphan recovery, attachment blobs, task usage,
+  suggestions, memories, roles, search, and MCP app state. They implement that
+  same handle; never introduce another connection or snapshot authority while
+  extracting a domain. Storage regression fixtures live under
+  `conversation_memory/tests/` and use the shared fixture helpers.
+
 - Treat the explicit configuration version and SQLite `user_version` as one
   product-startup compatibility boundary. Supported older shapes require an
   explicit migration or normalization path. State outside the declared support
@@ -825,10 +833,11 @@ state transition over reconciliation or reconstruction heuristics.
 - The unversioned configuration shape (`config_version = 0`) is inside the
   supported window: normalize it atomically while retaining the original bytes
   as `config.toml.pre-v1.bak`. The current conversation store migrates schema
-  versions 1 through 8 to version 9. Version 9 stops creating new
+  versions 1 through 9 to version 10. Version 9 stops creating new
   `chat_group_*` tables because Chat Groups owns that state in its plugin data;
-  old tables are retained as inert legacy data and are never dropped. The
-  migration backup remains the recovery point for every populated upgrade.
+  old tables are retained as inert legacy data and are never dropped.
+  Version 10 adds subagent configuration storage. The migration backup remains the recovery point
+  for every populated upgrade.
 - Treat SQLite `user_version` as the schema authority. Upgrade only through an
   explicit version step, and reject databases newer than the running build.
 - Make every schema step atomic: schema changes, data backfills, and the version
@@ -852,6 +861,15 @@ state transition over reconciliation or reconstruction heuristics.
   version instead of guessing how to restore it.
 
 ## Lifecycle automation
+
+- `chat_lifecycle.rs` owns the shared hook, checkpoint writer, and their state.
+  Its `chat_lifecycle/` modules separate request seeding, snapshot reduction,
+  checkpoint persistence, retry output, compaction, automation, unavailable-tool
+  recovery, hook construction, and Rig event callbacks. Each module implements
+  the same writer or hook; retain one snapshot cache, update lock, cancellation
+  handle, and request sequence per run. Tests share fixtures and are grouped
+  under `chat_lifecycle/tests/` by recovery, hooks, retries, snapshots, and
+  compaction.
 
 - Portable plugin command execution holds the conversation run guard and
   registers its cancellation handle before awaiting the command process. Pass

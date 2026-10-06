@@ -1,0 +1,131 @@
+//! hook responsibilities for the shared chat lifecycle.
+
+use super::*;
+
+impl ChatLifecycleHook {
+    pub(super) fn branch_id(&self) -> Option<&str> {
+        self.checkpoint_writer
+            .as_ref()
+            .and_then(|writer| writer.branch_id.as_deref())
+    }
+
+    pub(crate) fn new(
+        config: Arc<Mutex<Config>>,
+        runtime_handle: SharedRuntimeHandle,
+        events: RuntimeEventEmitter,
+        conv_id: String,
+        checkpoint_writer: Option<PromptCheckpointWriter>,
+        force_compaction_after_tool_result: bool,
+        context_compaction_threshold: usize,
+        turn_control: Arc<ChatCancellation>,
+        workspace: WorkspaceArc,
+        process_sandbox: Option<SharedProcessSandbox>,
+    ) -> Self {
+        Self {
+            execution_id: uuid::Uuid::new_v4().to_string(),
+            config,
+            runtime_handle,
+            events,
+            conv_id,
+            parent_conv_id: None,
+            role_id: None,
+            checkpoint_writer,
+            turn_control,
+            workspace,
+            process_sandbox,
+            plugin_roots: None,
+            context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
+            active_tools: None,
+            tool_server_handle: None,
+            force_compaction_after_tool_result: Arc::new(AtomicBool::new(
+                force_compaction_after_tool_result,
+            )),
+            streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
+            unavailable_tool_call_recoveries: Arc::new(AtomicUsize::new(0)),
+            unavailable_tool_calls: Arc::new(Mutex::new(HashMap::new())),
+            approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
+            batch_approval_decisions: Arc::new(Mutex::new(HashMap::new())),
+            pending_pre_tool_context: Arc::new(Mutex::new(HashMap::new())),
+            pending_model_context: Arc::new(Mutex::new(Vec::new())),
+            mcp_app_model_context: None,
+            after_model_hook_continued: Arc::new(AtomicBool::new(false)),
+            session_started_hook_fired: Arc::new(AtomicBool::new(false)),
+            prompt_submit_hook_fired: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn with_plugin_roots(
+        mut self,
+        plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
+    ) -> Self {
+        self.plugin_roots = plugin_roots;
+        self
+    }
+
+    pub(crate) fn with_conversation_context(
+        mut self,
+        parent_conv_id: Option<String>,
+        role_id: Option<String>,
+    ) -> Self {
+        self.parent_conv_id = parent_conv_id;
+        self.role_id = role_id;
+        self
+    }
+
+    pub(crate) fn with_mcp_app_context_store(
+        mut self,
+        context_store: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    ) -> Self {
+        self.mcp_app_model_context = Some(context_store);
+        self
+    }
+
+    pub(crate) fn with_active_tools(mut self, active_tools: Vec<String>) -> Self {
+        self.active_tools = Some(Arc::new(active_tools));
+        self
+    }
+
+    pub(crate) fn with_tool_server_handle(
+        mut self,
+        tool_server_handle: rig::tool::server::ToolServerHandle,
+    ) -> Self {
+        self.tool_server_handle = Some(tool_server_handle);
+        self
+    }
+
+    pub(super) fn should_handoff_text_delta(&self) -> bool {
+        self.turn_control.has_queued_message_pending()
+    }
+
+    pub(super) async fn wait_for_tool_approval<T>(
+        &self,
+        approval: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        if self.turn_control.is_cancelled() {
+            return None;
+        }
+
+        let mut cancellation_rx = self.turn_control.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancellation_rx.wait_for(|cancelled| *cancelled) => None,
+            decision = approval => Some(decision),
+        }
+    }
+
+    pub(crate) fn set_context_compaction_threshold(&self, threshold: usize) {
+        self.context_compaction_threshold
+            .store(threshold, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn record_streamed_tool_call(
+        &self,
+        internal_call_id: &str,
+        provider_tool_call_id: &str,
+    ) {
+        self.streamed_tool_call_ids.lock().await.insert(
+            internal_call_id.to_string(),
+            provider_tool_call_id.to_string(),
+        );
+    }
+}
