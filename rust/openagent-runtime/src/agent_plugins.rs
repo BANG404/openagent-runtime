@@ -3371,16 +3371,32 @@ fn package_executable(
 /// entry point run by the user's own `node` — so a package and a hand-installed
 /// driver are the same thing, and no package can reach a different interpreter by
 /// naming one.
-fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPluginExecutable {
+pub(crate) fn executable_launch(
+    root: &Path,
+    command: &Path,
+    data_root: &Path,
+) -> AgentPluginExecutable {
     let command = plugin_process_path(command);
     let scripted = scripted_entry(Path::new(&command));
+    let batch = cfg!(windows)
+        && Path::new(&command).extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+        });
     AgentPluginExecutable {
         program: if scripted {
             "node".to_string()
+        } else if batch {
+            "cmd.exe".to_string()
         } else {
             command.clone()
         },
-        args: if scripted { vec![command] } else { Vec::new() },
+        args: if scripted {
+            vec![command]
+        } else if batch {
+            vec!["/d".into(), "/c".into(), command]
+        } else {
+            Vec::new()
+        },
         root: plugin_process_path(root),
         data_root: plugin_process_path(data_root),
     }
@@ -3390,26 +3406,6 @@ fn executable_launch(root: &Path, command: &Path, data_root: &Path) -> AgentPlug
 fn scripted_entry(command: &Path) -> bool {
     let command = command.to_string_lossy();
     command.ends_with(".mjs") || command.ends_with(".js")
-}
-
-/// The shell command that runs one resolved package file.
-///
-/// A declared path gives no interpreter field, so the same extension heuristic
-/// the daemon launch uses applies to portable commands: a
-/// JavaScript entry point runs under the interpreter rule, and the file is run
-/// directly otherwise. Applying it here is what lets one manifest work on every
-/// platform, instead of a package shipping a separate `.cmd` shim for Windows
-/// and `.sh` shim elsewhere and declaring only one of them.
-fn shell_command_for(executable: &Path) -> String {
-    if scripted_entry(executable) {
-        format!(
-            "{} {}",
-            shell_quote_path(Path::new("node")),
-            shell_quote_argument_path(executable)
-        )
-    } else {
-        shell_quote_path(executable)
-    }
 }
 
 /// Resolve one enabled installed plugin daemon for a host supervisor.
@@ -3584,7 +3580,7 @@ pub async fn resolve_installed_plugin_command(
         plugin_id: plugin.summary.id,
         name: command.summary.name,
         argument: command.summary.argument,
-        command: shell_command_for(&executable),
+        command: plugin_process_path(&executable),
         timeout_secs: command.summary.timeout_secs,
         env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
         process_policy: launch.resolve(&process_identity),
@@ -3833,7 +3829,7 @@ fn version_is_newer(current: &str, latest: &str) -> bool {
 
 /// Windows canonicalization returns verbatim (`\\?\`) paths. Neither
 /// PowerShell nor process creation can execute them, so the prefix is removed
-/// before the executable is handed to a shell.
+/// before the executable is handed to process creation.
 #[cfg(windows)]
 fn strip_verbatim_prefix(value: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
@@ -3842,41 +3838,6 @@ fn strip_verbatim_prefix(value: &str) -> std::borrow::Cow<'_, str> {
     match value.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::borrow::Cow::Borrowed(rest),
         _ => std::borrow::Cow::Borrowed(value),
-    }
-}
-
-/// Render a contained plugin executable as a shell command line.
-///
-/// Windows hooks and plugin commands always run through PowerShell, where a
-/// bare quoted string is an expression that prints itself instead of a command;
-/// the call operator is required for the hook to execute at all.
-fn shell_quote_path(path: &Path) -> String {
-    let value = path.to_string_lossy();
-    #[cfg(windows)]
-    {
-        let value = strip_verbatim_prefix(&value);
-        format!("& '{}'", value.replace('\'', "''"))
-    }
-    #[cfg(not(windows))]
-    {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
-/// Quote a path used as an argument to an interpreter. On PowerShell the call
-/// operator belongs only before the command itself; putting it before the
-/// script argument makes PowerShell launch the script as a second command and
-/// leaves the interpreter without the package payload on stdin.
-fn shell_quote_argument_path(path: &Path) -> String {
-    let value = path.to_string_lossy();
-    #[cfg(windows)]
-    {
-        let value = strip_verbatim_prefix(&value);
-        format!("'{}'", value.replace('\'', "''"))
-    }
-    #[cfg(not(windows))]
-    {
-        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -4320,7 +4281,7 @@ pub fn automation_hooks_from_installed_plugins(
                         matcher: hook.matcher,
                         timeout_secs: hook.timeout_secs,
                         action: AutomationHookAction::Command {
-                            command: shell_command_for(&executable),
+                            command: plugin_process_path(&executable),
                         },
                     })
                 })
@@ -5898,7 +5859,14 @@ mod tests {
                 .await
                 .expect("the reserved daemon must resolve");
         assert_eq!(resolved.plugin_id, "cua-driver");
-        assert!(resolved.command.contains("driver.cmd"));
+        #[cfg(windows)]
+        {
+            assert_eq!(resolved.command, "cmd.exe");
+            assert_eq!(&resolved.args[..2], &["/d", "/c"]);
+            assert!(resolved.args[2].ends_with("driver.cmd"));
+        }
+        #[cfg(not(windows))]
+        assert!(resolved.command.ends_with("driver.cmd"));
         assert!(resolved
             .environment
             .iter()
@@ -6725,72 +6693,31 @@ mod tests {
     }
 
     #[test]
-    fn renders_plugin_executables_as_invocations() {
+    fn executable_launch_keeps_paths_as_arguments() {
         #[cfg(windows)]
         {
             assert_eq!(
-                strip_verbatim_prefix(r"\\?\C:\plugins\demo\hooks\after-tool.cmd"),
-                r"C:\plugins\demo\hooks\after-tool.cmd"
+                plugin_process_path(Path::new(r"\\?\C:\plugins\it's demo\step.mjs")),
+                r"C:\plugins\it's demo\step.mjs"
             );
             assert_eq!(
-                strip_verbatim_prefix(r"\\?\UNC\server\share\hook.cmd"),
-                r"\\server\share\hook.cmd"
+                plugin_process_path(Path::new(r"\\?\UNC\server\share\step.mjs")),
+                r"\\server\share\step.mjs"
             );
             assert_eq!(
-                strip_verbatim_prefix(r"C:\plugins\demo"),
-                r"C:\plugins\demo"
-            );
-            assert_eq!(
-                strip_verbatim_prefix(r"\\?\Volume{9f}\hook.cmd"),
-                r"\\?\Volume{9f}\hook.cmd"
-            );
-            // PowerShell prints a bare quoted string instead of running it, so
-            // the executable needs the call operator and no verbatim prefix.
-            assert_eq!(
-                shell_quote_path(Path::new(r"\\?\C:\plugins\demo hooks\after-tool.cmd")),
-                r"& 'C:\plugins\demo hooks\after-tool.cmd'"
-            );
-            assert_eq!(
-                shell_quote_path(Path::new(r"C:\plugins\it's\hook.cmd")),
-                r"& 'C:\plugins\it''s\hook.cmd'"
+                plugin_process_path(Path::new(r"\\?\Volume{9f}\step.mjs")),
+                r"\\?\Volume{9f}\step.mjs"
             );
         }
-        #[cfg(not(windows))]
-        {
-            assert_eq!(
-                shell_quote_path(Path::new("/plugins/demo/hooks/after-tool.cmd")),
-                "'/plugins/demo/hooks/after-tool.cmd'"
-            );
-            assert_eq!(
-                shell_quote_path(Path::new("/plugins/it's/hook.sh")),
-                r"'/plugins/it'\''s/hook.sh'"
-            );
-        }
-    }
-
-    #[test]
-    fn a_scripted_entry_runs_under_the_interpreter_rule() {
-        assert!(scripted_entry(Path::new("/plugins/demo/bin/goal-step.mjs")));
-        assert!(scripted_entry(Path::new("/plugins/demo/bin/step.js")));
-        assert!(!scripted_entry(Path::new("/plugins/demo/bin/tool.exe")));
-        assert!(!scripted_entry(Path::new("/plugins/demo/bin/step.sh")));
-
-        let scripted = shell_command_for(Path::new("/plugins/demo/bin/goal-step.mjs"));
-        assert!(
-            scripted.contains("node") && scripted.contains("goal-step.mjs"),
-            "a JavaScript entry point must reach the shell through its interpreter: {scripted}"
-        );
-        #[cfg(windows)]
-        assert_eq!(
-            scripted, "& 'node' '/plugins/demo/bin/goal-step.mjs'",
-            "PowerShell must pass the script path as an argument to node"
-        );
-
-        let native = shell_command_for(Path::new("/plugins/demo/bin/tool.exe"));
-        assert!(
-            !native.contains("node"),
-            "a native entry point must not gain an interpreter: {native}"
-        );
+        let root = Path::new("/plugins/it's demo");
+        let script = root.join("bin/step.mjs");
+        let launch = executable_launch(root, &script, Path::new("/data"));
+        assert_eq!(launch.program, "node");
+        assert_eq!(launch.args, vec![plugin_process_path(&script)]);
+        let native = root.join("bin/tool.exe");
+        let launch = executable_launch(root, &native, Path::new("/data"));
+        assert_eq!(launch.program, plugin_process_path(&native));
+        assert!(launch.args.is_empty());
     }
 
     #[test]
@@ -6818,11 +6745,7 @@ mod tests {
             !command.contains(r"\\?\"),
             "a verbatim path cannot be executed: {command}"
         );
-        #[cfg(windows)]
-        assert!(
-            command.starts_with("& '"),
-            "PowerShell prints a bare quoted path instead of running it: {command}"
-        );
+        assert!(Path::new(command).is_absolute());
     }
 
     #[test]

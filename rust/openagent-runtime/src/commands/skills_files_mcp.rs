@@ -366,7 +366,11 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
     let launch = state.plugin_process_launch().await;
     *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch))
         .into_iter()
-        .map(|connection| connection.with_application_config(state.config.clone()))
+        .map(|connection| {
+            connection
+                .with_application_config(state.config.clone())
+                .with_mount_registry(&state.plugin_mcp_mounts)
+        })
         .collect();
 }
 
@@ -504,6 +508,13 @@ pub async fn effective_mcp_servers(state: &AppState, config: &Config) -> Vec<Mcp
         }
         servers.extend(plugin.mcp_servers);
     }
+    state.plugin_mcp_mounts.retain(
+        &servers
+            .iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.id.clone())
+            .collect::<Vec<_>>(),
+    );
     servers
 }
 
@@ -613,11 +624,8 @@ pub async fn call_agent_plugin_tool(
                 .or_insert_with(|| serde_json::Value::String(workspace.unwrap_or_default()));
         }
     }
-    let server_id = if plugin_id == crate::agent_plugins::CUA_DRIVER_ID {
-        plugin_id
-    } else {
-        format!("plugin:{plugin_id}:{plugin_id}")
-    };
+    let server_id =
+        mcp::server_for_plugin_tool(&state.mcp_join_handles, &plugin_id, &tool_name).await?;
     mcp::call_tool_for_server(&state.mcp_join_handles, &server_id, &tool_name, arguments).await
 }
 

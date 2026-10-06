@@ -375,6 +375,7 @@ pub struct AppState {
     pub agent_plugin_roots: Option<AgentPluginRoots>,
     /// Lazily started loopback bridge for enabled installed Agent Plugins.
     pub plugin_bridge: Arc<crate::plugin_bridge::PluginBridge>,
+    pub(crate) plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts,
     /// Per-request oneshot channels for frontend-assisted tools.
     pub interrupt_channels: InterruptChannels,
     /// Results submitted by the frontend before a Mermaid tool invocation has
@@ -438,6 +439,7 @@ impl AppState {
             mcp_app_model_context: Arc::new(Mutex::new(HashMap::new())),
             agent_plugin_roots,
             plugin_bridge: Arc::new(crate::plugin_bridge::PluginBridge::default()),
+            plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts::default(),
             interrupt_channels,
             frontend_tool_results: Arc::new(Mutex::new(HashMap::new())),
             runtime_handle,

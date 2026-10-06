@@ -28,3 +28,44 @@ relay; a missing field preserves existing configuration behavior.
 Plugin IDs and translated display names are independent. The i18n `display_name`
 key controls presentation; it never changes MCP server IDs, tool names or
 checkpoint identities. Public kit validation and templates mirror this contract.
+
+## Runtime-session tool leases
+
+The generic authenticated plugin bridge exposes `mcp.mount`, `mcp.unmount`,
+and `mcp.status`. A mount supplies a raw `mcp.json` server key, `mode` and integer
+`ttl_secs` in 1..86400. The Runtime validates installed ownership and live
+enablement before changing a gate. No operation supplies a new executable,
+endpoint, transport, host grant or another plugin's identity. Responses include
+version 1, `applies_at: next_tool_assembly`, effective mode and remaining lease
+milliseconds. An omitted status server enumerates that package's declarations.
+
+Connection sources share revocable gates across direct and deferred proxies.
+Composition excludes unmounted/expired tools; restored relay mounts are
+revalidated. Every proxied/app/native tool call repeats the live gate and plugin
+switch check, including malformed argument calls. User mode overrides still
+win over a lease's requested mode. Mode changes affect the next assembled turn;
+they do not interrupt an executing call or kill an MCP transport.
+
+Leases survive an ordinary connection refresh through AppState's registry and
+are lost on Runtime restart. Expiry leaves the gate closed until a package
+renews it. Disabled/removed servers revoke old gates before registry removal;
+re-enablement returns to the manifest baseline. Packages own periodic renewal,
+command/hook control and cancellation, with an available control path.
+
+Native package tool dispatch resolves declared servers by the live tool catalog,
+not by requiring the server name to equal the package ID. Ambiguous names are
+rejected. It releases the registry before catalog inspection and package calls.
+
+`runtime.permissions` exposes only version 1 and the current permission profile
+to an authenticated package. Development runners copy that profile to an isolated
+test Runtime through its normal settings operation; they never grant host access
+or discover production credentials. A restricted-network fixture that lacks
+platform sandbox provisioning must fail and retain its diagnostic.
+
+Portable commands and hooks carry a contained executable path, not a shell
+fragment. The common automation runner launches the loader's interpreter/program
+and argv directly when a plugin policy is present (Node for JavaScript, the
+system batch interpreter for Windows `.cmd`/`.bat`), rechecking containment at
+dispatch. User-configured shell automation retains its shell semantics. This
+keeps package execution independent of Store PowerShell availability under a
+managed Windows token while preserving the same environment and process policy.

@@ -656,12 +656,37 @@ pub struct McpConnectionHandle {
 
 #[derive(Clone)]
 struct McpToolSource {
+    mount_gate: crate::plugin_mcp_lifecycle::MountGate,
     locale_config: Option<Arc<Mutex<Config>>>,
     tool_server: ToolServerHandle,
     disabled_tools: HashSet<String>,
 }
 
 impl McpConnectionHandle {
+    pub(crate) fn with_mount_registry(
+        mut self,
+        registry: &crate::plugin_mcp_lifecycle::PluginMcpMounts,
+    ) -> Self {
+        if self.is_plugin_owned() {
+            self.tool_source.mount_gate = registry.gate(&self.server_id);
+        }
+        self
+    }
+
+    async fn tools_active(&self) -> bool {
+        if !self.tool_source.mount_gate.active() {
+            return false;
+        }
+        if let Some(config) = &self.tool_source.locale_config {
+            let plugin = self
+                .server_id
+                .strip_prefix("plugin:")
+                .and_then(|id| id.split(':').next())
+                .unwrap_or(&self.server_id);
+            return crate::config::agent_plugin_enabled(&*config.lock().await, plugin);
+        }
+        true
+    }
     pub(crate) fn with_application_config(mut self, config: Arc<Mutex<Config>>) -> Self {
         if self.is_plugin_owned() {
             self.tool_source.locale_config = Some(config);
@@ -679,8 +704,21 @@ impl McpConnectionHandle {
         self.plugin_owned || self.server_id.starts_with("plugin:")
     }
 
-    fn mounts_directly(&self) -> bool {
-        self.tool_mode.unwrap_or(if self.is_plugin_owned() {
+    async fn mounts_directly(&self) -> bool {
+        let mut mode = self.tool_source.mount_gate.mode().or(self.tool_mode);
+        if let Some(config) = &self.tool_source.locale_config {
+            let plugin = self
+                .server_id
+                .strip_prefix("plugin:")
+                .and_then(|id| id.split(':').next())
+                .unwrap_or(&self.server_id);
+            if let Some(override_mode) =
+                config.lock().await.agent_plugins_mcp_tool_modes.get(plugin)
+            {
+                mode = Some(*override_mode);
+            }
+        }
+        mode.unwrap_or(if self.is_plugin_owned() {
             McpToolMode::Direct
         } else {
             McpToolMode::Relay
@@ -869,6 +907,12 @@ pub async fn call_ui_tool(
     else {
         return Err("unknown MCP server".to_string());
     };
+    if !connection.tools_active().await {
+        return Err("MCP tools are unmounted, expired or disabled".into());
+    }
+    if connection.tool_source.disabled_tools.contains(tool_name) {
+        return Err("MCP tool is disabled".into());
+    }
     let Some(entry) = connection.ui_tool(tool_name).await else {
         return Err("tool is not exposed to MCP Apps".to_string());
     };
@@ -905,6 +949,46 @@ pub async fn call_ui_tool(
 /// application/plugin boundary; unlike `call_ui_tool` it does not require an
 /// MCP Apps resource declaration, so a native frontend panel can use the same
 /// package-owned tools as the model.
+pub async fn server_for_plugin_tool(
+    connections: &Mutex<Vec<McpConnectionHandle>>,
+    plugin_id: &str,
+    tool_name: &str,
+) -> Result<String, String> {
+    let prefix = format!("plugin:{plugin_id}:");
+    let sources = {
+        let connections = connections.lock().await;
+        connections
+            .iter()
+            .filter(|connection| {
+                connection.server_id.starts_with(&prefix)
+                    || (plugin_id == crate::agent_plugins::CUA_DRIVER_ID
+                        && connection.server_id == plugin_id)
+            })
+            .map(|connection| {
+                (
+                    connection.server_id.clone(),
+                    connection.tool_source.tool_server.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut matching = Vec::new();
+    for (server_id, source) in sources {
+        let tools = source
+            .get_tool_defs(None)
+            .await
+            .map_err(|error| format!("plugin tool discovery failed: {error}"))?;
+        if tools.iter().any(|tool| tool.name == tool_name) {
+            matching.push(server_id);
+        }
+    }
+    match matching.as_slice() {
+        [server] => Ok(server.clone()),
+        [] => Err("plugin tool is not connected or not declared".into()),
+        _ => Err("plugin tool name is ambiguous across declared servers".into()),
+    }
+}
+
 pub async fn call_tool_for_server(
     connections: &Mutex<Vec<McpConnectionHandle>>,
     server_id: &str,
@@ -920,6 +1004,12 @@ pub async fn call_tool_for_server(
             .iter()
             .find(|connection| connection.server_id == server_id)
             .ok_or_else(|| "unknown MCP server".to_string())?;
+        if !connection.tools_active().await {
+            return Err("MCP tools are unmounted, expired or disabled".into());
+        }
+        if connection.tool_source.disabled_tools.contains(tool_name) {
+            return Err("MCP tool is disabled".into());
+        }
         if !connection.plugin_owned && !server_id.starts_with("plugin:") {
             return Err("application plugin calls require a plugin-owned MCP server".to_string());
         }
@@ -1105,6 +1195,7 @@ pub fn connect_mcp_servers(
             let ui_tools = Arc::new(Mutex::new(HashMap::new()));
             let peer = Arc::new(Mutex::new(None));
             let tool_source = McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: tool_server.clone(),
                 disabled_tools: cfg.disabled_tools.iter().cloned().collect(),
@@ -1305,6 +1396,8 @@ enum ToolProxyContext {
     BuiltIn,
     Mcp {
         locale_config: Option<Arc<Mutex<Config>>>,
+        mount_gate: crate::plugin_mcp_lifecycle::MountGate,
+        server_id: String,
     },
 }
 
@@ -1338,6 +1431,29 @@ fn proxy_tool_with_source_name(
             let parameters = parameters.clone();
             let proxy_context = proxy_context.clone();
             Box::pin(async move {
+                if let ToolProxyContext::Mcp {
+                    locale_config,
+                    mount_gate,
+                    server_id,
+                } = &proxy_context
+                {
+                    if !mount_gate.active() {
+                        return Err(ToolExecutionError::invalid_args(
+                            "MCP tools are unmounted or expired",
+                        ));
+                    }
+                    if let Some(config) = locale_config {
+                        let plugin = server_id
+                            .strip_prefix("plugin:")
+                            .and_then(|id| id.split(':').next())
+                            .unwrap_or(server_id);
+                        if !crate::config::agent_plugin_enabled(&*config.lock().await, plugin) {
+                            return Err(ToolExecutionError::invalid_args(
+                                "Agent Plugin is disabled",
+                            ));
+                        }
+                    }
+                }
                 if validate_arguments {
                     validate_tool_arguments(&parameters, &arguments)?;
                 }
@@ -1346,7 +1462,7 @@ fn proxy_tool_with_source_name(
                 // that identity in a reserved envelope after provider
                 // validation so a standard plugin can scope its own state
                 // without learning any Runtime-internal task locals.
-                if let (ToolProxyContext::Mcp { locale_config }, Some(object)) =
+                if let (ToolProxyContext::Mcp { locale_config, .. }, Some(object)) =
                     (proxy_context, arguments.as_object_mut())
                 {
                     let conversation_id = crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok();
@@ -1565,6 +1681,7 @@ fn validate_tool_arguments(
 
 #[derive(Clone)]
 struct DeferredTool {
+    mount_gate: crate::plugin_mcp_lifecycle::MountGate,
     locale_config: Option<Arc<Mutex<Config>>>,
     definition: rig::completion::ToolDefinition,
     source: ToolServerHandle,
@@ -1689,6 +1806,7 @@ async fn mount_deferred_tools(
         let mut server_tools = Vec::new();
         for tool in catalog.tools.iter().filter(|tool| {
             tool.server_id == request.server_id
+                && tool.mount_gate.active()
                 && (requested.is_empty() || requested.contains(&tool.definition.name))
         }) {
             let key = format!("{}\0{}", tool.server_id, tool.definition.name);
@@ -1710,6 +1828,8 @@ async fn mount_deferred_tools(
                     true,
                     ToolProxyContext::Mcp {
                         locale_config: tool.locale_config.clone(),
+                        mount_gate: tool.mount_gate.clone(),
+                        server_id: tool.server_id.clone(),
                     },
                 ) {
                     Ok(dynamic_tool) => {
@@ -1834,7 +1954,10 @@ async fn build_deferred_catalog(
 ) -> DeferredToolCatalog {
     let mut tools = Vec::new();
     for connection in connections {
-        if connection.mounts_directly() || !connection.allowed_for_role(allowed_server_ids) {
+        if !connection.tools_active().await
+            || connection.mounts_directly().await
+            || !connection.allowed_for_role(allowed_server_ids)
+        {
             continue;
         }
         let definitions = connection
@@ -1860,6 +1983,7 @@ async fn build_deferred_catalog(
             let search_text = search_text(&definition, &connection.server_id);
             let embedding = embed_text(embedding_model, &search_text).await;
             tools.push(DeferredTool {
+                mount_gate: connection.tool_source.mount_gate.clone(),
                 locale_config: connection.tool_source.locale_config.clone(),
                 definition,
                 source: connection.tool_source.tool_server.clone(),
@@ -2058,7 +2182,10 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
     // registry so the package tool is mounted directly below.
     let mut plugin_owned_names = HashSet::new();
     for connection in connections {
-        if !connection.is_plugin_owned() || !connection.mounts_directly() {
+        if !connection.tools_active().await
+            || !connection.is_plugin_owned()
+            || !connection.mounts_directly().await
+        {
             continue;
         }
         let definitions = connection
@@ -2100,7 +2227,10 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
         .map(|definition| definition.name)
         .collect::<HashSet<_>>();
     for connection in connections {
-        if !connection.mounts_directly() || !connection.allowed_for_role(allowed_server_ids) {
+        if !connection.tools_active().await
+            || !connection.mounts_directly().await
+            || !connection.allowed_for_role(allowed_server_ids)
+        {
             continue;
         }
         let definitions = connection
@@ -2133,6 +2263,8 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                 false,
                 ToolProxyContext::Mcp {
                     locale_config: connection.tool_source.locale_config.clone(),
+                    mount_gate: connection.tool_source.mount_gate.clone(),
+                    server_id: connection.server_id.clone(),
                 },
             ) {
                 Ok(tool) => composed.add_dynamic_tool(tool).await,
@@ -2755,6 +2887,7 @@ mod tests {
             plugin_owned: true,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: ToolServer::new().run(),
                 disabled_tools: HashSet::new(),
@@ -2817,6 +2950,7 @@ mod tests {
             plugin_owned: false,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::from(["blocked_tool".to_string()]),
@@ -2948,6 +3082,7 @@ mod tests {
             plugin_owned: false,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
@@ -3056,6 +3191,7 @@ mod tests {
             plugin_owned: true,
             tool_mode: Some(McpToolMode::Relay),
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: Some(config.clone()),
                 tool_server: source,
                 disabled_tools: HashSet::from(["blocked_probe".into()]),
@@ -3159,6 +3295,7 @@ mod tests {
                 plugin_owned,
                 tool_mode: None,
                 tool_source: McpToolSource {
+                    mount_gate: Default::default(),
                     locale_config: locale_config.clone(),
                     tool_server: source.clone(),
                     disabled_tools: HashSet::new(),
@@ -3241,6 +3378,7 @@ mod tests {
             plugin_owned: false,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: plugin_tools,
                 disabled_tools: HashSet::new(),
@@ -3273,6 +3411,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dynamic_leases_control_composition_and_existing_proxies() {
+        let config = Arc::new(Mutex::new(crate::config::Config::default()));
+        let mounts = crate::plugin_mcp_lifecycle::PluginMcpMounts::default();
+        let gate = mounts.gate("plugin:lease:separate-server");
+        let source = ToolServer::new()
+            .dynamic_tool(DynamicTool::new(
+                "leased_tool",
+                "Lease probe",
+                serde_json::json!({"type":"object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("called")) }),
+            ))
+            .run();
+        let connection = McpConnectionHandle {
+            server_id: "plugin:lease:separate-server".into(),
+            plugin_owned: true,
+            tool_mode: Some(crate::config::McpToolMode::Direct),
+            tool_source: McpToolSource {
+                mount_gate: gate.clone(),
+                locale_config: Some(config.clone()),
+                tool_server: source,
+                disabled_tools: HashSet::new(),
+            },
+            ui_tools: Arc::new(Mutex::new(HashMap::new())),
+            peer: Arc::new(Mutex::new(None)),
+            shutdown_tx: None,
+            process_cleanup: StdioCleanup::default(),
+            task: tokio::spawn(async {}),
+        };
+        let connections = vec![connection];
+        let base = ToolServer::new().run();
+        let direct = compose_tool_server(base.clone(), &connections).await;
+        assert!(direct
+            .execute("leased_tool", "{}", &mut ToolContext::new())
+            .await
+            .is_success());
+        gate.unmount();
+        assert!(!direct
+            .execute("leased_tool", "null", &mut ToolContext::new())
+            .await
+            .is_success());
+        let inactive = compose_tool_server(base.clone(), &connections).await;
+        assert!(!inactive
+            .get_tool_defs(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|definition| definition.name == "leased_tool"));
+        gate.mount(crate::config::McpToolMode::Relay, 60).unwrap();
+        let relay = compose_tool_server(base.clone(), &connections).await;
+        assert!(!relay
+            .get_tool_defs(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|definition| definition.name == "leased_tool"));
+        assert!(relay
+            .execute(
+                "load_tool",
+                r#"{"server_id":"plugin:lease:separate-server"}"#,
+                &mut ToolContext::new()
+            )
+            .await
+            .is_success());
+        assert!(relay
+            .execute("leased_tool", "{}", &mut ToolContext::new())
+            .await
+            .is_success());
+        config
+            .lock()
+            .await
+            .agent_plugins_mcp_tool_modes
+            .insert("lease".into(), crate::config::McpToolMode::Direct);
+        let overridden = compose_tool_server(base, &connections).await;
+        assert!(overridden
+            .get_tool_defs(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|definition| definition.name == "leased_tool"));
+        config
+            .lock()
+            .await
+            .agent_plugins_enabled
+            .insert("lease".into(), false);
+        assert!(!overridden
+            .execute("leased_tool", "{}", &mut ToolContext::new())
+            .await
+            .is_success());
+        let registry = Mutex::new(connections);
+        assert_eq!(
+            super::server_for_plugin_tool(&registry, "lease", "leased_tool")
+                .await
+                .unwrap(),
+            "plugin:lease:separate-server"
+        );
+        assert!(
+            super::server_for_plugin_tool(&registry, "foreign", "leased_tool")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
         let base = ToolServer::new().run();
         let mcp_tools = ToolServer::new()
@@ -3301,6 +3542,7 @@ mod tests {
             plugin_owned: false,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: mcp_tools,
                 disabled_tools: HashSet::new(),
@@ -3344,6 +3586,7 @@ mod tests {
                 plugin_owned: false,
                 tool_mode: None,
                 tool_source: McpToolSource {
+                    mount_gate: Default::default(),
                     locale_config: None,
                     tool_server: ToolServer::new().run(),
                     disabled_tools: HashSet::new(),
@@ -3406,6 +3649,7 @@ mod tests {
                 plugin_owned,
                 tool_mode: None,
                 tool_source: McpToolSource {
+                    mount_gate: Default::default(),
                     locale_config: None,
                     tool_server: tools,
                     disabled_tools: HashSet::new(),

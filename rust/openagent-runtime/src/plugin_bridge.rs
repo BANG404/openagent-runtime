@@ -274,6 +274,10 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "roles.list"
                 | "event.emit"
                 | "locale.get"
+                | "mcp.mount"
+                | "mcp.unmount"
+                | "mcp.status"
+                | "runtime.permissions"
         )
 }
 
@@ -1099,6 +1103,74 @@ fn next_busy_wake_retry(attempts: u32) -> Option<(u32, std::time::Duration)> {
     ))
 }
 
+async fn mcp_lifecycle(
+    runtime: &Arc<OpenAgentRuntime>,
+    plugin: &str,
+    operation: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let state = runtime.state();
+    let config = state.config.lock().await.clone();
+    if !crate::config::agent_plugin_enabled(&config, plugin) {
+        return Err("Agent Plugin is disabled".into());
+    }
+    let roots = state
+        .agent_plugin_roots
+        .as_ref()
+        .ok_or("No installed plugin roots")?;
+    let loaded = crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
+        .await
+        .into_iter()
+        .find(|loaded| loaded.summary.id == plugin && loaded.summary.error.is_none())
+        .ok_or("Agent Plugin is not installed")?;
+    let requested = args.get("server").and_then(Value::as_str);
+    if args.get("server").is_some() && requested.is_none_or(str::is_empty) {
+        return Err("MCP server must be a non-empty string".into());
+    }
+    if operation != "mcp.status" && requested.is_none() {
+        return Err("MCP lifecycle requires a declared server name".into());
+    }
+    let servers = loaded
+        .mcp_servers
+        .iter()
+        .filter(|server| {
+            requested.is_none_or(|name| server.id == format!("plugin:{plugin}:{name}"))
+        })
+        .collect::<Vec<_>>();
+    if requested.is_some() && servers.is_empty() {
+        return Err("MCP server is not declared by this plugin".into());
+    }
+    let mut statuses = Vec::new();
+    for server in servers {
+        let gate = state.plugin_mcp_mounts.gate(&server.id);
+        if operation == "mcp.mount" {
+            let mut request = args
+                .as_object()
+                .cloned()
+                .ok_or("MCP lifecycle arguments must be an object")?;
+            request.remove("plugin_id");
+            let request: crate::plugin_mcp_lifecycle::MountRequest =
+                serde_json::from_value(Value::Object(request))
+                    .map_err(|error| format!("Invalid MCP mount request: {error}"))?;
+            if request.server != requested.unwrap_or_default() {
+                return Err("MCP mount server mismatch".into());
+            }
+            gate.mount(request.mode, request.ttl_secs)?;
+        } else if operation == "mcp.unmount" {
+            gate.unmount();
+        }
+        let effective_mode = config
+            .agent_plugins_mcp_tool_modes
+            .get(plugin)
+            .copied()
+            .or(gate.mode())
+            .or(server.tool_mode)
+            .unwrap_or(crate::config::McpToolMode::Direct);
+        statuses.push(json!({"server_id":server.id,"effective_mode":effective_mode,"lease":gate.status(server.id.strip_prefix(&format!("plugin:{plugin}:")).unwrap_or(&server.id).to_string())}));
+    }
+    Ok(json!({"version":1,"applies_at":"next_tool_assembly","servers":statuses}))
+}
+
 async fn dispatch(
     runtime: &Arc<OpenAgentRuntime>,
     authenticated_plugin: &str,
@@ -1115,6 +1187,12 @@ async fn dispatch(
         ));
     }
     match operation.as_str() {
+        "runtime.permissions" => Ok(
+            json!({"version":1,"permission_profile":runtime.state().config.lock().await.permission_profile}),
+        ),
+        "mcp.mount" | "mcp.unmount" | "mcp.status" => {
+            mcp_lifecycle(runtime, &plugin, &operation, &args).await
+        }
         "locale.get" => {
             let config = runtime.state().config.lock().await;
             Ok(
@@ -1229,6 +1307,88 @@ pub fn append_environment(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn mcp_bridge_uses_declared_ownership_and_live_user_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = crate::agent_plugins::AgentPluginRoots::under(temp.path());
+        let package = roots.packages.join("lease");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("plugin.json"), serde_json::json!({"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"lease","version":"1.0.0"}).to_string()).unwrap();
+        std::fs::write(package.join("mcp.json"), serde_json::json!({"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"search":{"type":"stdio","command":"node","args":[]}}}).to_string()).unwrap();
+        let runtime = crate::OpenAgentRuntime::builder(crate::config::Config::default())
+            .agent_plugin_roots(roots)
+            .build()
+            .unwrap()
+            .runtime;
+        let request =
+            serde_json::json!({"plugin_id":"lease","server":"search","mode":"relay","ttl_secs":60});
+        let status = super::mcp_lifecycle(&runtime, "lease", "mcp.mount", &request)
+            .await
+            .unwrap();
+        assert_eq!(status["servers"][0]["effective_mode"], "relay");
+        assert_eq!(status["servers"][0]["lease"]["mounted"], true);
+        assert!(super::mcp_lifecycle(
+            &runtime,
+            "lease",
+            "mcp.mount",
+            &serde_json::json!({"server":"foreign","mode":"direct","ttl_secs":60})
+        )
+        .await
+        .is_err());
+        assert!(super::mcp_lifecycle(
+            &runtime,
+            "lease",
+            "mcp.mount",
+            &serde_json::json!({"server":"search","mode":"direct","ttl_secs":0})
+        )
+        .await
+        .is_err());
+        assert!(super::dispatch(
+            &runtime,
+            "lease",
+            "mcp.status".into(),
+            serde_json::json!({"plugin_id":"foreign"})
+        )
+        .await
+        .is_err());
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_mcp_tool_modes
+            .insert("lease".into(), crate::config::McpToolMode::Direct);
+        let status = super::mcp_lifecycle(&runtime, "lease", "mcp.status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["servers"][0]["effective_mode"], "direct");
+        super::mcp_lifecycle(
+            &runtime,
+            "lease",
+            "mcp.unmount",
+            &serde_json::json!({"server":"search"}),
+        )
+        .await
+        .unwrap();
+        assert!(!runtime
+            .state()
+            .plugin_mcp_mounts
+            .gate("plugin:lease:search")
+            .active());
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_enabled
+            .insert("lease".into(), false);
+        assert!(
+            super::mcp_lifecycle(&runtime, "lease", "mcp.mount", &request)
+                .await
+                .is_err()
+        );
+    }
+
     use super::{
         allowed, apply_branch_head, authenticated_plugin, bind_plugin_identity,
         next_busy_wake_retry, parse_agent_input, plugin_event_name, validate_plugin_event_payload,

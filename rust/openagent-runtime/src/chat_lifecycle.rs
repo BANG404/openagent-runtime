@@ -152,6 +152,7 @@ fn rejected_tool_call(
 /// and materializes user-interrupt state. Tool policy lives in
 /// `crate::tool_approval`.
 pub(crate) struct ChatLifecycleHook {
+    execution_id: String,
     config: Arc<Mutex<Config>>,
     runtime_handle: SharedRuntimeHandle,
     events: RuntimeEventEmitter,
@@ -1368,6 +1369,7 @@ impl ChatLifecycleHook {
         process_sandbox: Option<SharedProcessSandbox>,
     ) -> Self {
         Self {
+            execution_id: uuid::Uuid::new_v4().to_string(),
             config,
             runtime_handle,
             events,
@@ -1555,6 +1557,7 @@ impl ChatLifecycleHook {
             event,
             crate::automation_hooks::AutomationHookInvocation {
                 conversation_id: &self.conv_id,
+                execution_id: &self.execution_id,
                 branch_id: self.branch_id(),
                 parent_conv_id: self.parent_conv_id.as_deref(),
                 role_id: self.role_id.as_deref(),
@@ -1706,6 +1709,7 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::AfterModel,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    execution_id: &self.execution_id,
                     branch_id: self.branch_id(),
                     parent_conv_id: self.parent_conv_id.as_deref(),
                     role_id: self.role_id.as_deref(),
@@ -1768,6 +1772,7 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::BeforeTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    execution_id: &self.execution_id,
                     branch_id: self.branch_id(),
                     parent_conv_id: self.parent_conv_id.as_deref(),
                     role_id: self.role_id.as_deref(),
@@ -1793,6 +1798,7 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::PermissionRequest,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    execution_id: &self.execution_id,
                     branch_id: self.branch_id(),
                     parent_conv_id: self.parent_conv_id.as_deref(),
                     role_id: self.role_id.as_deref(),
@@ -1923,6 +1929,7 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::AfterTool,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    execution_id: &self.execution_id,
                     branch_id: self.branch_id(),
                     parent_conv_id: self.parent_conv_id.as_deref(),
                     role_id: self.role_id.as_deref(),
@@ -2118,6 +2125,7 @@ impl AgentHook for ChatLifecycleHook {
                 AutomationHookEvent::BeforeModel,
                 crate::automation_hooks::AutomationHookInvocation {
                     conversation_id: &self.conv_id,
+                    execution_id: &self.execution_id,
                     branch_id: self.branch_id(),
                     parent_conv_id: self.parent_conv_id.as_deref(),
                     role_id: self.role_id.as_deref(),
@@ -2496,6 +2504,15 @@ mod tests {
             Arc::new(Mutex::new(None)),
             None,
         )
+    }
+
+    #[test]
+    fn hook_execution_identity_is_shared_by_clones_and_distinct_between_runs() {
+        let first = test_hook();
+        assert_eq!(first.execution_id, first.clone().execution_id);
+        let next = test_hook();
+        assert_eq!(first.conv_id, next.conv_id);
+        assert_ne!(first.execution_id, next.execution_id);
     }
 
     fn assistant_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> rig::completion::Message {

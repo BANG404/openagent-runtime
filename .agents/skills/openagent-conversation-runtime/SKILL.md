@@ -51,6 +51,11 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Message reduction and persistence
 
+- Allocate one opaque `execution_id` per `ChatLifecycleHook` construction and
+  share it across clones and all automation invocations. Separate continuation
+  and interrupt-resume executions receive distinct IDs. Hook consumers use it
+  for terminal deduplication; Rig `run_id` can remain the conversation ID.
+
 - One `CheckpointMessage` is one logical message with ordered `content`.
   Reduce stream items in event order and coalesce only compatible trailing
   assistant text/reasoning fragments.
@@ -865,9 +870,13 @@ state transition over reconciliation or reconstruction heuristics.
   payload. Untagged plain-text hook output keeps the hook-site behavior.
 - Invoke a plugin hook through its resolved executable. A plugin hook
   `command` names a file inside the plugin root, not a shell fragment, so the
-  Runtime resolves the contained path and starts it directly; on Windows a
-  canonical verbatim (`\\?\`) path cannot be executed and a quoted path passed
-  to PowerShell prints itself instead of running.
+  Runtime resolves and rechecks the contained path, then starts its native
+  program or extension-selected interpreter with separate argv (Node for
+  JavaScript, system Cmd for Windows batch files). Never treat a package path
+  as a shell fragment; user-authored shell rules keep shell semantics.
+  Normalize Windows verbatim paths before process creation. Tool leases and
+  inherited development-runner policy are owned by
+  `docs/plugin-mcp-tool-modes.md`.
 
 ## Verification
 

@@ -66,6 +66,10 @@ manifest bytes before installation.
 
 ## Supervised desktop Runtime
 
+Automation owners that cannot create child pipes can use
+[file ownership control](docs/runtime-server-control.md) with the same
+authenticated production API.
+
 The Tauri host supervises the language-neutral Runtime without embedding its
 implementation in the native shell:
 

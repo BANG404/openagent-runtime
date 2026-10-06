@@ -323,19 +323,37 @@ async fn run() -> Result<(), String> {
     tracing_setup::set_diagnostic_log_collection_enabled(diagnostic_logs_enabled);
     tracing_setup::init_tracing_with_service_version(env!("CARGO_PKG_VERSION"));
 
-    wait_for_shutdown(expose_product_api).await?;
+    let shutdown = wait_for_shutdown(expose_product_api, argument_value("--control-file")).await;
     gateway.shutdown().await;
     tracing_setup::shutdown_tracing();
-    Ok(())
+    shutdown
 }
 
-async fn wait_for_shutdown(supervised: bool) -> Result<(), String> {
+async fn wait_for_shutdown(supervised: bool, control_file: Option<String>) -> Result<(), String> {
+    if let Some(path) = control_file {
+        return wait_for_file_shutdown(std::path::Path::new(&path)).await;
+    }
     wait_for_shutdown_from(BufReader::new(tokio::io::stdin()), supervised, async {
         tokio::signal::ctrl_c()
             .await
             .map_err(|error| error.to_string())
     })
     .await
+}
+
+/// File-backed ownership control for sandboxed subprocesses whose platform
+/// cannot create child stdio pipes. Removal is loss of the owner, like stdin EOF.
+async fn wait_for_file_shutdown(path: &std::path::Path) -> Result<(), String> {
+    loop {
+        match tokio::fs::read_to_string(path).await {
+            Ok(command) if command.trim() == "running" => {}
+            Ok(command) if is_shutdown_command(&command) => return Ok(()),
+            Ok(_) => return Err("Unsupported Runtime file control command".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("Cannot read Runtime control file: {error}")),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_for_shutdown_from<R, F>(input: R, supervised: bool, signal: F) -> Result<(), String>
@@ -364,8 +382,27 @@ fn is_shutdown_command(command: &str) -> bool {
 mod tests {
     use super::{
         acquire_desktop_primary_lock_at, is_shutdown_command, run_desktop_bootstrap_command,
-        wait_for_shutdown_from,
+        wait_for_file_shutdown, wait_for_shutdown_from,
     };
+
+    #[tokio::test]
+    async fn file_control_retains_owner_until_shutdown_and_handles_owner_loss() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control");
+        tokio::fs::write(&path, "running").await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            wait_for_file_shutdown(&path)
+        )
+        .await
+        .is_err());
+        tokio::fs::write(&path, "shutdown").await.unwrap();
+        assert!(wait_for_file_shutdown(&path).await.is_ok());
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert!(wait_for_file_shutdown(&path).await.is_ok());
+        tokio::fs::write(&path, "unsupported").await.unwrap();
+        assert!(wait_for_file_shutdown(&path).await.is_err());
+    }
 
     #[test]
     fn accepts_only_the_explicit_runtime_shutdown_command() {

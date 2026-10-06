@@ -18,6 +18,7 @@ pub mod permissions;
 pub(crate) mod plugin_bridge;
 pub mod plugin_flow;
 pub mod plugin_i18n;
+pub(crate) mod plugin_mcp_lifecycle;
 pub mod plugin_process_policy;
 pub mod process_sandbox;
 pub mod skills;

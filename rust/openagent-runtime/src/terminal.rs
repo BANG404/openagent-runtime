@@ -24,7 +24,7 @@ use rig::message::{AssistantContent, ToolResultContent, UserContent};
 use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,6 +687,41 @@ async fn resolve_cwd(
     })
 }
 
+async fn build_plugin_command(
+    command: &str,
+    cwd: &Path,
+    environment: &[(String, String)],
+) -> Result<Command, ToolCallError> {
+    let value = |name: &str| {
+        environment
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| PathBuf::from(value))
+            .ok_or_else(|| ToolCallError(format!("Plugin command requires {name}")))
+    };
+    let root = tokio::fs::canonicalize(value("PLUGIN_ROOT")?)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    let executable = tokio::fs::canonicalize(command)
+        .await
+        .map_err(|error| ToolCallError(error.to_string()))?;
+    if !executable.starts_with(&root)
+        || !tokio::fs::metadata(&executable)
+            .await
+            .map_err(|error| ToolCallError(error.to_string()))?
+            .is_file()
+    {
+        return Err(ToolCallError(
+            "Plugin command leaves its package root".into(),
+        ));
+    }
+    let launch =
+        crate::agent_plugins::executable_launch(&root, &executable, &value("PLUGIN_DATA")?);
+    let mut command = Command::new(launch.program);
+    command.args(launch.args).current_dir(cwd);
+    Ok(command)
+}
+
 pub(crate) struct AutomationCommandOutput {
     pub stdout: String,
     pub stderr: String,
@@ -714,8 +749,11 @@ pub(crate) async fn run_automation_command(
     timeout_secs: u64,
 ) -> Result<AutomationCommandOutput, ToolCallError> {
     let cwd = resolve_cwd(Some("."), workspace).await?;
-    let shell = ShellKind::default_for_cwd(&cwd);
-    let mut cmd = build_shell_command(shell, command, &cwd, None)?;
+    let mut cmd = if plugin_policy.is_some() {
+        build_plugin_command(command, &cwd, plugin_env).await?
+    } else {
+        build_shell_command(ShellKind::default_for_cwd(&cwd), command, &cwd, None)?
+    };
     for (key, value) in plugin_env {
         cmd.env(key, value);
     }
@@ -2009,6 +2047,64 @@ async fn advance_compact_cursor(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn plugin_launch_preserves_script_path_and_rejects_files_outside_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("plugin's root");
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("echo input.mjs");
+        std::fs::write(&script, "let text=''; for await (const chunk of process.stdin) text += chunk; process.stdout.write(text);").unwrap();
+        let environment = vec![
+            ("PLUGIN_ROOT".into(), root.to_string_lossy().into_owned()),
+            (
+                "PLUGIN_DATA".into(),
+                temp.path().join("data").to_string_lossy().into_owned(),
+            ),
+        ];
+        let mut command =
+            super::build_plugin_command(&script.to_string_lossy(), temp.path(), &environment)
+                .await
+                .unwrap();
+        assert_eq!(command.as_std().get_program(), "node");
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, b"{\"goal\":\"quoted path\"}")
+            .await
+            .unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"{\"goal\":\"quoted path\"}");
+        let outside = temp.path().join("outside.mjs");
+        std::fs::write(&outside, "").unwrap();
+        assert!(
+            super::build_plugin_command(&outside.to_string_lossy(), temp.path(), &environment)
+                .await
+                .is_err()
+        );
+        #[cfg(windows)]
+        {
+            let batch = root.join("batch entry.cmd");
+            std::fs::write(&batch, "@echo off\r\necho batch-ran\r\n").unwrap();
+            let output =
+                super::build_plugin_command(&batch.to_string_lossy(), temp.path(), &environment)
+                    .await
+                    .unwrap()
+                    .output()
+                    .await
+                    .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("batch-ran"));
+        }
+    }
+
     #[cfg(windows)]
     use super::build_shell_command;
     use super::{

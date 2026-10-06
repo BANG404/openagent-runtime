@@ -171,6 +171,7 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
             plugin_owned: false,
             tool_mode: None,
             tool_source: McpToolSource {
+                mount_gate: Default::default(),
                 locale_config: None,
                 tool_server: source,
                 disabled_tools: HashSet::new(),
