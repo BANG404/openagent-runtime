@@ -290,7 +290,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         state,
         &conv_id,
         branch_id.as_deref(),
-        run_profile.plugin_owned,
+        run_profile.plugin_owned || run_profile.control_tag.is_some(),
     )
     .await?;
     let _run_guard = if let Some(guard) = run_profile.run_guard.take() {
@@ -304,7 +304,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     };
     // Package control input cannot abandon approval or restart a stopped run.
     // Inspect the selected branch under the ordinary conversation run guard.
-    if run_profile.plugin_owned && run_profile.plugin_message.is_some() {
+    if (run_profile.plugin_owned && run_profile.plugin_message.is_some())
+        || run_profile.control_tag.is_some()
+    {
         if state
             .cancel_flags
             .lock()
@@ -356,6 +358,23 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     };
     if run_profile.cancel_on_start {
         cancel_flag.cancel();
+    }
+    if run_profile.control_tag == Some(AgentMessageTag::TerminalWake) {
+        if let (Some(user), Some(assistant_id)) = (
+            backend_persistence.user_msg.as_ref(),
+            backend_persistence.assistant_msg_id.as_deref(),
+        ) {
+            emit_chat_run_started(
+                state,
+                &conv_id,
+                "",
+                &user.id,
+                assistant_id,
+                "terminal_hook",
+                false,
+            )
+            .await?;
+        }
     }
     let (config, workspace) = {
         let c = state.config.lock().await.clone();
@@ -755,6 +774,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         prompt_checkpoint_writer
             .seed_initial_prompt(prompt.durable_message)
             .await;
+        if let Some(tag) = run_profile.control_tag {
+            prompt_checkpoint_writer.tag_latest_text_user(tag).await;
+        }
         if let Some(plugin_message) = run_profile.plugin_message.clone() {
             prompt_checkpoint_writer
                 .tag_latest_text_user_with_plugin(
@@ -1008,6 +1030,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         if !restoring_checkpoint && !request_restored_from_compaction {
             if let Some(prompt) = request_messages.last().cloned() {
                 prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
+                if let Some(tag) = run_profile.control_tag {
+                    prompt_checkpoint_writer.tag_latest_text_user(tag).await;
+                }
                 if let Some(plugin_message) = run_profile.plugin_message.clone() {
                     prompt_checkpoint_writer
                         .tag_latest_text_user_with_plugin(

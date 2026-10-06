@@ -15,6 +15,7 @@ use crate::config::{ApprovalMode, Config};
 use crate::plugin_process_policy::PluginProcessPolicy;
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::SharedRuntimeHandle;
+pub use crate::terminal_hooks::{TerminalHookArgs, TerminalHookEvent};
 use crate::tools::{
     AskUserField, AskUserInterruptEnvelope, AskUserRequestPayload, ToolCallError, WorkspaceArc,
     ACTIVE_BRANCH_ID, ACTIVE_CONV_ID,
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -57,7 +59,7 @@ pub enum TerminalStatus {
 }
 
 impl TerminalStatus {
-    fn short(&self) -> String {
+    pub(crate) fn short(&self) -> String {
         match self {
             TerminalStatus::Running => "running".to_string(),
             TerminalStatus::Exited { code } => format!("exited:{code}"),
@@ -122,7 +124,7 @@ impl TerminalBuffer {
 
     /// Read from `from` (absolute byte offset). Returns the slice plus the new
     /// total, clamped to the still-resident window.
-    fn read_from(&self, from: usize) -> (String, usize, bool) {
+    pub(crate) fn read_from(&self, from: usize) -> (String, usize, bool) {
         let total = self.total();
         let start = from.max(self.dropped_prefix);
         let rel = start - self.dropped_prefix;
@@ -212,6 +214,7 @@ pub struct TerminalSession {
     pub read_cursor: Mutex<usize>,
     pub stdin: Mutex<Option<ChildStdin>>,
     pub child: Mutex<Option<Child>>,
+    pub hook_mode: AtomicBool,
 }
 
 fn now_secs() -> i64 {
@@ -1182,6 +1185,7 @@ async fn start_background_session(
         read_cursor: Mutex::new(0),
         stdin: Mutex::new(stdin),
         child: Mutex::new(Some(child)),
+        hook_mode: AtomicBool::new(false),
     });
 
     // Reader tasks stream both pipes into the shared buffer. The process
@@ -1408,7 +1412,7 @@ impl Tool for TerminalReadTool {
             if status != "running" || tokio::time::Instant::now() >= deadline {
                 let (output, next_cursor, truncated) =
                     session.output.lock().await.read_from(from_byte);
-                let temporary = status == "running";
+                let temporary = status == "running" && !session.hook_mode.load(Ordering::SeqCst);
                 return Ok(TerminalReadOutput {
                     output,
                     next_cursor,
@@ -1773,6 +1777,8 @@ pub struct ExecCommandArgs {
     pub shell: Option<String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub hooks: Vec<TerminalHookArgs>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1804,7 +1810,7 @@ impl Tool for ExecCommandTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Run a shell command in the workspace. Wait up to yield_time_ms (default 10000) and return output; a still-running command returns a session_id that can be polled with write_stdin. Output is capped by max_output_tokens.".to_string()
+        "Run a shell command in the workspace. Wait up to yield_time_ms (default 10000) and return output; a still-running command returns a session_id that can be polled with write_stdin. Optional one-shot hooks wake the Agent on exit or matching output, so you may end the turn while waiting. Output is capped by max_output_tokens.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1813,6 +1819,7 @@ impl Tool for ExecCommandTool {
             "additionalProperties": false,
             "properties": {
                 "cmd": { "type": "string", "description": "Command line to execute." },
+                "hooks": crate::terminal_hooks::parameters(),
                 "workdir": { "type": "string", "description": "Working directory relative to the workspace." },
                 "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "How long to wait before returning a running session (default 10000ms)." },
                 "max_output_tokens": { "type": "integer", "minimum": 1, "description": "Approximate output token limit (four bytes per token)." },
@@ -1828,6 +1835,7 @@ impl Tool for ExecCommandTool {
         _context: &mut rig::tool::ToolContext,
         args: ExecCommandArgs,
     ) -> Result<String, ToolCallError> {
+        let hooks = crate::terminal_hooks::compile(args.hooks, &self.runtime_handle)?;
         let reason = command_requires_approval(&args.cmd).or_else(|| {
             args.env
                 .as_ref()
@@ -1869,6 +1877,16 @@ impl Tool for ExecCommandTool {
         .await?;
         let start: TerminalStartOutput = serde_json::from_str(&start)
             .map_err(|e| ToolCallError(format!("invalid terminal session response: {e}")))?;
+        if !hooks.is_empty() {
+            let session = self
+                .sessions
+                .lock()
+                .await
+                .get(&start.session_id)
+                .cloned()
+                .ok_or_else(|| ToolCallError("Started terminal session is missing".into()))?;
+            crate::terminal_hooks::register(session, hooks, &self.runtime_handle).await;
+        }
         let wait_secs = args
             .yield_time_ms
             .unwrap_or(10_000)
@@ -1895,10 +1913,11 @@ impl Tool for ExecCommandTool {
             .status
             .strip_prefix("exited:")
             .and_then(|code| code.parse().ok());
+        let running = read.status == "running";
         serde_json::to_string(&ExecCommandOutput {
             output: read.output,
             status: read.status,
-            session_id: (read.temporary).then_some(start.session_id),
+            session_id: running.then_some(start.session_id),
             exit_code,
             truncated: truncated || read.truncated,
             temporary: read.temporary,
@@ -1930,7 +1949,7 @@ impl Tool for WriteStdinTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Write exact characters to a running command and return incremental output. Pass an empty chars string to poll without writing. A running result is temporary; call write_stdin again with the returned session_id.".to_string()
+        "Write exact characters to a running command and return incremental output. Pass an empty chars string to poll without writing. A running result without registered wake hooks is temporary; call write_stdin again with the returned session_id. Hooked sessions wake the Agent automatically.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -2127,6 +2146,7 @@ mod tests {
     use rig::tool::{Tool, ToolContext};
     use rig::OneOrMany;
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -2268,6 +2288,7 @@ mod tests {
             read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
+            hook_mode: AtomicBool::new(false),
         });
         let sessions = Arc::new(Mutex::new(HashMap::from([(session.id.clone(), session)])));
 
@@ -2306,6 +2327,7 @@ mod tests {
             read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
+            hook_mode: AtomicBool::new(false),
         });
         let sessions = Arc::new(Mutex::new(HashMap::from([(session.id.clone(), session)])));
         let waiting = tokio::spawn(async move {
@@ -2349,6 +2371,7 @@ mod tests {
             read_cursor: Mutex::new(0),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
+            hook_mode: AtomicBool::new(false),
         });
         let sessions = Arc::new(Mutex::new(HashMap::from([(
             session.id.clone(),

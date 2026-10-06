@@ -992,6 +992,7 @@ async fn spawn_agent(
                 reasoning_effort_override: reasoning_effort,
                 run_guard: None,
                 plugin_message: None,
+                control_tag: None,
                 plugin_owned: false,
             },
         )
@@ -1437,6 +1438,7 @@ impl Tool for FollowupTaskTool {
                     reasoning_effort_override: target.4,
                     run_guard: Some(run_guard),
                     plugin_message: None,
+                    control_tag: None,
                     plugin_owned: false,
                 },
             )

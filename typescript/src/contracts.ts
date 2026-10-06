@@ -912,6 +912,7 @@ export interface ChatRunStartedEvent {
   role_id?: string | null;
   source: string;
   is_new: boolean;
+  user_visible?: boolean;
 }
 
 export interface ChatModelUsageEvent {
