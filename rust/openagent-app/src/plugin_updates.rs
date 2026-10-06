@@ -1,11 +1,31 @@
 //! Product policy: synchronize installed subscriptions before plugin processes
 //! are mounted following a Runtime release change. RuntimeBuilder stays inert.
 use openagent_runtime::agent_plugins::{self, AgentPluginRoots};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::time::Duration;
 
 pub async fn synchronize_plugins_for_runtime(version: &str) -> Result<(), String> {
     let roots = AgentPluginRoots::under(openagent_runtime::config::config_dir());
-    synchronize_plugins_at(roots, version).await
+    // Release-qualified binaries may keep source SemVer while their signed
+    // resource manifest advances. Every binary replacement must trigger a check.
+    let digest = tokio::task::spawn_blocking(|| -> Result<String, String> {
+        let path = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; 65536];
+        loop {
+            let length = file.read(&mut buffer).map_err(|error| error.to_string())?;
+            if length == 0 {
+                break;
+            }
+            hash.update(&buffer[..length]);
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    synchronize_plugins_at(roots, &format!("{version}+{digest}")).await
 }
 
 async fn synchronize_plugins_at(roots: AgentPluginRoots, version: &str) -> Result<(), String> {
@@ -26,8 +46,9 @@ async fn synchronize_plugins_at(roots: AgentPluginRoots, version: &str) -> Resul
     }
     // The primary desktop lock is held by the caller; no package processes or
     // agent execution have started. Keep offline startup bounded.
+    let started = std::time::Instant::now();
     let report = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(3),
         agent_plugins::check_plugin_updates(
             roots.packages.clone(),
             roots.data.clone(),
@@ -44,13 +65,13 @@ async fn synchronize_plugins_at(roots: AgentPluginRoots, version: &str) -> Resul
         report.check.status,
         agent_plugins::AgentPluginUpdateCheckStatus::Ok
     );
-    let started = std::time::Instant::now();
     for update in report
         .updates
         .iter()
         .filter(|item| item.update_available && !item.stale && item.error.is_none())
     {
-        if started.elapsed() > Duration::from_secs(25) {
+        let remaining = Duration::from_secs(8).saturating_sub(started.elapsed());
+        if remaining < Duration::from_secs(1) {
             failed = true;
             break;
         }
@@ -59,7 +80,7 @@ async fn synchronize_plugins_at(roots: AgentPluginRoots, version: &str) -> Resul
             roots.packages.clone(),
             roots.data.clone(),
             roots.cache.clone(),
-            Duration::from_secs(5),
+            remaining.min(Duration::from_secs(5)),
         )
         .await
         {

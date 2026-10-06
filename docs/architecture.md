@@ -274,12 +274,15 @@ desktop access.
   Product composition synchronizes installed GitHub subscriptions on release
   Runtime-version changes before bootstrap mounts plugin processes. Only the
   primary desktop performs this under its process lock; debug builds use
-  explicit updates. Checks have an 8-second budget, downloads a 5-second budget
-  per package, and the pass defers remaining work after 25 seconds. Failed
+  explicit updates. Checks have a 3-second budget and the pass an 8-second
+  network budget; each download is limited to the remaining time or 5 seconds.
+  The pass defers remaining work when less than a second remains. Failed
   checks/downloads/validation preserve packages and data and leave the derived
   marker unset for a retry on the next startup. RuntimeBuilder does not install
   or update packages. `plugin-runtime-version.json` is derived state containing
-  the Runtime version and plugin protocol, never user-maintained configuration.
+  the Runtime package version, executing binary SHA-256 and plugin protocol,
+  never user-maintained configuration. A binary replacement triggers a check
+  even when release-qualified artifacts retain the same source package SemVer.
   Automatic package activation is filesystem-atomic; plugin state migrations
   remain package-owned and must support any declared protocol range.
 - Plugin installs emit `agent-plugin-install-progress` with `plugin_id` and a
