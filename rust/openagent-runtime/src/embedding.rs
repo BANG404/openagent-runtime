@@ -10,6 +10,10 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 const TOKENIZER_CONFIG_FILE: &str = "tokenizer_config.json";
 const SPECIAL_TOKENS_FILE: &str = "special_tokens_map.json";
 
+pub const MODEL_ID: &str = "all-MiniLM-L6-v2-q";
+pub const MODEL_VERSION: &str = "1";
+pub const MODEL_DIMENSIONS: usize = 384;
+
 fn read_model_file(model_dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     let path = model_dir.join(name);
     std::fs::read(&path).map_err(|error| {

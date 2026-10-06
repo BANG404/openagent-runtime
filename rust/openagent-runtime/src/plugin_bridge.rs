@@ -66,10 +66,20 @@ impl PluginBridgeConfig {
 
 /// Lazily started because some embedders never install a plugin and should not
 /// open a listener merely by constructing the Runtime.
-#[derive(Default)]
 pub struct PluginBridge {
     endpoint: OnceCell<PluginBridgeConfig>,
     start_lock: StdMutex<()>,
+    pub(crate) embedding_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PluginBridge {
+    fn default() -> Self {
+        Self {
+            endpoint: OnceCell::new(),
+            start_lock: StdMutex::new(()),
+            embedding_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
 
 impl PluginBridge {
@@ -278,6 +288,8 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "mcp.unmount"
                 | "mcp.status"
                 | "runtime.permissions"
+                | "embedding.status"
+                | "embedding.embed"
         )
 }
 
@@ -1187,6 +1199,9 @@ async fn dispatch(
         ));
     }
     match operation.as_str() {
+        "embedding.status" | "embedding.embed" => {
+            crate::plugin_embedding::execute(runtime, &plugin, &operation, args).await
+        }
         "runtime.permissions" => Ok(
             json!({"version":1,"permission_profile":runtime.state().config.lock().await.permission_profile}),
         ),
@@ -1407,6 +1422,8 @@ mod tests {
         assert!(allowed("plugin-d", "conversation.create"));
         assert!(allowed("plugin-e", "conversation.flow.set"));
         assert!(allowed("plugin-f", "locale.get"));
+        assert!(allowed("plugin-g", "embedding.status"));
+        assert!(allowed("plugin-g", "embedding.embed"));
         assert!(!allowed("plugin-d", "filesystem.read"));
     }
 

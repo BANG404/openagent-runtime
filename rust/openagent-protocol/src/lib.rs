@@ -14,6 +14,35 @@ pub const SDK_PROTOCOL_VERSION: u32 = 2;
 /// desktop transport and Runtime release version.
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 
+/// Optional Host Bridge embedding capability, discovered through embedding.status.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginEmbeddingRequest {
+    pub texts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginEmbeddingStatus {
+    pub version: u32,
+    pub supported: bool,
+    pub ready: bool,
+    pub model_id: String,
+    pub model_version: String,
+    pub dimensions: usize,
+    pub max_texts: usize,
+    pub max_text_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PluginEmbeddingResponse {
+    pub version: u32,
+    pub model_id: String,
+    pub model_version: String,
+    pub dimensions: usize,
+    pub vectors: Vec<Vec<f32>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginI18n {

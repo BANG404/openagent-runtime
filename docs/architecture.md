@@ -34,6 +34,10 @@ verified model without restarting. Tauri supplies only an optional packaged seed
 path and proxies the finite operation and event contract. The explicit embedded
 debug adapter preserves that same contract for Runtime-local diagnosis.
 
+Plugins can reuse the loaded encoder through the optional authenticated
+[embedding Host Bridge](plugin-embedding.md). Inference remains local and bounded;
+resource preparation stays at the host's existing setup boundary.
+
 The Tauri host runs `openagent-server` as a supervised sidecar and uses the
 typed desktop operation transport in `typescript/src/httpTransport.ts`. Paired
 browsers use the authenticated Remote Gateway REST/SSE contract through the same

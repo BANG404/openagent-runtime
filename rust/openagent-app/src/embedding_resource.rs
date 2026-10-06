@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-pub const EMBEDDING_MODEL_ID: &str = "all-MiniLM-L6-v2-q";
-pub const EMBEDDING_MODEL_VERSION: &str = "1";
+pub use openagent_runtime::embedding::{
+    MODEL_ID as EMBEDDING_MODEL_ID, MODEL_VERSION as EMBEDDING_MODEL_VERSION,
+};
 
 const RESOURCE_SOURCE_REVISION: &str = "2049b468b6aa0f071f07e4d922243115a984d869";
 const RESOURCE_SOURCE_ROOT: &str = "https://raw.githubusercontent.com/BANG404/openagent";

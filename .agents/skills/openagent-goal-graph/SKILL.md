@@ -11,6 +11,12 @@ reducers, MCP tools, and wake scheduling. Runtime exposes the same host bridge
 to every package and only provides generic agent execution, checkpoint
 persistence, cancellation, and permissions.
 
+The optional generic local embedding capability follows
+[plugin-embedding](../../../docs/plugin-embedding.md). Package authors own source
+versions and verified protocol ranges; evaluate contract compatibility with code,
+tests and documentation in the same change. Optional detectable capabilities keep
+the existing plugin protocol, while incompatible contract changes advance it.
+
 ## Durable state
 
 - Plugin `PLUGIN_DATA` is the authoritative source for package state.
