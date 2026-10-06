@@ -267,7 +267,12 @@ pub async fn update_agent_plugin(
     id: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
-    let summary = agent_plugins::update_plugin(id, roots.packages, roots.data, roots.cache).await?;
+    let summary = mutate_plugin_package(
+        state,
+        &id,
+        agent_plugins::update_plugin(id.clone(), roots.packages, roots.data, roots.cache),
+    )
+    .await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)
@@ -302,11 +307,13 @@ pub async fn install_agent_plugin(
     Ok(summary)
 }
 
-pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), String> {
-    let roots = roots(state)?;
-    let removed_id = id.clone();
-    // Hold the same lock as MCP reload until removal finishes. A concurrent
-    // settings refresh must not remount the package between stop and delete.
+async fn mutate_plugin_package<T>(
+    state: &AppState,
+    id: &str,
+    mutation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    // Keep MCP reload excluded until the package mutation finishes. In
+    // particular, Windows cannot rename a package while its process holds it.
     let mut connections = state.mcp_join_handles.lock().await;
     let mut retained = Vec::new();
     let mut shutdown_result = Ok(());
@@ -323,14 +330,35 @@ pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), 
         }
     }
     *connections = retained;
-    shutdown_result?;
-    let result = agent_plugins::uninstall_plugin(id, roots.packages).await;
+    let result = match shutdown_result {
+        Ok(()) => mutation.await,
+        Err(error) => Err(error),
+    };
     drop(connections);
-    if let Err(error) = result {
-        // A failed deletion must leave the installed package usable again.
-        super::skills_files_mcp::refresh_mcp_servers(state).await?;
-        return Err(error);
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            // Shutdown, download, validation or activation can fail; reconnect
+            // the package that remains installed without losing the cause.
+            if let Err(recovery) = super::skills_files_mcp::refresh_mcp_servers(state).await {
+                return Err(format!(
+                    "{error}; failed to restore plugin connections: {recovery}"
+                ));
+            }
+            Err(error)
+        }
     }
+}
+
+pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), String> {
+    let roots = roots(state)?;
+    let removed_id = id.clone();
+    mutate_plugin_package(
+        state,
+        &id,
+        agent_plugins::uninstall_plugin(id.clone(), roots.packages),
+    )
+    .await?;
     super::settings::update_config(state, move |config| {
         config.agent_plugins_enabled.remove(&removed_id);
         Ok(())
@@ -412,6 +440,145 @@ pub async fn resolve_host_plugin_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn locking_server(
+        id: &str,
+        held: &std::path::Path,
+        ready: &std::path::Path,
+    ) -> crate::config::McpServerConfig {
+        let mut server: crate::config::McpServerConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "command": "powershell.exe",
+                "args": ["-NoProfile", "-Command", format!(
+                    "$f=[IO.File]::Open('{}', 'Create', 'Write', 'None'); \
+                     [IO.File]::WriteAllText('{}', 'ready'); Start-Sleep -Seconds 60",
+                    held.display(), ready.display()
+                )],
+                "enabled": true, "transport": "stdio"
+            }))
+            .unwrap();
+        let plugin_id = id
+            .strip_prefix("plugin:")
+            .and_then(|id| id.split(':').next())
+            .unwrap_or(id);
+        server.plugin_process = Some(crate::plugin_process_policy::PluginProcessIdentity::new(
+            plugin_id.to_string(),
+            held.parent().unwrap().to_path_buf(),
+            held.parent().unwrap().join("data"),
+        ));
+        server
+    }
+
+    #[cfg(windows)]
+    async fn wait_for_file(path: &std::path::Path) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn package_replacement_releases_target_locks_and_excludes_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        let held = package.join("held.txt");
+        let ready = temp.path().join("ready.txt");
+        let other_held = temp.path().join("other-held.txt");
+        let other_ready = temp.path().join("other-ready.txt");
+        let runtime = crate::OpenAgentRuntime::builder(Config::default())
+            .build()
+            .unwrap()
+            .runtime;
+        let servers = [
+            locking_server("plugin:cua-driver:tools", &held, &ready),
+            locking_server(
+                "cua-driver",
+                &package.join("reserved.txt"),
+                &temp.path().join("reserved-ready.txt"),
+            ),
+            locking_server("plugin:cua-driver-extra:tools", &other_held, &other_ready),
+        ];
+        let launch = crate::plugin_process_policy::PluginProcessLaunch::new(
+            crate::permissions::PermissionProfile::disabled(),
+            None,
+            None,
+        );
+        *runtime.state().mcp_join_handles.lock().await =
+            crate::mcp::connect_mcp_servers(&servers, Some(&launch));
+        wait_for_file(&ready).await;
+        wait_for_file(&temp.path().join("reserved-ready.txt")).await;
+        wait_for_file(&other_ready).await;
+        assert!(std::fs::rename(&package, temp.path().join("before")).is_err());
+        let backup = temp.path().join("backup");
+        mutate_plugin_package(runtime.state(), "cua-driver", async {
+            assert!(runtime.state().mcp_join_handles.try_lock().is_err());
+            assert!(std::fs::remove_file(&other_held).is_err());
+            std::fs::rename(&package, &backup).map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(backup.join("held.txt").exists());
+        let mut connections = runtime.state().mcp_join_handles.lock().await;
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].server_id(), "plugin:cua-driver-extra:tools");
+        connections.pop().unwrap().shutdown().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failed_update_reconnects_the_installed_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = agent_plugins::AgentPluginRoots::under(temp.path());
+        let package = roots.packages.join("update-fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            r#"{"name":"update-fixture","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let held = package.join("held.txt");
+        let ready = temp.path().join("ready.txt");
+        let server = locking_server("plugin:update-fixture:tools", &held, &ready);
+        std::fs::write(package.join("mcp.json"), serde_json::json!({
+            "$schema": agent_plugins::MCP_SCHEMA_1_0,
+            "mcpServers": {"tools": {"type": "stdio", "command": server.command, "args": server.args}}
+        }).to_string()).unwrap();
+        let data = roots.data.join("update-fixture/state.txt");
+        std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::fs::write(&data, "keep me").unwrap();
+        let mut config = Config::default();
+        config.permission_profile = crate::permissions::PermissionProfile::disabled();
+        let runtime = crate::OpenAgentRuntime::builder(config)
+            .agent_plugin_roots(roots)
+            .build()
+            .unwrap()
+            .runtime;
+        let launch = runtime.state().plugin_process_launch().await;
+        *runtime.state().mcp_join_handles.lock().await =
+            crate::mcp::connect_mcp_servers(&[server], Some(&launch));
+        wait_for_file(&ready).await;
+        std::fs::remove_file(&ready).unwrap();
+        let error = update_agent_plugin(runtime.state(), "update-fixture".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Agent Plugin does not declare a GitHub repository");
+        wait_for_file(&ready).await;
+        assert!(
+            std::fs::remove_file(&held).is_err(),
+            "old package must be running again"
+        );
+        assert_eq!(std::fs::read_to_string(data).unwrap(), "keep me");
+        assert!(package.join("plugin.json").exists());
+        let mut connections = runtime.state().mcp_join_handles.lock().await;
+        assert_eq!(connections.len(), 1);
+        connections.pop().unwrap().shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn native_daemon_resolution_requires_live_grant_and_enablement() {
