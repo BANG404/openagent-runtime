@@ -634,6 +634,7 @@ impl Tool for DispatchRoleTool {
                     reasoning_effort_override: None,
                     run_guard: None,
                     plugin_message: None,
+                    control_tag: None,
                     plugin_owned: false,
                 },
             )

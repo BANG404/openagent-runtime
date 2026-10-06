@@ -27,6 +27,7 @@ pub mod state;
 pub mod structured_output;
 pub mod sub_agent;
 pub mod terminal;
+mod terminal_hooks;
 pub mod tool_approval;
 pub mod tools;
 pub mod tracing_setup;

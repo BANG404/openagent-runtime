@@ -591,6 +591,64 @@ async fn child_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
     }
 }
 
+/// One ordinary Agent turn seeded by a Runtime terminal hook. Scheduling and
+/// branch-head resolution happen under the same guard as user submissions.
+pub(crate) async fn run_terminal_wake(
+    runtime: Arc<OpenAgentRuntime>,
+    conv_id: String,
+    branch_id: Option<String>,
+    parent_checkpoint_id: Option<String>,
+    text: String,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    cancellation: Arc<crate::state::ChatCancellation>,
+) -> Result<(), String> {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let user = ChatMessageRecord {
+        id: user_id.clone(),
+        conv_id: conv_id.clone(),
+        checkpoint_id: None,
+        role: "user".into(),
+        content: text.clone(),
+        items: None,
+        aborted: false,
+        timestamp: now_millis(),
+        first_token_at: None,
+        completed_at: None,
+        system_prompt: None,
+        tools: None,
+        tags: vec![AgentMessageTag::TerminalWake],
+        plugin_tags: Vec::new(),
+    };
+    send_chat_message_inner_with_profile(
+        runtime.clone(),
+        runtime.state(),
+        conv_id,
+        "terminal_hook",
+        text,
+        parent_checkpoint_id,
+        branch_id,
+        Vec::new(),
+        Vec::new(),
+        None,
+        BackendChatMessagePersistence {
+            user_msg: Some(user),
+            assistant_msg_id: Some(uuid::Uuid::new_v4().to_string()),
+        },
+        Some(user_id),
+        None,
+        None,
+        ChatRunProfile {
+            run_guard: Some(guard),
+            cancellation: Some(cancellation),
+            control_tag: Some(AgentMessageTag::TerminalWake),
+            schedule_flash_agents: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Start a real, isolated conversation that exercises the boundary between a
 /// completed tool result and the next agent completion request.
 pub async fn create_context_compaction_diagnostic(

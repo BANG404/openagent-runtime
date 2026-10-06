@@ -304,6 +304,7 @@ fn is_user_authored_text_message(message: &CheckpointMessage) -> bool {
                     | AgentMessageTag::GoalContinuation
                     | AgentMessageTag::GraphContinuation
                     | AgentMessageTag::GraphNodeContinuation
+                    | AgentMessageTag::TerminalWake
             )
         })
 }
@@ -662,6 +663,7 @@ pub enum AgentMessageTag {
     QueuedUserMessage,
     ChatGroupMention,
     TerminalPoll,
+    TerminalWake,
     PluginFlowBootstrap,
     PluginFlowContinuation,
     GoalBootstrap,
@@ -708,7 +710,8 @@ impl AgentMessageTag {
             | Self::GraphContinuation
             | Self::GraphNodeBootstrap
             | Self::GraphNodeContinuation
-            | Self::TerminalPoll => AgentMessageVisibility {
+            | Self::TerminalPoll
+            | Self::TerminalWake => AgentMessageVisibility {
                 user_visible: false,
                 model_visible: true,
             },
@@ -728,6 +731,7 @@ impl AgentMessageTag {
             Self::QueuedUserMessage => "queued_user_message",
             Self::ChatGroupMention => "chat_group_mention",
             Self::TerminalPoll => "terminal_poll",
+            Self::TerminalWake => "terminal_wake",
             Self::PluginFlowBootstrap => "plugin_flow_bootstrap",
             Self::PluginFlowContinuation => "plugin_flow_continuation",
             Self::GoalBootstrap => "goal_bootstrap",

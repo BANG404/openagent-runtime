@@ -18,6 +18,7 @@ pub(crate) struct ChatRunStartedEvent {
     pub role_id: Option<String>,
     pub source: &'static str,
     pub is_new: bool,
+    pub user_visible: bool,
 }
 
 /// Announce a turn that was started outside the desktop composer.
@@ -50,7 +51,11 @@ pub(crate) async fn emit_chat_run_started(
             "chat-run-started",
             ChatRunStartedEvent {
                 conv_id: conversation.id,
-                message: message.to_string(),
+                message: if source == "terminal_hook" {
+                    String::new()
+                } else {
+                    message.to_string()
+                },
                 msg_id: msg_id.to_string(),
                 asst_msg_id: asst_msg_id.to_string(),
                 workspace: conversation.workspace,
@@ -65,6 +70,7 @@ pub(crate) async fn emit_chat_run_started(
                 role_id: conversation.role_id,
                 source,
                 is_new,
+                user_visible: source != "terminal_hook",
             },
         )
         .map_err(|error| error.to_string())
@@ -1473,6 +1479,8 @@ pub(crate) struct ChatRunProfile {
     /// when a continuation is needed; the Runtime only records its message
     /// with the declared audience projection and runs the ordinary Agent turn.
     pub(crate) plugin_message: Option<PluginMessageProfile>,
+    /// Runtime-owned provider control input, with its durable audience tag.
+    pub(crate) control_tag: Option<AgentMessageTag>,
     /// Marks a turn submitted through the generic plugin bridge. Package-owned
     /// child branches remain background branches unless the package explicitly
     /// activates one through `branch.active.set`.
@@ -1498,6 +1506,7 @@ impl Default for ChatRunProfile {
             reasoning_effort_override: None,
             run_guard: None,
             plugin_message: None,
+            control_tag: None,
             plugin_owned: false,
         }
     }

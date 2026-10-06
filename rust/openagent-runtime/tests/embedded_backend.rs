@@ -17,6 +17,194 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 #[derive(Clone, Default)]
+struct TerminalWakeModel {
+    requests: Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+#[model_backend]
+impl ModelBackend for TerminalWakeModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        Ok(ModelCompletionResponse {
+            choice: ModelContent::one(ModelAssistantContent::text("wake completed")),
+            usage: openagent_runtime::model::ModelUsage::new(),
+            raw_response: ModelResponse::without_usage(serde_json::json!({})),
+            message_id: None,
+        })
+    }
+    async fn stream(
+        &self,
+        _model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        self.requests
+            .lock()
+            .await
+            .push(serde_json::to_string(&request.chat_history).unwrap());
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter([
+                Ok(ModelStreamChoice::Message("wake completed".into())),
+                Ok(ModelStreamChoice::FinalResponse(
+                    ModelResponse::without_usage(serde_json::json!({})),
+                )),
+            ]),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user_input() {
+    use openagent_runtime::terminal::{ExecCommandArgs, ExecCommandOutput, ExecCommandTool};
+    use openagent_runtime::tools::{ACTIVE_BRANCH_ID, ACTIVE_CONV_ID};
+    use rig::tool::Tool;
+    for event in ["exit", "output"] {
+        let backend = TerminalWakeModel::default();
+        let requests = backend.requests.clone();
+        let storage = tempfile::tempdir().unwrap();
+        let workspace = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runtime = OpenAgentRuntime::builder(embedded_config())
+            .model_backend("host-provider", backend)
+            .workspace(&workspace)
+            .sqlite_store(storage.path())
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        let conv_id = format!("terminal-hook-{event}");
+        runtime
+            .facade()
+            .create_conversation(CreateConversationRequest {
+                id: conv_id.clone(),
+                title: "Terminal hook".into(),
+                workspace,
+                parent_conv_id: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        runtime
+            .facade()
+            .submit_agent_input(AgentInputRequest {
+                conv_id: conv_id.clone(),
+                text: "seed".into(),
+                parent_checkpoint_id: None,
+                branch_id: None,
+                attachments: Vec::new(),
+                contexts: Vec::new(),
+                model_binding: None,
+                user_message_id: None,
+                assistant_message_id: None,
+            })
+            .await
+            .unwrap();
+        let state = runtime.state();
+        let guard = state.conversation_run_locks.acquire(&conv_id).await;
+        let mut events = runtime.subscribe();
+        let command = if cfg!(windows) {
+            "Write-Output 'rea'; Start-Sleep -Milliseconds 200; Write-Output 'dy'; Start-Sleep -Milliseconds 200"
+        } else {
+            "printf 'rea\\n'; sleep 0.2; printf 'dy\\n'; sleep 0.2"
+        };
+        let args: ExecCommandArgs = serde_json::from_value(serde_json::json!({
+            "cmd": command, "yield_time_ms": 0,
+            "hooks": [{"event": event, "pattern": "rea\\s+dy", "message": "INTERNAL_TERMINAL_WAKE"}]
+        }))
+        .unwrap();
+        let tool = ExecCommandTool {
+            config: state.config.clone(),
+            workspace: state.current_workspace.clone(),
+            sessions: state.terminal_sessions.clone(),
+            runtime_handle: state.runtime_handle.clone(),
+            approval_grants: state.terminal_approval_grants.clone(),
+            process_sandbox: None,
+        };
+        let result = ACTIVE_CONV_ID
+            .scope(
+                conv_id.clone(),
+                ACTIVE_BRANCH_ID.scope(None, tool.call(&mut rig::tool::ToolContext::new(), args)),
+            )
+            .await
+            .unwrap();
+        let result: ExecCommandOutput = serde_json::from_str(&result).unwrap();
+        assert!(
+            !result.temporary,
+            "hook mode must let the Agent stop polling"
+        );
+        assert!(result.session_id.is_some());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            requests.lock().await.len(),
+            1,
+            "wake must queue behind the current turn"
+        );
+        drop(guard);
+        let mut announced = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "chat-run-started" {
+                    assert_eq!(event.payload["user_visible"], false);
+                    assert_eq!(event.payload["message"], "");
+                    announced = true;
+                }
+                if event.name == "chat-done" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(announced);
+        let requests = requests.lock().await;
+        assert_eq!(
+            requests.len(),
+            2,
+            "one-shot hook must make exactly one wake request"
+        );
+        assert!(requests[1].contains("INTERNAL_TERMINAL_WAKE"));
+        assert!(requests[1].contains("rea"));
+        let snapshot = state
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&conv_id)
+            .cloned()
+            .unwrap();
+        let hidden = snapshot
+            .messages
+            .iter()
+            .find(|message| {
+                message
+                    .tags
+                    .contains(&openagent_runtime::checkpoint::AgentMessageTag::TerminalWake)
+            })
+            .unwrap();
+        assert_eq!(hidden.role, "user");
+        assert!(!hidden.tags[0].visibility().user_visible);
+        assert!(hidden.tags[0].visibility().model_visible);
+        assert_eq!(
+            openagent_runtime::checkpoint::checkpoint_user_authored_texts(&snapshot.messages),
+            vec!["seed"]
+        );
+        assert_eq!(
+            runtime
+                .facade()
+                .renderable_checkpoints(conv_id)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[derive(Clone, Default)]
 struct HostModel {
     requests: Arc<AtomicUsize>,
 }
