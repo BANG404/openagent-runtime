@@ -301,13 +301,14 @@ desktop access.
   Marketplace Git runs without an interactive console or credential prompt;
   cancellation kills the launched command instead of leaving it running after
   the install timeout.
-- Uninstall drains and awaits only the target package's MCP connections before
-  touching its files. Stdio cleanup has a separately awaited process completion
+- Update and uninstall drain and await only the target package's MCP connections
+  before touching its files. Stdio cleanup has a separately awaited process completion
   signal, including cancelled initialization and aborted connection tasks; a
   finished connection task alone does not prove Windows file locks were released.
-  It holds the MCP reload lock through deletion so a settings
-  refresh cannot remount that package between shutdown and removal. A failed
-  removal refreshes connections so a remaining package can recover. Persistent
+  They hold the MCP reload lock through replacement or deletion so a settings
+  refresh cannot remount that package during the mutation. A failed shutdown,
+  download, validation, replacement or removal refreshes connections so the
+  remaining package can recover while preserving the original error. Persistent
   `plugin-data` is retained. Hosts stop their own declared daemons before sending
   a package removal or replacement to Runtime.
   Direct plugin tool calls clone their live peer and release the connection
