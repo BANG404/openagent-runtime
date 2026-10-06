@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod context_compaction;
 pub mod conversation_memory;
+pub mod conversation_ui;
 pub mod embedding;
 pub mod mcp;
 pub mod mcp_oauth;

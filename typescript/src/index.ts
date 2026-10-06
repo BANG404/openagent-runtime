@@ -63,6 +63,8 @@ export type {
   ChatTaskUsage,
   CheckpointMetadataFields,
   CheckpointMessage,
+  ConversationUi,
+  ConversationUiComponent,
   CheckpointTurnMetadata,
   CheckpointTurnStatus,
   ContextCompactionStage,

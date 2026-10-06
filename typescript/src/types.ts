@@ -94,6 +94,7 @@ export interface AgentPluginInstallProgress {
 }
 
 export interface AgentPluginSummary {
+  ui_components?: ConversationUiComponent[];
   mcp_tool_mode?: "direct" | "relay";
   i18n?: AgentPluginI18n | null;
   id: string;
@@ -291,7 +292,7 @@ export interface CheckpointMetadataFields {
 
 export interface CheckpointMessage {
   id: string;
-  role: "user" | "assistant" | "system";
+  role: "user" | "assistant" | "system" | "ui";
   content: Array<Record<string, unknown>>;
   items?: string | null;
   status: "completed" | "aborted";
@@ -307,6 +308,7 @@ export interface CheckpointMessage {
 }
 
 export interface CheckpointData {
+  format_version?: number;
   messages: CheckpointMessage[];
   file_change_ids: string[];
   phase: "before_completion" | "interrupted" | "final_completed" | "final_cancelled" | "final_failed" | null;
@@ -315,6 +317,23 @@ export interface CheckpointData {
     kind: "goal" | "graph" | "plugin";
     state: Record<string, unknown>;
   };
+}
+
+/** Durable conversation presentation, excluded from model input. */
+export interface ConversationUi {
+  version: number;
+  component: string;
+  props: Record<string, unknown>;
+  fallback: string;
+  plugin_id?: string | null;
+  entry?: string | null;
+}
+
+export interface ConversationUiComponent {
+  id: string;
+  version: number;
+  title: string;
+  entry: string;
 }
 
 export interface RenderableCheckpoint {

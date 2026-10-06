@@ -1084,6 +1084,20 @@ async fn desktop_product_operation(
                     super::read_agent_plugin_asset(runtime_state, plugin_id, entry).await?,
                 )
             }
+            "set_conversation_ui_props" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let branch_id = desktop_operation_arg(&request.args, "branchId")?;
+                let message_id = desktop_operation_arg(&request.args, "messageId")?;
+                let props = desktop_operation_arg(&request.args, "props")?;
+                super::set_conversation_ui_props(
+                    &state.runtime,
+                    conv_id,
+                    branch_id,
+                    message_id,
+                    props,
+                )
+                .await
+            }
             "save_agent_role" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
                 let name = desktop_operation_arg(&request.args, "name")?;
@@ -3295,7 +3309,7 @@ async fn load_conversation_state(state: &AppState, conv_id: &str) -> RemoteConve
             snapshot
                 .messages
                 .iter()
-                .filter(|message| message.role == "user" || message.role == "assistant")
+                .filter(|message| matches!(message.role.as_str(), "user" | "assistant" | "ui"))
                 .cloned()
                 .collect()
         })

@@ -268,6 +268,7 @@ pub struct AgentPluginCommand {
 /// type here, and a positional list stops being readable at this length.
 #[derive(Debug, Default)]
 struct OpenAgentExtensions {
+    ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
@@ -661,6 +662,7 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    pub ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     pub mcp_tool_mode: McpToolMode,
     pub i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     pub id: String,
@@ -700,6 +702,7 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,
     mcp_tool_modes: BTreeMap<String, McpToolMode>,
@@ -731,6 +734,7 @@ fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAgentPlugin {
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            ui_components: Vec::new(),
             mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: id.clone(),
@@ -788,7 +792,7 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Result<Option<String>
         .transpose()
 }
 
-fn component_path(value: &str) -> bool {
+pub(crate) fn component_path(value: &str) -> bool {
     let path = Path::new(value);
     !value.is_empty()
         && !value.contains(':')
@@ -975,6 +979,11 @@ fn parse_openagent_extensions(
         }
     }
     let mut sidebar_views = Vec::new();
+    let ui_components = crate::conversation_ui::parse_components(
+        openagent.get("ui_components"),
+        plugin_name,
+        warnings,
+    );
     if let Some(value) = openagent.get("sidebar") {
         let entries = match value.as_array() {
             Some(entries) => entries.as_slice(),
@@ -1123,6 +1132,7 @@ fn parse_openagent_extensions(
             let Some(entry) = value.as_object() else {
                 warnings.push("Disabled plugin daemon: expected an object".to_string());
                 return OpenAgentExtensions {
+                    ui_components,
                     capabilities,
                     commands,
                     message_policies,
@@ -1185,6 +1195,7 @@ fn parse_openagent_extensions(
         }
     };
     OpenAgentExtensions {
+        ui_components,
         capabilities,
         commands,
         message_policies,
@@ -1717,6 +1728,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
 
     let mut extension_warnings = Vec::new();
     let OpenAgentExtensions {
+        ui_components,
         capabilities,
         commands,
         message_policies,
@@ -1768,6 +1780,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        ui_components,
         plugin_protocol,
         mcp_tool_mode: value
             .pointer("/extensions/openagent/mcp_tool_mode")
@@ -2515,6 +2528,20 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             }
         })
         .collect::<Vec<_>>();
+    let ui_components = manifest
+        .ui_components
+        .into_iter()
+        .filter(|component| {
+            let valid = contained_file(&root, &root.join(&component.entry));
+            if !valid {
+                warnings.push(format!(
+                    "Skipped conversation UI '{}': entry missing or outside plugin root",
+                    component.id
+                ));
+            }
+            valid
+        })
+        .collect();
     let automation_hooks = manifest
         .automation_hooks
         .into_iter()
@@ -2562,6 +2589,7 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        ui_components,
         mcp_tool_mode: manifest.mcp_tool_mode,
         i18n: manifest.i18n,
         id: manifest.name.clone(),
@@ -2629,6 +2657,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
     builtin_plugin_registry()
         .iter()
         .map(|plugin| AgentPluginSummary {
+            ui_components: Vec::new(),
             mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: plugin.id.to_string(),

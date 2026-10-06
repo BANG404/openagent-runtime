@@ -326,7 +326,7 @@ pub fn checkpoint_user_authored_texts(messages: &[CheckpointMessage]) -> Vec<Str
 }
 
 /// The payload stored in checkpoints.checkpoint (JSON-serialized).
-const CURRENT_CHECKPOINT_FORMAT_VERSION: u32 = 1;
+const CURRENT_CHECKPOINT_FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct CheckpointData {
@@ -347,6 +347,9 @@ pub struct CheckpointData {
 pub fn finalize_cancelled_checkpoint(data: &mut CheckpointData, completed_at: i64) {
     data.phase = Some(CheckpointPhase::FinalCancelled);
     for message in data.messages.iter_mut().rev() {
+        if message.role == "ui" {
+            continue;
+        }
         if message.role != "assistant" {
             break;
         }
@@ -431,6 +434,7 @@ impl<'de> Deserialize<'de> for CheckpointData {
         normalize_context_compaction_boundaries(&mut messages);
         normalize_loaded_checkpoint_provider_metadata(&mut messages);
         normalize_builtin_plugin_messages(&mut messages);
+        crate::conversation_ui::normalize_legacy_ui(&mut messages);
         ensure_unique_checkpoint_message_ids(&mut messages);
         Ok(Self {
             messages,
@@ -617,6 +621,19 @@ pub(crate) fn append_serializable_message(
     message: SerializableMessage,
 ) {
     let mut incoming = CheckpointMessage::from_provider(message);
+    if incoming.tags.contains(&AgentMessageTag::ContextCompaction)
+        && !(incoming.role == "user"
+            && messages.last().is_some_and(|previous| {
+                previous.role == "system"
+                    && previous.tags.contains(&AgentMessageTag::ContextCompaction)
+            }))
+    {
+        messages.push(crate::conversation_ui::ui_message(
+            uuid::Uuid::new_v4().to_string(),
+            crate::conversation_ui::ConversationUi::compaction(),
+            incoming.timestamp,
+        ));
+    }
     if let Some(previous) = messages
         .last_mut()
         .filter(|previous| previous.role == "assistant" && incoming.role == "assistant")
@@ -968,6 +985,10 @@ pub fn is_text_user_message(message: &SerializableMessage) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum SerializableContent {
+    #[serde(rename = "ui")]
+    Ui {
+        ui: crate::conversation_ui::ConversationUi,
+    },
     #[serde(rename = "text")]
     Text { text: String },
     /// Provider-only metadata carried by a user message. It is converted to a
@@ -1479,7 +1500,8 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
     messages
         .iter()
         .filter(|message| {
-            !(message.content.is_empty() && message.items.is_some())
+            message.role != "ui"
+                && !(message.content.is_empty() && message.items.is_some())
                 && !message.content.iter().any(|content| {
                     matches!(
                         content,
@@ -1496,7 +1518,12 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
         })
         .filter_map(|message| {
             let tag = message.tags.first().copied();
-            let mut content = message.content.clone();
+            let mut content = message
+                .content
+                .iter()
+                .filter(|part| !matches!(part, SerializableContent::Ui { .. }))
+                .cloned()
+                .collect::<Vec<_>>();
             if message.role == "user" {
                 if let Some(metadata) = message.metadata.clone() {
                     content.insert(0, SerializableContent::ProviderMetadata { metadata });
@@ -3072,13 +3099,18 @@ mod checkpoint_message_tests {
         );
         let restored: CheckpointData =
             serde_json::from_str(&encoded).expect("deserialize checkpoint");
-        assert_eq!(restored.messages.len(), 3);
+        assert_eq!(restored.messages.len(), 4);
         assert_eq!(restored.messages[0].id, "original-user-id");
-        assert_ne!(restored.messages[2].id, restored.messages[0].id);
+        assert_eq!(restored.messages[1].role, "ui");
+        assert_ne!(restored.messages[3].id, restored.messages[0].id);
         assert_eq!(
-            restored.messages[2].tags,
+            restored.messages[3].tags,
             vec![AgentMessageTag::ContextCompaction]
         );
+        assert_eq!(checkpoint_agent_messages(&restored.messages).len(), 3);
+        let second: CheckpointData =
+            serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(second.messages.len(), 4, "normalization is idempotent");
     }
 
     #[test]

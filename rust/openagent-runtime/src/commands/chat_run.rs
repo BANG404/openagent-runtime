@@ -738,6 +738,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     .with_select_active_tip(select_active_tip)
     .with_assistant_message_id(backend_persistence.assistant_msg_id.clone())
     .with_provider_roles(provider_roles.clone());
+    let _ui_writer = crate::conversation_ui::ActiveUiWriter::register(
+        state.active_ui_writers.clone(),
+        conv_id.clone(),
+        prompt_checkpoint_writer.clone(),
+    );
     let preflight_compaction_needed = if config.context_compaction_enabled {
         let runtime_messages = stored_history
             .iter()

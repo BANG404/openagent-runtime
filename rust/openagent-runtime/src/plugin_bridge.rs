@@ -279,6 +279,8 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "branch.head.set"
                 | "branch.active.set"
                 | "conversation.flow.set"
+                | "conversation.ui.set"
+                | "conversation.ui.capabilities"
                 | "agent.submit"
                 | "agent.wake"
                 | "roles.list"
@@ -679,6 +681,195 @@ async fn conversation_flow_set(
         "checkpoint_id": checkpoint_id,
         "persisted_in_active_run": false,
     }))
+}
+
+pub(crate) async fn conversation_ui_set(
+    runtime: &Arc<OpenAgentRuntime>,
+    args: &Value,
+    plugin: &str,
+) -> Result<Value, String> {
+    let conv_id = required_string(args, "conv_id")?;
+    let branch_id = required_string(args, "branch_id")?;
+    let local_id = required_string(args, "id")?;
+    if !crate::agent_plugins::is_plugin_name(&local_id) {
+        return Err("Conversation UI requires a stable local record id".into());
+    }
+    if !crate::config::agent_plugin_enabled(&*runtime.state().config.lock().await, plugin) {
+        return Err("Agent Plugin is disabled".into());
+    }
+    let envelope = args
+        .get("ui")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "conversation.ui.set requires an object ui".to_string())?;
+    if envelope.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "version" | "component" | "props" | "fallback" | "plugin_id" | "entry"
+        )
+    }) {
+        return Err("Unknown conversation UI field".into());
+    }
+    let mut ui: crate::conversation_ui::ConversationUi = serde_json::from_value(
+        args.get("ui")
+            .cloned()
+            .ok_or_else(|| "conversation.ui.set requires ui".to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    ui.validate_shape()?;
+    if ui.plugin_id.as_deref().is_some_and(|id| id != plugin) || ui.entry.is_some() {
+        return Err("Conversation UI owner and entry are assigned by Runtime".into());
+    }
+    ui.plugin_id = Some(plugin.to_string());
+    let roots = runtime
+        .state()
+        .agent_plugin_roots
+        .as_ref()
+        .ok_or_else(|| "Plugin roots unavailable".to_string())?;
+    let packages = crate::agent_plugins::load_installed_plugins(&roots.packages, &roots.data).await;
+    let package = packages
+        .iter()
+        .find(|package| package.summary.id == plugin && package.summary.error.is_none())
+        .ok_or_else(|| "Agent Plugin is not installed or invalid".to_string())?;
+    if !matches!(ui.component.as_str(), "builtin.divider" | "builtin.notice") {
+        let component = package
+            .summary
+            .ui_components
+            .iter()
+            .find(|component| component.id == ui.component && component.version == ui.version)
+            .ok_or_else(|| {
+                "Conversation UI component is not declared by this plugin".to_string()
+            })?;
+        ui.entry = Some(component.entry.clone());
+    }
+    ui.validate_shape()?;
+    let id = format!("plugin:{plugin}:ui:{local_id}");
+    // Taking the ordinary run guard makes the idle write mutually exclusive
+    // with a new Agent turn. An active write uses that turn's serialized writer.
+    let checkpoint_id = match runtime
+        .state()
+        .conversation_run_locks
+        .try_acquire(&conv_id)
+        .await
+    {
+        Ok(_guard) => {
+            let memory_guard = runtime.state().conversation_memory.lock().await;
+            let memory = memory_guard
+                .as_ref()
+                .ok_or_else(|| "Conversation storage unavailable".to_string())?;
+            let branch = memory
+                .get_branches(conv_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|branch| branch.id == branch_id)
+                .ok_or_else(|| "Conversation branch not found".to_string())?;
+            let parent = branch
+                .head_checkpoint_id
+                .clone()
+                .or(branch.forked_from_checkpoint_id.clone());
+            let (mut data, mut metadata) = if let Some(head) = parent.clone() {
+                memory
+                    .get_checkpoint(head)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map(|(meta, data)| {
+                        (
+                            data,
+                            serde_json::from_str::<Value>(&meta.metadata)
+                                .unwrap_or_else(|_| json!({"step": 0, "tools_used": []})),
+                        )
+                    })
+                    .ok_or_else(|| "Conversation checkpoint not found".to_string())?
+            } else {
+                (
+                    CheckpointData {
+                        messages: vec![],
+                        file_change_ids: vec![],
+                        phase: None,
+                        flow: None,
+                    },
+                    json!({"step": 0, "tools_used": []}),
+                )
+            };
+            crate::conversation_ui::set_ui_message(
+                &mut data.messages,
+                id.clone(),
+                ui,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            let active_tip = memory
+                .get_active_branch_tip(conv_id.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let selected = match active_tip.as_deref() {
+                Some(tip) => branch.head_checkpoint_id.as_deref() == Some(tip),
+                None => {
+                    branch.parent_branch_id.is_none() && branch.forked_from_checkpoint_id.is_none()
+                }
+            };
+            let checkpoint_id = uuid::Uuid::new_v4().to_string();
+            if !metadata.is_object() {
+                metadata = json!({"step": 0, "tools_used": []});
+            }
+            metadata["plugin_ui"] = json!(true);
+            metadata["plugin_id"] = json!(plugin);
+            let metadata = serde_json::to_string(&metadata).unwrap();
+            memory
+                .create_checkpoint(
+                    conv_id.clone(),
+                    checkpoint_id.clone(),
+                    parent,
+                    metadata,
+                    &data,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            memory
+                .set_branch_head(branch_id.clone(), checkpoint_id.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            if selected {
+                memory
+                    .set_active_branch_tip(conv_id.clone(), checkpoint_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            drop(memory_guard);
+            if selected {
+                runtime
+                    .state()
+                    .conversation_snapshots
+                    .lock()
+                    .await
+                    .insert(conv_id.clone(), data);
+            }
+            checkpoint_id
+        }
+        Err(()) => {
+            let writer = runtime
+                .state()
+                .active_ui_writers
+                .lock()
+                .unwrap()
+                .get(&conv_id)
+                .map(|(_, writer)| writer.clone())
+                .ok_or_else(|| {
+                    "Conversation turn is starting or finishing; retry the UI update".to_string()
+                })?;
+            writer
+                .set_conversation_ui(&branch_id, id.clone(), ui)
+                .await?
+        }
+    };
+    runtime
+        .state()
+        .events
+        .emit(
+            "chat-checkpoint",
+            json!({"conv_id": conv_id, "branch_id": branch_id, "checkpoint_id": checkpoint_id}),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(json!({"id": id, "checkpoint_id": checkpoint_id}))
 }
 
 async fn conversation_state(
@@ -1237,6 +1428,10 @@ async fn dispatch(
         "branch.head.set" => branch_set_head(runtime, &args).await,
         "branch.active.set" => branch_set_active(runtime, &args).await,
         "conversation.flow.set" => conversation_flow_set(runtime, &args, &plugin).await,
+        "conversation.ui.set" => conversation_ui_set(runtime, &args, &plugin).await,
+        "conversation.ui.capabilities" => Ok(
+            json!({"version": 1, "components": ["builtin.divider", "builtin.notice"], "max_bytes": 65536}),
+        ),
         "agent.submit" | "agent.wake" => {
             let (request, wait, hidden, flow) = parse_agent_input(&args, &operation, &plugin)?;
             let conv_id = request.conv_id.clone();
@@ -1322,6 +1517,189 @@ pub fn append_environment(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn conversation_ui_persists_idle_and_active_snapshots_with_branch_and_owner_isolation() {
+        use crate::checkpoint::{
+            checkpoint_agent_messages, CheckpointPhase, SerializableContent, SerializableMessage,
+        };
+        let storage = tempfile::tempdir().unwrap();
+        let roots = crate::agent_plugins::AgentPluginRoots::under(storage.path());
+        let package = roots.packages.join("ui-demo");
+        std::fs::create_dir_all(package.join("ui")).unwrap();
+        std::fs::write(package.join("ui/card.html"), "<p>Card</p>").unwrap();
+        std::fs::write(package.join("plugin.json"),serde_json::json!({"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"ui-demo","version":"1.0.0","extensions":{"openagent":{"ui_components":[{"id":"card","version":1,"title":"Card","entry":"ui/card.html"}]}}}).to_string()).unwrap();
+        let runtime = crate::OpenAgentRuntime::builder(crate::config::Config::default())
+            .agent_plugin_roots(roots)
+            .sqlite_store(storage.path().join("store"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        let created = super::create_conversation(
+            &runtime,
+            &serde_json::json!({"title":"UI test","workspace":""}),
+        )
+        .await
+        .unwrap();
+        let conv = created["conv_id"].as_str().unwrap().to_string();
+        let branch = created["branch_id"].as_str().unwrap().to_string();
+        let request = serde_json::json!({"conv_id":conv,"branch_id":branch,"id":"status","ui":{"version":1,"component":"plugin:ui-demo:card","props":{"count":1},"fallback":"Count: 1"}});
+        let first = super::conversation_ui_set(&runtime, &request, "ui-demo")
+            .await
+            .unwrap();
+        let first_ck = first["checkpoint_id"].as_str().unwrap().to_string();
+        let mut update = request.clone();
+        update["ui"]["props"]["count"] = serde_json::json!(2);
+        let second = super::conversation_ui_set(&runtime, &update, "ui-demo")
+            .await
+            .unwrap();
+        let second_ck = second["checkpoint_id"].as_str().unwrap().to_string();
+        assert_ne!(first_ck, second_ck);
+        let memory = runtime.state().conversation_memory.lock().await;
+        let memory_ref = memory.as_ref().unwrap();
+        let (_, old) = memory_ref
+            .get_checkpoint(first_ck.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let (meta, data) = memory_ref
+            .get_checkpoint(second_ck.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            meta.parent_checkpoint_id.as_deref(),
+            Some(first_ck.as_str())
+        );
+        assert_eq!(data.messages.len(), 1);
+        assert_eq!(data.messages[0].id, first["id"].as_str().unwrap());
+        assert_eq!(data.messages[0].timestamp, old.messages[0].timestamp);
+        assert!(checkpoint_agent_messages(&data.messages).is_empty());
+        let SerializableContent::Ui { ui } = &old.messages[0].content[0] else {
+            panic!("UI missing")
+        };
+        assert_eq!(ui.props["count"], 1, "older checkpoint stays immutable");
+        assert_eq!(
+            memory_ref
+                .get_active_branch_tip(conv.clone())
+                .await
+                .unwrap(),
+            Some(second_ck.clone())
+        );
+        drop(memory);
+        // A sibling update is durable but never selects that sibling.
+        let sibling=super::branch_create(&runtime,&serde_json::json!({"conv_id":conv,"parent_branch_id":branch,"forked_from_checkpoint_id":second_ck})).await.unwrap();
+        update["branch_id"] = sibling["id"].clone();
+        let sibling_ck = super::conversation_ui_set(&runtime, &update, "ui-demo")
+            .await
+            .unwrap();
+        assert_ne!(sibling_ck["checkpoint_id"], second["checkpoint_id"]);
+        assert_eq!(
+            runtime
+                .state()
+                .conversation_memory
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .get_active_branch_tip(conv.clone())
+                .await
+                .unwrap(),
+            Some(second_ck.clone())
+        );
+        // Run writes share the canonical writer and remain provider-independent.
+        let run_guard = runtime.state().conversation_run_locks.acquire(&conv).await;
+        let writer = crate::chat_lifecycle::PromptCheckpointWriter::new(
+            runtime.state().conversation_memory.clone(),
+            runtime.state().conversation_histories.clone(),
+            runtime.state().conversation_snapshots.clone(),
+            conv.clone(),
+            Some(second_ck),
+            Vec::new(),
+        )
+        .with_branch_id(Some(branch.clone()))
+        .with_assistant_message_id(Some("response".into()));
+        writer
+            .seed_initial_prompt(SerializableMessage::User {
+                content: vec![SerializableContent::Text {
+                    text: "Continue".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        let registration = crate::conversation_ui::ActiveUiWriter::register(
+            runtime.state().active_ui_writers.clone(),
+            conv.clone(),
+            writer.clone(),
+        );
+        assert!(
+            super::conversation_ui_set(&runtime, &update, "ui-demo")
+                .await
+                .is_err(),
+            "active writes cannot target a sibling"
+        );
+        update["branch_id"] = serde_json::json!(branch);
+        update["ui"]["props"]["count"] = serde_json::json!(3);
+        let active = super::conversation_ui_set(&runtime, &update, "ui-demo")
+            .await
+            .unwrap();
+        assert!(active["checkpoint_id"].is_string());
+        writer
+            .append_stream_message(SerializableMessage::Assistant {
+                id: None,
+                content: vec![SerializableContent::Text {
+                    text: "Done".into(),
+                }],
+                tag: None,
+            })
+            .await;
+        let (_, terminal, _) = writer
+            .persist_terminal_snapshot(CheckpointPhase::FinalCompleted, None, vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            terminal
+                .messages
+                .iter()
+                .filter(|message| message.role == "ui")
+                .count(),
+            1
+        );
+        let provider =
+            serde_json::to_string(&checkpoint_agent_messages(&terminal.messages)).unwrap();
+        assert!(provider.contains("Continue") && provider.contains("Done"));
+        assert!(!provider.contains("count") && !provider.contains("ui-demo"));
+        assert!(
+            super::conversation_ui_set(&runtime, &update, "ui-demo")
+                .await
+                .is_err(),
+            "terminal writer cannot revert lifecycle phase"
+        );
+        drop(registration);
+        drop(run_guard);
+        assert!(runtime.state().active_ui_writers.lock().unwrap().is_empty());
+        let mut invalid = update.clone();
+        invalid["ui"]["plugin_id"] = serde_json::json!("foreign");
+        assert!(super::conversation_ui_set(&runtime, &invalid, "ui-demo")
+            .await
+            .is_err());
+        invalid = update.clone();
+        invalid["ui"]["entry"] = serde_json::json!("ui/card.html");
+        assert!(super::conversation_ui_set(&runtime, &invalid, "ui-demo")
+            .await
+            .is_err());
+        runtime
+            .state()
+            .config
+            .lock()
+            .await
+            .agent_plugins_enabled
+            .insert("ui-demo".into(), false);
+        assert!(super::conversation_ui_set(&runtime, &update, "ui-demo")
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn mcp_bridge_uses_declared_ownership_and_live_user_policy() {
         let temp = tempfile::tempdir().unwrap();

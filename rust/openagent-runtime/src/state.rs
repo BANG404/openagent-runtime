@@ -335,6 +335,7 @@ pub struct AppState {
     /// updates use this to merge into the active run's snapshot without
     /// allowing a sibling branch to overwrite its in-memory state.
     pub active_run_branches: Arc<Mutex<HashMap<String, Option<String>>>>,
+    pub(crate) active_ui_writers: crate::conversation_ui::ActiveUiWriters,
     /// Serializes every canonical conversation transition. Ordinary runs must
     /// not overlap because their checkpoint writers share one in-memory
     /// snapshot, while multiple approval cards still need to resume in order.
@@ -419,6 +420,7 @@ impl AppState {
             conversation_histories: Arc::new(Mutex::new(HashMap::new())),
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),
             active_run_branches: Arc::new(Mutex::new(HashMap::new())),
+            active_ui_writers: Default::default(),
             conversation_run_locks: ConversationRunLocks::default(),
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             current_workspace,

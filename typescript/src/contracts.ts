@@ -464,6 +464,10 @@ export interface DesktopProductCommandMap {
     request: { plugin_id: string; entry: string };
     response: { content: string; mime: string };
   };
+  set_conversation_ui_props: {
+    request: { convId: string; branchId: string; messageId: string; props: Record<string, unknown> };
+    response: { id: string; checkpoint_id: string };
+  };
   save_agent_role: {
     request: {
       id: string | null;
@@ -652,6 +656,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "install_official_agent_plugin",
   "uninstall_agent_plugin",
   "read_agent_plugin_asset",
+  "set_conversation_ui_props",
   "save_agent_role",
   "delete_agent_role",
   "trigger_memory_agent",
