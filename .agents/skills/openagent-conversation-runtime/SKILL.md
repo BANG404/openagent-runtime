@@ -803,6 +803,10 @@ state transition over reconciliation or reconstruction heuristics.
   refused write by what the path holds, not by whether it exists: the outside
   control file is written by the parent first, so an existence check would fail
   on a correct run.
+  Run the Windows fixture in the signed-in user's interactive session. The
+  pinned backend targets `Winsta0`; Session 0 service execution can fail the
+  child before `main` with `0xC0000142`. Rerun the unchanged fixture in the
+  interactive session and retain its handshake and write-refusal assertions.
 
 ## Attachments and compatibility
 
