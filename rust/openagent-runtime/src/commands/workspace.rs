@@ -64,6 +64,12 @@ enum WorkspaceWindowRequest {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RemoteWorkspaceAction {
+    SetConversationUiProps {
+        conv_id: String,
+        branch_id: String,
+        message_id: String,
+        props: serde_json::Value,
+    },
     Submit {
         conv_id: String,
         text: String,

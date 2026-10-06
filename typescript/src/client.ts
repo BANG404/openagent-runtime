@@ -123,6 +123,13 @@ export class OpenAgentClient {
   restoreRemoteSession(): Promise<boolean> {
     return this.transport.request("gateway.restore_session", {});
   }
+  readConversationUiAsset(convId: string, plugin_id: string, entry: string) {
+    return this.transport.request("conversation.read_ui_asset", { convId, plugin_id, entry });
+  }
+
+  setConversationUiProps(request: DesktopProductCommandMap["set_conversation_ui_props"]["request"]) {
+    return this.transport.request("conversation.set_ui_props", request);
+  }
 
   pairRemoteGateway(code: string): Promise<void> {
     return this.transport.request("gateway.pair", { code });

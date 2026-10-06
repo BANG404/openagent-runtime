@@ -767,6 +767,14 @@ export interface OpenAgentOperationMap {
     request: { convId: string };
     response: RemoteConversationHistory;
   };
+  "conversation.read_ui_asset": {
+    request: { convId: string; plugin_id: string; entry: string };
+    response: { content: string; mime: string; document_url?: string };
+  };
+  "conversation.set_ui_props": {
+    request: DesktopProductCommandMap["set_conversation_ui_props"]["request"];
+    response: DesktopProductCommandMap["set_conversation_ui_props"]["response"];
+  };
   "conversation.switch_remote_branch": {
     request: { convId: string; checkpointId: string };
     response: void;

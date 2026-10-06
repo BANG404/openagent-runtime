@@ -11,6 +11,27 @@ function json(value, status = 200) {
 }
 
 describe("HttpTransport", () => {
+  test("conversation UI uses scoped routes with paired-session CSRF rather than desktop operations", async () => {
+    const calls = [];
+    const fetch = async (url, init = {}) => {
+      calls.push({ url, init });
+      if (url.endsWith("/api/session")) return json({ csrf: "ui-csrf", protocol_version: 2 });
+      if (url.endsWith("/ui/asset")) return json({ content: "<p>UI</p>", mime: "text/html", document_url: "/api/conversations/conv%2F1/ui/frame?plugin_id=demo&entry=ui%2Fcard.html" });
+      if (url.endsWith("/ui/state")) return json({ id: "ui-record", checkpoint_id: "saved" });
+      throw new Error(`unexpected request ${url}`);
+    };
+    const client = new OpenAgentClient(new HttpTransport({ baseUrl: "https://agent.test", fetch }));
+    await client.restoreRemoteSession();
+    await expect(client.readConversationUiAsset("conv/1", "demo", "ui/card.html"))
+      .resolves.toEqual({ content: "<p>UI</p>", mime: "text/html", document_url: "https://agent.test/api/conversations/conv%2F1/ui/frame?plugin_id=demo&entry=ui%2Fcard.html" });
+    await expect(client.setConversationUiProps({ convId: "conv/1", branchId: "branch", messageId: "ui-record", props: { count: 2 } }))
+      .resolves.toEqual({ id: "ui-record", checkpoint_id: "saved" });
+    for (const call of calls.slice(1)) {
+      expect(call.url).toContain("/api/conversations/conv%2F1/ui/");
+      expect(call.init.headers["x-openagent-csrf"]).toBe("ui-csrf");
+    }
+    expect(JSON.parse(calls[2].init.body)).toEqual({ branch_id: "branch", message_id: "ui-record", props: { count: 2 } });
+  });
   test("maps the shared SDK operations to the authenticated gateway API", async () => {
     const calls = [];
     const fetch = async (url, init = {}) => {

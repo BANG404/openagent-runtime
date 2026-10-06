@@ -353,6 +353,19 @@ struct WorkspacePathRequest {
 }
 
 #[derive(Deserialize)]
+struct ConversationUiAssetRequest {
+    plugin_id: String,
+    entry: String,
+}
+
+#[derive(Deserialize)]
+struct ConversationUiStateRequest {
+    branch_id: String,
+    message_id: String,
+    props: Value,
+}
+
+#[derive(Deserialize)]
 struct WorkspaceTextSnippetRequest {
     path: String,
     start_line: usize,
@@ -544,6 +557,18 @@ fn gateway_router(state: GatewayState) -> Router {
         .route("/api/desktop/health", get(desktop_health))
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/desktop/operations", post(desktop_product_operation))
+        .route(
+            "/api/conversations/{conv_id}/ui/asset",
+            post(conversation_ui_asset),
+        )
+        .route(
+            "/api/conversations/{conv_id}/ui/frame",
+            get(conversation_ui_frame),
+        )
+        .route(
+            "/api/conversations/{conv_id}/ui/state",
+            post(conversation_ui_state),
+        )
         .route(
             "/api/desktop/plugin-daemon-launch",
             post(desktop_plugin_daemon_launch),
@@ -2293,6 +2318,109 @@ async fn conversation_history(
     }))
 }
 
+async fn conversation_ui_asset(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<ConversationUiAssetRequest>,
+) -> Result<Json<Value>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let asset = load_conversation_ui_asset(&state, &conv_id, &request).await?;
+    let document_url = format!(
+        "/api/conversations/{}/ui/frame?plugin_id={}&entry={}",
+        percent_encoding::utf8_percent_encode(&conv_id, percent_encoding::NON_ALPHANUMERIC),
+        percent_encoding::utf8_percent_encode(
+            &request.plugin_id,
+            percent_encoding::NON_ALPHANUMERIC
+        ),
+        percent_encoding::utf8_percent_encode(&request.entry, percent_encoding::NON_ALPHANUMERIC)
+    );
+    Ok(Json(
+        serde_json::json!({"content":asset.content,"mime":asset.mime,"document_url":document_url}),
+    ))
+}
+
+async fn load_conversation_ui_asset(
+    state: &GatewayState,
+    conv_id: &str,
+    request: &ConversationUiAssetRequest,
+) -> Result<crate::agent_plugins::AgentPluginAsset, GatewayError> {
+    conversation_route(&state, &conv_id).await?;
+    let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
+    if !snapshot.messages.iter().any(|message| {
+        message.role == "ui"
+            && message.content.iter().any(|part| {
+                matches!(part,
+            crate::checkpoint::SerializableContent::Ui { ui }
+                if ui.plugin_id.as_deref() == Some(request.plugin_id.as_str())
+                    && ui.entry.as_deref() == Some(request.entry.as_str()))
+            })
+    }) {
+        return Err(GatewayError::forbidden(
+            "Component is not part of this conversation",
+        ));
+    }
+    super::read_agent_plugin_asset(
+        state.runtime.state(),
+        request.plugin_id.clone(),
+        request.entry.clone(),
+    )
+    .await
+    .map_err(GatewayError::bad_request)
+}
+
+async fn conversation_ui_frame(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    axum::extract::Query(request): axum::extract::Query<ConversationUiAssetRequest>,
+) -> Result<Response, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let asset = load_conversation_ui_asset(&state, &conv_id, &request).await?;
+    let mut response = axum::response::Html(asset.content).into_response();
+    response.headers_mut().insert("content-security-policy", HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'; sandbox allow-scripts"));
+    response
+        .headers_mut()
+        .insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+    Ok(response)
+}
+
+async fn conversation_ui_state(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(request): Json<ConversationUiStateRequest>,
+) -> Result<Json<Value>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let result = if matches!(
+        state.workspace_authorization,
+        WorkspaceAuthorization::RuntimeSelected
+    ) {
+        super::set_conversation_ui_props(
+            &state.runtime,
+            conv_id,
+            request.branch_id,
+            request.message_id,
+            request.props,
+        )
+        .await
+    } else {
+        send_remote_workspace_action(
+            &workspace,
+            RemoteWorkspaceAction::SetConversationUiProps {
+                conv_id,
+                branch_id: request.branch_id,
+                message_id: request.message_id,
+                props: request.props,
+            },
+        )
+        .await
+        .and_then(|value| value.ok_or_else(|| "UI state response unavailable".into()))
+    };
+    result.map(Json).map_err(GatewayError::bad_request)
+}
+
 async fn switch_conversation_branch(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,
@@ -2736,6 +2864,17 @@ pub(crate) async fn handle_workspace_action(
 ) -> Result<Option<serde_json::Value>, String> {
     let state = runtime.state();
     match action {
+        RemoteWorkspaceAction::SetConversationUiProps {
+            conv_id,
+            branch_id,
+            message_id,
+            props,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            super::set_conversation_ui_props(&runtime, conv_id, branch_id, message_id, props)
+                .await
+                .map(Some)
+        }
         RemoteWorkspaceAction::Submit {
             conv_id,
             text,
@@ -3998,7 +4137,9 @@ fn with_security_headers(mut response: Response) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    if !headers.contains_key("x-frame-options") {
+        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    }
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     response
 }
@@ -4264,6 +4405,151 @@ mod tests {
             allowed_workspace_paths(&state).await.unwrap(),
             vec![second.to_string_lossy().into_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn paired_ui_asset_enforces_csrf_snapshot_membership_and_workspace_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let roots = crate::agent_plugins::AgentPluginRoots::under(root.path());
+        let package = roots.packages.join("ui-demo");
+        std::fs::create_dir_all(package.join("ui")).unwrap();
+        std::fs::write(package.join("ui/card.html"), "<p>Saved card</p>").unwrap();
+        std::fs::write(package.join("plugin.json"), serde_json::json!({"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"ui-demo","version":"1.0.0","extensions":{"openagent":{"ui_components":[{"id":"card","version":1,"title":"Card","entry":"ui/card.html"}]}}}).to_string()).unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .workspace(workspace.to_string_lossy())
+            .agent_plugin_roots(roots)
+            .sqlite_store(root.path().join("db"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        super::super::create_conversation(
+            runtime.state(),
+            "ui-conv".into(),
+            "UI".into(),
+            workspace.to_string_lossy().into_owned(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        super::super::create_branch(
+            runtime.state(),
+            "ui-branch".into(),
+            "ui-conv".into(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let write = crate::plugin_bridge::conversation_ui_set(&runtime, &serde_json::json!({"conv_id":"ui-conv","branch_id":"ui-branch","id":"card","ui":{"version":1,"component":"plugin:ui-demo:card","props":{"count":0},"fallback":"Saved card"}}), "ui-demo").await.unwrap();
+        let state = gateway_state(
+            runtime.clone(),
+            None,
+            WorkspaceAuthorization::RuntimeSelected,
+            true,
+            false,
+            Some(false),
+        );
+        state.sessions.lock().await.insert(
+            hash_secret("browser"),
+            GatewaySession {
+                csrf: "csrf".into(),
+                expires_at: Instant::now() + SESSION_LIFETIME,
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("openagent_remote_session=browser"),
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("agent.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://agent.test"),
+        );
+        let asset_request = || {
+            Json(ConversationUiAssetRequest {
+                plugin_id: "ui-demo".into(),
+                entry: "ui/card.html".into(),
+            })
+        };
+        assert!(conversation_ui_asset(
+            AxumState(state.clone()),
+            headers.clone(),
+            AxumPath("ui-conv".into()),
+            asset_request()
+        )
+        .await
+        .is_err());
+        headers.insert("x-openagent-csrf", HeaderValue::from_static("csrf"));
+        let asset = conversation_ui_asset(
+            AxumState(state.clone()),
+            headers.clone(),
+            AxumPath("ui-conv".into()),
+            asset_request(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asset.0["content"], "<p>Saved card</p>");
+        let frame = conversation_ui_frame(
+            AxumState(state.clone()),
+            headers.clone(),
+            AxumPath("ui-conv".into()),
+            axum::extract::Query(ConversationUiAssetRequest {
+                plugin_id: "ui-demo".into(),
+                entry: "ui/card.html".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let frame = with_security_headers(frame);
+        assert_eq!(frame.headers()["x-frame-options"], "SAMEORIGIN");
+        assert!(frame.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("connect-src 'none'"));
+        assert!(
+            authorize_bearer(&state, &headers).is_err(),
+            "paired sessions never gain desktop operations"
+        );
+        let saved = conversation_ui_state(
+            AxumState(state.clone()),
+            headers.clone(),
+            AxumPath("ui-conv".into()),
+            Json(ConversationUiStateRequest {
+                branch_id: "ui-branch".into(),
+                message_id: write["id"].as_str().unwrap().into(),
+                props: serde_json::json!({"count":2}),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(saved.0["checkpoint_id"], write["checkpoint_id"]);
+        assert!(conversation_ui_asset(
+            AxumState(state.clone()),
+            headers.clone(),
+            AxumPath("ui-conv".into()),
+            Json(ConversationUiAssetRequest {
+                plugin_id: "ui-demo".into(),
+                entry: "ui/other.html".into()
+            })
+        )
+        .await
+        .is_err());
+        *runtime.state().current_workspace.lock().await =
+            Some(root.path().to_string_lossy().into_owned());
+        assert!(conversation_ui_asset(
+            AxumState(state),
+            headers,
+            AxumPath("ui-conv".into()),
+            asset_request()
+        )
+        .await
+        .is_err());
     }
 
     #[test]

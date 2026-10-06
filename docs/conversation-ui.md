@@ -1,5 +1,16 @@
 # Conversation UI records
 
+Paired browsers use typed `conversation.read_ui_asset` and
+`conversation.set_ui_props` operations on conversation-scoped gateway routes.
+Require the paired session, same-origin CSRF token and allowed workspace before
+reading the selected snapshot's declared asset or forwarding props to that
+workspace's owning Runtime. Never grant browser sessions desktop product APIs.
+The browser asset response includes an authenticated same-origin document URL.
+Serve it with a component-only CSP (inline scripts/styles, no connections/forms)
+and same-origin framing; retain the parent SPA's hashed bootstrap policy. Its
+response CSP includes `sandbox allow-scripts`, so direct document navigation also
+retains an opaque origin. Tauri returns asset bytes for its local srcdoc renderer.
+
 Checkpoint format 2 retains the complete ordered message snapshot and adds
 `role: "ui"` records with one `content` entry:
 
