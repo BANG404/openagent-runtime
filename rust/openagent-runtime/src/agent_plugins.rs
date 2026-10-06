@@ -3845,13 +3845,13 @@ async fn fetch_latest_release(
 
 fn release_supports_plugin_protocol(release: &GitHubLatestRelease) -> bool {
     let Some(body) = release.body.as_deref() else {
-        return true;
+        return openagent_protocol::PLUGIN_PROTOCOL_VERSION == 1;
     };
     let Some(metadata) = body
         .split_once("<!-- openagent-plugin ")
         .map(|(_, tail)| tail)
     else {
-        return true;
+        return openagent_protocol::PLUGIN_PROTOCOL_VERSION == 1;
     };
     let Some((metadata, _)) = metadata.split_once(" -->") else {
         return false;
