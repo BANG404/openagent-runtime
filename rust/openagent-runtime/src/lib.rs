@@ -16,6 +16,7 @@ pub mod model;
 pub mod multi_agent_v2;
 pub mod permissions;
 pub(crate) mod plugin_bridge;
+pub mod plugin_compatibility;
 pub mod plugin_flow;
 pub mod plugin_i18n;
 pub(crate) mod plugin_mcp_lifecycle;

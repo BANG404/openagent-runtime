@@ -10,6 +10,10 @@ use std::fmt;
 
 pub const SDK_PROTOCOL_VERSION: u32 = 2;
 
+/// Plugin manifest extensions and Host Bridge contract, independent of the
+/// desktop transport and Runtime release version.
+pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginI18n {

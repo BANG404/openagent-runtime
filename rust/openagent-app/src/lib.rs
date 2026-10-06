@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 mod embedding_resource;
 mod persistence;
+mod plugin_updates;
+pub use plugin_updates::synchronize_plugins_for_runtime;
 
 pub use embedding_resource::{
     EmbeddingResourceManager, EmbeddingResourceProgress, EmbeddingResourceState,

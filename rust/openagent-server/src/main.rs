@@ -249,6 +249,13 @@ async fn run() -> Result<(), String> {
     let _desktop_primary_lock = primary_desktop_services
         .then(acquire_desktop_primary_lock)
         .transpose()?;
+    if primary_desktop_services && !cfg!(debug_assertions) {
+        if let Err(error) =
+            openagent_app::synchronize_plugins_for_runtime(env!("CARGO_PKG_VERSION")).await
+        {
+            eprintln!("[openagent] Runtime plugin synchronization deferred: {error}");
+        }
+    }
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);

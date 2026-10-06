@@ -180,6 +180,26 @@ jobs:
           path: release-artifacts/*
           if-no-files-found: error
           retention-days: 7
+      - name: Publish compatible standard packages before Runtime
+        if: env.SDK_RELEASE_OPERATION == 'publish'
+        env:
+          GH_TOKEN: ${{ steps.public-token.outputs.token }}
+        run: |
+          sdk_sha="$(git rev-parse HEAD)"
+          dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          gh workflow run plugin-releases.yml --repo BANG404/openagent --ref master \
+            -f "sdk_sha=$sdk_sha"
+          for attempt in {1..60}; do
+            run_id="$(gh run list --repo BANG404/openagent --workflow plugin-releases.yml \
+              --event workflow_dispatch --limit 100 --json databaseId,displayTitle,createdAt \
+              --jq ".[] | select(.displayTitle == \"Standard plugins for Runtime $sdk_sha\" and .createdAt >= \"$dispatched_at\") | .databaseId" | head -n 1)"
+            if [[ -n "$run_id" ]]; then
+              gh run watch "$run_id" --repo BANG404/openagent --exit-status
+              break
+            fi
+            sleep 5
+          done
+          test -n "$run_id"
       - name: Publish private core binaries
         if: env.SDK_RELEASE_OPERATION == 'publish'
         env:

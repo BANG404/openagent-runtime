@@ -259,6 +259,29 @@ desktop access.
 
 ## Runtime invariants
 
+- Package compatibility is independent of Runtime SemVer and the desktop
+  SDK protocol: `openagent_protocol::PLUGIN_PROTOCOL_VERSION` owns the common
+  manifest/Host Bridge contract. A manifest may declare
+  `extensions.openagent.compatibility.plugin_protocol: { min, max }`; bounds
+  are inclusive positive u32 values. Missing declarations mean protocol 1.
+  Incompatible installed packages retain update provenance but contribute no
+  Skills, commands, MCP, hooks, sidebar or daemon. Local installs and release
+  replacements validate this gate before replacing an existing package.
+  Release notes can advertise a range in `<!-- openagent-plugin <JSON> -->`;
+  metadata checks select a compatible stable release from the latest 100 when
+  latest is incompatible, then revalidate the archive manifest and version.
+  The derived release cache is reusable only for a compatible protocol.
+  Product composition synchronizes installed GitHub subscriptions on release
+  Runtime-version changes before bootstrap mounts plugin processes. Only the
+  primary desktop performs this under its process lock; debug builds use
+  explicit updates. Checks have an 8-second budget, downloads a 5-second budget
+  per package, and the pass defers remaining work after 25 seconds. Failed
+  checks/downloads/validation preserve packages and data and leave the derived
+  marker unset for a retry on the next startup. RuntimeBuilder does not install
+  or update packages. `plugin-runtime-version.json` is derived state containing
+  the Runtime version and plugin protocol, never user-maintained configuration.
+  Automatic package activation is filesystem-atomic; plugin state migrations
+  remain package-owned and must support any declared protocol range.
 - Plugin installs emit `agent-plugin-install-progress` with `plugin_id` and a
   `stage` (`preparing`, `downloading`, `validating`, `installing`, `connecting`,
   `complete`). A phase is emitted when that work starts; no time-based percentage

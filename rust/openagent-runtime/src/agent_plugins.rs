@@ -700,6 +700,7 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,
     mcp_tool_modes: BTreeMap<String, McpToolMode>,
     i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
@@ -1634,6 +1635,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "plugin manifest must contain a JSON object".to_string())?;
+    let plugin_protocol = crate::plugin_compatibility::declared_range(&value)?;
     // OpenAI also publishes legacy root manifests without an Agent Plugins
     // schema. A schema-bearing root manifest remains the portable format.
     let is_portable = manifest_is_root && object.get("$schema").is_some();
@@ -1766,6 +1768,7 @@ fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        plugin_protocol,
         mcp_tool_mode: value
             .pointer("/extensions/openagent/mcp_tool_mode")
             .map(|mode| parse_mcp_tool_mode(mode, "mcp_tool_mode"))
@@ -2464,6 +2467,16 @@ fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         Ok(manifest) => manifest,
         Err(error) => return invalid_summary(&root, error),
     };
+    if let Err(error) = crate::plugin_compatibility::check(manifest.plugin_protocol) {
+        let mut invalid = invalid_summary(&root, error);
+        // Keep update provenance so an incompatible package can be repaired.
+        invalid.summary.id = manifest.name.clone();
+        invalid.summary.name = manifest.name;
+        invalid.summary.version = manifest.version;
+        invalid.summary.repository = manifest.repository;
+        invalid.summary.description = manifest.description;
+        return invalid;
+    }
     let mut warnings = manifest.warnings;
     let skills = discover_skills(&root, &manifest.name, &mut warnings);
     let mut mcp_servers = parse_mcp_servers(
@@ -3591,6 +3604,8 @@ pub async fn resolve_installed_plugin_command(
 /// cache, so the shape doubles as the cache's persisted release record.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct GitHubLatestRelease {
+    #[serde(default)]
+    body: Option<String>,
     tag_name: String,
     html_url: String,
     assets: Vec<GitHubReleaseAsset>,
@@ -3673,6 +3688,7 @@ enum ReleaseFetch {
 
 /// A failed release-metadata request, classified so the surface can tell a
 /// machine-wide condition apart from one unreadable repository.
+#[derive(Debug)]
 struct ReleaseFetchError {
     kind: AgentPluginUpdateErrorKind,
     message: String,
@@ -3765,7 +3781,7 @@ async fn fetch_latest_release(
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let release = response
+    let mut release = response
         .json::<GitHubLatestRelease>()
         .await
         .map_err(|error| {
@@ -3774,7 +3790,82 @@ async fn fetch_latest_release(
                 format!("invalid GitHub release response: {error}"),
             )
         })?;
+    // Publisher metadata lets an older Runtime skip an incompatible latest
+    // release without downloading or executing it. Legacy releases are still
+    // validated from their complete manifest before activation.
+    if !release_supports_plugin_protocol(&release) {
+        let releases = client
+            .get(format!(
+                "{api_base}/repos/{repository_path}/releases?per_page=100"
+            ))
+            .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                ReleaseFetchError::new(AgentPluginUpdateErrorKind::NetworkFailed, error.to_string())
+            })?
+            .error_for_status()
+            .map_err(|error| {
+                ReleaseFetchError::new(AgentPluginUpdateErrorKind::NetworkFailed, error.to_string())
+            })?
+            .json::<Vec<Value>>()
+            .await
+            .map_err(|error| {
+                ReleaseFetchError::new(AgentPluginUpdateErrorKind::NetworkFailed, error.to_string())
+            })?;
+        release = releases
+            .into_iter()
+            .filter(|value| {
+                value.get("draft").and_then(Value::as_bool) == Some(false)
+                    && value.get("prerelease").and_then(Value::as_bool) == Some(false)
+            })
+            .filter_map(|value| serde_json::from_value::<GitHubLatestRelease>(value).ok())
+            .filter(release_supports_plugin_protocol)
+            .reduce(|selected, candidate| {
+                if version_is_newer(&selected.tag_name, &candidate.tag_name) {
+                    candidate
+                } else {
+                    selected
+                }
+            })
+            .ok_or_else(|| {
+                ReleaseFetchError::new(
+                    AgentPluginUpdateErrorKind::ReleaseUnavailable,
+                    "no compatible plugin release was found in the latest 100 releases",
+                )
+            })?;
+        // The latest endpoint's ETag must not cache a fallback indefinitely.
+        return Ok(ReleaseFetch::Modified {
+            release,
+            etag: None,
+        });
+    }
     Ok(ReleaseFetch::Modified { release, etag })
+}
+
+fn release_supports_plugin_protocol(release: &GitHubLatestRelease) -> bool {
+    let Some(body) = release.body.as_deref() else {
+        return true;
+    };
+    let Some(metadata) = body
+        .split_once("<!-- openagent-plugin ")
+        .map(|(_, tail)| tail)
+    else {
+        return true;
+    };
+    let Some((metadata, _)) = metadata.split_once(" -->") else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(metadata) else {
+        return false;
+    };
+    value
+        .get("plugin_protocol")
+        .cloned()
+        .and_then(|range| {
+            serde_json::from_value::<crate::plugin_compatibility::PluginProtocolRange>(range).ok()
+        })
+        .is_some_and(|range| range.accepts(openagent_protocol::PLUGIN_PROTOCOL_VERSION))
 }
 
 fn github_repository_path(repository: &str) -> Option<String> {
@@ -3814,8 +3905,8 @@ fn version_parts(value: &str) -> Vec<u64> {
 /// silently treated as older.
 fn version_is_newer(current: &str, latest: &str) -> bool {
     if let (Ok(current), Ok(latest)) = (
-        semver::Version::parse(current.trim_start_matches(['v', 'V'])),
-        semver::Version::parse(latest.trim_start_matches(['v', 'V'])),
+        semver::Version::parse(plugin_release_version(current)),
+        semver::Version::parse(plugin_release_version(latest)),
     ) {
         return latest.cmp_precedence(&current) == std::cmp::Ordering::Greater;
     }
@@ -3825,6 +3916,13 @@ fn version_is_newer(current: &str, latest: &str) -> bool {
     current_parts.resize(width, 0);
     latest_parts.resize(width, 0);
     latest_parts > current_parts
+}
+
+fn plugin_release_version(value: &str) -> &str {
+    value
+        .strip_prefix("plugin-v")
+        .unwrap_or(value)
+        .trim_start_matches(['v', 'V'])
 }
 
 /// Windows canonicalization returns verbatim (`\\?\`) paths. Neither
@@ -3947,6 +4045,7 @@ async fn resolve_release(
     remembered: Option<&PluginUpdateCacheEntry>,
     fresh_ttl: Duration,
 ) -> ResolvedRelease {
+    let remembered = remembered.filter(|entry| release_supports_plugin_protocol(&entry.release));
     let now = unix_now();
     if let Some(entry) = remembered {
         // Inside the freshness window no request is made at all. That is what
@@ -4856,6 +4955,23 @@ pub async fn update_plugin(
     data_root: PathBuf,
     cache_path: PathBuf,
 ) -> Result<AgentPluginSummary, String> {
+    update_plugin_with_timeout(
+        id,
+        packages_root,
+        data_root,
+        cache_path,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+pub async fn update_plugin_with_timeout(
+    id: String,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    cache_path: PathBuf,
+    download_timeout: Duration,
+) -> Result<AgentPluginSummary, String> {
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
     }
@@ -4907,7 +5023,7 @@ pub async fn update_plugin(
             .unwrap_or_else(|| "latest release is unavailable".to_string()));
     };
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(download_timeout)
         .build()
         .map_err(|error| error.to_string())?;
     let current_version = installed
@@ -4951,6 +5067,12 @@ pub async fn update_plugin(
             if validated.summary.id != id || validated.summary.name != id {
                 return Err(
                     "updated plugin manifest name does not match installed plugin".to_string(),
+                );
+            }
+            let version = validated.summary.version.as_deref().unwrap_or_default();
+            if plugin_release_version(version) != plugin_release_version(&release.tag_name) {
+                return Err(
+                    "updated plugin manifest version does not match its release tag".into(),
                 );
             }
             let backup = packages_root.join(format!(".{id}.{}.backup", uuid::Uuid::new_v4()));
@@ -5080,6 +5202,113 @@ pub async fn uninstall_plugin(id: String, packages_root: PathBuf) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_package_preserves_provenance_but_loads_no_components() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("incompatible");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("plugin.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name":"incompatible", "version":"2.0.0",
+                "repository":"https://github.com/example/plugin",
+                "extensions":{"openagent":{"compatibility":{"plugin_protocol":{"min":2,"max":2}}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let plugin = load_one(&root, &temp.path().join("data"));
+        assert!(plugin
+            .summary
+            .error
+            .unwrap()
+            .contains("Plugin requires protocol"));
+        assert_eq!(plugin.summary.version.as_deref(), Some("2.0.0"));
+        assert_eq!(
+            plugin.summary.repository.as_deref(),
+            Some("https://github.com/example/plugin")
+        );
+        assert!(
+            plugin.commands.is_empty() && plugin.skills.is_empty() && plugin.mcp_servers.is_empty()
+        );
+        assert!(plugin.summary.automation_hooks.is_empty() && plugin.summary.daemon.is_none());
+    }
+
+    #[test]
+    fn release_metadata_and_automation_tags_preserve_compatibility_and_semver() {
+        let mut release = GitHubLatestRelease {
+            body: None,
+            tag_name: "plugin-v2.0.0".into(),
+            html_url: String::new(),
+            assets: Vec::new(),
+        };
+        assert!(release_supports_plugin_protocol(&release));
+        for (body, supported) in [
+            (
+                "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":1,\"max\":2}} -->",
+                true,
+            ),
+            (
+                "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":2,\"max\":3}} -->",
+                false,
+            ),
+            ("<!-- openagent-plugin {} -->", false),
+            ("<!-- openagent-plugin broken", false),
+        ] {
+            release.body = Some(body.into());
+            assert_eq!(release_supports_plugin_protocol(&release), supported);
+        }
+        assert!(version_is_newer("1.0.0", "plugin-v1.0.1"));
+        assert!(!version_is_newer("1.0.1", "plugin-v1.0.1"));
+        assert!(!version_is_newer("1.0.1", "plugin-v1.0.1-beta.1"));
+    }
+
+    #[tokio::test]
+    async fn incompatible_latest_selects_newest_compatible_stable_release() {
+        let release = |version: &str, protocol: u32, prerelease: bool| {
+            serde_json::json!({
+                "tag_name":version, "html_url":"https://github.com/example/plugin/releases",
+                "assets":[], "draft":false, "prerelease":prerelease,
+                "body":format!("<!-- openagent-plugin {{\"schema_version\":1,\"plugin_protocol\":{{\"min\":{protocol},\"max\":{protocol}}}}} -->")
+            })
+        };
+        let latest = release("plugin-v3.0.0", 2, false);
+        let releases = serde_json::json!([
+            latest.clone(),
+            release("plugin-v2.9.0", 1, true),
+            release("plugin-v2.0.0", 1, false),
+            release("v1.0.0", 1, false)
+        ]);
+        let router = axum::Router::new()
+            .route(
+                "/repos/example/plugin/releases/latest",
+                axum::routing::get(move || {
+                    let value = latest.clone();
+                    async move { axum::Json(value) }
+                }),
+            )
+            .route(
+                "/repos/example/plugin/releases",
+                axum::routing::get(move || {
+                    let value = releases.clone();
+                    async move { axum::Json(value) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result =
+            fetch_latest_release(&reqwest::Client::new(), &base, "example/plugin", None).await;
+        server.abort();
+        match result.unwrap() {
+            ReleaseFetch::Modified { release, etag } => {
+                assert_eq!(release.tag_name, "plugin-v2.0.0");
+                assert!(etag.is_none());
+            }
+            ReleaseFetch::NotModified => panic!("first check must fetch a candidate"),
+        }
+    }
 
     #[test]
     fn shared_enablement_map_projects_legacy_switches() {
@@ -6109,6 +6338,7 @@ mod tests {
     #[test]
     fn selects_only_verified_github_archives() {
         let release = GitHubLatestRelease {
+            body: None,
             tag_name: "v2.0.0".to_string(),
             html_url: "https://github.com/example/plugin/releases/tag/v2.0.0".to_string(),
             assets: vec![GitHubReleaseAsset {
