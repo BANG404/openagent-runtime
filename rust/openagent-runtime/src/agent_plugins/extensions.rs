@@ -171,6 +171,11 @@ pub(super) fn parse_openagent_extensions(
         }
     }
     let mut sidebar_views = Vec::new();
+    let ui_components = crate::conversation_ui::parse_components(
+        openagent.get("ui_components"),
+        plugin_name,
+        warnings,
+    );
     if let Some(value) = openagent.get("sidebar") {
         let entries = match value.as_array() {
             Some(entries) => entries.as_slice(),
@@ -319,6 +324,7 @@ pub(super) fn parse_openagent_extensions(
             let Some(entry) = value.as_object() else {
                 warnings.push("Disabled plugin daemon: expected an object".to_string());
                 return OpenAgentExtensions {
+                    ui_components,
                     capabilities,
                     commands,
                     message_policies,
@@ -381,6 +387,7 @@ pub(super) fn parse_openagent_extensions(
         }
     };
     OpenAgentExtensions {
+        ui_components,
         capabilities,
         commands,
         message_policies,

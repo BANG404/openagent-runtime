@@ -8,6 +8,19 @@ pub(crate) async fn handle_workspace_action(
 ) -> Result<Option<serde_json::Value>, String> {
     let state = runtime.state();
     match action {
+        RemoteWorkspaceAction::SetConversationUiProps {
+            conv_id,
+            branch_id,
+            message_id,
+            props,
+        } => {
+            validate_local_conversation_workspace(&state, &conv_id).await?;
+            crate::commands::set_conversation_ui_props(
+                &runtime, conv_id, branch_id, message_id, props,
+            )
+            .await
+            .map(Some)
+        }
         RemoteWorkspaceAction::Submit {
             conv_id,
             text,

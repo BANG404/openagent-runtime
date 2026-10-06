@@ -124,6 +124,18 @@ pub(super) fn gateway_router(state: GatewayState) -> Router {
         .route("/api/desktop/bootstrap", get(desktop_bootstrap))
         .route("/api/desktop/operations", post(desktop_product_operation))
         .route(
+            "/api/conversations/{conv_id}/ui/asset",
+            post(conversation_ui_asset),
+        )
+        .route(
+            "/api/conversations/{conv_id}/ui/frame",
+            get(conversation_ui_frame),
+        )
+        .route(
+            "/api/conversations/{conv_id}/ui/state",
+            post(conversation_ui_state),
+        )
+        .route(
             "/api/desktop/plugin-daemon-launch",
             post(desktop_plugin_daemon_launch),
         )

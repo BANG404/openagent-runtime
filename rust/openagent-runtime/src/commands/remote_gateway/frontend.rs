@@ -236,7 +236,9 @@ pub(super) fn with_security_headers(mut response: Response) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    if !headers.contains_key("x-frame-options") {
+        headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    }
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     response
 }

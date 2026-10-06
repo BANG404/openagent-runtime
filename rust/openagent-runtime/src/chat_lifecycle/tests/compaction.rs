@@ -67,14 +67,15 @@ async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
         .get("conversation")
         .expect("active snapshot")
         .messages;
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 3);
     assert_eq!(messages[0].id, "stable-user-id");
     assert!(messages[0].tags.is_empty());
-    assert_eq!(messages[1].role, "user");
-    assert_eq!(messages[1].tags, vec![AgentMessageTag::ContextCompaction]);
-    assert_ne!(messages[1].id, messages[0].id);
+    assert_eq!(messages[1].role, "ui");
+    assert_eq!(messages[2].role, "user");
+    assert_eq!(messages[2].tags, vec![AgentMessageTag::ContextCompaction]);
+    assert_ne!(messages[2].id, messages[0].id);
     assert!(matches!(
-        messages[1].content.as_slice(),
+        messages[2].content.as_slice(),
         [SerializableContent::Text { text: summary }, SerializableContent::Text { text: prompt }]
             if summary.contains("Compacted Conversation Context") && prompt == "continue"
     ));

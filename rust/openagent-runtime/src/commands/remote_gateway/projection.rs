@@ -116,7 +116,7 @@ pub(super) async fn load_conversation_state(
             snapshot
                 .messages
                 .iter()
-                .filter(|message| message.role == "user" || message.role == "assistant")
+                .filter(|message| matches!(message.role.as_str(), "user" | "assistant" | "ui"))
                 .cloned()
                 .collect()
         })

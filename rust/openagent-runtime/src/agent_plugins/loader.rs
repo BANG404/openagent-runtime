@@ -29,6 +29,7 @@ pub(super) fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAg
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            ui_components: Vec::new(),
             mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: id.clone(),
@@ -121,6 +122,20 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
             }
         })
         .collect::<Vec<_>>();
+    let ui_components = manifest
+        .ui_components
+        .into_iter()
+        .filter(|component| {
+            let valid = contained_file(&root, &root.join(&component.entry));
+            if !valid {
+                warnings.push(format!(
+                    "Skipped conversation UI '{}': entry missing or outside plugin root",
+                    component.id
+                ));
+            }
+            valid
+        })
+        .collect();
     let automation_hooks = manifest
         .automation_hooks
         .into_iter()
@@ -168,6 +183,7 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        ui_components,
         mcp_tool_mode: manifest.mcp_tool_mode,
         i18n: manifest.i18n,
         id: manifest.name.clone(),

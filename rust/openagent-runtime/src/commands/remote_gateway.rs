@@ -479,3 +479,19 @@ use desktop_lifecycle::*;
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Deserialize)]
+struct ConversationUiAssetRequest {
+    plugin_id: String,
+    entry: String,
+}
+
+#[derive(Deserialize)]
+struct ConversationUiStateRequest {
+    branch_id: String,
+    message_id: String,
+    props: Value,
+}
+
+mod conversation_ui;
+use conversation_ui::*;

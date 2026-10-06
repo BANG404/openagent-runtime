@@ -22,6 +22,8 @@ const commandNames = {
   "conversation.skip_memory_retrieval": "skip_memory_retrieval",
   "conversation.set_stream_paused": "set_chat_stream_paused",
   "gateway.list_commands": "get_agent_commands",
+  "conversation.read_ui_asset": "read_agent_plugin_asset",
+  "conversation.set_ui_props": "set_conversation_ui_props",
 } as const satisfies Partial<Record<OpenAgentOperation, string>>;
 
 const eventNames = {
@@ -122,6 +124,11 @@ export class TauriTransport implements OpenAgentTransport {
       if (operation === "workspace.resolve_media") {
         const media = response as OpenAgentOperationMap["workspace.resolve_media"]["response"];
         return { ...media, url: runtimeAssetUrl(media.url) } as OpenAgentOperationMap[Operation]["response"];
+      }
+      if (operation === "conversation.read_ui_asset") {
+        const asset = response as OpenAgentOperationMap["conversation.read_ui_asset"]["response"];
+        // The desktop renders srcdoc; gateway document URLs belong to the paired browser origin.
+        return { content: asset.content, mime: asset.mime } as OpenAgentOperationMap[Operation]["response"];
       }
       return response;
     }

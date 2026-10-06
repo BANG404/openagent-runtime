@@ -102,6 +102,15 @@ export class HttpTransport implements OpenAgentTransport {
         const { convId } = request as OpenAgentOperationMap["conversation.get_remote_history"]["request"];
         return this.read(`/api/conversations/${encodeURIComponent(convId)}/history`);
       }
+      case "conversation.read_ui_asset": {
+        const { convId, plugin_id, entry } = request as OpenAgentOperationMap["conversation.read_ui_asset"]["request"];
+        const asset = await this.write<OpenAgentOperationMap["conversation.read_ui_asset"]["response"]>(`/api/conversations/${encodeURIComponent(convId)}/ui/asset`, { plugin_id, entry });
+        return { ...asset, document_url: asset.document_url ? this.url(asset.document_url) : undefined } as OpenAgentOperationMap[Operation]["response"];
+      }
+      case "conversation.set_ui_props": {
+        const { convId, branchId, messageId, props } = request as OpenAgentOperationMap["conversation.set_ui_props"]["request"];
+        return this.write(`/api/conversations/${encodeURIComponent(convId)}/ui/state`, { branch_id: branchId, message_id: messageId, props });
+      }
       case "conversation.switch_remote_branch": {
         const { convId, checkpointId } = request as OpenAgentOperationMap["conversation.switch_remote_branch"]["request"];
         await this.write(`/api/conversations/${encodeURIComponent(convId)}/active-tip`, {

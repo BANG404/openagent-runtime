@@ -29,7 +29,7 @@ pub(super) fn string_field(
         .transpose()
 }
 
-pub(super) fn component_path(value: &str) -> bool {
+pub(crate) fn component_path(value: &str) -> bool {
     let path = Path::new(value);
     !value.is_empty()
         && !value.contains(':')

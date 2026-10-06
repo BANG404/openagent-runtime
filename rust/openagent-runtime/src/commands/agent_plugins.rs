@@ -389,10 +389,99 @@ pub async fn read_agent_plugin_asset(
             .sidebar_views
             .iter()
             .any(|view| view.entry == entry)
+            && !declared
+                .summary
+                .ui_components
+                .iter()
+                .any(|component| component.entry == entry)
     {
-        return Err("Plugin asset is not a declared sidebar entry".to_string());
+        return Err("Plugin asset is not a declared UI entry".to_string());
     }
     agent_plugins::read_plugin_asset(roots.packages, plugin_id, entry).await
+}
+
+/// A sandboxed conversation frame can replace only its own bounded props.
+pub async fn set_conversation_ui_props(
+    runtime: &std::sync::Arc<crate::state::OpenAgentRuntime>,
+    conv_id: String,
+    branch_id: String,
+    message_id: String,
+    props: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let state = runtime.state();
+    let memory_guard = state.conversation_memory.lock().await;
+    let memory = memory_guard
+        .as_ref()
+        .ok_or_else(|| "Conversation storage unavailable".to_string())?;
+    let branch = memory
+        .get_branches(conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|branch| branch.id == branch_id)
+        .ok_or_else(|| "Conversation branch not found".to_string())?;
+    let active_branch = state
+        .active_run_branches
+        .lock()
+        .await
+        .get(&conv_id)
+        .cloned()
+        .flatten();
+    let live = if state.conversation_run_locks.is_active(&conv_id).await
+        && active_branch.as_deref() == Some(&branch_id)
+    {
+        state
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&conv_id)
+            .cloned()
+    } else {
+        None
+    };
+    let data = if let Some(data) = live {
+        data
+    } else {
+        let head = branch
+            .head_checkpoint_id
+            .ok_or_else(|| "Conversation branch has no checkpoint".to_string())?;
+        memory
+            .get_checkpoint(head)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|(_, data)| data)
+            .ok_or_else(|| "Conversation checkpoint unavailable".to_string())?
+    };
+    drop(memory_guard);
+    let message = data
+        .messages
+        .iter()
+        .find(|message| message.id == message_id && message.role == "ui")
+        .ok_or_else(|| "Conversation UI record not found".to_string())?;
+    let [crate::checkpoint::SerializableContent::Ui { ui }] = message.content.as_slice() else {
+        return Err("Invalid conversation UI record".into());
+    };
+    let plugin = ui
+        .plugin_id
+        .as_deref()
+        .ok_or_else(|| "Built-in Runtime UI state cannot be replaced".to_string())?;
+    if !crate::config::agent_plugin_enabled(&*state.config.lock().await, plugin) {
+        return Err("Agent Plugin is disabled".into());
+    }
+    let local_id = message_id
+        .strip_prefix(&format!("plugin:{plugin}:ui:"))
+        .ok_or_else(|| "Conversation UI record cannot be edited".to_string())?;
+    let mut ui = ui.clone();
+    ui.props = props;
+    ui.entry = None;
+    crate::plugin_bridge::conversation_ui_set(
+        runtime,
+        &serde_json::json!({
+            "conv_id": conv_id, "branch_id": branch_id, "id": local_id, "ui": ui,
+        }),
+        plugin,
+    )
+    .await
 }
 
 /// Native-host-only launch descriptor. Never expose its bridge environment via
@@ -658,6 +747,7 @@ mod tests {
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
+            ui_components: Vec::new(),
             mcp_tool_mode: crate::config::McpToolMode::Direct,
             i18n: None,
             id: id.to_string(),

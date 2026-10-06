@@ -170,6 +170,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
     builtin_plugin_registry()
         .iter()
         .map(|plugin| AgentPluginSummary {
+            ui_components: Vec::new(),
             mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
             id: plugin.id.to_string(),

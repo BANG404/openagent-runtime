@@ -520,6 +520,20 @@ pub(super) async fn desktop_product_operation(
                         .await?,
                 )
             }
+            "set_conversation_ui_props" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let branch_id = desktop_operation_arg(&request.args, "branchId")?;
+                let message_id = desktop_operation_arg(&request.args, "messageId")?;
+                let props = desktop_operation_arg(&request.args, "props")?;
+                crate::commands::set_conversation_ui_props(
+                    &state.runtime,
+                    conv_id,
+                    branch_id,
+                    message_id,
+                    props,
+                )
+                .await
+            }
             "save_agent_role" => {
                 let id = desktop_operation_arg(&request.args, "id")?;
                 let name = desktop_operation_arg(&request.args, "name")?;

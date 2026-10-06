@@ -7,3 +7,5 @@ mod frontend;
 mod interrupts;
 mod security;
 mod workspaces;
+
+mod conversation_ui;

@@ -711,6 +711,11 @@ pub(super) async fn resume_interrupted_chat_impl(
     .with_assistant_message_id(Some(assistant_message_id.clone()))
     .with_turn_response_message_id(Some(turn_response_message_id.clone()))
     .with_provider_roles(provider_roles.clone());
+    let _ui_writer = crate::conversation_ui::ActiveUiWriter::register(
+        state.active_ui_writers.clone(),
+        conv_id.clone(),
+        prompt_checkpoint_writer.clone(),
+    );
     prompt_checkpoint_writer.adopt_existing_snapshot().await;
     let chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),

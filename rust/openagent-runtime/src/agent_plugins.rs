@@ -270,6 +270,7 @@ pub struct AgentPluginCommand {
 /// type here, and a positional list stops being readable at this length.
 #[derive(Debug, Default)]
 struct OpenAgentExtensions {
+    ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     capabilities: Vec<String>,
     commands: Vec<AgentPluginCommandSummary>,
     message_policies: Vec<AgentPluginMessagePolicy>,
@@ -480,6 +481,7 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    pub ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     pub mcp_tool_mode: McpToolMode,
     pub i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
     pub id: String,
@@ -519,6 +521,7 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,
     mcp_tool_modes: BTreeMap<String, McpToolMode>,
@@ -746,3 +749,5 @@ use sources::*;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use paths::component_path;

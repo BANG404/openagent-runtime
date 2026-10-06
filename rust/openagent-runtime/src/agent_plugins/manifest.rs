@@ -117,6 +117,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
 
     let mut extension_warnings = Vec::new();
     let OpenAgentExtensions {
+        ui_components,
         capabilities,
         commands,
         message_policies,
@@ -168,6 +169,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        ui_components,
         plugin_protocol,
         mcp_tool_mode: value
             .pointer("/extensions/openagent/mcp_tool_mode")

@@ -179,26 +179,71 @@ impl PromptCheckpointWriter {
                         phase: None,
                         flow: None,
                     });
-            snapshot.messages.push(CheckpointMessage {
-                id: uuid::Uuid::new_v4().to_string(),
-                role: "user".to_string(),
-                content: vec![SerializableContent::Text { text }],
-                items: None,
-                status: CheckpointMessageStatus::Completed,
-                timestamp,
-                first_token_at: None,
-                completed_at: Some(timestamp),
-                tags: Vec::new(),
-                plugin_tags: vec![tag],
-                plugin_user_visible: user_visible,
-                plugin_model_visible: model_visible,
-                metadata: None,
-            });
+            if user_visible && !model_visible {
+                let plugin_id = tag.split(':').nth(1).unwrap_or_default().to_string();
+                snapshot.messages.push(crate::conversation_ui::ui_message(
+                    uuid::Uuid::new_v4().to_string(),
+                    crate::conversation_ui::ConversationUi::notice(plugin_id, text),
+                    timestamp,
+                ));
+            } else {
+                snapshot.messages.push(CheckpointMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: "user".to_string(),
+                    content: vec![SerializableContent::Text { text }],
+                    items: None,
+                    status: CheckpointMessageStatus::Completed,
+                    timestamp,
+                    first_token_at: None,
+                    completed_at: Some(timestamp),
+                    tags: Vec::new(),
+                    plugin_tags: vec![tag],
+                    plugin_user_visible: user_visible,
+                    plugin_model_visible: model_visible,
+                    metadata: None,
+                });
+            }
             snapshot.clone()
         };
         self.conversation_histories.lock().await.insert(
             self.conv_id.clone(),
             checkpoint_agent_messages(&snapshot.messages),
         );
+    }
+}
+
+impl PromptCheckpointWriter {
+    pub(crate) async fn set_conversation_ui(
+        &self,
+        branch_id: &str,
+        id: String,
+        ui: crate::conversation_ui::ConversationUi,
+    ) -> Result<String, String> {
+        if self.branch_id.as_deref() != Some(branch_id) {
+            return Err("Conversation UI targets a different active branch".into());
+        }
+        let _update = self.snapshot_update_lock.lock().await;
+        {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&self.conv_id)
+                .ok_or_else(|| "Conversation snapshot is not ready".to_string())?;
+            if snapshot.phase.is_some_and(|phase| {
+                matches!(
+                    phase,
+                    CheckpointPhase::FinalCompleted
+                        | CheckpointPhase::FinalCancelled
+                        | CheckpointPhase::FinalFailed
+                        | CheckpointPhase::Interrupted
+                )
+            }) {
+                return Err("Conversation turn is finishing; retry the UI update".into());
+            }
+            crate::conversation_ui::set_ui_message(&mut snapshot.messages, id, ui, Self::now_ms())?;
+        }
+        self.persist_current_snapshot_and_select().await?;
+        self.latest_checkpoint_id()
+            .await
+            .ok_or_else(|| "Conversation storage is unavailable".into())
     }
 }
