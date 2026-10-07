@@ -970,7 +970,9 @@ pub(super) async fn resume_interrupted_chat_impl(
         let cfg = config.clone();
         let ws = workspace.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_payload.messages);
-        let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
+        let skip_hook_agent = tools_used
+            .iter()
+            .any(|name| matches!(name.as_str(), "schedule_chat_hook" | "manage_chat_hooks"));
 
         schedule_flash_agents(
             &state,

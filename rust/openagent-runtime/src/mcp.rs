@@ -17,9 +17,9 @@ use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRu
 use crate::sub_agent::{CreateRoleTool, SearchRolesTool};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, RenderMermaidTool, ScheduleChatHookTool,
-    SearchAgentMemoryTool, SearchConversationMessagesTool, UpdateAgentMemoryTool, ViewImageTool,
-    WorkspaceArc,
+    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, ManageChatHooksTool, RenderMermaidTool,
+    ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
+    UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc,
 };
 use ::http::{HeaderName, HeaderValue};
 use base64::Engine;

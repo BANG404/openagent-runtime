@@ -1564,7 +1564,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let ws = workspace.clone();
         let history_snap = messages_from_checkpoint(&checkpoint_data.messages);
         let flash_conv_id = conv_id.clone();
-        let skip_hook_agent = tools_used.iter().any(|name| name == "schedule_chat_hook");
+        let skip_hook_agent = tools_used
+            .iter()
+            .any(|name| matches!(name.as_str(), "schedule_chat_hook" | "manage_chat_hooks"));
 
         schedule_flash_agents(
             state,

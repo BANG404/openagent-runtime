@@ -288,9 +288,15 @@ async fn cancelled_pending_hooks_stay_cancelled_after_the_next_user_turn_reset()
                 .nth(3)
                 .unwrap()
                 .trim_end_matches(':');
-            openagent_runtime::commands::cancel_scheduled_chat_hook(runtime.state(), id.into())
-                .await
-                .unwrap();
+            openagent_runtime::tools::ManageChatHooksTool {
+                runtime_handle: runtime.state().runtime_handle.clone(),
+            }
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                openagent_runtime::tools::ManageChatHooksArgs::Cancel { id: id.into() },
+            )
+            .await
+            .unwrap();
         } else {
             let cancellation = runtime
                 .state()

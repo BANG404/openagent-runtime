@@ -49,6 +49,9 @@ pub fn build_base_tool_server(
         .tool(ScheduleChatHookTool {
             runtime_handle: runtime_handle.clone(),
         })
+        .tool(ManageChatHooksTool {
+            runtime_handle: runtime_handle.clone(),
+        })
         .tool(UpdateAgentMemoryTool {
             conversation_memory: conversation_memory.clone(),
             workspace: workspace.clone(),

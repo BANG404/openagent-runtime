@@ -4,6 +4,201 @@ use openagent_runtime::commands::run_background_chat_hook;
 use openagent_runtime::tools::{ScheduleChatHookArgs, ScheduleChatHookTool};
 use rig::tool::Tool;
 
+#[derive(Clone)]
+struct HookManagementModel {
+    hook_id: String,
+    requests: Arc<AtomicUsize>,
+}
+
+#[model_backend]
+impl ModelBackend for HookManagementModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        Ok(ModelCompletionResponse {
+            choice: ModelContent::one(ModelAssistantContent::text("Hook management fixture")),
+            usage: openagent_runtime::model::ModelUsage::new(),
+            raw_response: ModelResponse::without_usage(serde_json::json!({})),
+            message_id: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        assert!(request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "manage_chat_hooks"));
+        let step = self.requests.fetch_add(1, Ordering::SeqCst);
+        if step == 1 {
+            let history = serde_json::to_string(&request.chat_history).unwrap();
+            assert!(history.contains(&self.hook_id));
+            assert!(history.contains("interval_minutes"));
+        }
+        let mut choices = if step < 2 {
+            vec![Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                id: format!("provider-manage-{step}"),
+                internal_call_id: format!("manage-{step}"),
+                call_id: None,
+                name: "manage_chat_hooks".into(),
+                arguments: if step == 0 {
+                    serde_json::json!({"action": "list"})
+                } else {
+                    serde_json::json!({"action": "cancel", "id": self.hook_id})
+                },
+                signature: None,
+                additional_params: None,
+            }))]
+        } else {
+            vec![Ok(ModelStreamChoice::Message("Schedule cancelled".into()))]
+        };
+        choices.push(Ok(ModelStreamChoice::FinalResponse(
+            ModelResponse::without_usage(serde_json::json!({})),
+        )));
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(choices),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn agent_lists_and_cancels_a_recurring_hook_through_the_model_tool_registry() {
+    use openagent_runtime::tools::{ManageChatHooksArgs, ManageChatHooksTool};
+    // Reminder persistence uses a process-wide application root. Run this single
+    // test in a child so parallel tests and installed user state remain untouched.
+    if std::env::var_os("OPENAGENT_HOOK_MANAGEMENT_TEST_CHILD").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scheduled_hooks::agent_lists_and_cancels_a_recurring_hook_through_the_model_tool_registry", "--nocapture"])
+            .env("OPENAGENT_HOME", root.path())
+            .env("OPENAGENT_HOOK_MANAGEMENT_TEST_CHILD", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let storage = tempfile::tempdir().unwrap();
+    let hook_id = uuid::Uuid::new_v4().to_string();
+    let backend = HookManagementModel {
+        hook_id: hook_id.clone(),
+        requests: Arc::new(AtomicUsize::new(0)),
+    };
+    let mut config = embedded_config();
+    config.flash_agents.hook.enabled = true;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend.clone())
+        .workspace(storage.path().to_string_lossy().as_ref())
+        .sqlite_store(storage.path())
+        .unwrap()
+        .build()
+        .unwrap()
+        .runtime;
+    conversation(
+        &runtime,
+        "manage-hooks",
+        storage.path().to_string_lossy().as_ref(),
+    )
+    .await;
+    let args: ScheduleChatHookArgs = serde_json::from_value(serde_json::json!({
+        "message": "Recurring test", "recurrence": "interval_minutes", "interval_minutes": 60,
+    }))
+    .unwrap();
+    // A task-owned sleeping registration has the same durable record as a real reminder,
+    // without racing a firing while the Agent manages it.
+    let handle = tokio::spawn(std::future::pending::<()>());
+    let registration = handle.abort_handle();
+    runtime.state().scheduled_chat_hooks.lock().await.insert(
+        hook_id.clone(),
+        openagent_runtime::state::ScheduledChatHookState {
+            record: openagent_runtime::state::ScheduledChatHookRecord {
+                id: hook_id.clone(),
+                message: args.message.clone(),
+                conv_id: None,
+                role_id: None,
+                schedule: "every 60 minute(s)".into(),
+                recurring: true,
+                created_at: 1,
+                next_run_at: i64::MAX,
+                triggered_conversations: Vec::new(),
+            },
+            args,
+            handle,
+        },
+    );
+    openagent_runtime::tools::persist_scheduled_chat_hooks(runtime.state())
+        .await
+        .unwrap();
+    let _flash_guard = runtime.state().memory_lock.write().await;
+    runtime
+        .facade()
+        .submit_agent_input(AgentInputRequest {
+            conv_id: "manage-hooks".into(),
+            text: "Stop the recurring test".into(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: Vec::new(),
+            contexts: Vec::new(),
+            model_binding: None,
+            user_message_id: None,
+            assistant_message_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(backend.requests.load(Ordering::SeqCst), 3);
+    assert!(runtime.state().scheduled_chat_hooks.lock().await.is_empty());
+    tokio::task::yield_now().await;
+    assert!(registration.is_finished());
+    let persisted: serde_json::Value = serde_json::from_slice(
+        &tokio::fs::read(openagent_runtime::config::config_dir().join("scheduled_chat_hooks.json"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!persisted
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["record"]["id"] == hook_id));
+    assert_eq!(
+        openagent_runtime::tools::restore_scheduled_chat_hooks(runtime.clone())
+            .await
+            .unwrap(),
+        0
+    );
+    let tool = ManageChatHooksTool {
+        runtime_handle: runtime.state().runtime_handle.clone(),
+    };
+    assert!(tool
+        .call(
+            &mut rig::tool::ToolContext::new(),
+            ManageChatHooksArgs::Cancel { id: hook_id }
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .starts_with("Error: Unknown scheduled chat hook"));
+    let pending = runtime.state().pending_flash_agent_run.lock().await;
+    assert!(pending
+        .as_ref()
+        .is_none_or(|request| request.skip_hook_agent));
+}
+
+#[test]
+fn hook_management_requires_an_exact_id_and_rejects_schedule_fields() {
+    use openagent_runtime::tools::ManageChatHooksArgs;
+    for value in [
+        serde_json::json!({"action": "cancel"}),
+        serde_json::json!({"action": "list", "message": "new reminder"}),
+        serde_json::json!({"action": "delete", "id": "hook"}),
+    ] {
+        assert!(serde_json::from_value::<ManageChatHooksArgs>(value).is_err());
+    }
+}
+
 pub(super) fn fixture() -> (tempfile::TempDir, Arc<OpenAgentRuntime>, TerminalWakeModel) {
     let storage = tempfile::tempdir().unwrap();
     let backend = TerminalWakeModel::default();

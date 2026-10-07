@@ -2082,6 +2082,70 @@ pub struct ScheduleChatHookTool {
     pub runtime_handle: SharedRuntimeHandle,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManageChatHooksArgs {
+    List {},
+    Cancel { id: String },
+}
+
+pub struct ManageChatHooksTool {
+    pub runtime_handle: SharedRuntimeHandle,
+}
+
+impl Tool for ManageChatHooksTool {
+    const NAME: &'static str = "manage_chat_hooks";
+    type Error = ToolCallError;
+    type Args = ManageChatHooksArgs;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "List pending scheduled chat hooks or cancel a hook by its exact id. Use action=list to find reminders by message, schedule, target conversation and triggered conversations, then action=cancel with the returned id to stop future firings and remove the persisted schedule. Cancellation also accepts an id returned by a one-shot condition hook. Cancelling a schedule does not delete earlier conversations or stop an already running Agent turn. Use schedule_chat_hook only to create a wake.".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "cancel"] },
+                "id": { "type": "string", "description": "Required for cancel: exact hook id from the list or condition registration, not a conversation or checkpoint id." }
+            },
+            "required": ["action"]
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        args: ManageChatHooksArgs,
+    ) -> Result<String, ToolCallError> {
+        let runtime = self
+            .runtime_handle
+            .get()
+            .ok_or_else(|| ToolCallError("Error: Runtime handle is not initialised yet".into()))?;
+        match args {
+            ManageChatHooksArgs::List {} => {
+                let hooks = crate::commands::list_scheduled_chat_hooks(runtime.state())
+                    .await
+                    .map_err(|error| ToolCallError(format!("Error: {error}")))?;
+                serde_json::to_string(&serde_json::json!({"hooks": hooks}))
+                    .map_err(|error| ToolCallError(format!("Error: {error}")))
+            }
+            ManageChatHooksArgs::Cancel { id } => {
+                if id.trim().is_empty() {
+                    return Err(ToolCallError(
+                        "Error: Hook id is empty; use action=list to find the exact id".into(),
+                    ));
+                }
+                crate::commands::cancel_scheduled_chat_hook(runtime.state(), id.clone())
+                    .await
+                    .map_err(|error| ToolCallError(format!("Error: {error}")))?;
+                Ok(serde_json::json!({"cancelled": true, "id": id}).to_string())
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ChatHookSchedule {
     Once(Duration),
@@ -2568,7 +2632,7 @@ impl Tool for ScheduleChatHookTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Wake an Agent on a time schedule or a one-shot condition. Conditions watch a terminal session's exit/output or a dispatched subagent's lifecycle and resume the current conversation after its active turn finishes. Register the condition after exec_command or spawn_agent/dispatch_role returns its id, then you may end the turn without polling. Conditions are runtime-local and Stop cancels them. Time schedules support delay_minutes/run_at and recurrence=interval_minutes|daily|weekdays|weekly.".to_string()
+        "Create a wake for an Agent on a time schedule or a one-shot condition. To list or cancel existing hooks, use manage_chat_hooks; this tool only creates hooks and requires message. Conditions watch a terminal session's exit/output or a dispatched subagent's lifecycle and resume the current conversation after its active turn finishes. Register the condition after exec_command or spawn_agent/dispatch_role returns its id, then you may end the turn without polling. Conditions are runtime-local and Stop cancels them. Time schedules support delay_minutes/run_at and recurrence=interval_minutes|daily|weekdays|weekly.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {

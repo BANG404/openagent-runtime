@@ -591,7 +591,13 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
     ] {
         assert!(!names.contains(name), "legacy tool remains exposed: {name}");
     }
-    for name in ["exec_command", "write_stdin", "apply_patch", "view_image"] {
+    for name in [
+        "exec_command",
+        "write_stdin",
+        "apply_patch",
+        "view_image",
+        "manage_chat_hooks",
+    ] {
         assert!(names.contains(name), "new tool is not exposed: {name}");
     }
     assert!(

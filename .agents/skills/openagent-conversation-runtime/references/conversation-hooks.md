@@ -53,6 +53,20 @@ Once a hook starts ordinary execution, Stop owns cancellation of that run;
 cancelling its registration must never drop an active run future.
 
 Time schedules retain their existing persistence and targeting semantics.
+Agents manage existing hooks through `manage_chat_hooks`: `action: "list"`
+returns durable scheduled definitions including trigger conversation IDs;
+`action: "cancel", id: "HOOK_ID"` delegates to the same cancellation operation
+as desktop management, aborts future firings, and persists removal. Condition
+IDs are cancellable too, but runtime-local conditions are not listed as durable
+reminders. Use the exact hook ID, never a checkpoint or conversation ID.
+Unknown IDs fail explicitly with an `Error:` result marker so generic transcript
+cards preserve the failure live and after reload. Do not edit the JSON file through terminal tools:
+the running registry would retain and later persist the schedule again.
+Primary, resumed and delegated agents expose the management tool. Turns that
+create or manage hooks skip background Flash hook detection so cancellation
+cannot recreate a schedule from earlier transcript context. Cancelling leaves
+prior conversations and already running Agent turns intact.
+
 `conv_id: "current"` resolves the active conversation at registration; omitting
 it still creates a fresh conversation on each time-based firing. Restored
 reminders resolve the stored ID rather than an ambient active conversation.
