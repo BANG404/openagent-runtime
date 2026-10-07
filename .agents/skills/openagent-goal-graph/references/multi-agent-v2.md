@@ -13,8 +13,12 @@ The enablement switch is `multi_agent_v2.enabled` in Runtime configuration.
 It is independent of `agent_plugins_enabled`; Runtime normalization removes the
 old `multi-agent-v2` map entry so a stale plugin setting cannot hide the tools.
 The provider prompt advertises this capability on root, child, follow-up, and
-interrupt-resume turns. Roles remain optional configuration and are not a
-precondition for `spawn_agent`.
+interrupt-resume turns. `spawn_agent` has no saved-role selector and does not inherit a parent
+conversation's saved role binding. Its durable child has `role_id = null`;
+workspace, Runtime configuration and requested history forks remain available.
+Role-bound plugin participants are ordinary conversations created through
+`conversation.create` with `role_id` and a real `parent_conv_id`, then run through
+`agent.wake`. A Runtime task never becomes a plugin participant implicitly.
 
 The V2 tool surface is `spawn_agent`, `list_agents`, `wait_agent`,
 `interrupt_agent`, `send_message`, and `followup_task`. Every child has a

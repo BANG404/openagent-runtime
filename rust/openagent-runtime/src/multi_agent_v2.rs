@@ -10,7 +10,7 @@ use crate::commands::{
     send_chat_message_inner_with_profile, BackendChatMessagePersistence, ChatRunProfile,
 };
 use crate::config::{Config, ReasoningEffort};
-use crate::conversation_memory::{AgentRole, ConversationMemory, SubAgentPersistedConfig};
+use crate::conversation_memory::{ConversationMemory, SubAgentPersistedConfig};
 use crate::state::{ChatCancellation, OpenAgentRuntime, SharedRuntimeHandle};
 use crate::tools::{ToolCallError, WorkspaceArc, ACTIVE_CONV_ID};
 use openagent_protocol::ChatModelBinding;
@@ -34,10 +34,10 @@ fn now_millis() -> i64 {
 pub(crate) fn usage_hint(language: &str, subagent: bool) -> &'static str {
     match (language == "en", subagent) {
         (true, false) => {
-            "## Multi-Agent Collaboration\n\nYou are `/root`, the primary agent for this conversation. For complex work with independent, well-bounded subtasks or a useful independent review, delegate with `spawn_agent`; use a unique `task_name`, then coordinate with `list_agents`, `wait_agent`, `send_message`, `followup_task`, and `interrupt_agent`. Keep simple work in the current turn and do not split it for ceremony. Child agents share the current workspace, so coordinate ownership and combine their results before replying to the user. Agent roles are optional configuration; `search_roles` and `create_role` are not required to spawn a child agent."
+            "## Multi-Agent Collaboration\n\nYou are `/root`, the primary agent for this conversation. For complex work with independent, well-bounded subtasks or a useful independent review, delegate with `spawn_agent`; use a unique `task_name`, then coordinate with `list_agents`, `wait_agent`, `send_message`, `followup_task`, and `interrupt_agent`. Keep simple work in the current turn and do not split it for ceremony. Child agents share the current workspace, so coordinate ownership and combine their results before replying to the user. `spawn_agent` creates a Runtime task without a saved role binding. Plugins create role-bound participant conversations through the generic conversation bridge; spawning a task does not join a plugin group."
         }
         (false, false) => {
-            "## 多智能体协作\n\n你是当前会话的 `/root` 主智能体。对于复杂、边界清晰且可以并行处理的子任务，或需要独立审查的工作，使用 `spawn_agent` 委托；为每个子代理使用唯一的 `task_name`，再用 `list_agents`、`wait_agent`、`send_message`、`followup_task` 和 `interrupt_agent` 协调。简单任务直接在当前回合完成，不要为了形式拆分。子代理共享当前工作区，最终需要整合结果后再回复用户。智能体角色只是可选配置；调用 `search_roles` 或 `create_role` 不是创建子代理的前置条件。"
+            "## 多智能体协作\n\n你是当前会话的 `/root` 主智能体。对于复杂、边界清晰且可以并行处理的子任务，或需要独立审查的工作，使用 `spawn_agent` 委托；为每个子代理使用唯一的 `task_name`，再用 `list_agents`、`wait_agent`、`send_message`、`followup_task` 和 `interrupt_agent` 协调。简单任务直接在当前回合完成，不要为了形式拆分。子代理共享当前工作区，最终需要整合结果后再回复用户。`spawn_agent` 创建不绑定已保存角色的 Runtime 子任务。插件通过通用会话桥接创建绑定角色的参与者会话；创建子任务不会加入插件群组。"
         }
         (true, true) => {
             "## Multi-Agent Collaboration\n\nYou are a child agent in a Codex-style agent tree. Complete the assigned task independently, keep your work scoped to the request, and report a concise result in your final response for the parent agent. You may spawn descendants for clearly separable work when useful; use the agent paths and coordination tools to communicate with the parent and sibling agents."
@@ -455,8 +455,6 @@ pub struct SpawnAgentArgs {
     pub message: String,
     pub task_name: String,
     #[serde(default)]
-    pub agent_type: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
@@ -481,7 +479,7 @@ impl Tool for SpawnAgentTool {
     type Output = SpawnAgentResult;
 
     fn description(&self) -> String {
-        "Spawn a child agent with an isolated child conversation. The child inherits the current workspace, tools, and role resources. Use a unique task_name, then use wait_agent or list_agents to observe it. fork_turns accepts none, all, or a positive integer string; the child receives the task message as its first turn.".to_string()
+        "Spawn a child agent with an isolated child conversation. The child inherits the current workspace and Runtime configuration without a saved role binding. Saved-role conversations are created through the plugin host bridge. Use a unique task_name, then use wait_agent or list_agents to observe it. fork_turns accepts none, all, or a positive integer string; the child receives the task message as its first turn.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -491,7 +489,6 @@ impl Tool for SpawnAgentTool {
             "properties": {
                 "message": { "type": "string", "description": "Detailed task for the child agent." },
                 "task_name": { "type": "string", "description": "Stable name used by list_agents, wait_agent, interrupt_agent, and followup_task." },
-                "agent_type": { "type": "string", "description": "Optional saved role name." },
                 "model": { "type": "string", "description": "Optional configured model override." },
                 "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                 "fork_turns": { "type": "string", "description": "none, all, or a positive integer string." }
@@ -507,56 +504,6 @@ impl Tool for SpawnAgentTool {
     ) -> Result<SpawnAgentResult, ToolCallError> {
         spawn_agent(&self.0, args).await
     }
-}
-
-async fn find_role(
-    memory: &Arc<Mutex<Option<ConversationMemory>>>,
-    role_name: Option<&str>,
-) -> Result<Option<AgentRole>, ToolCallError> {
-    let Some(role_name) = role_name.map(str::trim).filter(|name| !name.is_empty()) else {
-        return Ok(None);
-    };
-    let db_path = memory
-        .lock()
-        .await
-        .as_ref()
-        .map(|value| value.db_path.clone())
-        .ok_or_else(|| ToolCallError("Role storage is not initialized".to_string()))?;
-    let role_memory = ConversationMemory::from_path(db_path);
-    let roles = role_memory
-        .list_agent_roles(&["global".to_string()])
-        .await
-        .map_err(|error| ToolCallError(error.to_string()))?;
-    roles
-        .into_iter()
-        .find(|role| role.name.eq_ignore_ascii_case(role_name))
-        .ok_or_else(|| ToolCallError(format!("Unknown agent_type '{role_name}'")))
-        .map(Some)
-}
-
-async fn inherited_parent_role(
-    memory: &Arc<Mutex<Option<ConversationMemory>>>,
-    parent_conv_id: &str,
-) -> Result<Option<AgentRole>, ToolCallError> {
-    let db_path = memory
-        .lock()
-        .await
-        .as_ref()
-        .map(|value| value.db_path.clone())
-        .ok_or_else(|| ToolCallError("Role storage is not initialized".to_string()))?;
-    let role_memory = ConversationMemory::from_path(db_path);
-    let Some(role_id) = role_memory
-        .get_conversation(parent_conv_id.to_string())
-        .await
-        .map_err(|error| ToolCallError(error.to_string()))?
-        .and_then(|conversation| conversation.role_id)
-    else {
-        return Ok(None);
-    };
-    role_memory
-        .get_agent_role(&role_id)
-        .await
-        .map_err(|error| ToolCallError(error.to_string()))
 }
 
 fn forked_checkpoint(mut data: CheckpointData, fork_turns: Option<&str>) -> CheckpointData {
@@ -733,10 +680,6 @@ async fn spawn_agent(
         .await
         .unwrap_or_else(|| "/root".to_string());
     let agent_path = format!("{parent_agent_path}/{task_name}");
-    let role = match args.agent_type.as_deref() {
-        Some(role_name) => find_role(&context.conversation_memory, Some(role_name)).await?,
-        None => inherited_parent_role(&context.conversation_memory, &parent_conv_id).await?,
-    };
     let fork_source = if args
         .fork_turns
         .as_deref()
@@ -800,7 +743,7 @@ async fn spawn_agent(
                 compacted_from_conv_id: None,
                 flow_kind: Some("subagent_v2".to_string()),
                 flow_status: Some("running".to_string()),
-                role_id: role.as_ref().map(|role| role.id.clone()),
+                role_id: None,
             })
             .await
             .map_err(|error| ToolCallError(error.to_string()))?;
@@ -903,7 +846,7 @@ async fn spawn_agent(
                 "task": task,
                 "task_name": task_name,
                 "agent_path": agent_path,
-                "role_id": role.as_ref().map(|role| role.id.clone()),
+                "role_id": null,
                 "task_msg_id": task_msg_id,
                 "asst_msg_id": asst_msg_id,
                 "branch_id": branch_id,
@@ -1707,6 +1650,94 @@ mod tests {
         assert!(usage_hint("zh", false).contains("spawn_agent"));
         assert!(usage_hint("zh", true).contains("子代理"));
         assert!(usage_hint("en", true).contains("child agent"));
+    }
+
+    #[tokio::test]
+    async fn spawned_runtime_task_has_no_saved_role_binding_from_its_parent() {
+        use super::*;
+        let storage = tempfile::tempdir().unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .sqlite_store(storage.path())
+            .unwrap()
+            .workspace("workspace")
+            .build()
+            .unwrap()
+            .runtime;
+        {
+            let memory = runtime.state().conversation_memory.lock().await;
+            let memory = memory.as_ref().unwrap();
+            let role = memory
+                .save_agent_role(
+                    None,
+                    "global".into(),
+                    "Product".into(),
+                    "Review products".into(),
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap();
+            memory
+                .create_conversation(ConversationMeta {
+                    id: "parent".into(),
+                    title: "Parent".into(),
+                    workspace: "workspace".into(),
+                    created_at: 1,
+                    updated_at: 1,
+                    pinned: false,
+                    is_last_active: false,
+                    parent_conv_id: None,
+                    compacted_from_conv_id: None,
+                    flow_kind: None,
+                    flow_status: None,
+                    role_id: Some(role.id),
+                })
+                .await
+                .unwrap();
+        }
+        // Cancellation prevents a provider request while exercising actual spawn persistence.
+        let cancellation = Arc::new(ChatCancellation::new());
+        cancellation.cancel();
+        runtime
+            .state()
+            .cancel_flags
+            .lock()
+            .await
+            .insert("parent".into(), cancellation);
+        let context = MultiAgentV2ToolContext {
+            config: runtime.state().config.clone(),
+            workspace: runtime.state().current_workspace.clone(),
+            runtime_handle: runtime.state().runtime_handle.clone(),
+            conversation_memory: runtime.state().conversation_memory.clone(),
+            cancel_flags: runtime.state().cancel_flags.clone(),
+        };
+        let tool = SpawnAgentTool(context.clone());
+        assert!(tool.parameters()["properties"].get("agent_type").is_none());
+        assert!(serde_json::from_value::<SpawnAgentArgs>(serde_json::json!({
+            "message":"Inspect", "task_name":"worker", "agent_type":"Product"
+        }))
+        .is_err());
+        let args = serde_json::from_value(serde_json::json!({
+            "message":"Inspect", "task_name":"worker", "fork_turns":"none"
+        }))
+        .unwrap();
+        let spawned = ACTIVE_CONV_ID
+            .scope("parent".into(), spawn_agent(&context, args))
+            .await
+            .unwrap();
+        assert_eq!(spawned.status, "interrupted");
+        let memory = runtime.state().conversation_memory.lock().await;
+        let child = memory
+            .as_ref()
+            .unwrap()
+            .get_conversation(spawned.agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.role_id, None);
+        assert_eq!(child.parent_conv_id.as_deref(), Some("parent"));
+        assert_eq!(child.flow_kind.as_deref(), Some("subagent_v2"));
     }
 
     #[test]

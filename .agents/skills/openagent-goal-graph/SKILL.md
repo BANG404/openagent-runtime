@@ -61,6 +61,10 @@ the existing plugin protocol, while incompatible contract changes advance it.
 
 ## Graph execution
 
+- The generic `conversation.create` bridge accepts an optional saved `role_id`
+  and real `parent_conv_id`. Validate that both exist and are available in the
+  requested workspace before saving anything; a plugin-owned group/run ID is
+  never a conversation parent. See Multi-Agent V2 for Runtime task identity.
 - The package starts each graph node in its own child conversation/branch with
   its own package-owned prompt and hidden tagged bootstrap message, using
   `conversation.create`, `branch.create`, and `agent.wake`.

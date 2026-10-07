@@ -366,6 +366,28 @@ async fn create_conversation(
     let memory = memory
         .as_ref()
         .ok_or_else(|| "conversation storage is unavailable".to_string())?;
+    if let Some(parent_id) = request.parent_conv_id.as_ref() {
+        let parent = memory
+            .get_conversation(parent_id.clone())
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "conversation.create parent conversation was not found".to_string())?;
+        if parent.workspace != workspace {
+            return Err(
+                "conversation.create parent is outside the requested workspace".to_string(),
+            );
+        }
+    }
+    if let Some(role_id) = request.role_id.as_ref() {
+        let role = memory
+            .get_agent_role(role_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "conversation.create saved role was not found".to_string())?;
+        if role.scope != "global" && role.scope != workspace {
+            return Err("conversation.create role is outside the requested workspace".to_string());
+        }
+    }
     memory
         .create_conversation(crate::checkpoint::ConversationMeta {
             id: id.clone(),
@@ -1517,6 +1539,77 @@ pub fn append_environment(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn plugin_conversations_bind_saved_roles_and_real_parents_only() {
+        let storage = tempfile::tempdir().unwrap();
+        let runtime = crate::OpenAgentRuntime::builder(crate::config::Config::default())
+            .sqlite_store(storage.path())
+            .unwrap()
+            .workspace("workspace")
+            .build()
+            .unwrap()
+            .runtime;
+        let parent = super::create_conversation(
+            &runtime,
+            &serde_json::json!({
+                "title":"Owner", "workspace":"workspace"
+            }),
+        )
+        .await
+        .unwrap();
+        let role = {
+            let memory = runtime.state().conversation_memory.lock().await;
+            memory
+                .as_ref()
+                .unwrap()
+                .save_agent_role(
+                    None,
+                    "global".into(),
+                    "Reviewer".into(),
+                    "Review".into(),
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        let created = super::create_conversation(&runtime, &serde_json::json!({
+            "title":"Participant", "workspace":"workspace", "parent_conv_id":parent["conv_id"], "role_id":role.id
+        })).await.unwrap();
+        let children = super::conversation_children(
+            &runtime,
+            &serde_json::json!({
+                "parent_conv_id":parent["conv_id"], "workspace":"workspace"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(children.as_array().unwrap().len(), 1);
+        let state =
+            super::conversation_state(&runtime, &serde_json::json!({"conv_id":created["conv_id"]}))
+                .await
+                .unwrap();
+        assert_eq!(state["role_id"], role.id);
+        assert_eq!(state["branch_id"], created["branch_id"]);
+        for args in [
+            serde_json::json!({"title":"Invalid", "workspace":"workspace", "parent_conv_id":"package-group-id"}),
+            serde_json::json!({"title":"Invalid", "workspace":"elsewhere", "parent_conv_id":parent["conv_id"]}),
+            serde_json::json!({"title":"Invalid", "workspace":"workspace", "role_id":"missing-role"}),
+        ] {
+            assert!(super::create_conversation(&runtime, &args).await.is_err());
+        }
+        let children = super::conversation_children(
+            &runtime,
+            &serde_json::json!({
+                "parent_conv_id":parent["conv_id"], "workspace":"workspace"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(children.as_array().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn conversation_ui_persists_idle_and_active_snapshots_with_branch_and_owner_isolation() {
         use crate::checkpoint::{
