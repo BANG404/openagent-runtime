@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[path = "embedded_backend/scheduled_hooks.rs"]
+mod scheduled_hooks;
+
 #[derive(Clone, Default)]
 struct TerminalWakeModel {
     requests: Arc<tokio::sync::Mutex<Vec<String>>>,

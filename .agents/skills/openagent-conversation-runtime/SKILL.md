@@ -870,6 +870,21 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Lifecycle automation
 
+- Scheduled chat hooks omit `conv_id` to create a fresh conversation for every
+  firing. An explicit target must exist in the current workspace at registration
+  and again at execution; paths and unknown IDs are rejected without creating
+  checkpoints. Restored definitions remain available for cancellation, including
+  invalid old targets, but cannot execute against a missing conversation.
+- Existing-conversation scheduled wakes wait for the ordinary run guard before
+  resolving the selected durable tip and its branch. They never restore the
+  newest checkpoint from another branch or abandon an unresolved interrupt.
+  Branchless API conversations continue their selected tip; ambiguous branch
+  heads fail explicitly. Child targets retain inherited parent cancellation.
+- Scheduled wakes re-enter the owning model backend registry and do not launch
+  background Flash agents. A fired reminder is not a new user scheduling request
+  and must not recursively create duplicate schedules. Hook detection must never
+  use workspace paths as conversation IDs.
+
 - `chat_lifecycle.rs` owns the shared hook, checkpoint writer, and their state.
   Its `chat_lifecycle/` modules separate request seeding, snapshot reduction,
   checkpoint persistence, retry output, compaction, automation, unavailable-tool

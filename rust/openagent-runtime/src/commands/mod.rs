@@ -85,6 +85,8 @@ mod agent_plugins;
 pub use agent_plugins::*;
 mod chat_run;
 pub use chat_run::*;
+mod scheduled_chat;
+pub use scheduled_chat::*;
 mod memory_drafts_agents;
 pub use memory_drafts_agents::*;
 mod roles;

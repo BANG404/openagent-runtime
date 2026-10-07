@@ -1055,6 +1055,7 @@ pub fn build_hook_agent_task(
         \n3. Preserve the user's requested message and timing as accurately as possible.\
         \n4. If the user did not request a scheduled action, submit an empty `hooks` array.\
         \n5. If the request is ambiguous about time or recurrence, do not schedule.\
+        \n6. Omit conv_id unless the user supplied an existing conversation ID. The workspace path is not a conversation ID.\
         \n\nConversation:\n\n{transcript}",
             workspace_line = workspace_line,
             transcript = transcript,
@@ -1069,6 +1070,7 @@ pub fn build_hook_agent_task(
         \n3. 尽量准确保留用户希望触发时发送给 Chat Agent 的消息与时间安排。\
         \n4. 如果用户没有要求定时/周期执行，提交空的 `hooks` 数组。\
         \n5. 如果时间或周期不明确，不要创建任务。\
+        \n6. 除非用户提供了已有对话 ID，否则省略 conv_id。工作区路径不是对话 ID。\
         \n\n对话内容：\n\n{transcript}",
             workspace_line = workspace_line,
             transcript = transcript,

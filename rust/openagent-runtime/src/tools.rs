@@ -2414,6 +2414,13 @@ async fn register_scheduled_chat_hook(
     let hook_id = hook_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let conv_id = args.conv_id.clone().filter(|id| !id.trim().is_empty());
     args.conv_id = conv_id.clone();
+    if persist {
+        if let Some(conv_id) = conv_id.as_deref() {
+            crate::commands::scheduled_chat_hook_target(app.state(), conv_id)
+                .await
+                .map_err(ToolCallError)?;
+        }
+    }
     let role_id = args.role_id.clone().filter(|id| !id.trim().is_empty());
     if let Some(role_id) = role_id.as_deref() {
         let state = app.state();
@@ -2569,7 +2576,7 @@ impl Tool for ScheduleChatHookTool {
                 "interval_minutes": { "type": "integer", "description": "Repeat every N minutes when recurrence='interval_minutes'." },
                 "time_of_day": { "type": "string", "description": "Local time 'HH:MM' or 'HH:MM:SS' for daily/weekdays/weekly recurrence." },
                 "weekdays": { "type": "array", "items": { "type": "string" }, "description": "Days for recurrence='weekly'. Accepts mon/tue/.../sun, full names, or 1-7." },
-                "conv_id": { "type": "string", "description": "Optional target conversation id. Omit to create a new conversation each time the hook fires." },
+                "conv_id": { "type": "string", "description": "Optional existing conversation id in the current workspace, never a workspace path. Continue its selected branch when the hook fires. Omit to create a new conversation each time." },
                 "role_id": { "type": "string", "description": "Optional saved role id to bind to the scheduled conversation and inject into its system prompt." }
             },
             "required": ["message"]
