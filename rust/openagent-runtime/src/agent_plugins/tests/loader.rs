@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn sidebar_activation_tools_are_bounded_and_isolated() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conditional-sidebar");
+    write(&root.join("ui/panel.html"), "<main>Panel</main>");
+    for tools in [
+        serde_json::json!([]),
+        serde_json::json!(null),
+        serde_json::json!("tool"),
+        serde_json::json!(["*"]),
+        serde_json::json!([1]),
+        serde_json::json!(["x".repeat(129)]),
+        serde_json::json!(vec!["tool"; 65]),
+        serde_json::json!(["create_group", "read-group.v1"]),
+    ] {
+        write(&root.join("plugin.json"), &serde_json::json!({
+            "$schema": PLUGIN_SCHEMA_1_0, "name": "conditional-sidebar",
+            "extensions": {"openagent": {"sidebar": [
+                {"id":"conditional", "title":"Conditional", "entry":"ui/panel.html", "activation_tools":tools},
+                {"id":"ordinary", "title":"Ordinary", "entry":"ui/panel.html"}
+            ]}}
+        }).to_string());
+        let loaded = load_one(&root, &temp.path().join("data"));
+        let valid = tools == serde_json::json!(["create_group", "read-group.v1"]);
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(
+            loaded.summary.sidebar_views.len(),
+            if valid { 2 } else { 1 }
+        );
+        let ordinary = loaded.summary.sidebar_views.last().unwrap();
+        assert!(ordinary.activation_tools.is_none());
+        if valid {
+            assert_eq!(
+                serde_json::to_value(&loaded.summary.sidebar_views[0]).unwrap()["activation_tools"],
+                tools
+            );
+        } else {
+            assert!(loaded
+                .summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("activation_tools")));
+        }
+    }
+}
+
+#[test]
 fn incompatible_package_preserves_provenance_but_loads_no_components() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("incompatible");

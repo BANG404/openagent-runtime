@@ -205,6 +205,29 @@ pub(super) fn parse_openagent_extensions(
                 .and_then(Value::as_str)
                 .unwrap_or("global");
             let icon = entry.get("icon").and_then(Value::as_str);
+            let activation_tools = match entry.get("activation_tools") {
+                None => None,
+                Some(value) => match string_array(Some(value), "sidebar activation_tools") {
+                    Ok(tools)
+                        if (1..=64).contains(&tools.len())
+                            && tools.iter().all(|tool| {
+                                (1..=128).contains(&tool.len())
+                                    && tool.bytes().all(|byte| {
+                                        byte.is_ascii_alphanumeric()
+                                            || matches!(byte, b'_' | b'-' | b'.')
+                                    })
+                            }) =>
+                    {
+                        Some(tools)
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "Skipped sidebar view '{id}': activation_tools must contain 1-64 exact tool names"
+                        ));
+                        continue;
+                    }
+                },
+            };
             let capabilities = match string_array(entry.get("capabilities"), "sidebar capabilities")
             {
                 Ok(values) => values,
@@ -216,7 +239,12 @@ pub(super) fn parse_openagent_extensions(
             let unknown = entry.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "id" | "title" | "entry" | "scope" | "icon" | "capabilities"
+                    "id" | "title"
+                        | "entry"
+                        | "scope"
+                        | "icon"
+                        | "capabilities"
+                        | "activation_tools"
                 )
             });
             if unknown
@@ -244,6 +272,7 @@ pub(super) fn parse_openagent_extensions(
                 scope: scope.to_string(),
                 icon: icon.map(str::to_string),
                 capabilities,
+                activation_tools,
             });
         }
     }

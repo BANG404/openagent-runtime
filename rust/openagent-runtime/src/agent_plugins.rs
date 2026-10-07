@@ -125,6 +125,9 @@ pub struct AgentPluginSidebarViewSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub capabilities: Vec<String>,
+    /// Exact transcript tool names that activate this view on the selected branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
