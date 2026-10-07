@@ -3,7 +3,6 @@ use crate::checkpoint::{
     SerializableMessage, RECENT_CHECKPOINT_TIMELINE_MARKER,
 };
 use rig::message::{DocumentSourceKind, Image, ToolResultContent, UserContent};
-use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT_TIMELINE_ENTRY_CHARS: usize = 2_000;
@@ -33,52 +32,25 @@ enum RecentCheckpointTimelineEntry {
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CompactionSummaryResponse {
     /// Concise factual continuation summary with sections for current progress,
     /// key decisions, constraints and user preferences, and next steps.
     pub summary: String,
 }
 
-#[derive(Clone)]
-pub struct SubmitCompactionSummaryTool {
-    pub max_summary_tokens: usize,
-}
-
-impl Tool for SubmitCompactionSummaryTool {
-    const NAME: &'static str = "submit_compaction_summary";
-    type Error = crate::tools::ToolCallError;
-    type Args = CompactionSummaryResponse;
-    type Output = String;
-
-    fn description(&self) -> String {
-        format!(
-            "Submit the final concise, structured conversation compaction summary. Include current progress, key decisions, constraints and user preferences, and next steps. The summary must not exceed {} estimated tokens. If this tool reports a size error, shorten the summary and call it again.",
-            self.max_summary_tokens,
-        )
+pub fn validate_compaction_summary_budget(
+    response: &CompactionSummaryResponse,
+    max_summary_tokens: usize,
+) -> Result<(), String> {
+    validate_compaction_summary_response(response)?;
+    let estimated_tokens = estimate_text_tokens(&response.summary);
+    if estimated_tokens > max_summary_tokens {
+        return Err(format!(
+            "summary is {estimated_tokens} estimated tokens, exceeding the {max_summary_tokens} token limit"
+        ));
     }
-
-    fn parameters(&self) -> serde_json::Value {
-        crate::tools::complete_tool_schema(
-            serde_json::to_value(schemars::schema_for!(CompactionSummaryResponse))
-                .unwrap_or_else(|_| serde_json::json!({ "type": "object" })),
-        )
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<String, Self::Error> {
-        validate_compaction_summary_response(&args).map_err(crate::tools::ToolCallError)?;
-        let estimated_tokens = estimate_text_tokens(&args.summary);
-        if estimated_tokens > self.max_summary_tokens {
-            return Err(crate::tools::ToolCallError(format!(
-                "summary is {estimated_tokens} estimated tokens, exceeding the {} token limit; shorten it and call submit_compaction_summary again",
-                self.max_summary_tokens,
-            )));
-        }
-        serde_json::to_string(&args).map_err(|error| crate::tools::ToolCallError(error.to_string()))
-    }
+    Ok(())
 }
 
 pub fn validate_compaction_summary_response(
@@ -93,9 +65,9 @@ pub fn validate_compaction_summary_response(
 
 pub fn build_summary_preamble(language: &str) -> &'static str {
     if language == "en" {
-        "You compact coding-agent conversation history. Submit the result by calling the submit_compaction_summary tool with a concise factual continuation summary containing exactly four ordered sections: Current progress, Key decisions, Constraints and user preferences, and Next steps. Keep only information needed to continue the work. Use only facts visible in the conversation; do not invent hidden reasoning. If the tool reports that the summary exceeds its size limit, shorten it and call the tool again. Do not answer in plain text."
+        "You compact coding-agent conversation history. Submit the result by calling the submit tool with a concise factual continuation summary containing exactly four ordered sections: Current progress, Key decisions, Constraints and user preferences, and Next steps. Keep only information needed to continue the work. Use only facts visible in the conversation; do not invent hidden reasoning. Do not answer in plain text."
     } else {
-        "你负责压缩编程 Agent 的对话历史。请调用 submit_compaction_summary 工具提交简洁的事实摘要，并严格按以下顺序包含四个部分：当前进展、关键决策、约束和用户偏好、下一步。只保留继续工作所需的信息，只使用对话中可见的事实，不要编造隐藏推理。若工具返回超过大小限制的错误，请继续压缩后再次调用。不要直接输出文本。"
+        "你负责压缩编程 Agent 的对话历史。请调用 submit 工具提交简洁的事实摘要，并严格按以下顺序包含四个部分：当前进展、关键决策、约束和用户偏好、下一步。只保留继续工作所需的信息，只使用对话中可见的事实，不要编造隐藏推理。不要直接输出文本。"
     }
 }
 
@@ -706,23 +678,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn compaction_tool_rejects_an_oversized_summary_for_agent_retry() {
-        use rig::tool::Tool;
-
-        let tool = SubmitCompactionSummaryTool {
-            max_summary_tokens: 2,
-        };
-        let error = tool
-            .call(
-                &mut rig::tool::ToolContext::new(),
-                CompactionSummaryResponse {
-                    summary: "x".repeat(12),
-                },
-            )
-            .await
-            .expect_err("summary should exceed the tool limit");
-        assert!(error.to_string().contains("shorten it and call"));
+    #[test]
+    fn compaction_extraction_rejects_empty_and_oversized_summaries() {
+        for summary in ["".to_string(), "x".repeat(12)] {
+            assert!(
+                validate_compaction_summary_budget(&CompactionSummaryResponse { summary }, 2)
+                    .is_err()
+            );
+        }
+        assert!(validate_compaction_summary_budget(
+            &CompactionSummaryResponse {
+                summary: "Keep it.".to_string()
+            },
+            10
+        )
+        .is_ok());
     }
 
     #[test]

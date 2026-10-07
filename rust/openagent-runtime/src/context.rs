@@ -514,7 +514,7 @@ pub fn build_memory_agent_preamble(language: &str) -> String {
             "5. Each returned memory item must save exactly one independent fact\n",
             "6. Delete existing Agent memory ids only when they are stale, contradicted, or superseded by better information\n",
             "7. If there is no new information worth saving, submit an empty memories array\n",
-            "Call the submit_memory_flash_response tool exactly once with the final result. Do not answer in plain text."
+            "Call the submit tool exactly once with the final result. Do not answer in plain text."
         ).to_string()
     } else {
         concat!(
@@ -527,7 +527,7 @@ pub fn build_memory_agent_preamble(language: &str) -> String {
             "5. 每条返回的 memory 只保存一条独立事实\n",
             "6. 只有当既有 Agent 记忆已过期、被推翻或被更准确信息取代时，才删除对应 id\n",
             "7. 若无新信息值得保存，通过工具提交空的 memories 数组\n",
-            "请调用 submit_memory_flash_response 工具提交最终结果，不要直接输出文本。"
+            "请调用 submit 工具提交最终结果，不要直接输出文本。"
         )
         .to_string()
     }
@@ -558,11 +558,11 @@ pub fn build_title_agent_task(conversation: &[Message], language: &str) -> Strin
 
     if is_en {
         format!(
-            "Create a concise title from the user messages below and submit it in the `title` field by calling the submit_title_response tool. The title must have no quotes, prefix, explanation, markdown, or ending punctuation. Use the user's primary language. Keep it under 48 characters.\n\nUser messages:\n\n{transcript}"
+            "Create a concise title from the user messages below and submit it in the `title` field by calling the submit tool. The title must have no quotes, prefix, explanation, markdown, or ending punctuation. Use the user's primary language. Keep it under 48 characters.\n\nUser messages:\n\n{transcript}"
         )
     } else {
         format!(
-            "请仅根据以下用户消息生成一个简洁、准确的标题，并调用 submit_title_response 工具提交到 `title` 字段。标题不要包含引号、前缀、解释、Markdown 或结尾标点。使用用户的主要语言，标题不超过 24 个汉字或 48 个字符。\n\n用户消息：\n\n{transcript}"
+            "请仅根据以下用户消息生成一个简洁、准确的标题，并调用 submit 工具提交到 `title` 字段。标题不要包含引号、前缀、解释、Markdown 或结尾标点。使用用户的主要语言，标题不超过 24 个汉字或 48 个字符。\n\n用户消息：\n\n{transcript}"
         )
     }
 }
@@ -658,9 +658,9 @@ fn select_title_entries(entries: &[String], limit: usize) -> String {
 
 pub fn build_title_agent_preamble(language: &str) -> &'static str {
     if language == "en" {
-        "You are a conversation title editor. Identify the user's main intent and call the submit_title_response tool with a compact title string. Do not answer in plain text."
+        "You are a conversation title editor. Identify the user's main intent and call the submit tool with a compact title string. Do not answer in plain text."
     } else {
-        "你是对话标题编辑器。识别用户的核心意图，并调用 submit_title_response 工具提交一个具体、简短的标题。不要直接输出文本。"
+        "你是对话标题编辑器。识别用户的核心意图，并调用 submit 工具提交一个具体、简短的标题。不要直接输出文本。"
     }
 }
 
@@ -926,7 +926,7 @@ mod title_tests {
     #[test]
     fn memory_agent_preamble_requires_a_single_structured_response() {
         let preamble = build_memory_agent_preamble("en");
-        assert!(preamble.contains("submit_memory_flash_response"));
+        assert!(preamble.contains("submit"));
         assert!(preamble.contains("exactly once"));
     }
 
@@ -1047,7 +1047,7 @@ pub fn build_hook_agent_task(
 
     if is_en {
         format!(
-            "Analyze the conversation below and decide whether the user asked for a future, recurring, or delayed background action. Submit each action in the `hooks` array by calling the submit_hook_flash_response tool.\
+            "Analyze the conversation below and decide whether the user asked for a future, recurring, or delayed background action. Submit each action in the `hooks` array by calling the submit tool.\
         \n\n{workspace_line}\
         \n\nRules:\
         \n1. Only return a hook when the user clearly wants OpenAgent to run something later or repeatedly.\
@@ -1056,13 +1056,14 @@ pub fn build_hook_agent_task(
         \n4. If the user did not request a scheduled action, submit an empty `hooks` array.\
         \n5. If the request is ambiguous about time or recurrence, do not schedule.\
         \n6. Omit conv_id unless the user supplied an existing conversation ID. The workspace path is not a conversation ID.\
+        \n7. For weekly recurrence, return weekdays as an array of strings, for example [\"mon\"]. Optional fields may be omitted or null; never use an empty object as a default.\
         \n\nConversation:\n\n{transcript}",
             workspace_line = workspace_line,
             transcript = transcript,
         )
     } else {
         format!(
-            "请分析以下对话，判断用户是否明确要求 OpenAgent 在未来、延迟后或按周期自动执行某个后台对话任务，并调用 submit_hook_flash_response 工具提交到 `hooks` 数组。\
+            "请分析以下对话，判断用户是否明确要求 OpenAgent 在未来、延迟后或按周期自动执行某个后台对话任务，并调用 submit 工具提交到 `hooks` 数组。\
         \n\n{workspace_line}\
         \n\n规则：\
         \n1. 只有当用户明确希望稍后或反复执行某件事时，才返回 hook。\
@@ -1071,6 +1072,7 @@ pub fn build_hook_agent_task(
         \n4. 如果用户没有要求定时/周期执行，提交空的 `hooks` 数组。\
         \n5. 如果时间或周期不明确，不要创建任务。\
         \n6. 除非用户提供了已有对话 ID，否则省略 conv_id。工作区路径不是对话 ID。\
+        \n7. weekly 周期的 weekdays 必须是字符串数组，例如 [\"mon\"]。可选字段可省略或设为 null，不要用空对象作为默认值。\
         \n\n对话内容：\n\n{transcript}",
             workspace_line = workspace_line,
             transcript = transcript,
@@ -1082,13 +1084,13 @@ pub fn build_hook_agent_preamble(language: &str) -> &'static str {
     if language == "en" {
         concat!(
             "You are a hook detection agent. Your only job is to submit structured scheduled-chat hook proposals when the conversation clearly requests delayed or recurring background work.\n\n",
-            "Submit hooks only for explicit scheduling requests. If no hook is needed, submit an empty hooks array by calling submit_hook_flash_response. ",
+            "Submit hooks only for explicit scheduling requests. If no hook is needed, submit an empty hooks array by calling submit. ",
             "Do not answer in plain text."
         )
     } else {
         concat!(
             "你是一个 Hook 识别 Agent，只负责在对话明确要求延迟执行或周期性后台执行任务时提交结构化 Hook 提案。\n\n",
-            "只有明确需要定时任务时才提交 hooks；不需要时通过 submit_hook_flash_response 提交空的 hooks 数组。不要直接输出文本。"
+            "只有明确需要定时任务时才提交 hooks；不需要时通过 submit 提交空的 hooks 数组。不要直接输出文本。"
         )
     }
 }

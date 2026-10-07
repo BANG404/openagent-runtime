@@ -105,7 +105,23 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
         T: Into<Bytes> + WasmCompatSend,
         U: From<Bytes> + WasmCompatSend + 'static,
     {
-        self.inner.send(omit_openai_image_detail(request))
+        let request = omit_openai_image_detail(request);
+        let is_responses = request.uri().path().ends_with("/responses");
+        let inner = self.inner.clone();
+        async move {
+            let response = inner.send::<_, Bytes>(request).await?;
+            let normalize = is_responses && response.status().is_success();
+            let (parts, body) = response.into_parts();
+            let body: LazyBody<U> = Box::pin(async move {
+                let bytes = body.await?;
+                let normalized = normalize
+                    .then(|| std::str::from_utf8(&bytes).ok())
+                    .flatten()
+                    .and_then(crate::openai_compat::normalize_responses_body);
+                Ok(U::from(normalized.map(Bytes::from).unwrap_or(bytes)))
+            });
+            Ok(Response::from_parts(parts, body))
+        }
     }
 
     fn send_multipart<U>(
@@ -1515,6 +1531,40 @@ mod tests {
             serde_json::json!({"city": "Paris"}),
             "arguments streamed after the completed function call must reach the tool layer"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_extractor_normalizes_non_streaming_provider_fields() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(|| async {
+            axum::Json(serde_json::json!({
+                "id": "resp_extract", "object": "response", "status": "completed", "created_at": 0,
+                "model": "MiniMax-M3", "top_p": 0.95, "tools": null,
+                "output": [{"type": "function_call", "id": "fc_extract", "status": "completed",
+                    "call_id": "call_extract", "name": "submit", "arguments": "{\"title\":\"Typed extraction\"}"}],
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+                    "input_tokens_details": {"cached_tokens": 8}}
+            }))
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = make_openai_responses_client("test-key", &base_url).unwrap();
+        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
+        #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+        struct Output {
+            title: String,
+        }
+        let response = rig::extractor::ExtractorBuilder::<_, Output>::new(model)
+            .build()
+            .extract_with_usage("Generate a title")
+            .await
+            .expect("normalized extraction");
+        assert_eq!(response.data.title, "Typed extraction");
+        assert_eq!(response.usage.total_tokens, 15);
+        assert_eq!(response.usage.cached_input_tokens, 8);
+        server.abort();
     }
 
     /// A built-in provider whose completion model is rig's Responses

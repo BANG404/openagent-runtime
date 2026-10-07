@@ -6,7 +6,8 @@ Runtime changes. The diff classifier skips model calls when no
 production structured Flash tasks, approval output and tool-free Chat compaction
 with a real provider. The selected test binding exercises the production Chat
 summary helper, its four ordered sections, exact identifiers and size budget;
-compaction is not a structured Flash capture-tool request.
+Chat compaction stays tool-free; structured Flash and approval tasks use Rig's
+typed extractor and `submit` output function.
 Only the library's `local_test_model` tests are selected; unrelated integration
 executables do not need to be compiled for this gate.
 

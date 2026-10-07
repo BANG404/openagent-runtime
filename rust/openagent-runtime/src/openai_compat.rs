@@ -32,7 +32,9 @@
 //!    `output_item.done` event is held back until that terminal frame arrives
 //!    and is then replayed with the provider's arguments restored.
 //!
-//! Normalization rewrites only the payload of `data:` lines of a Responses
+//! Non-streaming Responses bodies share the `top_p` and null-array repairs;
+//! typed Rig extractors use that completion path rather than SSE.
+//! Streaming normalization rewrites only the payload of `data:` lines of a Responses
 //! event stream, keeps the original frame order, and leaves every other byte —
 //! framing, comments, and payloads that already decode — untouched.
 //!
@@ -364,6 +366,26 @@ fn rewrite_function_call_arguments(
 pub(crate) fn normalize_responses_payload(payload: &str) -> Option<String> {
     let mut value: Value = serde_json::from_str(payload).ok()?;
     let response = value.get_mut("response")?.as_object_mut()?;
+    if !normalize_response_object(response) {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+/// Apply the same response-field repairs to a successful non-streaming body.
+/// Errors, unrelated JSON objects, and already-decodable payloads are unchanged.
+pub(crate) fn normalize_responses_body(payload: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(payload).ok()?;
+    if value.get("object").and_then(Value::as_str) != Some("response") {
+        return None;
+    }
+    if !normalize_response_object(value.as_object_mut()?) {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn normalize_response_object(response: &mut serde_json::Map<String, Value>) -> bool {
     let mut changed = false;
 
     // The response echo of `top_p` cannot decode under
@@ -378,10 +400,7 @@ pub(crate) fn normalize_responses_payload(payload: &str) -> Option<String> {
             changed = true;
         }
     }
-    if !changed {
-        return None;
-    }
-    serde_json::to_string(&value).ok()
+    changed
 }
 
 /// MiniMax's function-call frame order, captured from a live stream: the
@@ -487,6 +506,26 @@ mod tests {
         let value: Value = serde_json::from_str(&normalized).unwrap();
         assert_eq!(value["response"]["tools"], Value::Array(Vec::new()));
         assert_eq!(value["response"]["output"], Value::Array(Vec::new()));
+    }
+
+    #[test]
+    fn non_streaming_normalization_preserves_unrelated_and_valid_bodies() {
+        for payload in [
+            r#"{"error":{"message":"provider error"},"top_p":0.95}"#,
+            r#"{"object":"list","tools":null,"top_p":0.95}"#,
+            r#"{"object":"response","top_p":null,"output":[],"tools":[]}"#,
+            "not json",
+        ] {
+            assert!(normalize_responses_body(payload).is_none());
+        }
+        let body = normalize_responses_body(
+            r#"{"object":"response","tools":null,"output":null,"top_p":0.95}"#,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["tools"], serde_json::json!([]));
+        assert_eq!(value["output"], serde_json::json!([]));
+        assert!(value.get("top_p").is_none());
     }
 
     #[test]

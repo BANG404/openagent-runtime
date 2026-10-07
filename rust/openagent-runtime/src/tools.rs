@@ -27,38 +27,6 @@ use walkdir::WalkDir;
 /// call so that path resolution always reflects the latest user selection.
 pub type WorkspaceArc = Arc<Mutex<Option<String>>>;
 
-/// Close JSON Schema object definitions before they are sent to a model
-/// provider. Schemars intentionally leaves objects open unless a Rust type
-/// opts into `deny_unknown_fields`; tool calls should never silently accept
-/// invented argument names.
-pub(crate) fn complete_tool_schema(mut schema: serde_json::Value) -> serde_json::Value {
-    fn close_objects(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    close_objects(value);
-                }
-            }
-            serde_json::Value::Object(object) => {
-                for value in object.values_mut() {
-                    close_objects(value);
-                }
-                if object.contains_key("properties") && !object.contains_key("additionalProperties")
-                {
-                    object.insert(
-                        "additionalProperties".to_string(),
-                        serde_json::Value::Bool(false),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    close_objects(&mut schema);
-    schema
-}
-
 tokio::task_local! {
     /// Conversation id for the in-flight chat turn. `submit_agent_input` scopes
     /// the agent invocation with this so per-conv tools (currently `ask_user`)

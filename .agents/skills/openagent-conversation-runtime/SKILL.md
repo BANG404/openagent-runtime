@@ -259,6 +259,10 @@ state transition over reconciliation or reconstruction heuristics.
   frame through Rig's own Responses decoder, and cover the completed function
   call through the compatibility client so the assembled tool call's arguments
   are asserted.
+- Successful non-streaming `/responses` bodies use the same `top_p` and
+  null-array repairs before Rig's decoder. Keep the HTTP status, headers,
+  unrelated endpoint bodies, provider errors, and lazy-body failure propagation
+  intact. Verify typed extraction and provider usage through the HTTP adapter.
 - Construct Anthropic models through Rig's fallback-bearing model entry point
   so Anthropic-compatible model names outside Rig's Claude catalog still carry
   the required conservative `max_tokens` value.
@@ -398,11 +402,24 @@ state transition over reconciliation or reconstruction heuristics.
   `reasoning.effort` additional parameters to every Rig agent construction
   path (ordinary chat, interrupt resume, and structured flash work); never
   project that provider control to other dialects or registered host backends.
-- Structured Flash work should prefer the registered capture tool. When a
-  single-tool request ends without a tool call, accept only a whole-response
-  JSON object (optionally inside one JSON fence) that deserializes to the same
-  response type and passes the same semantic validator. Never extract JSON
-  from surrounding prose or bypass the task validator.
+- Structured Flash and approval work uses `rig::extractor::ExtractorBuilder`
+  with schema-derived typed responses and Rig's `submit` output tool. Do not
+  register task-specific capture tools, stop the stream through a capture hook,
+  or accept free-form JSON text as an alternate output path. Prompts must name
+  `submit` when they name the output function. Response structs deny unknown
+  fields so their generated schemas and typed decoding reject invented keys.
+  Keep nullable fields optional or null in task instructions; array defaults
+  are arrays, never empty objects. Hook weekdays are an array of day strings.
+- Disable the extractor's inner retries; the shared Flash request queue owns
+  configured per-model attempts, delays, and fallback ordering. Run the task's
+  semantic validator after extraction and retry invalid results through that
+  same queue. Benchmark compaction additionally validates its per-case summary
+  token budget. Preserve model-backend scoping and reasoning parameters.
+  Extraction uses `CompletionModel::completion`; registered backends must
+  implement that path as well as the streaming path used by ordinary Chat.
+- Structured task traces retain stable task identities independently of the
+  common `submit` function, and record its response schema. Classify no-data,
+  decoding, semantic validation, and request failures separately in logs.
 
 ## Compaction
 
