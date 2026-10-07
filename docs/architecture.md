@@ -273,6 +273,14 @@ desktop access.
 
 ## Runtime invariants
 
+- Plugin sidebar summaries preserve optional `activation_tools`: a nonempty
+  bounded list of exact exposed transcript tool names. Invalid lists disable
+  only their view; omission preserves scope-based availability. The Runtime
+  validates and transports the declaration, while the frontend owns selected
+  branch projection, first activation and collapse/navigation. This optional
+  protocol-1 surface fails closed on older loaders (unknown view field); package
+  tools and data remain usable without that view.
+
 - Package compatibility is independent of Runtime SemVer and the desktop
   SDK protocol: `openagent_protocol::PLUGIN_PROTOCOL_VERSION` owns the common
   manifest/Host Bridge contract. A manifest may declare
