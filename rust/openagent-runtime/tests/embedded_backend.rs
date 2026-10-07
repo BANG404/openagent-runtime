@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[path = "embedded_backend/conversation_conditions.rs"]
+mod conversation_conditions;
 #[path = "embedded_backend/scheduled_hooks.rs"]
 mod scheduled_hooks;
 
@@ -59,11 +61,17 @@ impl ModelBackend for TerminalWakeModel {
 }
 
 #[tokio::test]
-async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user_input() {
+async fn condition_hooks_queue_real_terminal_events_and_persist_provider_only_user_input() {
     use openagent_runtime::terminal::{ExecCommandArgs, ExecCommandOutput, ExecCommandTool};
+    use openagent_runtime::tools::{ScheduleChatHookArgs, ScheduleChatHookTool};
     use openagent_runtime::tools::{ACTIVE_BRANCH_ID, ACTIVE_CONV_ID};
     use rig::tool::Tool;
-    for event in ["exit", "output"] {
+    for (event, yield_time) in [
+        ("exit", 0),
+        ("output", 0),
+        ("exit", 10000),
+        ("output", 10000),
+    ] {
         let backend = TerminalWakeModel::default();
         let requests = backend.requests.clone();
         let storage = tempfile::tempdir().unwrap();
@@ -79,7 +87,7 @@ async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user
             .build()
             .unwrap()
             .runtime;
-        let conv_id = format!("terminal-hook-{event}");
+        let conv_id = format!("terminal-hook-{event}-{yield_time}");
         runtime
             .facade()
             .create_conversation(CreateConversationRequest {
@@ -115,8 +123,7 @@ async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user
             "printf 'rea\\n'; sleep 0.2; printf 'dy\\n'; sleep 0.2"
         };
         let args: ExecCommandArgs = serde_json::from_value(serde_json::json!({
-            "cmd": command, "yield_time_ms": 0,
-            "hooks": [{"event": event, "pattern": "rea\\s+dy", "message": "INTERNAL_TERMINAL_WAKE"}]
+            "cmd": command, "yield_time_ms": yield_time
         }))
         .unwrap();
         let tool = ExecCommandTool {
@@ -135,11 +142,39 @@ async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user
             .await
             .unwrap();
         let result: ExecCommandOutput = serde_json::from_str(&result).unwrap();
+        if yield_time == 0 {
+            assert!(
+                result.temporary,
+                "running commands initially require polling"
+            );
+            assert!(result.session_id.is_some());
+        } else {
+            assert!(
+                result.session_id.is_none(),
+                "fixture must have exited before registration"
+            );
+        }
+        let args: ScheduleChatHookArgs = serde_json::from_value(serde_json::json!({
+            "message": "INTERNAL_TERMINAL_WAKE",
+            "condition": {"kind": "terminal", "session_id": result.metadata.session_id, "event": event, "pattern": "rea\\s+dy"}
+        })).unwrap();
+        ACTIVE_CONV_ID
+            .scope(
+                conv_id.clone(),
+                ACTIVE_BRANCH_ID.scope(
+                    None,
+                    ScheduleChatHookTool {
+                        runtime_handle: state.runtime_handle.clone(),
+                    }
+                    .call(&mut rig::tool::ToolContext::new(), args),
+                ),
+            )
+            .await
+            .unwrap();
         assert!(
-            !result.temporary,
-            "hook mode must let the Agent stop polling"
+            state.scheduled_chat_hooks.lock().await.is_empty(),
+            "runtime conditions are not durable time schedules"
         );
-        assert!(result.session_id.is_some());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_eq!(
             requests.lock().await.len(),
@@ -185,7 +220,7 @@ async fn terminal_hooks_queue_real_process_events_and_persist_provider_only_user
             .find(|message| {
                 message
                     .tags
-                    .contains(&openagent_runtime::checkpoint::AgentMessageTag::TerminalWake)
+                    .contains(&openagent_runtime::checkpoint::AgentMessageTag::HookWake)
             })
             .unwrap();
         assert_eq!(hidden.role, "user");

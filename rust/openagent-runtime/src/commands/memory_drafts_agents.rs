@@ -277,6 +277,9 @@ pub async fn list_scheduled_chat_hooks(
 }
 
 pub async fn cancel_scheduled_chat_hook(state: &AppState, id: String) -> Result<(), String> {
+    if state.conversation_hooks.cancel(&id).await {
+        return Ok(());
+    }
     let mut hooks = state.scheduled_chat_hooks.lock().await;
     if let Some(item) = hooks.remove(&id) {
         item.handle.abort();
@@ -2895,6 +2898,7 @@ fn hook_entry_to_args(entry: HookFlashEntry) -> ScheduleChatHookArgs {
     );
     ScheduleChatHookArgs {
         message: entry.message,
+        condition: None,
         delay_minutes: entry.delay_minutes,
         run_at: entry.run_at,
         recurrence: normalized.recurrence,

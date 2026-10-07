@@ -51,7 +51,7 @@ pub(crate) async fn emit_chat_run_started(
             "chat-run-started",
             ChatRunStartedEvent {
                 conv_id: conversation.id,
-                message: if source == "terminal_hook" {
+                message: if source == "condition_hook" {
                     String::new()
                 } else {
                     message.to_string()
@@ -70,7 +70,7 @@ pub(crate) async fn emit_chat_run_started(
                 role_id: conversation.role_id,
                 source,
                 is_new,
-                user_visible: source != "terminal_hook",
+                user_visible: source != "condition_hook",
             },
         )
         .map_err(|error| error.to_string())

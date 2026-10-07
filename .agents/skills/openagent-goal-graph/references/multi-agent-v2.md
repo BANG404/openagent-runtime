@@ -23,6 +23,11 @@ name, an agent id, a canonical path, or an ancestor-relative path such as
 `../reviewer`. Resolution is restricted to the caller's agent tree. `list_agents`
 keeps the caller's direct-child view and accepts canonical path prefixes.
 
+Parents may register a one-shot child lifecycle condition with the shared
+`schedule_chat_hook` tool, then end their turn instead of calling `wait_agent`.
+The conversation runtime owns this generic wake boundary; see its
+[condition contract](../../openagent-conversation-runtime/references/conversation-hooks.md).
+
 `send_message` queues input for the next model boundary without starting a
 turn; `followup_task` queues while a child is running and starts a new turn
 when it is idle. `wait_agent` subscribes to generation-safe child activity, so

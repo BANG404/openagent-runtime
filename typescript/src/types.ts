@@ -233,6 +233,7 @@ export type AgentMessageTag =
   | "chat_group_mention"
   | "terminal_poll"
   | "terminal_wake"
+  | "hook_wake"
   | "goal_bootstrap"
   | "graph_bootstrap"
   | "goal_continuation"

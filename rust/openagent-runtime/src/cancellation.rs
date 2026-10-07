@@ -12,6 +12,7 @@ use tokio::sync::{watch, Mutex};
 /// even when the provider has not yielded another stream item.
 pub struct ChatCancellation {
     cancelled: AtomicBool,
+    cancellation_generation: AtomicU64,
     sender: watch::Sender<bool>,
     pause_control: rig::streaming::PauseControl,
     pause_sender: watch::Sender<bool>,
@@ -50,6 +51,7 @@ impl ChatCancellation {
         let (disconnect_sender, _) = watch::channel(0);
         Self {
             cancelled: AtomicBool::new(false),
+            cancellation_generation: AtomicU64::new(0),
             sender,
             pause_control: rig::streaming::PauseControl::new(),
             pause_sender,
@@ -72,6 +74,7 @@ impl ChatCancellation {
     }
 
     pub fn cancel(&self) {
+        self.cancellation_generation.fetch_add(1, Ordering::SeqCst);
         self.resume_stream();
         self.cancelled.store(true, Ordering::SeqCst);
         self.sender.send_replace(true);
@@ -79,6 +82,12 @@ impl ChatCancellation {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// A pending one-shot wake must stay cancelled across a later user turn's
+    /// reset, even when its watch receiver only observes the latest value.
+    pub(crate) fn cancellation_generation(&self) -> u64 {
+        self.cancellation_generation.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<bool> {

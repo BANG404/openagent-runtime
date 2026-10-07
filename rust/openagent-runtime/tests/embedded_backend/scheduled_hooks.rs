@@ -4,7 +4,7 @@ use openagent_runtime::commands::run_background_chat_hook;
 use openagent_runtime::tools::{ScheduleChatHookArgs, ScheduleChatHookTool};
 use rig::tool::Tool;
 
-fn fixture() -> (tempfile::TempDir, Arc<OpenAgentRuntime>, TerminalWakeModel) {
+pub(super) fn fixture() -> (tempfile::TempDir, Arc<OpenAgentRuntime>, TerminalWakeModel) {
     let storage = tempfile::tempdir().unwrap();
     let backend = TerminalWakeModel::default();
     let mut config = embedded_config();
@@ -20,7 +20,7 @@ fn fixture() -> (tempfile::TempDir, Arc<OpenAgentRuntime>, TerminalWakeModel) {
     (storage, runtime, backend)
 }
 
-async fn conversation(runtime: &Arc<OpenAgentRuntime>, id: &str, workspace: &str) {
+pub(super) async fn conversation(runtime: &Arc<OpenAgentRuntime>, id: &str, workspace: &str) {
     runtime
         .facade()
         .create_conversation(CreateConversationRequest {
@@ -34,7 +34,7 @@ async fn conversation(runtime: &Arc<OpenAgentRuntime>, id: &str, workspace: &str
         .unwrap();
 }
 
-async fn snapshot(
+pub(super) async fn snapshot(
     runtime: &Arc<OpenAgentRuntime>,
     conv_id: &str,
     checkpoint_id: &str,

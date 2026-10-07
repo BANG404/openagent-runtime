@@ -359,7 +359,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     if run_profile.cancel_on_start {
         cancel_flag.cancel();
     }
-    if run_profile.control_tag == Some(AgentMessageTag::TerminalWake) {
+    let _ = state.events.emit(
+        "agent-execution-started",
+        serde_json::json!({"conv_id": conv_id}),
+    );
+    if run_profile.control_tag == Some(AgentMessageTag::HookWake) {
         if let (Some(user), Some(assistant_id)) = (
             backend_persistence.user_msg.as_ref(),
             backend_persistence.assistant_msg_id.as_deref(),
@@ -370,7 +374,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                 "",
                 &user.id,
                 assistant_id,
-                "terminal_hook",
+                "condition_hook",
                 false,
             )
             .await?;

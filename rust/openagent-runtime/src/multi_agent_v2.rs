@@ -963,48 +963,51 @@ async fn spawn_agent(
     let task_conv_id = sub_conv_id.clone();
     let event_branch_id = branch_id.clone();
     tokio::spawn(async move {
-        let outcome = send_chat_message_inner_with_profile(
-            runtime_for_task.clone(),
-            runtime_for_task.state(),
-            task_conv_id,
-            "subagent_v2",
-            task,
-            child_parent_checkpoint_id,
-            Some(branch_id),
-            Vec::new(),
-            Vec::new(),
-            model_binding,
-            BackendChatMessagePersistence {
-                user_msg: Some(user_message),
-                assistant_msg_id: Some(asst_msg_id),
-            },
-            Some(task_msg_id),
-            None,
-            None,
-            ChatRunProfile {
-                system_prompt_suffix: (!role_instructions.trim().is_empty())
-                    .then_some(role_instructions),
-                tool_server: None,
-                schedule_flash_agents: false,
-                cancel_on_start: false,
-                cancellation: Some(child_cancellation),
-                parent_conv_id: None,
-                reasoning_effort_override: reasoning_effort,
-                run_guard: None,
-                plugin_message: None,
-                control_tag: None,
-                plugin_owned: false,
-            },
+        let outcome = crate::model::scope_model_backends(
+            runtime_for_task.state().model_backends.clone(),
+            send_chat_message_inner_with_profile(
+                runtime_for_task.clone(),
+                runtime_for_task.state(),
+                task_conv_id,
+                "subagent_v2",
+                task,
+                child_parent_checkpoint_id,
+                Some(branch_id),
+                Vec::new(),
+                Vec::new(),
+                model_binding,
+                BackendChatMessagePersistence {
+                    user_msg: Some(user_message),
+                    assistant_msg_id: Some(asst_msg_id),
+                },
+                Some(task_msg_id),
+                None,
+                None,
+                ChatRunProfile {
+                    system_prompt_suffix: (!role_instructions.trim().is_empty())
+                        .then_some(role_instructions),
+                    tool_server: None,
+                    schedule_flash_agents: false,
+                    cancel_on_start: false,
+                    cancellation: Some(child_cancellation),
+                    parent_conv_id: None,
+                    reasoning_effort_override: reasoning_effort,
+                    run_guard: None,
+                    plugin_message: None,
+                    control_tag: None,
+                    plugin_owned: false,
+                },
+            ),
         )
         .await;
         let status = match &outcome {
-            Ok(result) if result.was_cancelled => "interrupted",
+            Ok(result) if result.was_cancelled || result.interrupted => "interrupted",
             Ok(result) if result.stream_error.is_some() => "errored",
             Ok(_) => "completed",
             Err(_) => "errored",
         };
         match outcome {
-            Ok(outcome) if outcome.was_cancelled => {
+            Ok(outcome) if outcome.was_cancelled || outcome.interrupted => {
                 registry_for_task
                     .update(
                         &task_agent_id,
@@ -1409,48 +1412,51 @@ impl Tool for FollowupTaskTool {
             .clone();
         registry.update(&target.0.agent_id, "running", None).await;
         tokio::spawn(async move {
-            let result = send_chat_message_inner_with_profile(
-                runtime_for_task.clone(),
-                runtime_for_task.state(),
-                agent_id.clone(),
-                "subagent_v2_followup",
-                message,
-                parent_checkpoint_id,
-                Some(target.2.clone()),
-                Vec::new(),
-                Vec::new(),
-                target.3.clone(),
-                BackendChatMessagePersistence {
-                    user_msg: Some(record),
-                    assistant_msg_id: Some(asst_msg_id),
-                },
-                None,
-                None,
-                None,
-                ChatRunProfile {
-                    system_prompt_suffix: (!role_instructions.trim().is_empty())
-                        .then_some(role_instructions),
-                    tool_server: None,
-                    schedule_flash_agents: false,
-                    cancel_on_start: false,
-                    cancellation: Some(cancellation),
-                    parent_conv_id: None,
-                    reasoning_effort_override: target.4,
-                    run_guard: Some(run_guard),
-                    plugin_message: None,
-                    control_tag: None,
-                    plugin_owned: false,
-                },
+            let result = crate::model::scope_model_backends(
+                runtime_for_task.state().model_backends.clone(),
+                send_chat_message_inner_with_profile(
+                    runtime_for_task.clone(),
+                    runtime_for_task.state(),
+                    agent_id.clone(),
+                    "subagent_v2_followup",
+                    message,
+                    parent_checkpoint_id,
+                    Some(target.2.clone()),
+                    Vec::new(),
+                    Vec::new(),
+                    target.3.clone(),
+                    BackendChatMessagePersistence {
+                        user_msg: Some(record),
+                        assistant_msg_id: Some(asst_msg_id),
+                    },
+                    None,
+                    None,
+                    None,
+                    ChatRunProfile {
+                        system_prompt_suffix: (!role_instructions.trim().is_empty())
+                            .then_some(role_instructions),
+                        tool_server: None,
+                        schedule_flash_agents: false,
+                        cancel_on_start: false,
+                        cancellation: Some(cancellation),
+                        parent_conv_id: None,
+                        reasoning_effort_override: target.4,
+                        run_guard: Some(run_guard),
+                        plugin_message: None,
+                        control_tag: None,
+                        plugin_owned: false,
+                    },
+                ),
             )
             .await;
             let status = match &result {
-                Ok(outcome) if outcome.was_cancelled => "interrupted",
+                Ok(outcome) if outcome.was_cancelled || outcome.interrupted => "interrupted",
                 Ok(outcome) if outcome.stream_error.is_some() => "errored",
                 Ok(_) => "completed",
                 Err(_) => "errored",
             };
             match result {
-                Ok(outcome) if outcome.was_cancelled => {
+                Ok(outcome) if outcome.was_cancelled || outcome.interrupted => {
                     registry_for_task
                         .update(&agent_id, "interrupted", Some(outcome.persisted_response))
                         .await;
@@ -1598,6 +1604,17 @@ impl Tool for SendMessageTool {
             queued: true,
         })
     }
+}
+
+pub(crate) async fn resolve_hook_target(
+    context: &MultiAgentV2ToolContext,
+    runtime: &Arc<OpenAgentRuntime>,
+    parent_conv_id: &str,
+    target: &str,
+) -> Result<String, ToolCallError> {
+    resolve_target(context, runtime, parent_conv_id, target)
+        .await
+        .map(|record| record.0.agent_id)
 }
 
 async fn resolve_target(

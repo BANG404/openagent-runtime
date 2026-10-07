@@ -591,9 +591,9 @@ async fn child_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {
     }
 }
 
-/// One ordinary Agent turn seeded by a Runtime terminal hook. Scheduling and
+/// One ordinary Agent turn seeded by a Runtime condition hook. Scheduling and
 /// branch-head resolution happen under the same guard as user submissions.
-pub(crate) async fn run_terminal_wake(
+pub(crate) async fn run_chat_hook_wake(
     runtime: Arc<OpenAgentRuntime>,
     conv_id: String,
     branch_id: Option<String>,
@@ -616,14 +616,14 @@ pub(crate) async fn run_terminal_wake(
         completed_at: None,
         system_prompt: None,
         tools: None,
-        tags: vec![AgentMessageTag::TerminalWake],
+        tags: vec![AgentMessageTag::HookWake],
         plugin_tags: Vec::new(),
     };
     send_chat_message_inner_with_profile(
         runtime.clone(),
         runtime.state(),
         conv_id,
-        "terminal_hook",
+        "condition_hook",
         text,
         parent_checkpoint_id,
         branch_id,
@@ -640,7 +640,7 @@ pub(crate) async fn run_terminal_wake(
         ChatRunProfile {
             run_guard: Some(guard),
             cancellation: Some(cancellation),
-            control_tag: Some(AgentMessageTag::TerminalWake),
+            control_tag: Some(AgentMessageTag::HookWake),
             schedule_flash_agents: false,
             ..Default::default()
         },

@@ -289,22 +289,10 @@ state transition over reconciliation or reconstruction heuristics.
   `exec_command` returns a session id and a temporary observation; subsequent
   polling or stdin writes use `write_stdin` and preserve the existing
   terminal-poll projection contract.
-  `exec_command.hooks` registers up to eight one-shot rules on the owning
-  conversation/branch: `event` defaults to `exit`; `output` requires a Rust
-  regex `pattern`, and exit may optionally use the same output filter.
-  Validate rules before spawning. Match combined stdout/stderr in the retained
-  256 KiB window, independently of polling cursors. A hooked running result
-  retains its session ID and has `temporary=false`, allowing the Agent to end
-  its turn. Queue matching wakes behind the conversation run guard, resolve
-  the branch head after acquiring it, retain the originating cancellation,
-  and suppress wakes after Stop, terminal kill, workspace departure, or an
-  unresolved interrupt. Every rule fires at most once per session; hooks are
-  in-memory and do not survive Runtime restart. Persist wake input as a
-  `terminal_wake` user record: hidden in live and restored transcripts,
-  visible in provider requests, excluded from user-authored suggestions.
-  Live `chat-run-started` carries `user_visible=false` and an empty display
-  message; Agent output remains ordinary visible content. Wake execution
-  re-enters the owning model registry and skips background Flash generation.
+  Register terminal or dispatched-child conditions separately through
+  `schedule_chat_hook`, after the source tool returns its identity. The generic
+  tool owns one-shot wake registration and continuation; see
+  [conversation-hooks.md](references/conversation-hooks.md).
 - Keep `apply_patch` provider guidance Codex-compatible. Its description and
   parameter schema must show the literal `*** Add File:`, `*** Update File:`,
   and `*** Delete File:` headers, plus `*** Move to:` and `*** End of File`
@@ -869,6 +857,9 @@ state transition over reconciliation or reconstruction heuristics.
   version instead of guessing how to restore it.
 
 ## Lifecycle automation
+
+For the generic wake tool and process/child conditions, read
+[conversation-hooks.md](references/conversation-hooks.md).
 
 - Scheduled chat hooks omit `conv_id` to create a fresh conversation for every
   firing. An explicit target must exist in the current workspace at registration

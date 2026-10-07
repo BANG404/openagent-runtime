@@ -452,7 +452,7 @@ impl Tool for DispatchRoleTool {
                     parent_conv_id: parent_conv_id.clone(),
                     compacted_from_conv_id: None,
                     flow_kind: None,
-                    flow_status: None,
+                    flow_status: Some("running".into()),
                     role_id: Some(role_id.clone()),
                 })
                 .await
@@ -638,8 +638,27 @@ impl Tool for DispatchRoleTool {
                     plugin_owned: false,
                 },
             )
-            .await
-            .map_err(ToolCallError)?;
+            .await;
+            let status = match &outcome {
+                Ok(outcome) if outcome.was_cancelled => "cancelled",
+                Ok(outcome) if outcome.interrupted => "interrupted",
+                Ok(outcome) if outcome.stream_error.is_some() => "errored",
+                Ok(_) => "completed",
+                Err(_) => "errored",
+            };
+            if let Some(memory) = tool.conversation_memory.lock().await.as_ref() {
+                if let Err(error) = memory
+                    .set_conversation_flow_status(sub_conv_id.clone(), Some(status.into()))
+                    .await
+                {
+                    tracing::warn!(%error, "failed to persist delegated role status");
+                }
+            }
+            let _ = state.events.emit(
+                "subagent-stopped",
+                serde_json::json!({"agent_id":sub_conv_id, "status":status}),
+            );
+            let outcome = outcome.map_err(ToolCallError)?;
             if outcome.interrupted {
                 return Err(ToolCallError(
                     "Delegated role paused for user input.".to_string(),
@@ -656,7 +675,10 @@ impl Tool for DispatchRoleTool {
         // A parent cancellation drops the dispatch_role tool future. Keep the
         // child run independently owned so it can observe its conversation
         // cancellation, persist FinalCancelled, and emit chat-cancelled.
-        let handle = tokio::spawn(run);
+        let handle = tokio::spawn(crate::model::scope_model_backends(
+            app.state().model_backends.clone(),
+            run,
+        ));
         if return_output {
             handle.await.map_err(|error| {
                 ToolCallError(format!("Delegated role task failed to join: {error}"))

@@ -2058,6 +2058,8 @@ impl Tool for UpdateAgentMemoryTool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScheduleChatHookArgs {
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<crate::conversation_hooks::ChatHookCondition>,
     #[serde(default)]
     pub delay_minutes: Option<u64>,
     #[serde(default)]
@@ -2175,6 +2177,11 @@ fn next_calendar_delay(weekdays: &[chrono::Weekday], time: chrono::NaiveTime) ->
 fn build_chat_hook_schedule(
     args: &ScheduleChatHookArgs,
 ) -> Result<(ChatHookSchedule, String), ToolCallError> {
+    if args.condition.is_some() {
+        return Err(ToolCallError(
+            "Conditions must be registered in an active Agent conversation".into(),
+        ));
+    }
     match args.recurrence.as_deref() {
         Some("interval_minutes") => {
             let minutes = args
@@ -2561,7 +2568,7 @@ impl Tool for ScheduleChatHookTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Schedule a user message that will later trigger the chat agent in the background. Supports one-shot schedules with delay_minutes/run_at and recurring schedules with recurrence=interval_minutes|daily|weekdays|weekly.".to_string()
+        "Wake an Agent on a time schedule or a one-shot condition. Conditions watch a terminal session's exit/output or a dispatched subagent's lifecycle and resume the current conversation after its active turn finishes. Register the condition after exec_command or spawn_agent/dispatch_role returns its id, then you may end the turn without polling. Conditions are runtime-local and Stop cancels them. Time schedules support delay_minutes/run_at and recurrence=interval_minutes|daily|weekdays|weekly.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -2570,13 +2577,14 @@ impl Tool for ScheduleChatHookTool {
             "additionalProperties": false,
             "properties": {
                 "message": { "type": "string", "description": "User message to send to the chat agent when the hook fires." },
+                "condition": crate::conversation_hooks::parameters(),
                 "delay_minutes": { "type": "integer", "description": "One-shot relative delay in minutes. Also accepted as the interval when recurrence='interval_minutes'." },
                 "run_at": { "type": "string", "description": "One-shot concrete time, RFC3339 or local 'YYYY-MM-DD HH:MM[:SS]'." },
                 "recurrence": { "type": "string", "enum": ["interval_minutes", "daily", "weekdays", "weekly"], "description": "Recurring schedule type. Omit for one-shot scheduling." },
                 "interval_minutes": { "type": "integer", "description": "Repeat every N minutes when recurrence='interval_minutes'." },
                 "time_of_day": { "type": "string", "description": "Local time 'HH:MM' or 'HH:MM:SS' for daily/weekdays/weekly recurrence." },
                 "weekdays": { "type": "array", "items": { "type": "string" }, "description": "Days for recurrence='weekly'. Accepts mon/tue/.../sun, full names, or 1-7." },
-                "conv_id": { "type": "string", "description": "Optional existing conversation id in the current workspace, never a workspace path. Continue its selected branch when the hook fires. Omit to create a new conversation each time." },
+                "conv_id": { "type": "string", "description": "For time schedules: existing conversation id in the current workspace, or 'current' for this conversation. Omit to create a new conversation each time. Conditions always resume this conversation and its registering branch; omit this field." },
                 "role_id": { "type": "string", "description": "Optional saved role id to bind to the scheduled conversation and inject into its system prompt." }
             },
             "required": ["message"]
@@ -2585,13 +2593,21 @@ impl Tool for ScheduleChatHookTool {
     async fn call(
         &self,
         _context: &mut rig::tool::ToolContext,
-        args: ScheduleChatHookArgs,
+        mut args: ScheduleChatHookArgs,
     ) -> Result<String, ToolCallError> {
         let app = self
             .runtime_handle
             .get()
             .ok_or_else(|| ToolCallError("Runtime handle is not initialised yet".into()))?
             .clone();
+        if args.condition.is_some() {
+            return crate::conversation_hooks::register(app, args).await;
+        }
+        if args.conv_id.as_deref() == Some("current") {
+            args.conv_id = Some(ACTIVE_CONV_ID.try_with(Clone::clone).map_err(|_| {
+                ToolCallError("conv_id=current requires an active Agent conversation".into())
+            })?);
+        }
         let (hook_id, schedule_desc) =
             register_scheduled_chat_hook(app, args, None, None, None, Vec::new(), true).await?;
         Ok(format!("Scheduled chat hook {hook_id}: {schedule_desc}"))

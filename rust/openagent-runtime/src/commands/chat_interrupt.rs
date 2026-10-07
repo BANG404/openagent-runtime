@@ -218,6 +218,10 @@ pub(super) async fn resume_interrupted_chat_impl(
     let tool_call = pending_interrupt_call(&pending_calls, &interrupt_id).ok_or_else(|| {
         format!("Interrupted checkpoint has no pending tool call for request {interrupt_id}")
     })?;
+    let _ = state.events.emit(
+        "agent-execution-started",
+        serde_json::json!({"conv_id": conv_id}),
+    );
 
     // An approval resolves the pending tool call itself. The model sees the
     // actual output (or denial), never the raw form response, and does not need
