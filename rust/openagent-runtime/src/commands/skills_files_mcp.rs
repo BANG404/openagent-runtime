@@ -589,6 +589,16 @@ pub async fn get_mcp_oauth_status(
     crate::mcp_oauth::authorization_status(&crate::config::config_dir(), &server_id).await
 }
 
+pub async fn call_mcp_ui_tool(
+    state: &AppState,
+    server_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let connections = state.mcp_join_handles.lock().await;
+    mcp::call_ui_tool(&connections, &server_id, &tool_name, arguments).await
+}
+
 pub async fn call_agent_plugin_tool(
     state: &AppState,
     plugin_id: String,

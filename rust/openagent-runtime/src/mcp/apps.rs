@@ -172,22 +172,12 @@ pub async fn ui_invocation_for_tool(
     None
 }
 
-#[cfg(test)]
-pub(crate) async fn call_ui_tool(
+pub async fn call_ui_tool(
     connections: &[McpConnectionHandle],
     server_id: &str,
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (peer, _) = ui_tool_peer(connections, server_id, tool_name).await?;
-    execute_ui_tool(peer, tool_name, arguments).await
-}
-
-pub(crate) async fn ui_tool_peer(
-    connections: &[McpConnectionHandle],
-    server_id: &str,
-    tool_name: &str,
-) -> Result<(Peer<RoleClient>, McpAppConnection), String> {
     let Some(connection) = connections
         .iter()
         .find(|connection| connection.server_id == server_id)
@@ -216,29 +206,18 @@ pub(crate) async fn ui_tool_peer(
         .lock()
         .await
         .clone()
-        .ok_or_else(|| "MCP server is not connected".to_string());
-    peer.map(|peer| (peer, connection.peer.clone()))
-}
-
-pub(crate) async fn execute_ui_tool(
-    peer: Peer<RoleClient>,
-    tool_name: &str,
-    arguments: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+        .ok_or_else(|| "MCP server is not connected".to_string())?;
     let arguments = arguments
         .as_object()
         .cloned()
         .ok_or_else(|| "MCP Apps tool arguments must be an object".to_string())?;
-    let result = tokio::time::timeout(
-        Duration::from_secs(60),
-        peer.call_tool(
+    let result = peer
+        .call_tool(
             rmcp::model::CallToolRequestParams::new(tool_name.to_string())
                 .with_arguments(arguments),
-        ),
-    )
-    .await
-    .map_err(|_| "MCP Apps tool call timed out".to_string())?
-    .map_err(|error| format!("MCP Apps tool call failed: {error}"))?;
+        )
+        .await
+        .map_err(|error| format!("MCP Apps tool call failed: {error}"))?;
     serde_json::to_value(result)
         .map_err(|error| format!("failed to serialize MCP Apps result: {error}"))
 }

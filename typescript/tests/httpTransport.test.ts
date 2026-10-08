@@ -15,7 +15,7 @@ describe("HttpTransport", () => {
     const calls = [];
     const fetch = async (url, init = {}) => {
       calls.push({ url, init });
-      if (url.endsWith("/api/session")) return json({ csrf: "ui-csrf", protocol_version: 3 });
+      if (url.endsWith("/api/session")) return json({ csrf: "ui-csrf", protocol_version: 2 });
       if (url.endsWith("/ui/asset")) return json({ content: "<p>UI</p>", mime: "text/html", document_url: "/api/conversations/conv%2F1/ui/frame?plugin_id=demo&entry=ui%2Fcard.html" });
       if (url.endsWith("/ui/state")) return json({ id: "ui-record", checkpoint_id: "saved" });
       throw new Error(`unexpected request ${url}`);
@@ -39,7 +39,7 @@ describe("HttpTransport", () => {
       if (url.endsWith("/api/desktop/bootstrap")) {
         return json({ workspace_path: "C:/workspace", conversations: [] });
       }
-      if (url.endsWith("/api/session")) return json({ csrf: "csrf-1", protocol_version: 3 });
+      if (url.endsWith("/api/session")) return json({ csrf: "csrf-1", protocol_version: 2 });
       if (url.endsWith("/api/workspaces")) return json([{ id: "workspace-1", name: "OpenAgent" }]);
       if (url.endsWith("/roles")) return json([]);
       if (url.endsWith("/files?query=read")) return json(["README.md"]);

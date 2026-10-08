@@ -364,7 +364,6 @@ pub struct AppState {
     pub tool_server: Arc<Mutex<ToolServerHandle>>,
     pub recall_tool_server: Arc<Mutex<ToolServerHandle>>,
     pub mcp_join_handles: Arc<Mutex<Vec<crate::mcp::McpConnectionHandle>>>,
-    pub(crate) mcp_app_approvals: Arc<Mutex<crate::commands::McpAppApprovals>>,
     /// Widget state keyed by conversation, server, and resource. This is
     /// intentionally host-owned so an iframe can be recreated without losing
     /// its last state during the current application session.
@@ -439,7 +438,6 @@ impl AppState {
             tool_server: Arc::new(Mutex::new(tool_server)),
             recall_tool_server: Arc::new(Mutex::new(recall_tool_server)),
             mcp_join_handles: Arc::new(Mutex::new(Vec::new())),
-            mcp_app_approvals: Arc::new(Mutex::new(Default::default())),
             mcp_app_states: Arc::new(Mutex::new(HashMap::new())),
             mcp_app_model_context: Arc::new(Mutex::new(HashMap::new())),
             agent_plugin_roots,

@@ -487,14 +487,6 @@ state transition over reconciliation or reconstruction heuristics.
 
 ## Interrupts, approvals, and branches
 
-- MCP Apps use `commands/mcp_app_approval.rs` rather than Agent interrupts.
-  Both HTTP and embedded adapters return the typed completed/approval-required
-  envelope. Review stores exact server/tool/arguments behind an opaque,
-  single-use five-minute request ID, resolved only by the trusted host. Qualify
-  external tool names before classification so built-in exemptions cannot apply.
-  Recheck live mount, disabled state and app visibility on execution. Keep the
-  connection registry unlocked across Flash requests and MCP execution.
-
 - Keep stream pause as transient per-turn control backed by Rig's
   `PauseControl`; gate polling of the canonical multi-turn stream instead of
   dropping chunks or changing durable snapshots. Cancellation must release a

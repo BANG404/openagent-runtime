@@ -95,8 +95,6 @@ mod terminal_sessions;
 pub use terminal_sessions::*;
 mod skills_files_mcp;
 pub use skills_files_mcp::*;
-mod mcp_app_approval;
-pub use mcp_app_approval::*;
 #[cfg(debug_assertions)]
 mod dev_api;
 #[cfg(debug_assertions)]
