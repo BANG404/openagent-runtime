@@ -1,4 +1,4 @@
-//! Rewind invalid names, arguments and required call IDs before tool dispatch.
+//! Return argument errors as tool feedback; rewind missing required call IDs.
 
 use super::*;
 
@@ -20,20 +20,14 @@ impl ChatLifecycleHook {
         &self,
         content: &rig::OneOrMany<rig::message::AssistantContent>,
     ) -> Option<String> {
-        if !content
-            .iter()
-            .any(|item| matches!(item, rig::message::AssistantContent::ToolCall(_)))
-        {
-            return None;
-        }
-        if let Some(reason) = tool_turn_protocol_error(content, self.requires_provider_call_id) {
-            return self.stop_for_tool_validation(reason).await;
-        }
+        let reason = tool_turn_protocol_error(content, self.requires_provider_call_id)?;
+        self.stop_for_tool_validation(reason).await
+    }
+
+    pub(super) async fn tool_argument_error(&self, tool_name: &str, args: &str) -> Option<String> {
         let server = self.tool_server_handle.as_ref()?;
         let definitions = server.get_tool_defs(None).await.ok()?;
-        let reason =
-            tool_turn_validation_error(content, &definitions, self.requires_provider_call_id)?;
-        self.stop_for_tool_validation(reason).await
+        tool_argument_validation_error(&definitions, tool_name, args)
     }
 }
 
@@ -55,25 +49,6 @@ fn recorded_rejected_tool_content<'a>(
     };
     content.iter().any(|item| matches!(item, rig::message::AssistantContent::ToolCall(recorded) if recorded.id == call.id))
         .then_some(content)
-}
-
-/// Rig reports an unavailable streaming call before model-turn acceptance.
-/// Its diagnostic tail includes the peers accumulated so far; require all of
-/// them to be complete and require the rejected call to actually be recorded.
-pub(super) fn rejected_tool_protocol_complete(
-    history: &[rig::completion::Message],
-    call: &rig::message::ToolCall,
-    requires_provider_call_id: bool,
-) -> bool {
-    let Some(content) = recorded_rejected_tool_content(history, call) else {
-        return false;
-    };
-    content.iter().all(|item| match item {
-        rig::message::AssistantContent::ToolCall(peer) => {
-            tool_call_protocol_complete(peer, requires_provider_call_id)
-        }
-        _ => true,
-    })
 }
 
 /// A missing Responses call ID is recoverable by regenerating the batch, never
@@ -120,47 +95,21 @@ pub(super) fn tool_call_protocol_complete(
                 .is_some_and(|id| !id.trim().is_empty()))
 }
 
-/// Check the entire batch before any member is dispatched. Required call IDs
-/// are recoverable; other identity damage excludes the batch from rewind.
-pub(super) fn tool_turn_validation_error(
-    content: &rig::OneOrMany<rig::message::AssistantContent>,
+/// Validate against the current composed registry before approval or execution.
+/// The caller returns this diagnostic as a paired tool result, never a rewind.
+pub(super) fn tool_argument_validation_error(
     definitions: &[rig::completion::ToolDefinition],
-    requires_provider_call_id: bool,
+    tool_name: &str,
+    args: &str,
 ) -> Option<String> {
-    if let Some(reason) = tool_turn_protocol_error(content, requires_provider_call_id) {
-        return Some(reason);
-    }
-    let calls = content
-        .iter()
-        .filter_map(|item| match item {
-            rig::message::AssistantContent::ToolCall(call) => Some(call),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if calls
-        .iter()
-        .any(|call| !tool_call_protocol_complete(call, requires_provider_call_id))
-    {
-        return None;
-    }
-    for call in calls {
-        let Some(definition) = definitions
-            .iter()
-            .find(|tool| tool.name == call.function.name)
-        else {
-            // Unknown names use Rig's invalid-call hook so a tool excluded by
-            // this turn's policy cannot be mistaken for a nonexistent tool.
-            continue;
-        };
-        if let Err(error) =
-            crate::mcp::validate_tool_arguments(&definition.parameters, &call.function.arguments)
-        {
-            return Some(format!(
-                "Invalid arguments for `{}`: {}",
-                call.function.name,
-                error.message()
-            ));
-        }
-    }
-    None
+    // Unknown and restricted tools use Rig's unavailable-tool feedback path.
+    let definition = definitions.iter().find(|tool| tool.name == tool_name)?;
+    let error = match serde_json::from_str(args) {
+        Ok(arguments) => crate::mcp::validate_tool_arguments(&definition.parameters, &arguments)
+            .err()?
+            .message()
+            .to_string(),
+        Err(error) => error.to_string(),
+    };
+    Some(format!("Invalid arguments for `{tool_name}`: {error}"))
 }

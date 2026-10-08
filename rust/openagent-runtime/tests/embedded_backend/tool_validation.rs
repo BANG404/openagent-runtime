@@ -4,17 +4,30 @@ use super::*;
 enum ValidationFailure {
     UnknownTool,
     InvalidArguments,
+    WrongArgumentType,
+    UnknownArgument,
+    MissingSkillCategory,
     MissingCallId,
     UnknownToolMissingCallId,
     BlankCallId,
 }
 
 impl ValidationFailure {
+    fn argument_error(self) -> Option<&'static str> {
+        match self {
+            Self::InvalidArguments => Some("arguments.value is required"),
+            Self::WrongArgumentType => Some("arguments.value must be"),
+            Self::UnknownArgument => Some("arguments.typo is not a recognized argument"),
+            Self::MissingSkillCategory => Some("arguments.requests[0].category is required"),
+            _ => None,
+        }
+    }
+
     fn unknown_tool(self) -> bool {
         matches!(self, Self::UnknownTool | Self::UnknownToolMissingCallId)
     }
 
-    fn requires_call_id(self) -> bool {
+    fn protocol_failure(self) -> bool {
         matches!(
             self,
             Self::MissingCallId | Self::UnknownToolMissingCallId | Self::BlankCallId
@@ -25,8 +38,7 @@ impl ValidationFailure {
         match (self, invalid) {
             (Self::MissingCallId | Self::UnknownToolMissingCallId, true) => None,
             (Self::BlankCallId, true) => Some(" \t".into()),
-            _ if self.requires_call_id() => Some(format!("provider-call-{round}")),
-            _ => None,
+            _ => Some(format!("provider-call-{round}")),
         }
     }
 }
@@ -55,19 +67,30 @@ impl ModelBackend for ToolValidationModel {
     ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
         let round = self.requests.fetch_add(1, Ordering::SeqCst);
         let invalid = round == 0 || self.always_invalid;
-        // Replays must contain the original request, never the rejected tool
-        // call/result or UI-only retry records.
+        // Protocol repair replays the clean request. Ordinary tool failures
+        // continue with the original call and actionable feedback instead.
         if round == 1 || self.always_invalid {
             let history = serde_json::to_string(&request.chat_history).unwrap();
-            assert!(!history.contains("unknown_echo"));
-            assert!(!history.contains("invalid-item"));
+            if self.failure.protocol_failure() {
+                assert!(!history.contains("unknown_echo"));
+                assert!(!history.contains("invalid-item"));
+            } else {
+                assert!(history.contains("invalid-item"));
+                if let Some(error) = self.failure.argument_error() {
+                    assert!(history.contains(error), "missing tool feedback: {history}");
+                    assert!(history.contains("host echoed: peer"));
+                } else {
+                    assert!(history.contains("unknown_echo"));
+                    assert!(history.contains("does not exist"));
+                }
+            }
             assert!(!history.contains("Tool validation failed"));
         }
         let response = ModelResponse::without_usage(serde_json::json!({"fixture": true}));
         let mut choices = Vec::new();
         if invalid || round == 1 {
-            // A valid peer precedes a bad call: neither peer may execute
-            // before the whole model turn is accepted.
+            // Schema failures do not discard a valid peer. Protocol damage
+            // still prevents every member of the batch from executing.
             if invalid && !self.failure.unknown_tool() {
                 choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
                     id: "valid-peer".into(),
@@ -90,13 +113,25 @@ impl ModelBackend for ToolValidationModel {
                 call_id: self.failure.call_id(invalid, round),
                 name: if invalid && self.failure.unknown_tool() {
                     "unknown_echo"
+                } else if invalid && matches!(self.failure, ValidationFailure::MissingSkillCategory)
+                {
+                    "get_skill_descriptions"
                 } else {
                     "host_echo"
                 }
                 .into(),
-                arguments: if invalid && matches!(self.failure, ValidationFailure::InvalidArguments)
-                {
-                    serde_json::json!({})
+                arguments: if invalid {
+                    match self.failure {
+                        ValidationFailure::InvalidArguments => serde_json::json!({}),
+                        ValidationFailure::WrongArgumentType => serde_json::json!({"value": 1}),
+                        ValidationFailure::UnknownArgument => {
+                            serde_json::json!({"value":"bad", "typo": true})
+                        }
+                        ValidationFailure::MissingSkillCategory => {
+                            serde_json::json!({"requests":[{"skill_names":["example"]}]})
+                        }
+                        _ => serde_json::json!({"value":"repaired"}),
+                    }
                 } else {
                     serde_json::json!({"value":"repaired"})
                 },
@@ -117,7 +152,7 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
     let requests = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = embedded_config();
-    if failure.requires_call_id() {
+    {
         let provider = config
             .providers
             .iter_mut()
@@ -126,7 +161,8 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
         provider.provider = "openai".into();
         provider.openai_api_mode = openagent_runtime::config::OpenAiApiMode::Responses;
     }
-    config.model_retry.retry_count = 1;
+    // Ordinary failures must remain recoverable even with request retries off.
+    config.model_retry.retry_count = usize::from(failure.protocol_failure());
     config.model_retry.retry_delay_ms = 0;
     let store = tempfile::tempdir().unwrap();
     let runtime = OpenAgentRuntime::builder(config)
@@ -142,6 +178,10 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
             RuntimeToolRegistry::new()
                 .tool(HostEchoTool {
                     calls: calls.clone(),
+                })
+                .tool(openagent_runtime::tools::GetSkillDescriptionsTool {
+                    workspace: Arc::new(tokio::sync::Mutex::new(None)),
+                    plugin_roots: None,
                 })
                 .run(),
             RuntimeToolRegistry::new().run(),
@@ -187,7 +227,13 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        if always_invalid { 0 } else { 1 }
+        if always_invalid {
+            0
+        } else if failure.argument_error().is_some() {
+            2
+        } else {
+            1
+        }
     );
     let mut retries = 0;
     loop {
@@ -198,7 +244,7 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
         if event.name == "chat-retry" {
             retries += 1;
             assert_eq!(event.payload["restored_checkpoint"], true);
-            if failure.requires_call_id() {
+            if failure.protocol_failure() {
                 assert!(event.payload["error"].as_str().unwrap().contains("call_id"));
             }
         }
@@ -206,7 +252,7 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
             break;
         }
     }
-    assert_eq!(retries, 1);
+    assert_eq!(retries, usize::from(failure.protocol_failure()));
     let checkpoints = facade
         .renderable_checkpoints("validation-rewind".into())
         .await
@@ -222,9 +268,14 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
     );
     let provider_history =
         serde_json::to_string(&checkpoint_agent_messages(&tip.data.messages)).unwrap();
-    assert!(!provider_history.contains("invalid-item"));
-    assert!(!provider_history.contains("unknown_echo"));
-    if failure.requires_call_id() {
+    assert_eq!(
+        provider_history.contains("invalid-item"),
+        !failure.protocol_failure()
+    );
+    if let Some(error) = failure.argument_error() {
+        assert!(provider_history.contains(error));
+    }
+    if failure.protocol_failure() {
         let messages = checkpoint_agent_messages(&tip.data.messages);
         for message in &messages {
             let openagent_runtime::checkpoint::SerializableMessage::Assistant { content, .. } =
@@ -242,10 +293,13 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
             }
         }
     }
-    assert!(tip.data.messages.iter().any(|message| message
-        .items
-        .as_ref()
-        .is_some_and(|items| items.contains("Tool validation failed"))));
+    assert_eq!(
+        tip.data.messages.iter().any(|message| message
+            .items
+            .as_ref()
+            .is_some_and(|items| items.contains("Tool validation failed"))),
+        failure.protocol_failure()
+    );
     if !failure.unknown_tool()
         && !always_invalid
         && std::env::var_os("OPENAGENT_KEEP_VALIDATION_FIXTURE").is_some()
@@ -255,18 +309,28 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
 }
 
 #[tokio::test]
-async fn complete_unknown_tool_rewinds_the_request_checkpoint() {
+async fn complete_unknown_tool_returns_paired_feedback_without_rewind() {
     run_validation_case(ValidationFailure::UnknownTool, false).await;
 }
 
 #[tokio::test]
-async fn complete_invalid_arguments_rewind_before_any_batch_peer_executes() {
+async fn invalid_arguments_return_feedback_and_execute_valid_batch_peers() {
     run_validation_case(ValidationFailure::InvalidArguments, false).await;
 }
 
 #[tokio::test]
-async fn validation_rewind_is_bounded_and_exhaustion_keeps_history_clean() {
-    run_validation_case(ValidationFailure::InvalidArguments, true).await;
+async fn wrong_argument_types_return_feedback_without_rewind() {
+    run_validation_case(ValidationFailure::WrongArgumentType, false).await;
+}
+
+#[tokio::test]
+async fn unknown_arguments_return_feedback_without_executing_the_invalid_call() {
+    run_validation_case(ValidationFailure::UnknownArgument, false).await;
+}
+
+#[tokio::test]
+async fn missing_skill_category_returns_the_nested_field_error_without_rewind() {
+    run_validation_case(ValidationFailure::MissingSkillCategory, false).await;
 }
 
 #[tokio::test]
@@ -287,4 +351,145 @@ async fn blank_responses_call_id_rewinds_the_request_checkpoint() {
 #[tokio::test]
 async fn missing_call_id_rewind_is_bounded_and_exhaustion_keeps_history_clean() {
     run_validation_case(ValidationFailure::MissingCallId, true).await;
+}
+
+#[derive(Clone)]
+struct InvalidApprovalModel {
+    requests: Arc<AtomicUsize>,
+}
+
+#[model_backend]
+impl ModelBackend for InvalidApprovalModel {
+    async fn completion(
+        &self,
+        _model: &str,
+        _request: ModelRequest,
+    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        panic!("invalid arguments must never invoke the approval model")
+    }
+
+    async fn stream(
+        &self,
+        _model: &str,
+        request: ModelRequest,
+    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        let round = self.requests.fetch_add(1, Ordering::SeqCst);
+        let mut choices = Vec::new();
+        if round == 0 {
+            for id in ["invalid-first", "invalid-second"] {
+                choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                    id: id.into(),
+                    internal_call_id: format!("internal-{id}"),
+                    call_id: Some(format!("provider-{id}")),
+                    name: "host_echo".into(),
+                    arguments: serde_json::json!({}),
+                    signature: None,
+                    additional_params: None,
+                })));
+            }
+        } else {
+            assert_eq!(round, 1, "unexpected retry or approval request");
+            let history = serde_json::to_string(&request.chat_history).unwrap();
+            assert!(history.contains("invalid-first"));
+            assert!(history.contains("invalid-second"));
+            assert_eq!(history.matches("arguments.value is required").count(), 2);
+            choices.push(Ok(ModelStreamChoice::Message(
+                "understood the errors".into(),
+            )));
+        }
+        choices.push(Ok(ModelStreamChoice::FinalResponse(
+            ModelResponse::without_usage(serde_json::json!({"fixture": true})),
+        )));
+        Ok(ModelStreamResponse::stream(Box::pin(
+            futures::stream::iter(choices),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn invalid_arguments_bypass_manual_and_batch_approval() {
+    for mode in [ApprovalMode::Manual, ApprovalMode::Auto] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = embedded_config();
+        config.approval_mode = mode;
+        config.flash_agents.tool_approval.enabled = true;
+        config.model_retry.retry_count = 0;
+        let store = tempfile::tempdir().unwrap();
+        let workspace = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let runtime = OpenAgentRuntime::builder(config)
+            .model_backend(
+                "host-provider",
+                InvalidApprovalModel {
+                    requests: requests.clone(),
+                },
+            )
+            .tool_servers(
+                RuntimeToolRegistry::new()
+                    .tool(HostEchoTool {
+                        calls: calls.clone(),
+                    })
+                    .run(),
+                RuntimeToolRegistry::new().run(),
+            )
+            .workspace(&workspace)
+            .sqlite_store(store.path())
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        let facade = runtime.facade();
+        facade
+            .create_conversation(CreateConversationRequest {
+                id: "invalid-approval".into(),
+                title: "Invalid approval".into(),
+                workspace,
+                parent_conv_id: None,
+                role_id: None,
+            })
+            .await
+            .unwrap();
+        let mut events = runtime.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            facade.submit_agent_input(AgentInputRequest {
+                conv_id: "invalid-approval".into(),
+                text: "call echo".into(),
+                parent_checkpoint_id: None,
+                branch_id: None,
+                attachments: vec![],
+                contexts: vec![],
+                model_binding: None,
+                user_message_id: None,
+                assistant_message_id: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(event.name, "chat-retry");
+            assert_ne!(event.name, "chat-user-input-request");
+            if event.name == "chat-done" {
+                break;
+            }
+        }
+        let checkpoints = facade
+            .renderable_checkpoints("invalid-approval".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoints.last().unwrap().data.phase,
+            Some(CheckpointPhase::FinalCompleted)
+        );
+    }
 }

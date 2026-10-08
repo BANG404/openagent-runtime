@@ -64,7 +64,7 @@ impl AgentHook for ChatLifecycleHook {
             return ModelTurnAction::stop(reason);
         }
         let config = self.config.lock().await.clone();
-        let calls = event
+        let mut calls = event
             .content
             .iter()
             .filter_map(|item| {
@@ -79,6 +79,21 @@ impl AgentHook for ChatLifecycleHook {
                 })
             })
             .collect::<Vec<_>>();
+        let has_tool_calls = !calls.is_empty();
+        if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
+            let definitions = match self.tool_server_handle.as_ref() {
+                Some(server) => server.get_tool_defs(None).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            calls.retain(|call| {
+                super::tool_validation::tool_argument_validation_error(
+                    &definitions,
+                    &call.tool_name,
+                    &call.args,
+                )
+                .is_none()
+            });
+        }
         if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
             let Some(decisions) = self
                 .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
@@ -117,7 +132,7 @@ impl AgentHook for ChatLifecycleHook {
             return ModelTurnAction::continue_run();
         }
         let messages = context.into_all();
-        if calls.is_empty() {
+        if !has_tool_calls {
             if !self.after_model_hook_continued.swap(true, Ordering::SeqCst) {
                 return ModelTurnAction::retry_with_feedback(messages.join("\n\n"));
             }
@@ -153,27 +168,6 @@ impl AgentHook for ChatLifecycleHook {
                 return Some(rig::agent::InvalidToolCallAction::stop(reason));
             }
         }
-        if !event
-            .available_tools
-            .iter()
-            .any(|tool| tool == &event.tool_name)
-            && !event.allowed_tools.is_empty()
-        {
-            if super::tool_validation::rejected_tool_protocol_complete(
-                &event.chat_history,
-                &call,
-                self.requires_provider_call_id,
-            ) {
-                let reason = super::unavailable_tools::unavailable_tool_call_reason(
-                    &event.tool_name,
-                    &event.available_tools,
-                    &event.allowed_tools,
-                );
-                if let Some(reason) = self.stop_for_tool_validation(reason).await {
-                    return Some(rig::agent::InvalidToolCallAction::stop(reason));
-                }
-            }
-        }
         self.recover_unavailable_tool_call(
             &event.tool_name,
             event.tool_call_id.as_deref(),
@@ -191,6 +185,9 @@ impl AgentHook for ChatLifecycleHook {
         ctx: &rig::agent::HookContext,
         event: ToolCall<'_>,
     ) -> ToolCallAction {
+        if let Some(error) = self.tool_argument_error(event.tool_name, event.args).await {
+            return ToolCallAction::skip(error);
+        }
         self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
         let context = self

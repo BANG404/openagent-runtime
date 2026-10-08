@@ -1,7 +1,7 @@
 use super::*;
 use crate::chat_lifecycle::tool_validation::{
-    rejected_tool_protocol_complete, rejected_tool_protocol_error, tool_call_protocol_complete,
-    tool_turn_validation_error,
+    rejected_tool_protocol_error, tool_argument_validation_error, tool_call_protocol_complete,
+    tool_turn_protocol_error,
 };
 
 fn call(arguments: serde_json::Value) -> rig::message::ToolCall {
@@ -44,13 +44,16 @@ fn pre_dispatch_validation_checks_required_types_and_unknown_arguments() {
         json!({"value": 1}),
         json!({"value": "ok", "typo": true}),
     ] {
+        assert!(
+            tool_argument_validation_error(&definitions(), "host_echo", &args.to_string())
+                .is_some()
+        );
         let content = rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(call(args)));
-        assert!(tool_turn_validation_error(&content, &definitions(), true).is_some());
+        assert!(tool_turn_protocol_error(&content, true).is_none());
     }
-    let content = rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(call(
-        json!({"value":"ok"}),
-    )));
-    assert!(tool_turn_validation_error(&content, &definitions(), true).is_none());
+    assert!(
+        tool_argument_validation_error(&definitions(), "host_echo", r#"{"value":"ok"}"#).is_none()
+    );
 }
 
 #[test]
@@ -63,7 +66,7 @@ fn a_peer_missing_required_call_id_rewinds_the_whole_batch() {
         rig::message::AssistantContent::ToolCall(damaged),
     ])
     .unwrap();
-    assert!(tool_turn_validation_error(&content, &definitions(), true)
+    assert!(tool_turn_protocol_error(&content, true)
         .unwrap()
         .contains("call_id"));
 }
@@ -74,10 +77,10 @@ fn missing_call_id_is_recoverable_only_when_the_provider_requires_it() {
         let mut missing = call(json!({"value":"ok"}));
         missing.call_id = id.map(str::to_string);
         let content = rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(missing));
-        assert!(tool_turn_validation_error(&content, &definitions(), true)
+        assert!(tool_turn_protocol_error(&content, true)
             .unwrap()
             .contains("call_id"));
-        assert!(tool_turn_validation_error(&content, &definitions(), false).is_none());
+        assert!(tool_turn_protocol_error(&content, false).is_none());
     }
 }
 
@@ -92,19 +95,19 @@ fn other_identity_damage_does_not_enter_call_id_rewind() {
             damaged.id.clear();
         }
         let content = rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(damaged));
-        assert!(tool_turn_validation_error(&content, &definitions(), true).is_none());
+        assert!(tool_turn_protocol_error(&content, true).is_none());
     }
 }
 
 #[test]
-fn unknown_call_rewind_requires_recorded_complete_protocol() {
+fn rejected_call_rewind_requires_recorded_protocol_damage() {
     let rejected = call(json!({}));
-    assert!(!rejected_tool_protocol_complete(&[], &rejected, true));
+    assert!(rejected_tool_protocol_error(&[], &rejected, true).is_none());
     let history = vec![rig::completion::Message::Assistant {
         id: None,
         content: rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(rejected.clone())),
     }];
-    assert!(rejected_tool_protocol_complete(&history, &rejected, true));
+    assert!(rejected_tool_protocol_error(&history, &rejected, true).is_none());
     let mut damaged = rejected.clone();
     damaged.id = "damaged-peer".into();
     damaged.call_id = None;
@@ -116,7 +119,6 @@ fn unknown_call_rewind_requires_recorded_complete_protocol() {
         ])
         .unwrap(),
     }];
-    assert!(!rejected_tool_protocol_complete(&history, &rejected, true));
     assert!(rejected_tool_protocol_error(&history, &rejected, true)
         .unwrap()
         .contains("call_id"));

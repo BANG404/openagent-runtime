@@ -147,19 +147,23 @@ state transition over reconciliation or reconstruction heuristics.
   and in checkpoint snapshots. Do not replace it with kind-level feedback;
   callers rely on the original diagnostic to understand and recover from the
   failure.
-- Do not interrupt a built-in tool call for approval when its required
-  arguments are missing. Only executable calls belong in the approval and
-  interrupt-resume path.
-- With a durable request checkpoint, rewind protocol-complete model tool calls
-  only for nonexistent tool names or arguments rejected by the composed tool
-  schema. Also rewind a call missing its provider-required `call_id`, including
-  absent, empty and whitespace-only IDs. Detect this both in an accepted tool
-  batch and in Rig's early unavailable-call diagnostic, before a synthetic
+- Validate each tool's arguments against the current composed registry,
+  including dynamically loaded tools, before approval or execution. Missing
+  fields, wrong types and unknown arguments return the exact schema diagnostic
+  as a paired tool result through Rig's skip action. Preserve the original call
+  and feedback in provider history and checkpoints so the model can correct it
+  in the same run, even with request retries disabled. Invalid calls do not
+  enter individual or batch approval, pre-tool hooks, or tool execution; valid
+  peers can execute normally. Unknown tool names use the bounded unavailable
+  tool feedback path below. Neither kind consumes the model-request retry budget
+  or restores the preceding checkpoint.
+- With a durable request checkpoint, rewind a call missing its provider-required
+  `call_id`, including absent, empty and whitespace-only IDs. Detect this in an
+  accepted tool batch and in Rig's early unavailable-call diagnostic, before a synthetic
   result can contaminate the next request. Regenerate the model call; never
-  invent an ID or execute the malformed call. Validate the entire accepted tool
-  batch before approval or dispatch,
-  using the current registry including dynamically loaded tools. Stop Rig and
-  restore the checkpoint before the model generated that batch, then use the
+  invent an ID or execute the malformed call. Check the entire accepted tool
+  batch's protocol before approval or dispatch. Stop Rig and restore the
+  checkpoint before the model generated that batch, then use the
   configured per-request retry count, model queue and cancellation-aware delay.
   Earlier successful tool rounds remain in the restored request and must not
   execute again. Retain rejected output as UI-only retry data; even exhaustion
@@ -170,10 +174,10 @@ state transition over reconciliation or reconstruction heuristics.
   tool-use identities/names, permission restrictions and post-dispatch execution
   errors do not enter validation rewind. This guard handles newly generated
   calls; it does not rewrite historical checkpoint payloads. Without a durable
-  checkpoint, preserve the
-  ordinary error-result path. Unavailable calls outside rewind get a synthetic
-  result naming the rejected tool and the allowed set. Keep fail-fast behavior
-  when no tools are allowed and bound consecutive synthetic recoveries; a
+  checkpoint, preserve the ordinary error-result path. Unavailable calls with
+  usable identities get a synthetic result naming the rejected tool and the
+  allowed set. Keep fail-fast behavior when no tools are allowed and bound
+  consecutive synthetic recoveries; a
   dispatched call restores that allowance.
 - Record a synthetically answered rejected call as a paired assistant `ToolUse` carrying the provider
   identity recovered from the partial assistant turn. Rig emits no `ToolCall`

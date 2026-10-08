@@ -82,7 +82,7 @@ pub(crate) struct ChatLifecycleHook {
     active_tools: Option<Arc<Vec<String>>>,
     tool_server_handle: Option<rig::tool::server::ToolServerHandle>,
     requires_provider_call_id: bool,
-    /// Pre-dispatch validation failures ask the runner to restore the request
+    /// Missing required provider call IDs ask the runner to restore the request
     /// checkpoint even when the configured retry budget is exhausted.
     tool_validation_failure: Arc<Mutex<Option<String>>>,
     /// Development-only diagnostic: compact exactly once when the agent is
