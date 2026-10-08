@@ -73,7 +73,7 @@ describe("Tauri Runtime asset URLs", () => {
 
 describe("OpenAgentClient", () => {
   test("publishes the current transport contract version", () => {
-    expect(OPENAGENT_PROTOCOL_VERSION).toBe(2);
+    expect(OPENAGENT_PROTOCOL_VERSION).toBe(3);
   });
 
   test("keeps desktop-only capabilities behind the transport boundary", async () => {

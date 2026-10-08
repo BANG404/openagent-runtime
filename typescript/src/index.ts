@@ -1,6 +1,7 @@
 export { OpenAgentClient } from "./client";
 export type {
   AgentCommandSpec,
+  McpAppToolResponse,
   AttachmentPreviewPayload,
   BackgroundTerminalKillResult,
   BackgroundTerminalReadResult,

@@ -136,6 +136,8 @@ struct McpUiToolEntry {
     peer: Arc<Mutex<Option<Peer<RoleClient>>>>,
 }
 
+pub(crate) type McpAppConnection = Arc<Mutex<Option<Peer<RoleClient>>>>;
+
 /// The confinement the kernel will apply to this entry's process.
 struct StdioConfinement<'a> {
     identity: &'a PluginProcessIdentity,
@@ -320,8 +322,11 @@ struct DeferredMountRequest {
 mod approval_tests;
 
 mod apps;
+#[cfg(test)]
+pub(crate) use apps::call_ui_tool;
 use apps::*;
-pub use apps::{app_state_key, call_ui_tool, read_ui_resource_for_server, ui_invocation_for_tool};
+pub use apps::{app_state_key, read_ui_resource_for_server, ui_invocation_for_tool};
+pub(crate) use apps::{execute_ui_tool, ui_tool_peer};
 mod probe;
 #[cfg(test)]
 use probe::*;

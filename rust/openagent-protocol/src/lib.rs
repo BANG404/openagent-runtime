@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const SDK_PROTOCOL_VERSION: u32 = 2;
+pub const SDK_PROTOCOL_VERSION: u32 = 3;
 
 /// Plugin manifest extensions and Host Bridge contract, independent of the
 /// desktop transport and Runtime release version.
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn publishes_the_current_sdk_protocol_version() {
-        assert_eq!(SDK_PROTOCOL_VERSION, 2);
+        assert_eq!(SDK_PROTOCOL_VERSION, 3);
     }
 
     #[test]

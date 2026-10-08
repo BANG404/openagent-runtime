@@ -17,7 +17,7 @@ import type {
   TaskTokenUsage,
 } from "./types";
 
-export const OPENAGENT_PROTOCOL_VERSION = 2;
+export const OPENAGENT_PROTOCOL_VERSION = 3;
 
 export interface ChatModelBinding {
   providerId: string;
@@ -502,7 +502,11 @@ export interface DesktopProductCommandMap {
   refresh_mcp_servers: { request: Record<string, never>; response: void };
   call_mcp_tool: {
     request: { server_id: string; tool_name: string; arguments: unknown };
-    response: unknown;
+    response: McpAppToolResponse;
+  };
+  resolve_mcp_tool_approval: {
+    request: { request_id: string; approved: boolean };
+    response: McpAppToolResponse;
   };
   call_agent_plugin_tool: {
     request: { plugin_id: string; tool_name: string; arguments: unknown };
@@ -675,6 +679,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_mcp_oauth_status",
   "refresh_mcp_servers",
   "call_mcp_tool",
+  "resolve_mcp_tool_approval",
   "call_agent_plugin_tool",
   "read_mcp_resource",
   "list_mcp_prompts",
@@ -933,6 +938,17 @@ export interface ChatModelUsageEvent {
   turn: number;
   usage: TaskTokenUsage;
 }
+
+export type McpAppToolResponse =
+  | { status: "completed"; result: unknown }
+  | {
+      status: "approval_required";
+      request_id: string;
+      server_id: string;
+      tool_name: string;
+      arguments: unknown;
+      reason: string;
+    };
 
 export interface McpUiToolDescriptor {
   server_id: string;

@@ -20,6 +20,12 @@ not select Tauri commands, HTTP routes, or event sources.
 when a wire contract changes incompatibly. Additive optional fields do not
 require a version increase.
 
+Protocol 3 changes `call_mcp_tool` from a raw MCP result to a
+`completed`/`approval_required` envelope and adds `resolve_mcp_tool_approval`.
+Only an authenticated host receives and resolves the opaque request ID; the
+widget receives the original MCP result only after execution. Older clients
+and Runtimes must fail version negotiation rather than use an unreviewed call.
+
 The public host owns the Tauri Builder, plugins, command/event projection, and
 thin binary entry points. It consumes `rust/openagent-app` only for product
 bootstrap and `rust/openagent-runtime` for execution APIs, while backend

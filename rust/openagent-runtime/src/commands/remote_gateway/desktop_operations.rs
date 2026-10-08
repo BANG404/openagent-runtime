@@ -687,6 +687,14 @@ pub(super) async fn desktop_product_operation(
                     .await?,
                 )
             }
+            "resolve_mcp_tool_approval" => {
+                let request_id = desktop_operation_arg(&request.args, "request_id")?;
+                let approved = desktop_operation_arg(&request.args, "approved")?;
+                desktop_operation_value(
+                    crate::commands::resolve_mcp_tool_approval(runtime_state, request_id, approved)
+                        .await?,
+                )
+            }
             "call_agent_plugin_tool" => {
                 let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
                 let tool_name = desktop_operation_arg(&request.args, "tool_name")?;
