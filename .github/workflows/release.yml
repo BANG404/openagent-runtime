@@ -81,11 +81,15 @@ jobs:
         shell: bash
         run: |
           for attempt in {1..180}; do
-            status="$(
+            if ! status="$(
               GH_TOKEN="$PRIVATE_GH_TOKEN" gh api "repos/$SDK_REPOSITORY/commits/$SDK_SHA/status" \
                 --jq '[.statuses[] | select(.context == "Public SDK CI")][0]
                   | if . == null then "missing\t\t" else [.state, .description, .target_url] | @tsv end'
-            )"
+            )"; then
+              echo "SDK qualification status request failed; retrying." >&2
+              sleep 30
+              continue
+            fi
             IFS=$'\t' read -r state description target_url <<< "$status"
             if [[ "$state" == "success" && "$description" == "Public SDK full validation passed" ]]; then
               if [[ ! "$target_url" =~ /actions/runs/([0-9]+)$ ]]; then
@@ -94,10 +98,14 @@ jobs:
               fi
               run_id="${BASH_REMATCH[1]}"
               for run_attempt in {1..180}; do
-                run_status="$(
+                if ! run_status="$(
                   GH_TOKEN="$PUBLIC_GH_TOKEN" gh api "repos/BANG404/openagent/actions/runs/$run_id" \
                     --jq '[.status, (.conclusion // "")] | @tsv'
-                )"
+                )"; then
+                  echo "Public SDK artifact run request failed; retrying." >&2
+                  sleep 30
+                  continue
+                fi
                 IFS=$'\t' read -r workflow_status conclusion <<< "$run_status"
                 if [[ "$workflow_status" == "completed" ]]; then
                   if [[ "$conclusion" != "success" ]]; then

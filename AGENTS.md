@@ -249,7 +249,11 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   owns the four platform server builds; private publication waits for that exact
   workflow run to complete successfully and downloads its short-lived Runtime
   artifacts instead of rebuilding them in the private repository. Metadata
-  builds remain private publication gates. The cross-repository
+  builds remain private publication gates. Qualification and artifact-run
+  requests retry transient GitHub API failures
+  within the existing bounded polling loops. A failed request is never evidence
+  of successful qualification; failed exact-run conclusions still stop release.
+  The cross-repository
   reader token inherits the dispatcher App installation permissions for the
   explicitly selected public host repository; do not request a narrower
   permission override that can disagree with the installed App grant.
