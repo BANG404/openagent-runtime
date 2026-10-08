@@ -152,7 +152,12 @@ state transition over reconciliation or reconstruction heuristics.
   interrupt-resume path.
 - With a durable request checkpoint, rewind protocol-complete model tool calls
   only for nonexistent tool names or arguments rejected by the composed tool
-  schema. Validate the entire accepted tool batch before approval or dispatch,
+  schema. Also rewind a call missing its provider-required `call_id`, including
+  absent, empty and whitespace-only IDs. Detect this both in an accepted tool
+  batch and in Rig's early unavailable-call diagnostic, before a synthetic
+  result can contaminate the next request. Regenerate the model call; never
+  invent an ID or execute the malformed call. Validate the entire accepted tool
+  batch before approval or dispatch,
   using the current registry including dynamically loaded tools. Stop Rig and
   restore the checkpoint before the model generated that batch, then use the
   configured per-request retry count, model queue and cancellation-aware delay.
@@ -161,8 +166,11 @@ state transition over reconciliation or reconstruction heuristics.
   restores clean provider history before persisting the final failure.
 - Protocol completeness requires a nonempty tool-use identity and tool name,
   plus a nonempty provider `call_id` for OpenAI Responses, ChatGPT and xAI.
-  Protocol damage, permission restrictions and post-dispatch execution errors
-  do not enter validation rewind. Without a durable checkpoint, preserve the
+  Providers that do not require this field keep accepting its absence. Missing
+  tool-use identities/names, permission restrictions and post-dispatch execution
+  errors do not enter validation rewind. This guard handles newly generated
+  calls; it does not rewrite historical checkpoint payloads. Without a durable
+  checkpoint, preserve the
   ordinary error-result path. Unavailable calls outside rewind get a synthetic
   result naming the rejected tool and the allowed set. Keep fail-fast behavior
   when no tools are allowed and bound consecutive synthetic recoveries; a

@@ -1,4 +1,4 @@
-//! Rewind protocol-complete name and argument errors before tool dispatch.
+//! Rewind invalid names, arguments and required call IDs before tool dispatch.
 
 use super::*;
 
@@ -26,12 +26,35 @@ impl ChatLifecycleHook {
         {
             return None;
         }
+        if let Some(reason) = tool_turn_protocol_error(content, self.requires_provider_call_id) {
+            return self.stop_for_tool_validation(reason).await;
+        }
         let server = self.tool_server_handle.as_ref()?;
         let definitions = server.get_tool_defs(None).await.ok()?;
         let reason =
             tool_turn_validation_error(content, &definitions, self.requires_provider_call_id)?;
         self.stop_for_tool_validation(reason).await
     }
+}
+
+pub(super) fn rejected_tool_protocol_error(
+    history: &[rig::completion::Message],
+    call: &rig::message::ToolCall,
+    requires_provider_call_id: bool,
+) -> Option<String> {
+    let content = recorded_rejected_tool_content(history, call)?;
+    tool_turn_protocol_error(content, requires_provider_call_id)
+}
+
+fn recorded_rejected_tool_content<'a>(
+    history: &'a [rig::completion::Message],
+    call: &rig::message::ToolCall,
+) -> Option<&'a rig::OneOrMany<rig::message::AssistantContent>> {
+    let rig::completion::Message::Assistant { content, .. } = history.last()? else {
+        return None;
+    };
+    content.iter().any(|item| matches!(item, rig::message::AssistantContent::ToolCall(recorded) if recorded.id == call.id))
+        .then_some(content)
 }
 
 /// Rig reports an unavailable streaming call before model-turn acceptance.
@@ -42,13 +65,45 @@ pub(super) fn rejected_tool_protocol_complete(
     call: &rig::message::ToolCall,
     requires_provider_call_id: bool,
 ) -> bool {
-    let Some(rig::completion::Message::Assistant { content, .. }) = history.last() else {
+    let Some(content) = recorded_rejected_tool_content(history, call) else {
         return false;
     };
-    content.iter().any(|item| matches!(item, rig::message::AssistantContent::ToolCall(recorded) if recorded.id == call.id))
-        && content.iter().all(|item| match item {
-            rig::message::AssistantContent::ToolCall(peer) => tool_call_protocol_complete(peer, requires_provider_call_id),
-            _ => true,
+    content.iter().all(|item| match item {
+        rig::message::AssistantContent::ToolCall(peer) => {
+            tool_call_protocol_complete(peer, requires_provider_call_id)
+        }
+        _ => true,
+    })
+}
+
+/// A missing Responses call ID is recoverable by regenerating the batch, never
+/// by inventing an ID. Other identity damage remains outside validation rewind.
+pub(super) fn tool_turn_protocol_error(
+    content: &rig::OneOrMany<rig::message::AssistantContent>,
+    requires_provider_call_id: bool,
+) -> Option<String> {
+    let calls = content
+        .iter()
+        .filter_map(|item| match item {
+            rig::message::AssistantContent::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !requires_provider_call_id
+        || calls
+            .iter()
+            .any(|call| call.id.trim().is_empty() || call.function.name.trim().is_empty())
+    {
+        return None;
+    }
+    calls
+        .into_iter()
+        .find(|call| !tool_call_protocol_complete(call, true))
+        .map(|call| {
+            format!(
+                "Missing required provider call_id for `{}`",
+                call.function.name
+            )
         })
 }
 
@@ -65,13 +120,16 @@ pub(super) fn tool_call_protocol_complete(
                 .is_some_and(|id| !id.trim().is_empty()))
 }
 
-/// Check the entire batch before any member is dispatched. Protocol damage is
-/// excluded from rewind, including a damaged peer of an otherwise invalid call.
+/// Check the entire batch before any member is dispatched. Required call IDs
+/// are recoverable; other identity damage excludes the batch from rewind.
 pub(super) fn tool_turn_validation_error(
     content: &rig::OneOrMany<rig::message::AssistantContent>,
     definitions: &[rig::completion::ToolDefinition],
     requires_provider_call_id: bool,
 ) -> Option<String> {
+    if let Some(reason) = tool_turn_protocol_error(content, requires_provider_call_id) {
+        return Some(reason);
+    }
     let calls = content
         .iter()
         .filter_map(|item| match item {

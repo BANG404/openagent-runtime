@@ -138,18 +138,27 @@ impl AgentHook for ChatLifecycleHook {
         _ctx: &rig::agent::HookContext,
         event: &rig::agent::InvalidToolCallContext,
     ) -> Option<rig::agent::InvalidToolCallAction> {
+        let call = super::unavailable_tools::rejected_tool_call(
+            &event.chat_history,
+            &event.tool_name,
+            event.tool_call_id.as_deref(),
+            event.args.as_deref(),
+        );
+        if let Some(reason) = super::tool_validation::rejected_tool_protocol_error(
+            &event.chat_history,
+            &call,
+            self.requires_provider_call_id,
+        ) {
+            if let Some(reason) = self.stop_for_tool_validation(reason).await {
+                return Some(rig::agent::InvalidToolCallAction::stop(reason));
+            }
+        }
         if !event
             .available_tools
             .iter()
             .any(|tool| tool == &event.tool_name)
             && !event.allowed_tools.is_empty()
         {
-            let call = super::unavailable_tools::rejected_tool_call(
-                &event.chat_history,
-                &event.tool_name,
-                event.tool_call_id.as_deref(),
-                event.args.as_deref(),
-            );
             if super::tool_validation::rejected_tool_protocol_complete(
                 &event.chat_history,
                 &call,

@@ -1,9 +1,40 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ValidationFailure {
+    UnknownTool,
+    InvalidArguments,
+    MissingCallId,
+    UnknownToolMissingCallId,
+    BlankCallId,
+}
+
+impl ValidationFailure {
+    fn unknown_tool(self) -> bool {
+        matches!(self, Self::UnknownTool | Self::UnknownToolMissingCallId)
+    }
+
+    fn requires_call_id(self) -> bool {
+        matches!(
+            self,
+            Self::MissingCallId | Self::UnknownToolMissingCallId | Self::BlankCallId
+        )
+    }
+
+    fn call_id(self, invalid: bool, round: usize) -> Option<String> {
+        match (self, invalid) {
+            (Self::MissingCallId | Self::UnknownToolMissingCallId, true) => None,
+            (Self::BlankCallId, true) => Some(" \t".into()),
+            _ if self.requires_call_id() => Some(format!("provider-call-{round}")),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ToolValidationModel {
     requests: Arc<AtomicUsize>,
-    unknown_tool: bool,
+    failure: ValidationFailure,
     always_invalid: bool,
 }
 
@@ -35,13 +66,13 @@ impl ModelBackend for ToolValidationModel {
         let response = ModelResponse::without_usage(serde_json::json!({"fixture": true}));
         let mut choices = Vec::new();
         if invalid || round == 1 {
-            // A valid peer precedes bad arguments: neither peer may execute
+            // A valid peer precedes a bad call: neither peer may execute
             // before the whole model turn is accepted.
-            if invalid && !self.unknown_tool {
+            if invalid && !self.failure.unknown_tool() {
                 choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
                     id: "valid-peer".into(),
                     internal_call_id: "valid-peer-internal".into(),
-                    call_id: None,
+                    call_id: Some(format!("valid-peer-call-{round}")),
                     name: "host_echo".into(),
                     arguments: serde_json::json!({"value":"peer"}),
                     signature: None,
@@ -56,14 +87,15 @@ impl ModelBackend for ToolValidationModel {
                 }
                 .into(),
                 internal_call_id: format!("internal-{round}"),
-                call_id: None,
-                name: if invalid && self.unknown_tool {
+                call_id: self.failure.call_id(invalid, round),
+                name: if invalid && self.failure.unknown_tool() {
                     "unknown_echo"
                 } else {
                     "host_echo"
                 }
                 .into(),
-                arguments: if invalid && !self.unknown_tool {
+                arguments: if invalid && matches!(self.failure, ValidationFailure::InvalidArguments)
+                {
                     serde_json::json!({})
                 } else {
                     serde_json::json!({"value":"repaired"})
@@ -81,10 +113,19 @@ impl ModelBackend for ToolValidationModel {
     }
 }
 
-async fn run_validation_case(unknown_tool: bool, always_invalid: bool) {
+async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
     let requests = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = embedded_config();
+    if failure.requires_call_id() {
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "host-provider")
+            .unwrap();
+        provider.provider = "openai".into();
+        provider.openai_api_mode = openagent_runtime::config::OpenAiApiMode::Responses;
+    }
     config.model_retry.retry_count = 1;
     config.model_retry.retry_delay_ms = 0;
     let store = tempfile::tempdir().unwrap();
@@ -93,7 +134,7 @@ async fn run_validation_case(unknown_tool: bool, always_invalid: bool) {
             "host-provider",
             ToolValidationModel {
                 requests: requests.clone(),
-                unknown_tool,
+                failure,
                 always_invalid,
             },
         )
@@ -157,6 +198,9 @@ async fn run_validation_case(unknown_tool: bool, always_invalid: bool) {
         if event.name == "chat-retry" {
             retries += 1;
             assert_eq!(event.payload["restored_checkpoint"], true);
+            if failure.requires_call_id() {
+                assert!(event.payload["error"].as_str().unwrap().contains("call_id"));
+            }
         }
         if event.name == "chat-done" {
             break;
@@ -180,11 +224,29 @@ async fn run_validation_case(unknown_tool: bool, always_invalid: bool) {
         serde_json::to_string(&checkpoint_agent_messages(&tip.data.messages)).unwrap();
     assert!(!provider_history.contains("invalid-item"));
     assert!(!provider_history.contains("unknown_echo"));
+    if failure.requires_call_id() {
+        let messages = checkpoint_agent_messages(&tip.data.messages);
+        for message in &messages {
+            let openagent_runtime::checkpoint::SerializableMessage::Assistant { content, .. } =
+                message
+            else {
+                continue;
+            };
+            for content in content {
+                if let openagent_runtime::checkpoint::SerializableContent::ToolUse {
+                    call_id, ..
+                } = content
+                {
+                    assert!(call_id.as_deref().is_some_and(|id| !id.trim().is_empty()));
+                }
+            }
+        }
+    }
     assert!(tip.data.messages.iter().any(|message| message
         .items
         .as_ref()
         .is_some_and(|items| items.contains("Tool validation failed"))));
-    if !unknown_tool
+    if !failure.unknown_tool()
         && !always_invalid
         && std::env::var_os("OPENAGENT_KEEP_VALIDATION_FIXTURE").is_some()
     {
@@ -194,15 +256,35 @@ async fn run_validation_case(unknown_tool: bool, always_invalid: bool) {
 
 #[tokio::test]
 async fn complete_unknown_tool_rewinds_the_request_checkpoint() {
-    run_validation_case(true, false).await;
+    run_validation_case(ValidationFailure::UnknownTool, false).await;
 }
 
 #[tokio::test]
 async fn complete_invalid_arguments_rewind_before_any_batch_peer_executes() {
-    run_validation_case(false, false).await;
+    run_validation_case(ValidationFailure::InvalidArguments, false).await;
 }
 
 #[tokio::test]
 async fn validation_rewind_is_bounded_and_exhaustion_keeps_history_clean() {
-    run_validation_case(false, true).await;
+    run_validation_case(ValidationFailure::InvalidArguments, true).await;
+}
+
+#[tokio::test]
+async fn missing_responses_call_id_rewinds_before_any_tool_executes() {
+    run_validation_case(ValidationFailure::MissingCallId, false).await;
+}
+
+#[tokio::test]
+async fn unknown_tool_missing_responses_call_id_rewinds_before_synthetic_result() {
+    run_validation_case(ValidationFailure::UnknownToolMissingCallId, false).await;
+}
+
+#[tokio::test]
+async fn blank_responses_call_id_rewinds_the_request_checkpoint() {
+    run_validation_case(ValidationFailure::BlankCallId, false).await;
+}
+
+#[tokio::test]
+async fn missing_call_id_rewind_is_bounded_and_exhaustion_keeps_history_clean() {
+    run_validation_case(ValidationFailure::MissingCallId, true).await;
 }
