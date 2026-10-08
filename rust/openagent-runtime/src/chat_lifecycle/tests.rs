@@ -111,4 +111,5 @@ mod compaction;
 mod hook;
 mod retry;
 mod snapshots;
+mod tool_validation;
 mod unavailable_tools;

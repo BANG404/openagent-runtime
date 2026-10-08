@@ -81,6 +81,10 @@ pub(crate) struct ChatLifecycleHook {
     context_compaction_threshold: Arc<AtomicUsize>,
     active_tools: Option<Arc<Vec<String>>>,
     tool_server_handle: Option<rig::tool::server::ToolServerHandle>,
+    requires_provider_call_id: bool,
+    /// Pre-dispatch validation failures ask the runner to restore the request
+    /// checkpoint even when the configured retry budget is exhausted.
+    tool_validation_failure: Arc<Mutex<Option<String>>>,
     /// Development-only diagnostic: compact exactly once when the agent is
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
@@ -190,6 +194,7 @@ mod persistence;
 mod requests;
 mod retry;
 mod snapshot;
+mod tool_validation;
 mod unavailable_tools;
 mod writer;
 #[cfg(test)]

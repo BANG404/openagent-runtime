@@ -343,7 +343,7 @@ pub use connections::connect_mcp_servers;
 mod proxy;
 use proxy::*;
 mod arguments;
-use arguments::*;
+pub(crate) use arguments::validate_tool_arguments;
 mod deferred;
 pub use deferred::load_tool_metadata_from_result;
 use deferred::*;

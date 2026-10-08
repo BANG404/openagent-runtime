@@ -37,6 +37,8 @@ impl ChatLifecycleHook {
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
             active_tools: None,
             tool_server_handle: None,
+            requires_provider_call_id: false,
+            tool_validation_failure: Arc::new(Mutex::new(None)),
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
                 force_compaction_after_tool_result,
             )),
@@ -90,6 +92,13 @@ impl ChatLifecycleHook {
         tool_server_handle: rig::tool::server::ToolServerHandle,
     ) -> Self {
         self.tool_server_handle = Some(tool_server_handle);
+        self
+    }
+
+    pub(crate) fn with_tool_call_protocol(mut self, agent: &crate::config::AgentConfig) -> Self {
+        self.requires_provider_call_id = matches!(agent.provider.as_str(), "chatgpt" | "xai")
+            || (agent.provider == "openai"
+                && agent.openai_api_mode == crate::config::OpenAiApiMode::Responses);
         self
     }
 

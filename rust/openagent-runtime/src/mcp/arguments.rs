@@ -148,7 +148,7 @@ pub(super) fn validate_schema_value(
     Ok(())
 }
 
-pub(super) fn validate_tool_arguments(
+pub(crate) fn validate_tool_arguments(
     schema: &serde_json::Value,
     arguments: &serde_json::Value,
 ) -> Result<(), ToolExecutionError> {

@@ -60,6 +60,9 @@ impl AgentHook for ChatLifecycleHook {
                 )
                 .ok();
         }
+        if let Some(reason) = self.validate_model_tool_calls(event.content).await {
+            return ModelTurnAction::stop(reason);
+        }
         let config = self.config.lock().await.clone();
         let calls = event
             .content
@@ -135,6 +138,33 @@ impl AgentHook for ChatLifecycleHook {
         _ctx: &rig::agent::HookContext,
         event: &rig::agent::InvalidToolCallContext,
     ) -> Option<rig::agent::InvalidToolCallAction> {
+        if !event
+            .available_tools
+            .iter()
+            .any(|tool| tool == &event.tool_name)
+            && !event.allowed_tools.is_empty()
+        {
+            let call = super::unavailable_tools::rejected_tool_call(
+                &event.chat_history,
+                &event.tool_name,
+                event.tool_call_id.as_deref(),
+                event.args.as_deref(),
+            );
+            if super::tool_validation::rejected_tool_protocol_complete(
+                &event.chat_history,
+                &call,
+                self.requires_provider_call_id,
+            ) {
+                let reason = super::unavailable_tools::unavailable_tool_call_reason(
+                    &event.tool_name,
+                    &event.available_tools,
+                    &event.allowed_tools,
+                );
+                if let Some(reason) = self.stop_for_tool_validation(reason).await {
+                    return Some(rig::agent::InvalidToolCallAction::stop(reason));
+                }
+            }
+        }
         self.recover_unavailable_tool_call(
             &event.tool_name,
             event.tool_call_id.as_deref(),

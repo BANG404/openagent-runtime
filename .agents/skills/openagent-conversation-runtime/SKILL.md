@@ -148,18 +148,26 @@ state transition over reconciliation or reconstruction heuristics.
   callers rely on the original diagnostic to understand and recover from the
   failure.
 - Do not interrupt a built-in tool call for approval when its required
-  arguments are missing. Let the tool dispatcher return its ordinary schema
-  error so the model can repair the call; only executable calls belong in the
-  approval and interrupt-resume path.
-- Answer a tool call the turn cannot dispatch instead of failing the run. A call
-  whose name is not in the turn's tool set gets a synthetic tool result naming
-  the unavailable tool and, when the turn allows tools, listing the tools it may
-  call, so the model corrects itself in the same run and the transcript shows
-  the rejected call. Keep the fail-fast error when the turn allows no tools, and
-  bound consecutive recoveries so a model that keeps naming unavailable tools
-  cannot hold the run open without answering; a dispatched call restores the
-  allowance.
-- Record a rejected call as a paired assistant `ToolUse` carrying the provider
+  arguments are missing. Only executable calls belong in the approval and
+  interrupt-resume path.
+- With a durable request checkpoint, rewind protocol-complete model tool calls
+  only for nonexistent tool names or arguments rejected by the composed tool
+  schema. Validate the entire accepted tool batch before approval or dispatch,
+  using the current registry including dynamically loaded tools. Stop Rig and
+  restore the checkpoint before the model generated that batch, then use the
+  configured per-request retry count, model queue and cancellation-aware delay.
+  Earlier successful tool rounds remain in the restored request and must not
+  execute again. Retain rejected output as UI-only retry data; even exhaustion
+  restores clean provider history before persisting the final failure.
+- Protocol completeness requires a nonempty tool-use identity and tool name,
+  plus a nonempty provider `call_id` for OpenAI Responses, ChatGPT and xAI.
+  Protocol damage, permission restrictions and post-dispatch execution errors
+  do not enter validation rewind. Without a durable checkpoint, preserve the
+  ordinary error-result path. Unavailable calls outside rewind get a synthetic
+  result naming the rejected tool and the allowed set. Keep fail-fast behavior
+  when no tools are allowed and bound consecutive synthetic recoveries; a
+  dispatched call restores that allowance.
+- Record a synthetically answered rejected call as a paired assistant `ToolUse` carrying the provider
   identity recovered from the partial assistant turn. Rig emits no `ToolCall`
   item for a call it rejects, so persisting the synthetic result alone would
   leave the orphan `ToolResult` that Provider projection forbids and make the

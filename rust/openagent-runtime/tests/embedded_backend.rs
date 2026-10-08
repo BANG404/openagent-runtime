@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 mod conversation_conditions;
 #[path = "embedded_backend/scheduled_hooks.rs"]
 mod scheduled_hooks;
+#[path = "embedded_backend/tool_validation.rs"]
+mod tool_validation;
 
 #[derive(Clone, Default)]
 struct TerminalWakeModel {

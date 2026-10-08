@@ -955,6 +955,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             serde_json::to_string_pretty(&active_tool_defs).unwrap_or_else(|_| "[]".to_string());
         chat_lifecycle_hook = chat_lifecycle_hook
             .with_active_tools(active_tool_names)
+            .with_tool_call_protocol(attempt_agent)
             .with_tool_server_handle(tool_server_handle.clone());
         let restoring_checkpoint = retry_request.is_some();
         let request_restored_from_compaction =
@@ -1177,6 +1178,15 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         stream_error = attempt_result.4;
         interrupt = attempt_result.5;
         let attempt_stream_items = attempt_result.6;
+        let tool_validation_failure = chat_lifecycle_hook.take_tool_validation_failure().await;
+        if let Some(error) = tool_validation_failure.as_ref() {
+            if !was_cancelled && interrupt.is_none() {
+                stream_error = Some(error.clone());
+                prompt_checkpoint_writer
+                    .restore_latest_checkpoint_snapshot()
+                    .await?;
+            }
+        }
         persist_chat_request_result(
             state,
             request_trace_id,
@@ -1281,6 +1291,21 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             && !was_cancelled
             && interrupt.is_none()
             && attempt_number < total_attempts;
+        if !should_retry
+            && tool_validation_failure.is_some()
+            && !was_cancelled
+            && interrupt.is_none()
+        {
+            prompt_checkpoint_writer
+                .append_retry_attempt(
+                    attempt_stream_items.clone(),
+                    attempt_number,
+                    total_attempts,
+                    &attempt_agent.model,
+                    stream_error.as_deref().unwrap_or_default(),
+                )
+                .await?;
+        }
         if should_retry {
             retry_request = match prompt_checkpoint_writer.latest_request().await {
                 Ok(request) => request,
