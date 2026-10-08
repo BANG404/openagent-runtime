@@ -86,7 +86,7 @@ jobs:
                 --jq '[.statuses[] | select(.context == "Public SDK CI")][0]
                   | if . == null then "missing\t\t" else [.state, .description, .target_url] | @tsv end'
             )"; then
-              echo "SDK qualification status request failed; retrying." >&2
+              echo "SDK qualification status request failed; retrying ($attempt/180)." >&2
               sleep 30
               continue
             fi
@@ -102,7 +102,7 @@ jobs:
                   GH_TOKEN="$PUBLIC_GH_TOKEN" gh api "repos/BANG404/openagent/actions/runs/$run_id" \
                     --jq '[.status, (.conclusion // "")] | @tsv'
                 )"; then
-                  echo "Public SDK artifact run request failed; retrying." >&2
+                  echo "Public SDK artifact run request failed; retrying ($run_attempt/180)." >&2
                   sleep 30
                   continue
                 fi
@@ -197,17 +197,40 @@ jobs:
           dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           gh workflow run plugin-releases.yml --repo BANG404/openagent --ref master \
             -f "sdk_sha=$sdk_sha"
+          run_id=""
           for attempt in {1..60}; do
-            run_id="$(gh run list --repo BANG404/openagent --workflow plugin-releases.yml \
-              --event workflow_dispatch --limit 100 --json databaseId,displayTitle,createdAt \
-              --jq ".[] | select(.displayTitle == \"Standard plugins for Runtime $sdk_sha\" and .createdAt >= \"$dispatched_at\") | .databaseId" | head -n 1)"
+            if ! run_id="$(gh api \
+              'repos/BANG404/openagent/actions/workflows/plugin-releases.yml/runs?event=workflow_dispatch&per_page=100' \
+              --jq "[.workflow_runs[] | select(.display_title == \"Standard plugins for Runtime $sdk_sha\" and .created_at >= \"$dispatched_at\")][0].id // empty")"; then
+              echo "Plugin workflow lookup failed; retrying ($attempt/60)." >&2
+              sleep 5
+              continue
+            fi
             if [[ -n "$run_id" ]]; then
-              gh run watch "$run_id" --repo BANG404/openagent --exit-status
               break
             fi
             sleep 5
           done
           test -n "$run_id"
+          for attempt in {1..90}; do
+            if ! run_status="$(gh api "repos/BANG404/openagent/actions/runs/$run_id" \
+              --jq '[.status, (.conclusion // "")] | @tsv')"; then
+              echo "Plugin workflow status request failed; retrying ($attempt/90)." >&2
+              sleep 20
+              continue
+            fi
+            IFS=$'\t' read -r status conclusion <<< "$run_status"
+            if [[ "$status" == "completed" ]]; then
+              if [[ "$conclusion" != "success" ]]; then
+                echo "Plugin workflow $run_id completed with $conclusion." >&2
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "Timed out waiting for plugin workflow $run_id." >&2
+          exit 1
       - name: Publish private core binaries
         if: env.SDK_RELEASE_OPERATION == 'publish'
         env:

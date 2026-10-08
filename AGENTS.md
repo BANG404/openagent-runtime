@@ -253,6 +253,11 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   requests retry transient GitHub API failures
   within the existing bounded polling loops. A failed request is never evidence
   of successful qualification; failed exact-run conclusions still stop release.
+  Standard-package publication dispatches the public workflow and tracks its
+  exact SHA-bearing title and dispatch time through REST API queries, including
+  bounded retries for lookup and status requests. Do not depend on optional
+  `gh run list` filters installed on the private runner. Only a successful
+  exact public run allows core publication.
   The cross-repository
   reader token inherits the dispatcher App installation permissions for the
   explicitly selected public host repository; do not request a narrower
