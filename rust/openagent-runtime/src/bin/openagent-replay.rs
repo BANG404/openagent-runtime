@@ -82,6 +82,17 @@ async fn extract(arguments: Vec<String>) -> Result<(), ReplayError> {
     if host.is_some_and(|host| parent.starts_with(host)) {
         return Err(ReplayError::new("invalid_case", "private-output-boundary"));
     }
+    // Other checkouts, including the default host directory beside this
+    // isolated task, are also source trees. Review never permits committing
+    // private incident payloads into any of them.
+    for ancestor in parent.ancestors() {
+        if tokio::fs::symlink_metadata(ancestor.join(".git"))
+            .await
+            .is_ok()
+        {
+            return Err(ReplayError::new("invalid_case", "private-output-boundary"));
+        }
+    }
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
