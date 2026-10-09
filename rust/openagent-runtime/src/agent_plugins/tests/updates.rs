@@ -1,5 +1,62 @@
 use super::*;
 
+fn downloaded_update(roots: &PluginRoots) -> super::super::updates::PreparedPluginUpdate {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("plugin.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut archive, br#"{"name":"demo-plugin","version":"2.0.0"}"#)
+        .unwrap();
+    let release: GitHubLatestRelease =
+        serde_json::from_str(&release_body(DEMO_REPOSITORY, "v2.0.0")).unwrap();
+    super::super::updates::PreparedPluginUpdate {
+        id: "demo-plugin".into(),
+        packages_root: roots.packages(),
+        data_root: roots.data(),
+        current_version: Some("1.0.0".into()),
+        asset: select_plugin_asset(&release).unwrap(),
+        release,
+        bytes: archive.finish().unwrap().into_inner(),
+    }
+}
+
+#[tokio::test]
+async fn downloaded_update_activates_and_preserves_plugin_data() {
+    let roots = PluginRoots::new();
+    write_installed_plugin(&roots.packages(), "1.0.0", None);
+    write(&roots.data().join("demo-plugin/state.txt"), "retained");
+    let updated = activate_plugin_update(downloaded_update(&roots))
+        .await
+        .unwrap();
+    assert_eq!(updated.version.as_deref(), Some("2.0.0"));
+    assert_eq!(
+        std::fs::read_to_string(roots.data().join("demo-plugin/state.txt")).unwrap(),
+        "retained"
+    );
+}
+
+#[tokio::test]
+async fn downloaded_update_rejects_a_changed_or_removed_target() {
+    let roots = PluginRoots::new();
+    write_installed_plugin(&roots.packages(), "1.0.0", None);
+    let prepared = downloaded_update(&roots);
+    write_installed_plugin(&roots.packages(), "3.0.0", None);
+    let error = activate_plugin_update(prepared).await.unwrap_err();
+    assert!(error.contains("changed while downloading"), "{error}");
+    assert_eq!(
+        load_one(&roots.packages().join("demo-plugin"), &roots.data())
+            .summary
+            .version
+            .as_deref(),
+        Some("3.0.0")
+    );
+    let prepared = downloaded_update(&roots);
+    std::fs::remove_dir_all(roots.packages().join("demo-plugin")).unwrap();
+    let error = activate_plugin_update(prepared).await.unwrap_err();
+    assert!(error.contains("no longer installed"), "{error}");
+    assert!(!roots.packages().join("demo-plugin").exists());
+}
+
 #[tokio::test]
 async fn a_fresh_cache_entry_answers_without_spending_quota() {
     let roots = PluginRoots::new();

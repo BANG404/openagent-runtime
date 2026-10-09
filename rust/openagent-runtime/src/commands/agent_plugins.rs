@@ -267,12 +267,16 @@ pub async fn update_agent_plugin(
     id: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
-    let summary = mutate_plugin_package(
-        state,
-        &id,
-        agent_plugins::update_plugin(id.clone(), roots.packages, roots.data, roots.cache),
+    let prepared = agent_plugins::prepare_plugin_update(
+        id.clone(),
+        roots.packages,
+        roots.data,
+        roots.cache,
+        std::time::Duration::from_secs(30),
     )
     .await?;
+    let summary =
+        mutate_plugin_package(state, &id, agent_plugins::activate_plugin_update(prepared)).await?;
     super::skills_files_mcp::refresh_mcp_servers(state).await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)
@@ -570,6 +574,38 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn update_preparation_does_not_wait_for_the_mcp_reload_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = agent_plugins::AgentPluginRoots::under(temp.path());
+        for id in ["first", "second"] {
+            let package = roots.packages.join(id);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("plugin.json"), format!(
+                r#"{{"name":"{id}","version":"1.0.0","repository":"https://example.invalid/plugin"}}"#
+            )).unwrap();
+        }
+        let runtime = crate::OpenAgentRuntime::builder(Config::default())
+            .agent_plugin_roots(roots)
+            .build()
+            .unwrap()
+            .runtime;
+        let _reload = runtime.state().mcp_join_handles.lock().await;
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                update_agent_plugin(runtime.state(), "first".into()),
+                update_agent_plugin(runtime.state(), "second".into()),
+            )
+        })
+        .await
+        .expect("release resolution must run outside the MCP reload lock");
+        for result in [first, second] {
+            assert!(result
+                .unwrap_err()
+                .contains("repository is not a supported GitHub URL"));
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn package_replacement_releases_target_locks_and_excludes_reload() {
@@ -621,7 +657,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn failed_update_reconnects_the_installed_package() {
+    async fn failed_update_preparation_preserves_the_running_package() {
         let temp = tempfile::tempdir().unwrap();
         let roots = agent_plugins::AgentPluginRoots::under(temp.path());
         let package = roots.packages.join("update-fixture");
@@ -652,15 +688,18 @@ mod tests {
         *runtime.state().mcp_join_handles.lock().await =
             crate::mcp::connect_mcp_servers(&[server], Some(&launch));
         wait_for_file(&ready).await;
-        std::fs::remove_file(&ready).unwrap();
+        let started = std::fs::metadata(&ready).unwrap().modified().unwrap();
         let error = update_agent_plugin(runtime.state(), "update-fixture".into())
             .await
             .unwrap_err();
         assert_eq!(error, "Agent Plugin does not declare a GitHub repository");
-        wait_for_file(&ready).await;
+        assert!(
+            ready.exists(),
+            "preparation must not restart the MCP process"
+        );
         assert!(
             std::fs::remove_file(&held).is_err(),
-            "old package must be running again"
+            "old package must remain running"
         );
         assert_eq!(std::fs::read_to_string(data).unwrap(), "keep me");
         assert!(package.join("plugin.json").exists());

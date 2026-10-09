@@ -299,6 +299,30 @@ pub async fn update_plugin_with_timeout(
     cache_path: PathBuf,
     download_timeout: Duration,
 ) -> Result<AgentPluginSummary, String> {
+    let prepared =
+        prepare_plugin_update(id, packages_root, data_root, cache_path, download_timeout).await?;
+    activate_plugin_update(prepared).await
+}
+
+/// Download verified bytes before taking the MCP reload lock. File replacement
+/// remains behind the command's process-shutdown boundary.
+pub(crate) struct PreparedPluginUpdate {
+    pub(super) id: String,
+    pub(super) packages_root: PathBuf,
+    pub(super) data_root: PathBuf,
+    pub(super) current_version: Option<String>,
+    pub(super) release: GitHubLatestRelease,
+    pub(super) asset: SelectedPluginAsset,
+    pub(super) bytes: Vec<u8>,
+}
+
+pub(crate) async fn prepare_plugin_update(
+    id: String,
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    cache_path: PathBuf,
+    download_timeout: Duration,
+) -> Result<PreparedPluginUpdate, String> {
     if !is_plugin_name(&id) {
         return Err("invalid Agent Plugin id".to_string());
     }
@@ -363,6 +387,29 @@ pub async fn update_plugin_with_timeout(
     let asset = select_plugin_asset(&release)
         .ok_or_else(|| "latest release has no verified .zip or .tar.gz asset".to_string())?;
     let bytes = download_plugin_asset(&client, &asset).await?;
+    Ok(PreparedPluginUpdate {
+        id,
+        packages_root,
+        data_root,
+        current_version: installed.and_then(|plugin| plugin.summary.version),
+        release,
+        asset,
+        bytes,
+    })
+}
+
+pub(crate) async fn activate_plugin_update(
+    prepared: PreparedPluginUpdate,
+) -> Result<AgentPluginSummary, String> {
+    let PreparedPluginUpdate {
+        id,
+        packages_root,
+        data_root,
+        current_version,
+        release,
+        asset,
+        bytes,
+    } = prepared;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&packages_root)
             .map_err(|error| format!("failed to create plugins directory: {error}"))?;
@@ -378,8 +425,12 @@ pub async fn update_plugin_with_timeout(
             }
             Some(installed)
         } else {
-            None
+            return Err(format!("Agent Plugin '{id}' is no longer installed"));
         };
+        let active = load_one(&destination, &data_root);
+        if active.summary.error.is_some() || active.summary.version != current_version {
+            return Err("installed plugin changed while downloading its update".to_string());
+        }
         let staging = packages_root.join(format!(".{id}.{}.updating", uuid::Uuid::new_v4()));
         let extracted = staging.join("extracted");
         let normalized = staging.join("package");
