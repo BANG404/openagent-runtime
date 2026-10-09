@@ -17,10 +17,10 @@ use std::{
 
 pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     if case.format_version != 1
-        || ![1, 2].contains(&case.target_version)
-        || (case.target_version == 2) != case.initial.anchor.is_some()
-        || (case.target_version == 2) != case.initial.settings.is_some()
-        || (case.target_version == 2) != case.provenance.is_some()
+        || ![1, 2, 3].contains(&case.target_version)
+        || (case.target_version >= 2) != case.initial.anchor.is_some()
+        || (case.target_version >= 2) != case.initial.settings.is_some()
+        || (case.target_version >= 2) != case.provenance.is_some()
     {
         return Err(ReplayError::new("unsupported", "case-version"));
     }
@@ -45,6 +45,15 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     }
     admit_json(&serde_json::to_value(case).expect("case JSON"), 0)?;
     let initial = &case.initial;
+    if (case.target_version < 3
+        && case
+            .records
+            .iter()
+            .any(|r| r.payload["operation"] == "tool.effect"))
+        || (case.target_version == 3 && !initial.effects.is_empty())
+    {
+        return Err(ReplayError::new("unsupported", "effect-target-version"));
+    }
     if let Some(provenance) = &case.provenance {
         if provenance.source_revision.len() != 40
             || !provenance
@@ -95,6 +104,19 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     }
     for effect in &initial.effects {
         if !tools.contains(&effect.tool) {
+            return Err(ReplayError::new("invalid_case", "effect-tool"));
+        }
+    }
+    for record in case
+        .records
+        .iter()
+        .filter(|r| r.payload["operation"] == "tool.effect")
+    {
+        if !initial
+            .tools
+            .iter()
+            .any(|tool| record.payload["input"]["tool"] == tool.name)
+        {
             return Err(ReplayError::new("invalid_case", "effect-tool"));
         }
     }
@@ -359,6 +381,9 @@ impl Execution {
             })
             .collect();
         let session = ModelIoSession::replay(&io)?;
+        if case.target_version == 3 {
+            session.enable_effects();
+        }
         let initial = &case.initial;
         let mut config = Config::default();
         config.providers = vec![ProviderConfig {
@@ -418,6 +443,7 @@ impl Execution {
             let failed = effect_failure.clone();
             let effect_session = session.clone();
             let name = definition.name.clone();
+            let scheduled = case.target_version == 3;
             registry = registry.dynamic_tool(DynamicTool::new(
                 name.clone(),
                 definition.description.clone(),
@@ -428,6 +454,10 @@ impl Execution {
                     let name = name.clone();
                     let effect_session = effect_session.clone();
                     Box::pin(async move {
+                        if scheduled {
+                            effect_session.fail("unrecorded-replay-effect");
+                            return Err(ToolExecutionError::refused("unrecorded-replay-effect"));
+                        }
                         let mut queue = effects.lock().unwrap();
                         if !queue
                             .front()
@@ -552,8 +582,48 @@ impl Execution {
             .filter(|c| matches!(c, SerializableContent::RuntimeError { .. }))
             .count();
         let ids: HashSet<_> = messages.iter().map(|m| &m.id).collect();
+        let tool_uses: Vec<_> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                SerializableContent::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tool_results: Vec<_> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                SerializableContent::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => Some(json!({"tool_use_id":tool_use_id,"content":content})),
+                _ => None,
+            })
+            .collect();
+        let paired_tool_results = tool_results.iter().all(|result| {
+            tool_uses
+                .iter()
+                .filter(|id| Some(**id) == result["tool_use_id"].as_str())
+                .count()
+                == 1
+        }) && tool_uses.iter().all(|id| {
+            tool_results
+                .iter()
+                .filter(|result| result["tool_use_id"] == *id)
+                .count()
+                == 1
+        });
+        let retry_records = messages
+            .iter()
+            .filter_map(|m| m.items.as_ref())
+            .filter_map(|items| serde_json::from_str::<Vec<Value>>(items).ok())
+            .flatten()
+            .filter(|item| item["type"] == "retry")
+            .count();
         Ok(
-            json!({"phase":checkpoint.data.phase,"assistant_text":text,"interruptions":interruptions,"errors":errors,"message_count":messages.len(),"unique_message_ids":ids.len() == messages.len() && messages.iter().all(|m| !m.id.is_empty()),"run_active":false,"messages":messages}),
+            json!({"phase":checkpoint.data.phase,"assistant_text":text,"interruptions":interruptions,"errors":errors,"message_count":messages.len(),"unique_message_ids":ids.len() == messages.len() && messages.iter().all(|m| !m.id.is_empty()),"run_active":false,"messages":messages,"tool_call_count":tool_uses.len(),"tool_result_count":tool_results.len(),"paired_tool_results":paired_tool_results,"tool_results":tool_results,"retry_records":retry_records}),
         )
     }
 }
@@ -570,7 +640,12 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
         code: None,
         assertions_passed: Vec::new(),
         steps_completed: 0,
-        coverage: "runtime-provider-and-persistence".into(),
+        coverage: if case.target_version == 3 {
+            "runtime-provider-effect-and-persistence"
+        } else {
+            "runtime-provider-and-persistence"
+        }
+        .into(),
     };
     let result = async {
         validate_case(case)?;
@@ -690,9 +765,13 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                     let view = execution.view(&case.initial.conversation_id).await?;
                     let mut value = &view;
                     for key in &assertion.path {
-                        value = value.get(key).ok_or_else(|| {
-                            ReplayError::new("assertion_failed", "assertion-path")
-                        })?;
+                        value = match value {
+                            Value::Array(array) => {
+                                key.parse::<usize>().ok().and_then(|index| array.get(index))
+                            }
+                            _ => value.get(key),
+                        }
+                        .ok_or_else(|| ReplayError::new("assertion_failed", "assertion-path"))?;
                     }
                     if value != &assertion.equals {
                         report.assertion = Some(assertion.id.clone());

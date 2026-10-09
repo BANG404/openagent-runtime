@@ -890,11 +890,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .await
         .unwrap_or_default();
     // Canonical composition always advertises the deferred loader, even with
-    // an empty catalog. Capture admits that descriptor, not tool execution.
-    if tool_defs.iter().any(|tool| tool.name != "load_tool") {
-        state
-            .fault_captures
-            .invalidate(&conv_id, "capture-tool-registry-changed");
+    // an empty catalog. Capture separately validates the qualified base tools.
+    if let Some(capture) = state.fault_captures.get(&conv_id) {
+        capture.validate_tool_definitions(&tool_defs);
     }
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),

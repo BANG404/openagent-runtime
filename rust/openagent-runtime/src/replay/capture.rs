@@ -162,6 +162,14 @@ impl ActiveCapture {
             self.session.invalidate("capture-configuration-changed");
             return;
         }
+        let definitions = state.tool_server.lock().await.get_tool_defs(None).await;
+        if definitions
+            .ok()
+            .and_then(|definitions| serde_json::to_value(definitions).ok())
+            != serde_json::to_value(&self.initial.tools).ok()
+        {
+            self.session.invalidate("capture-tool-registry-changed");
+        }
         let memory = state.conversation_memory.lock().await;
         let current = match memory.as_ref() {
             Some(memory) => read_runtime_anchor(memory, &self.initial.conversation_id).await,
@@ -175,9 +183,30 @@ impl ActiveCapture {
             self.session.invalidate("capture-anchor-changed");
         }
     }
+    pub(crate) fn validate_tool_definitions(
+        &self,
+        definitions: &[rig::completion::ToolDefinition],
+    ) {
+        let current: Vec<_> = definitions
+            .iter()
+            .filter(|tool| tool.name != "load_tool")
+            .map(|tool| tool.name.as_str())
+            .collect();
+        let captured: Vec<_> = self
+            .initial
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        if current != captured {
+            self.session.invalidate("capture-tool-registry-changed");
+        }
+    }
     fn observe(&self, event: &RuntimeEvent) {
         if ["chat-tool-call", "chat-tool-result"].contains(&event.name.as_str()) {
-            self.session.invalidate("capture-effect-adapter");
+            if self.initial.tools.is_empty() {
+                self.session.invalidate("capture-effect-adapter");
+            }
             return;
         }
         if !["chat-chunk", "chat-thinking-chunk"].contains(&event.name.as_str()) {
@@ -367,14 +396,17 @@ impl RuntimeCapture {
         }
         // Effect adapters are qualified separately. A bare provider-only
         // capture cannot claim that a tool definition/effect was reproduced.
-        if !state
+        let tools = state
             .tool_server
             .lock()
             .await
             .get_tool_defs(None)
             .await
-            .map_err(|_| error("capture-tool-registry"))?
-            .is_empty()
+            .map_err(|_| error("capture-tool-registry"))?;
+        if tools.len() > 1
+            || tools
+                .iter()
+                .any(|tool| tool.name != "echo" || !tool.parameters.is_object())
         {
             return Err(ReplayError::new("unsupported", "capture-effect-adapter"));
         }
@@ -406,7 +438,7 @@ impl RuntimeCapture {
             retry_delay_ms: 0,
             conversation_id: conversation.into(),
             anchor: Some(anchor),
-            tools: vec![],
+            tools,
             effects: vec![],
         };
         let bytes =
@@ -416,6 +448,10 @@ impl RuntimeCapture {
             return Err(error("capture-initial-budget"));
         }
         let journal = LiveModelCapture::start(&root, source_revision, true).await?;
+        let target_version = if initial.tools.is_empty() { 2 } else { 3 };
+        if target_version == 3 {
+            journal.session().enable_effects();
+        }
         let directory = journal.directory().to_owned();
         let mut file = private_create(&directory.join("initial.json")).await?;
         file.write_all(&bytes)
@@ -432,7 +468,7 @@ impl RuntimeCapture {
                 .into_owned(),
             version: 1,
             source_revision: source_revision.into(),
-            target_version: 2,
+            target_version,
             runtime_replayable: false,
             initial_sha256: format!("{:x}", Sha256::digest(&bytes)),
             journal_sha256: String::new(),
@@ -498,7 +534,9 @@ impl RuntimeCapture {
         let journal = self.journal.take().expect("owned journal");
         let manifest = journal.finish().await?;
         let (_, records) = read_model_capture(&self.directory).await?;
-        if !records.iter().any(|record| record.kind == "request.begin") {
+        if !records.iter().any(|record| {
+            record.kind == "request.begin" && record.payload["operation"] == "model.http"
+        }) {
             return Err(error("capture-no-model-request"));
         }
         let memory = state.conversation_memory.lock().await;
@@ -523,6 +561,19 @@ impl RuntimeCapture {
         {
             return Err(error("capture-terminal-not-committed"));
         }
+        if terminal
+            .1
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|content| match content {
+                crate::checkpoint::SerializableContent::ToolUse { name, .. } => name != "echo",
+                crate::checkpoint::SerializableContent::ToolResult { meta, .. } => meta.is_some(),
+                _ => false,
+            })
+        {
+            return Err(error("capture-effect-metadata-capability"));
+        }
         drop(memory);
         // Target qualification must include actual recorded actions. We never
         // infer an input or cancellation from terminal snapshots/model bytes.
@@ -536,6 +587,7 @@ impl RuntimeCapture {
                 equals: json!("independently-reviewed-later"),
             }],
         );
+        probe.target_version = self.manifest.target_version;
         probe.provenance = Some(RuntimeCaptureProvenance {
             source_revision: self.manifest.source_revision.clone(),
             session_id: self.manifest.session_id.clone(),
@@ -611,7 +663,7 @@ pub async fn read_runtime_capture(
     let bytes = fixed_read(directory, "initial.json", 16 * 1024 * 1024).await?;
     if manifest.version != 1
         || manifest.session_id != model.session_id
-        || manifest.target_version != 2
+        || ![2, 3].contains(&manifest.target_version)
         || !manifest.runtime_replayable
         || manifest.source_revision != model.source_revision
         || manifest.journal_sha256 != model.journal_sha256
@@ -623,6 +675,7 @@ pub async fn read_runtime_capture(
     let initial: RuntimeInitial =
         serde_json::from_slice(&bytes).map_err(|_| error("runtime-capture-initial"))?;
     let mut case = case_from_capture(initial, records, id, assertions);
+    case.target_version = manifest.target_version;
     case.provenance = Some(RuntimeCaptureProvenance {
         source_revision: manifest.source_revision,
         session_id: manifest.session_id,

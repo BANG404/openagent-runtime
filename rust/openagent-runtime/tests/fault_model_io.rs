@@ -28,6 +28,324 @@ struct EchoArgs {
 }
 
 #[tokio::test]
+async fn controller_records_execution_errors_and_refusals_without_live_effects_on_replay() {
+    for refused in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(move || {
+            let count = count.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    responses_wire(if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                        Some("call_fixed")
+                    } else {
+                        None
+                    }),
+                )
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let mut settings = config(&origin, true, 0);
+        settings.multi_agent_v2.enabled = false;
+        let source = runtime(
+            settings,
+            effects.clone(),
+            root.path(),
+            workspace.path().to_str().unwrap(),
+        )
+        .await;
+        let effect_count = effects.clone();
+        let echo = Echo(effects.clone());
+        *source.state().tool_server.lock().await = RuntimeToolRegistry::new()
+            .dynamic_tool(openagent_runtime::RuntimeDynamicTool::new(
+                "echo",
+                echo.description(),
+                echo.parameters(),
+                move |_, _| {
+                    let count = effect_count.clone();
+                    Box::pin(async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let error = if refused {
+                            rig::tool::ToolExecutionError::refused("fixture refusal")
+                        } else {
+                            rig::tool::ToolExecutionError::network("fixture network failure")
+                        };
+                        Err(error
+                            .with_code("fixture-error")
+                            .with_http_status(503)
+                            .with_retryable(false)
+                            .with_model_output(rig::tool::ToolOutput::json(
+                                json!({"diagnostic":"fixture failure","recovery":"correct input"}),
+                            )))
+                    })
+                },
+            ))
+            .run();
+        source.facade().submit_agent_input(request()).await.unwrap();
+        let tip = source
+            .facade()
+            .active_branch_tip("recorded-turn".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let capture = RuntimeCapture::start(
+            source.clone(),
+            journal_root.path(),
+            "recorded-turn",
+            &"3".repeat(40),
+            true,
+        )
+        .await
+        .unwrap();
+        let directory = capture.directory().to_owned();
+        let mut input = request();
+        input.parent_checkpoint_id = Some(tip);
+        input.user_message_id = Some("error-user".into());
+        input.assistant_message_id = Some("error-assistant".into());
+        source.facade().submit_agent_input(input).await.unwrap();
+        capture.finish().await.unwrap();
+        let assertions = vec![
+            ReplayAssertion {
+                id: "terminal".into(),
+                path: vec!["phase".into()],
+                equals: json!("final_completed"),
+            },
+            ReplayAssertion {
+                id: "paired".into(),
+                path: vec!["paired_tool_results".into()],
+                equals: json!(true),
+            },
+            ReplayAssertion {
+                id: "typed-error-feedback".into(),
+                path: vec![
+                    "tool_results".into(),
+                    "0".into(),
+                    "content".into(),
+                    "0".into(),
+                ],
+                equals: json!({"type":"json","value":{"diagnostic":"fixture failure","recovery":"correct input"}}),
+            },
+        ];
+        let case = read_runtime_capture(
+            &directory,
+            if refused {
+                "controller-refusal"
+            } else {
+                "controller-tool-error"
+            },
+            assertions,
+        )
+        .await
+        .unwrap();
+        let begin = case
+            .records
+            .iter()
+            .find(|r| r.payload["operation"] == "tool.effect")
+            .unwrap();
+        let outcome = case
+            .records
+            .iter()
+            .find(|r| r.kind == "request.resolve" && r.correlation == begin.correlation)
+            .unwrap();
+        assert_eq!(
+            outcome.payload["output"]["status"],
+            json!(if refused { "refused" } else { "error" })
+        );
+        save_evidence(
+            if refused {
+                "controller-refusal"
+            } else {
+                "controller-tool-error"
+            },
+            &case,
+            root.path(),
+        )
+        .await;
+        save_capture_evidence(&case, &directory).await;
+        for _ in 0..20 {
+            let report = run_case(&case).await;
+            assert_eq!(report.status, "passed", "{report:?}");
+        }
+        assert_eq!(effects.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn controller_automatically_records_tool_outcomes_across_protocol_and_http_retries() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || {
+        let count = count.clone();
+        async move {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            if index == 3 {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    "{\"error\":\"temporary\"}".into(),
+                );
+            }
+            let wire = match index {
+                1 => responses_wire(Some("   ")),
+                2 => responses_wire(Some("call_fixed")),
+                _ => responses_wire(None),
+            };
+            (
+                axum::http::StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                wire,
+            )
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut settings = config(&origin, true, 1);
+    settings.multi_agent_v2.enabled = false;
+    let source = runtime(
+        settings,
+        effects.clone(),
+        root.path(),
+        workspace.path().to_str().unwrap(),
+    )
+    .await;
+    source.facade().submit_agent_input(request()).await.unwrap();
+    let tip = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let journal_root = tempfile::tempdir().unwrap();
+    let capture = RuntimeCapture::start(
+        source.clone(),
+        journal_root.path(),
+        "recorded-turn",
+        &"2".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let directory = capture.directory().to_owned();
+    let mut input = request();
+    input.parent_checkpoint_id = Some(tip);
+    input.user_message_id = Some("captured-tool-user".into());
+    input.assistant_message_id = Some("captured-tool-assistant".into());
+    source.facade().submit_agent_input(input).await.unwrap();
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "invalid identity and later HTTP retry cannot repeat the effect"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let manifest = capture.finish().await.unwrap();
+    assert_eq!(manifest.target_version, 3);
+    let assertions = vec![
+        ReplayAssertion {
+            id: "terminal".into(),
+            path: vec!["phase".into()],
+            equals: json!("final_completed"),
+        },
+        ReplayAssertion {
+            id: "text".into(),
+            path: vec!["assistant_text".into()],
+            equals: json!("hellohello"),
+        },
+        ReplayAssertion {
+            id: "one-call".into(),
+            path: vec!["tool_call_count".into()],
+            equals: json!(1),
+        },
+        ReplayAssertion {
+            id: "one-result".into(),
+            path: vec!["tool_result_count".into()],
+            equals: json!(1),
+        },
+        ReplayAssertion {
+            id: "pair".into(),
+            path: vec!["paired_tool_results".into()],
+            equals: json!(true),
+        },
+        ReplayAssertion {
+            id: "retained-retries".into(),
+            path: vec!["retry_records".into()],
+            equals: json!(2),
+        },
+        ReplayAssertion {
+            id: "actual-effect-output".into(),
+            path: vec![
+                "tool_results".into(),
+                "0".into(),
+                "content".into(),
+                "0".into(),
+                "text".into(),
+            ],
+            equals: json!("tool-effect"),
+        },
+    ];
+    let case = read_runtime_capture(&directory, "controller-tool-retries", assertions)
+        .await
+        .unwrap();
+    assert!(
+        case.initial.effects.is_empty(),
+        "outcomes must come from observed records"
+    );
+    assert_eq!(
+        case.records
+            .iter()
+            .filter(|r| r.payload["operation"] == "tool.effect")
+            .count(),
+        1
+    );
+    save_evidence("controller-tool-retries", &case, root.path()).await;
+    save_capture_evidence(&case, &directory).await;
+    for _ in 0..20 {
+        let report = run_case(&case).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    let mut wrong = case.clone();
+    wrong.assertions[0].equals = json!("final_cancelled");
+    let report = run_case(&wrong).await;
+    assert_eq!(report.status, "assertion_failed", "{report:?}");
+    let mut forbidden = case.clone();
+    forbidden.initial.tools[0].name = "exec_command".into();
+    assert_eq!(run_case(&forbidden).await.status, "unsupported");
+    let mut unmatched = case.clone();
+    unmatched
+        .records
+        .iter_mut()
+        .find(|r| r.payload["operation"] == "tool.effect")
+        .unwrap()
+        .payload["input"]["arguments"]["value"] = json!("different");
+    let report = run_case(&unmatched).await;
+    assert_eq!(report.status, "runner_failed");
+    assert_eq!(report.code.as_deref(), Some("tool-effect-request-mismatch"));
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "all offline runs leave the live sentinel untouched"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn controller_observes_real_input_and_restores_the_selected_nonlatest_durable_anchor() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -743,6 +1061,31 @@ async fn save_evidence(label: &str, case: &ReplayCase, store: &std::path::Path) 
     })
     .await
     .unwrap()
+    .unwrap();
+}
+
+async fn save_capture_evidence(case: &ReplayCase, capture: &std::path::Path) {
+    let Some(root) = std::env::var_os("OPENAGENT_FAULT_TEST_ARTIFACT_ROOT") else {
+        return;
+    };
+    let archive = tempfile::tempdir_in(root).unwrap().keep();
+    for name in [
+        "manifest.json",
+        "records.jsonl",
+        "finalized.json",
+        "initial.json",
+        "runtime-manifest.json",
+        "runtime-finalized.json",
+    ] {
+        tokio::fs::copy(capture.join(name), archive.join(name))
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(
+        archive.join("assertions.json"),
+        serde_json::to_vec_pretty(&case.assertions).unwrap(),
+    )
+    .await
     .unwrap();
 }
 

@@ -4,6 +4,7 @@ mod anchor;
 mod artifact;
 pub(crate) mod capture;
 mod contract;
+pub(crate) mod effect;
 pub(crate) mod http;
 mod journal;
 mod runner;

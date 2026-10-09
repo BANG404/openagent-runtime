@@ -2,6 +2,7 @@ use super::contract::{
     admit_json, validate_records, ModelHttpRequest, ModelHttpResponse, Record, RecordedHttpError,
     ReplayError,
 };
+use super::effect::{EffectInput, EffectOutcome};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -47,6 +48,8 @@ enum Mode {
         context: VecDeque<Value>,
         system_context: VecDeque<Value>,
         releases: VecDeque<Record>,
+        effect_begins: VecDeque<Record>,
+        effect_pending: HashMap<String, oneshot::Sender<EffectOutcome>>,
     },
 }
 struct State {
@@ -60,6 +63,7 @@ struct State {
     journal: Option<super::journal::JournalSink>,
     journal_sent: usize,
     frozen: bool,
+    effects_enabled: bool,
 }
 
 /// One scoped model consumer. Payloads remain private; reports contain only codes.
@@ -127,7 +131,12 @@ impl ModelIoSession {
             .filter(|r| r.payload["event"] == "runtime.system-context")
             .map(|r| r.payload["data"].clone())
             .collect();
-        Ok(Self::new(Mode::Replay {
+        let effect_begins = records
+            .iter()
+            .filter(|r| r.kind == "request.begin" && r.payload["operation"] == "tool.effect")
+            .cloned()
+            .collect();
+        let session = Self::new(Mode::Replay {
             begins,
             pending: HashMap::new(),
             issued: BTreeSet::new(),
@@ -135,7 +144,16 @@ impl ModelIoSession {
             context,
             system_context,
             releases,
-        }))
+            effect_begins,
+            effect_pending: HashMap::new(),
+        });
+        if records
+            .iter()
+            .any(|record| record.payload["operation"] == "tool.effect")
+        {
+            session.enable_effects();
+        }
+        Ok(session)
     }
     fn new(mode: Mode) -> Self {
         Self(Arc::new(Mutex::new(State {
@@ -149,6 +167,7 @@ impl ModelIoSession {
             journal: None,
             journal_sent: 0,
             frozen: false,
+            effects_enabled: false,
         })))
     }
     pub fn records(&self) -> Result<Vec<Record>, ReplayError> {
@@ -260,6 +279,12 @@ impl ModelIoSession {
     pub(crate) fn replaying(&self) -> bool {
         matches!(self.0.lock().unwrap().mode, Mode::Replay { .. })
     }
+    pub(super) fn enable_effects(&self) {
+        self.0.lock().unwrap().effects_enabled = true;
+    }
+    pub(crate) fn effects_enabled(&self) -> bool {
+        self.0.lock().unwrap().effects_enabled
+    }
     pub(crate) fn record(&self, kind: &str, correlation: &str, payload: Value) {
         let mut state = self.0.lock().unwrap();
         if !matches!(state.mode, Mode::Capture { .. }) || !state.reasons.is_empty() || state.frozen
@@ -342,6 +367,66 @@ impl ModelIoSession {
         );
         id
     }
+    pub(super) fn capture_effect_begin(&self, input: &EffectInput) -> String {
+        let id = {
+            let mut state = self.0.lock().unwrap();
+            state.request_count += 1;
+            let id = format!("effect-{}", state.request_count);
+            if matches!(&state.mode, Mode::Capture { pending } if pending.iter().any(|id| id.starts_with("effect-")))
+            {
+                state.reasons.insert("concurrent-effect-profile".into());
+                if let Some(journal) = &state.journal {
+                    journal.invalidate("concurrent-effect-profile");
+                }
+            }
+            if let Mode::Capture { pending } = &mut state.mode {
+                pending.insert(id.clone());
+            }
+            id
+        };
+        if let Err(error) = super::effect::validate_input(input) {
+            self.invalidate(error.code);
+        }
+        self.record(
+            "request.begin",
+            &id,
+            json!({"operation":"tool.effect","input":input}),
+        );
+        id
+    }
+    pub(super) fn capture_effect_result(&self, id: &str, outcome: &EffectOutcome) {
+        self.record("request.resolve", id, json!({"output":outcome}));
+        self.close_capture(id);
+    }
+    pub(super) fn begin_effect_replay(
+        &self,
+        input: &EffectInput,
+    ) -> Result<oneshot::Receiver<EffectOutcome>, ReplayError> {
+        let mut state = self.0.lock().unwrap();
+        let Mode::Replay {
+            effect_begins,
+            effect_pending,
+            issued,
+            ..
+        } = &mut state.mode
+        else {
+            unreachable!()
+        };
+        let expected = effect_begins.pop_front();
+        if !expected.as_ref().is_some_and(|record| {
+            serde_json::from_value::<EffectInput>(record.payload["input"].clone())
+                .is_ok_and(|expected| expected == *input)
+        }) {
+            let error = ReplayError::new("runner_failed", "tool-effect-request-mismatch");
+            state.sticky.get_or_insert(error.clone());
+            return Err(error);
+        }
+        let correlation = expected.unwrap().correlation;
+        let (sender, receiver) = oneshot::channel();
+        issued.insert(correlation.clone());
+        effect_pending.insert(correlation, sender);
+        Ok(receiver)
+    }
     pub(crate) fn close_capture(&self, correlation: &str) {
         let mut state = self.0.lock().unwrap();
         if let Mode::Capture { pending } = &mut state.mode {
@@ -408,6 +493,32 @@ impl ModelIoSession {
         matches!(&state.mode, Mode::Replay { issued, .. } if issued.contains(correlation))
     }
     pub fn release(&self, record: &Record) -> Result<(), ReplayError> {
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Mode::Replay {
+                effect_pending,
+                releases,
+                ..
+            } = &mut state.mode
+            {
+                if effect_pending.contains_key(&record.correlation) {
+                    if record.kind != "request.resolve" || releases.front() != Some(record) {
+                        return Err(ReplayError::new("runner_failed", "effect-release-order"));
+                    }
+                    let outcome: EffectOutcome =
+                        serde_json::from_value(record.payload["output"].clone())
+                            .map_err(|_| ReplayError::new("invalid_case", "effect-output"))?;
+                    outcome.validate()?;
+                    effect_pending
+                        .remove(&record.correlation)
+                        .unwrap()
+                        .send(outcome)
+                        .map_err(|_| ReplayError::new("runner_failed", "effect-consumer-closed"))?;
+                    releases.pop_front();
+                    return Ok(());
+                }
+            }
+        }
         let result = match record.kind.as_str() {
             "request.reject" => Err(serde_json::from_value(record.payload.clone())
                 .map_err(|_| ReplayError::new("invalid_case", "http-error"))?),
@@ -571,7 +682,7 @@ impl ModelIoSession {
             return Err(error.clone());
         }
         if finish
-            && matches!(&state.mode, Mode::Replay { begins, pending, metadata, context, system_context, releases, .. } if !begins.is_empty() || !pending.is_empty() || !metadata.is_empty() || !context.is_empty() || !system_context.is_empty() || !releases.is_empty())
+            && matches!(&state.mode, Mode::Replay { begins, pending, metadata, context, system_context, releases, effect_begins, effect_pending, .. } if !begins.is_empty() || !pending.is_empty() || !metadata.is_empty() || !context.is_empty() || !system_context.is_empty() || !releases.is_empty() || !effect_begins.is_empty() || !effect_pending.is_empty())
         {
             return Err(ReplayError::new("runner_failed", "unconsumed-model-io"));
         }

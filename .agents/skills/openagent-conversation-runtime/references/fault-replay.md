@@ -81,7 +81,7 @@ comes from the actual event producer, including the matching occurrence count
 when equal deltas repeat. No lossy subscription or wall-clock approximation
 establishes that gate. Gate observation never performs disk IO.
 
-The current controller qualifies one ordinary provider-only turn: OpenAI
+The controller's version-2 profile qualifies one ordinary provider-only turn: OpenAI
 Responses/Ollama, zero retry delay, disabled Flash, Multi-Agent V2, compaction, retrieval and
 automation, no MCP connections/packages, and empty base tool registries. Canonical
 composition still advertises its empty-catalog `load_tool` descriptor; any observed
@@ -102,6 +102,33 @@ false`. Dropping/losing the Runtime owner or failing target qualification cannot
 upgrade it into a complete Runtime capture. Retention refuses start at 16 local
 capture directories without deleting prior evidence. Source revisions are still
 caller-supplied; do not claim independently authenticated build provenance.
+
+The version-3 profile adds scheduled external outcomes for the qualified `echo`
+adapter. Start captures its base definition; canonical composition still adds
+argument validation and timeout handling. `mcp/proxy.rs` observes the existing
+external dispatch after argument/approval validation and timeout removal.
+`request.begin` with `operation: tool.effect` retains the business arguments;
+its correlated `request.resolve` retains typed text/JSON content and a distinct
+success, execution-error or tool-refusal outcome. Error kind, retryability, code,
+HTTP status, operator diagnostic and model-visible output remain separate.
+Credential-shaped diagnostics/content refuse admission. Images, unknown error
+codecs and dispatch abandonment are unsupported. Capture failure invalidates
+qualification without changing the ordinary tool result or cancelling the user
+operation. Actual tool timeout remains a capture failure until its clock boundary
+is recorded; it cannot be reproduced by waiting in the offline runner.
+
+Version 3 requires an anchor/settings/provenance and an empty legacy
+`initial.effects` list. Automatic extraction schedules the observed effect
+begin/outcome records alongside model outcomes. Replay matches current business
+arguments and tool name, opens a one-shot pending outcome, then releases that
+typed outcome at the recorded schedule gate. The source future is never polled;
+the isolated source callback independently refuses execution. Missing/mismatched
+requests, wrong release order, unused outcomes and a closed consumer fail the
+run. Runtime tool validation, timeout argument stripping, protocol rewind and
+checkpoint persistence still execute. This profile does not qualify arbitrary
+tools, host-only result metadata, deferred mounts, plugins, processes, files,
+concurrent effect ordering or approvals. Extend the adapter contract and actual
+recorded fixtures before admitting those capabilities.
 
 `read_runtime_capture(directory, id, independently_authored_assertions)` verifies
 both artifacts and automatically schedules recorded actions and wire outcomes.
@@ -130,8 +157,9 @@ consumer or invalidate that capability, never silently omit its requests.
 The private target uses the common version-1 fields `format_version`, `target`,
 `target_version`, `id`, `completeness`, `allowed_pending`, `initial`, `records`,
 `schedule` and `assertions`. `target` is `runtime`. Target schema version 1 is the
-existing empty-store model/effect profile; version 2 requires the bounded durable
-anchor, explicit replay settings and private capture provenance. Unknown versions
+existing empty-store model/effect profile; versions 2 and 3 require the bounded durable
+anchor, explicit replay settings and private capture provenance. Version 3 replaces
+handwritten effect outcomes with automatically recorded, scheduled dispatch outcomes. Unknown versions
 or mismatched capabilities refuse validation; a version-1 case cannot smuggle an
 anchor into its empty-store profile.
 Record identity, producer sequence/epoch, monotonic offset, correlation and
@@ -185,6 +213,52 @@ separate sanitized regression fixture.
 
 ## Qualification and remaining capture boundary
 
+### Next profiles: approval/resume and retry clocks (proposed)
+
+Keep these extensions separate from version 3. Approval introduces actual
+`ResumeInterruptRequest` actions and intermediate `Interrupted` checkpoints;
+the current one-submit/terminal-only controller must not accept them implicitly.
+Observe actions at the facade before the existing acquire/queue operation, keep
+request begin and accepted/rejected outcomes distinct, and scope recording into
+the canonical `chat_interrupt` execution. A submitted response before the run
+lock releases is an observed queued request, not a direct snapshot mutation.
+Preserve branch, interrupt, resumed assistant and logical Turn response IDs.
+Duplicate/stale replies are recorded as rejected outcomes without consuming any
+other unresolved call. A batched approval may persist another interrupted
+checkpoint before the final continuation; finalization must own all runs and
+wait for the final selected durable terminal and released run lock.
+
+An approval classifier is a separate dependency from the tool effect. With
+ApprovalMode::Auto, record the ordinary classifier input and its model IO at
+the existing classifier route, including batch decisions; with other modes,
+current deterministic policy still executes. Replay must not supply the desired
+allow/deny decision directly to the reducer. Record the actual user response at
+the shared input boundary, then let the current resume implementation validate
+and execute/deny the call. Propagate the capture scope to every spawned
+classifier/model task or refuse that profile. A denied call has no external
+effect begin; a skipped validation call has neither classifier nor effect begin.
+Do not reinterpret the framework's approval envelope as a tool execution error.
+
+Retry waiting needs a scoped dependency used by the existing retry loop. Observe
+the distinct request sequence, attempt/binding, entered configured delay and
+its release/cancellation. The proposed replay scheduler acknowledges delay
+entry before releasing it or applying Stop. It never sleeps the captured wall
+time, sets delay to zero, patches Tokio's global clock, or fabricates a retry
+checkpoint. Record model-queue changes as distinct bindings and retain the
+canonical per-request budget reset. Ordinary completion, exhaustion, Stop before
+retry release and a tool result preceding a later failed request each require
+an actual captured trajectory and twenty independent replays. An uninstrumented
+internal race stays unsupported.
+
+For every adapter, declare whether durable state, host-only ToolContext metadata,
+deferred mounts and external resource handles affect later behavior. Version 3
+does not reproduce them. Filesystem/process/plugin/MCP adapters require their
+own contained fixture state and denial checks before expanding the allowlist.
+The private common journal may join these producer boundaries by explicit
+request/call relationships; elapsed-time proximity and broadcast delivery cannot
+prove causal completeness. Public host documentation keeps only the shared
+capability and acceptance contracts.
+
 `tests/fault_model_io.rs` records real loopback provider responses through the
 actual live journal and canonical Runtime. It reads the persisted admitted tape
 back before deriving and replaying cases. It covers completion, HTTP rejection and
@@ -203,9 +277,20 @@ and cyclic anchors, selected-tip substitution, mutation, retention and artifact
 tampering reject qualification. A mutation-invalidated capture leaves the
 ordinary submission operational and cannot publish Runtime completion.
 
+Version-3 controller qualification also records an invalid provider call identity,
+protocol rewind, one actual tool effect, then HTTP failure/retry and completion.
+Independent assertions require a single paired durable tool call/result and two
+retained retry records. Execution-error and tool-refusal trajectories retain
+structured JSON feedback and distinct outcome dispositions. Each of these three
+automatically extracted cases replays twenty times without additional live
+provider/effect calls. A wrong behavioral assertion fails; a mismatched effect
+request and forbidden tool name refuse execution. Outcome codec tests also
+cover credential-shaped text, unknown fields/kinds and error metadata fidelity.
+These are coverage-only cases; no historic affected revision has been qualified.
+
 A scoped tape alone is not a qualified desktop capture. Native arming,
 reload/consumer epochs, general persisted branch fixtures, approval/resume, deterministic
-retry clocks, failure codecs beyond supported HTTP status, tool-effect capture,
+retry clocks, failure codecs beyond supported HTTP status, general tool-effect capture,
 resource denial and additional target capabilities remain separate required
 boundaries. The common host CLI already dispatches qualified Runtime cases to
 the current SDK source. The embedded controller qualifies nonempty anchors and

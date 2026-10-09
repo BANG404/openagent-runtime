@@ -264,6 +264,7 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
     }
     let mut seen = HashSet::new();
     let mut requests: HashMap<&str, (bool, bool, Vec<u8>)> = HashMap::new();
+    let mut effects: HashMap<&str, bool> = HashMap::new();
     let mut bytes = 0;
     let mut offset = 0;
     for (index, record) in records.iter().enumerate() {
@@ -305,6 +306,21 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                     .map_err(|_| ReplayError::new("invalid_case", "runtime-action"))?;
             }
             "request.begin" => {
+                if record.payload["operation"] == "tool.effect" {
+                    let input: super::effect::EffectInput =
+                        serde_json::from_value(record.payload["input"].clone())
+                            .map_err(|_| ReplayError::new("invalid_case", "effect-input"))?;
+                    super::effect::validate_input(&input)?;
+                    if effects.values().any(|closed| !closed) {
+                        return Err(ReplayError::new("unsupported", "concurrent-effect-profile"));
+                    }
+                    if requests.contains_key(record.correlation.as_str())
+                        || effects.insert(&record.correlation, false).is_some()
+                    {
+                        return Err(ReplayError::new("invalid_case", "duplicate-request"));
+                    }
+                    continue;
+                }
                 if record.payload["operation"] != "model.http" {
                     return Err(ReplayError::new("unsupported", "model-operation"));
                 }
@@ -320,14 +336,26 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                 let body: Value = serde_json::from_str(&request.body)
                     .map_err(|_| ReplayError::new("unsupported", "model-request-body"))?;
                 admit_json(&body, 0)?;
-                if requests
-                    .insert(&record.correlation, (false, false, Vec::new()))
-                    .is_some()
+                if effects.contains_key(record.correlation.as_str())
+                    || requests
+                        .insert(&record.correlation, (false, false, Vec::new()))
+                        .is_some()
                 {
                     return Err(ReplayError::new("invalid_case", "duplicate-request"));
                 }
             }
             "request.resolve" | "request.reject" => {
+                if let Some(closed) = effects.get_mut(record.correlation.as_str()) {
+                    if *closed || record.kind != "request.resolve" {
+                        return Err(ReplayError::new("invalid_case", "effect-outcome-order"));
+                    }
+                    let outcome: super::effect::EffectOutcome =
+                        serde_json::from_value(record.payload["output"].clone())
+                            .map_err(|_| ReplayError::new("invalid_case", "effect-output"))?;
+                    outcome.validate()?;
+                    *closed = true;
+                    continue;
+                }
                 let entry = requests
                     .get_mut(record.correlation.as_str())
                     .ok_or_else(|| ReplayError::new("invalid_case", "unmatched-outcome"))?;
@@ -412,6 +440,12 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
             }
             _ => return Err(ReplayError::new("unsupported", "sdk-record-kind")),
         }
+    }
+    if require_closed && effects.values().any(|closed| !closed) {
+        return Err(ReplayError::new(
+            "capture_incomplete",
+            "unclosed-effect-request",
+        ));
     }
     for (_, (_, closed, body)) in requests {
         if require_closed && !closed {
