@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 pub async fn get_conversations(
     state: &AppState,
     workspace: Option<String>,
@@ -345,7 +348,31 @@ pub async fn restore_agent_history(
     conv_id: String,
     checkpoint_id: Option<String>,
 ) -> Result<(), String> {
-    let snapshot = match checkpoint_id {
+    tracing::info!(
+        target: "openagent::app",
+        conversation_id = %conv_id,
+        checkpoint_id = checkpoint_id.as_deref().unwrap_or(""),
+        action = if checkpoint_id.is_some() { "restore" } else { "clear" },
+        "agent history restore requested"
+    );
+    // Hold the same guard as chat execution through the complete read/write.
+    // A navigation request must never reset a live reducer, even before that
+    // surface has received chat-run-started.
+    let _restore_guard = state
+        .conversation_run_locks
+        .try_acquire(&conv_id)
+        .await
+        .map_err(|_| {
+            tracing::warn!(
+                target: "openagent::app",
+                conversation_id = %conv_id,
+                checkpoint_id = checkpoint_id.as_deref().unwrap_or(""),
+                reason = "active_run",
+                "agent history restore rejected"
+            );
+            "Cannot restore agent history while a chat run is active".to_string()
+        })?;
+    let snapshot = match checkpoint_id.as_ref() {
         None => None,
         Some(ck_id) => {
             let mem = state.conversation_memory.lock().await;
@@ -355,7 +382,17 @@ pub async fn restore_agent_history(
                     .await
                     .map_err(|e| e.to_string())?;
                 match result {
-                    Some((_, data)) => Some(data),
+                    Some((meta, data)) if meta.thread_id == conv_id => Some(data),
+                    Some(_) => {
+                        tracing::warn!(
+                            target: "openagent::app",
+                            conversation_id = %conv_id,
+                            checkpoint_id = %ck_id,
+                            reason = "foreign_checkpoint",
+                            "agent history restore rejected"
+                        );
+                        return Err("Checkpoint belongs to another conversation".to_string());
+                    }
                     None => return Err(format!("Checkpoint not found: {ck_id}")),
                 }
             } else {
@@ -373,6 +410,16 @@ pub async fn restore_agent_history(
         .await
         .insert(conv_id.clone(), messages);
     let mut snapshots = state.conversation_snapshots.lock().await;
+    tracing::info!(
+        target: "openagent::app",
+        conversation_id = %conv_id,
+        checkpoint_id = checkpoint_id.as_deref().unwrap_or(""),
+        action = if checkpoint_id.is_some() { "restore" } else { "clear" },
+        previous_message_count = snapshots.get(&conv_id).map(|data| data.messages.len()).unwrap_or(0),
+        message_count = snapshot.as_ref().map(|data| data.messages.len()).unwrap_or(0),
+        phase = ?snapshot.as_ref().and_then(|data| data.phase),
+        "agent history restore applied"
+    );
     if let Some(snapshot) = snapshot {
         snapshots.insert(conv_id, snapshot);
     } else {

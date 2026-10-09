@@ -226,15 +226,22 @@ impl PromptCheckpointWriter {
     pub(crate) async fn snapshot_live_messages(&self, phase: CheckpointPhase) -> CheckpointData {
         let snapshot = {
             let mut snapshots = self.conversation_snapshots.lock().await;
-            let snapshot =
-                snapshots
-                    .entry(self.conv_id.clone())
-                    .or_insert_with(|| CheckpointData {
-                        messages: Vec::new(),
-                        file_change_ids: Vec::new(),
-                        phase: None,
-                        flow: None,
-                    });
+            let snapshot = snapshots.entry(self.conv_id.clone()).or_insert_with(|| {
+                tracing::warn!(
+                    target: "openagent::app",
+                    conversation_id = %self.conv_id,
+                    branch_id = self.branch_id.as_deref().unwrap_or(""),
+                    phase = ?phase,
+                    reason = "missing_live_snapshot",
+                    "chat snapshot recreated during terminal handoff"
+                );
+                CheckpointData {
+                    messages: Vec::new(),
+                    file_change_ids: Vec::new(),
+                    phase: None,
+                    flow: None,
+                }
+            });
             snapshot.phase = Some(phase);
             snapshot.clone()
         };

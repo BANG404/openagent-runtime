@@ -211,6 +211,18 @@ impl PromptCheckpointWriter {
             .filter(|message| message.role == "user")
             .count() as i64;
         let parent_checkpoint_id = self.state.lock().await.parent_checkpoint_id.clone();
+        if data.messages.is_empty() {
+            tracing::warn!(
+                target: "openagent::app",
+                conversation_id = %self.conv_id,
+                branch_id = self.branch_id.as_deref().unwrap_or(""),
+                parent_checkpoint_id = parent_checkpoint_id.as_deref().unwrap_or(""),
+                phase = ?phase,
+                tool_count = tools_used.len(),
+                reason = "empty_terminal_snapshot",
+                "chat terminal snapshot has no messages"
+            );
+        }
         let metadata_json = serde_json::to_string(&CheckpointMetadataFields {
             step,
             tools_used,
@@ -240,6 +252,17 @@ impl PromptCheckpointWriter {
         }
         let mut state = self.state.lock().await;
         state.parent_checkpoint_id = Some(checkpoint_id.clone());
+        tracing::info!(
+            target: "openagent::app",
+            conversation_id = %self.conv_id,
+            branch_id = self.branch_id.as_deref().unwrap_or(""),
+            checkpoint_id = %checkpoint_id,
+            phase = ?phase,
+            message_count = data.messages.len(),
+            user_message_count = step,
+            assistant_message_count = data.messages.iter().filter(|message| message.role == "assistant").count(),
+            "chat terminal snapshot persisted"
+        );
         Ok((checkpoint_id, data, step))
     }
 }

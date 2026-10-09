@@ -45,6 +45,14 @@ state transition over reconciliation or reconstruction heuristics.
   Every checkpoint stores a complete snapshot, never a parent-relative delta.
 - `conversation_snapshots` is the sole in-memory authority. Frontend rendering
   and provider history are projections of it.
+- History restore/clear acquires the ordinary conversation run guard for the
+  complete checkpoint read and cache replacement. Reject active runs immediately;
+  never queue stale navigation behind execution or replace a live reducer.
+  Checkpoint restoration must validate conversation ownership. Local structured
+  logs record restore requests, applied message counts/phases, and rejection
+  reasons (`active_run`, `foreign_checkpoint`). Terminal persistence logs the
+  checkpoint/branch, phase and message counts; warn on `missing_live_snapshot`
+  during handoff or `empty_terminal_snapshot`. Keep message content out of logs.
 - `conversation_histories` and `FinalResponse.history` are disposable runtime
   projections; never use either as a persistence source.
 - Parent checkpoint links describe ancestry only. Never merge or reconstruct a
