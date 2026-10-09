@@ -326,13 +326,17 @@ desktop access.
   Marketplace Git runs without an interactive console or credential prompt;
   cancellation kills the launched command instead of leaving it running after
   the install timeout.
-- Update and uninstall drain and await only the target package's MCP connections
+- Explicit updates resolve release metadata and download verified archives before
+  acquiring the MCP reload lock, allowing different packages to download concurrently
+  while their installed MCP processes remain available. Activation rechecks the installed
+  version and rejects a package removed or changed during download.
+  Update and uninstall drain and await only the target package's MCP connections
   before touching its files. Stdio cleanup has a separately awaited process completion
   signal, including cancelled initialization and aborted connection tasks; a
   finished connection task alone does not prove Windows file locks were released.
   They hold the MCP reload lock through replacement or deletion so a settings
   refresh cannot remount that package during the mutation. A failed shutdown,
-  download, validation, replacement or removal refreshes connections so the
+  validation, replacement or removal refreshes connections so the
   remaining package can recover while preserving the original error. Persistent
   `plugin-data` is retained. Hosts stop their own declared daemons before sending
   a package removal or replacement to Runtime.

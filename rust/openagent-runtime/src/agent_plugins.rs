@@ -744,6 +744,7 @@ use releases::*;
 mod updates;
 #[cfg(test)]
 use updates::*;
+pub(crate) use updates::{activate_plugin_update, prepare_plugin_update};
 pub use updates::{check_plugin_updates, update_plugin, update_plugin_with_timeout};
 mod archives;
 use archives::*;
