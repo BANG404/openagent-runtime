@@ -303,9 +303,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .map_err(|_| "A chat run is already active for this conversation".to_string())?
     };
     // Package control input cannot abandon approval or restart a stopped run.
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.validate_execution_cut(state).await;
-    }
     // Inspect the selected branch under the ordinary conversation run guard.
     if (run_profile.plugin_owned && run_profile.plugin_message.is_some())
         || run_profile.control_tag.is_some()
@@ -889,11 +886,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .get_tool_defs(None)
         .await
         .unwrap_or_default();
-    // Canonical composition always advertises the deferred loader, even with
-    // an empty catalog. Capture separately validates the qualified base tools.
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.validate_tool_definitions(&tool_defs);
-    }
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
@@ -1357,21 +1349,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     }),
                 )
                 .ok();
-            if crate::replay::retry::wait(
-                crate::replay::retry::RetryInput {
-                    conversation_id: conv_id.clone(),
-                    request_sequence: failed_request_sequence.unwrap_or_default(),
-                    attempt: attempt_number,
-                    max_attempts: total_attempts,
-                    provider: attempt_agent.provider.clone(),
-                    model: attempt_agent.model.clone(),
-                    delay_ms: config.model_retry.retry_delay_ms,
-                },
-                &cancel_flag,
-                wait_for_chat_retry(retry_delay, &cancel_flag),
-            )
-            .await
-            {
+            if wait_for_chat_retry(retry_delay, &cancel_flag).await {
                 was_cancelled = true;
                 break 'attempts;
             }
@@ -1588,9 +1566,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .and_then(|turn| turn.duration_ms)
         .unwrap_or(-1);
     let terminal_ready_at = std::time::Instant::now();
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.commit_terminal(&emitted_checkpoint_id);
-    }
     tracing::info!(
         target: "openagent::app",
         parent: None,
@@ -1633,26 +1608,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // Terminal events are the client's handoff signal for a queued follow-up.
     // Release the per-conversation guard first so an event handler can submit
     // that follow-up immediately without colliding with this completed run.
-    let capture_handoff = crate::replay::control::before_handoff(
-        &conv_id,
-        terminal_assistant_message_id.unwrap_or(""),
-        checkpoint_data
-            .phase
-            .as_ref()
-            .map(|phase| match phase {
-                CheckpointPhase::Interrupted => "interrupted",
-                CheckpointPhase::FinalCompleted => "final_completed",
-                CheckpointPhase::FinalFailed => "final_failed",
-                CheckpointPhase::FinalCancelled => "final_cancelled",
-                _ => "unsupported",
-            })
-            .unwrap_or("unsupported"),
-    )
-    .await;
     emit_after_run_guard_released(_run_guard, || {
-        if let Some(handoff) = capture_handoff {
-            handoff.finish_handoff();
-        }
         let emit_result = if was_cancelled {
             state.events.emit(
                 "chat-cancelled",

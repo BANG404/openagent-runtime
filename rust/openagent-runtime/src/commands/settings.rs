@@ -8,9 +8,6 @@ pub(super) async fn update_config<R: Send + 'static>(
     state: &AppState,
     update: impl FnOnce(&mut Config) -> Result<R, String> + Send + 'static,
 ) -> Result<(Config, R), String> {
-    state
-        .fault_captures
-        .invalidate_all("capture-configuration-changed");
     let _persistence = state.config_persistence_lock.lock().await;
     let fallback = state.config.lock().await.clone();
     let (next, result) =
@@ -218,10 +215,6 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             reloaded.diagnostic_log_collection_enabled,
         );
         *runtime.state().config.lock().await = reloaded.clone();
-        runtime
-            .state()
-            .fault_captures
-            .invalidate_all("capture-configuration-changed");
         drop(_persistence);
 
         if presentation_only_change(&current, &reloaded) {

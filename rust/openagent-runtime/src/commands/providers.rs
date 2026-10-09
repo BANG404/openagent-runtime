@@ -1,8 +1,7 @@
 use super::*;
-use crate::replay::http::ModelHttpClient;
 use bytes::Bytes;
 use rig::http_client::{
-    HttpClientExt, LazyBody, MultipartForm, Request, Response, Result as HttpResult,
+    HttpClientExt, LazyBody, MultipartForm, Request, ReqwestClient, Response, Result as HttpResult,
     StreamingResponse,
 };
 use rig::wasm_compat::WasmCompatSend;
@@ -25,10 +24,8 @@ pub struct ProviderProbeResult {
 pub(super) fn make_anthropic_client(
     api_key: &str,
     base_url: &str,
-) -> Result<anthropic::Client<ModelHttpClient>, String> {
-    let builder = anthropic::Client::builder()
-        .api_key(api_key)
-        .http_client(ModelHttpClient::default());
+) -> Result<anthropic::Client, String> {
+    let builder = anthropic::Client::builder().api_key(api_key);
     let builder = if base_url.trim().is_empty() {
         builder
     } else {
@@ -41,7 +38,7 @@ pub(super) fn make_anthropic_completion_model(
     api_key: &str,
     base_url: &str,
     model_name: &str,
-) -> Result<anthropic::completion::CompletionModel<ModelHttpClient>, String> {
+) -> Result<anthropic::completion::CompletionModel, String> {
     let client = make_anthropic_client(api_key, base_url)?;
     Ok(
         anthropic::completion::CompletionModel::with_model(client, model_name)
@@ -51,7 +48,7 @@ pub(super) fn make_anthropic_completion_model(
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpenAiCompatibilityHttpClient {
-    inner: ModelHttpClient,
+    inner: ReqwestClient,
 }
 
 fn omit_openai_image_detail<T>(request: Request<T>) -> Request<Bytes>
@@ -189,9 +186,7 @@ pub(super) fn make_openai_completions_client(
 
 macro_rules! configured_api_key_client {
     ($module:ident, $api_key:expr, $base_url:expr) => {{
-        let builder = rig::providers::$module::Client::builder()
-            .api_key($api_key)
-            .http_client($crate::replay::http::ModelHttpClient::default());
+        let builder = rig::providers::$module::Client::builder().api_key($api_key);
         let builder = if $base_url.trim().is_empty() {
             builder
         } else {
@@ -271,19 +266,12 @@ macro_rules! with_provider_completion_model {
                         $api_key.to_string(),
                     ))
                     .azure_endpoint($base_url.trim().to_string())
-                    .http_client($crate::replay::http::ModelHttpClient::default())
                     .build()
                     .map_err(|error| error.to_string())?;
                 let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
                 $body
             }
             "chatgpt" => {
-                if let Some(session) = $crate::replay::session::active() {
-                    if $api_key.trim().is_empty() {
-                        if session.replaying() { session.fail("unsupported-replay-oauth"); return Err("unsupported-replay-oauth".to_string()); }
-                        session.invalidate("unsupported-capture-oauth");
-                    }
-                }
                 let builder = rig::providers::chatgpt::Client::builder()
                     .http_client(
                         crate::commands::providers::OpenAiCompatibilityHttpClient::default(),
@@ -318,7 +306,7 @@ macro_rules! with_provider_completion_model {
             }
             "ollama" => {
                 let builder =
-                    rig::providers::ollama::Client::builder().api_key($api_key.to_string()).http_client($crate::replay::http::ModelHttpClient::default());
+                    rig::providers::ollama::Client::builder().api_key($api_key.to_string());
                 let builder = if $base_url.trim().is_empty() {
                     builder
                 } else {
@@ -332,7 +320,7 @@ macro_rules! with_provider_completion_model {
             }
             "llamafile" => {
                 let builder =
-                    rig::providers::llamafile::Client::builder().api_key(rig::client::Nothing).http_client($crate::replay::http::ModelHttpClient::default());
+                    rig::providers::llamafile::Client::builder().api_key(rig::client::Nothing);
                 let builder = if $base_url.trim().is_empty() {
                     builder
                 } else {
@@ -1543,54 +1531,6 @@ mod tests {
             serde_json::json!({"city": "Paris"}),
             "arguments streamed after the completed function call must reach the tool layer"
         );
-    }
-
-    #[tokio::test]
-    async fn recorded_wire_replays_through_the_actual_responses_compatibility_decoder() {
-        use crate::replay::{scope_model_io, ModelIoSession};
-        let base_url = serve_minimax_function_call_stream().await;
-        let client = make_openai_responses_client("not-recorded-key", &base_url).unwrap();
-        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
-        let capture = ModelIoSession::capture(true).unwrap();
-        assert_eq!(
-            scope_model_io(capture.clone(), captured_tool_arguments(model)).await,
-            serde_json::json!({"city":"Paris"})
-        );
-        let records = capture.records().unwrap();
-        assert!(!serde_json::to_string(&records)
-            .unwrap()
-            .contains("not-recorded-key"));
-        for _ in 0..5 {
-            // A deliberately unreachable origin must never be consulted.
-            let client =
-                make_openai_responses_client("offline-placeholder", "http://127.0.0.1:1/v1")
-                    .unwrap();
-            let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
-            let session = ModelIoSession::replay(&records).unwrap();
-            let execution = session.clone();
-            let run = tokio::spawn(async move {
-                scope_model_io(execution, captured_tool_arguments(model)).await
-            });
-            for record in &records {
-                match record.kind.as_str() {
-                    "request.begin" => {
-                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                            while !session.has_issued(&record.correlation) {
-                                session.check(false).unwrap();
-                                tokio::task::yield_now().await;
-                            }
-                        })
-                        .await
-                        .unwrap()
-                    }
-                    "request.resolve" | "request.reject" => session.release(record).unwrap(),
-                    "event.deliver" => session.deliver(record).unwrap(),
-                    _ => panic!("unexpected adapter record"),
-                }
-            }
-            assert_eq!(run.await.unwrap(), serde_json::json!({"city":"Paris"}));
-            session.check(true).unwrap();
-        }
     }
 
     #[tokio::test]

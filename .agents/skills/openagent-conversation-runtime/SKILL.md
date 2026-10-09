@@ -12,10 +12,6 @@ lifetime are one durable boundary. Do not encode display-only UI as user input.
 Apply these rules before editing runtime conversation code. Prefer one canonical
 state transition over reconciliation or reconstruction heuristics.
 
-Model-boundary recording and offline fault cases follow
-[fault-replay.md](references/fault-replay.md). Qualify capture and replay
-separately; a scoped model tape does not prove a complete desktop incident.
-
 ## Crate boundary
 
 - Durable conversation behavior and live event production belong in
@@ -976,6 +972,13 @@ For the generic wake tool and process/child conditions, read
   `docs/plugin-mcp-tool-modes.md`.
 
 ## Verification
+
+The experimental model/effect fault recorder, Runtime incident CLI and replay
+adapters are withdrawn. Their complete design and unfinished implementation
+remain on the local `archive/fault-replay-20261010` branch. Ordinary model IO,
+approval resumes, scheduled tools and retries execute directly through the
+canonical Runtime paths. Existing diagnostic traces and user data remain intact;
+withdrawal does not migrate or remove recordings or databases.
 
 Run the smallest relevant Rust/tests first. Then use the
 `inspect-conversation-checkpoints` skill on an affected conversation. If the

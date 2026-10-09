@@ -25,7 +25,6 @@ pub mod plugin_i18n;
 pub(crate) mod plugin_mcp_lifecycle;
 pub mod plugin_process_policy;
 pub mod process_sandbox;
-pub mod replay;
 pub mod skills;
 pub mod state;
 pub mod structured_output;

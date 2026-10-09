@@ -24,9 +24,6 @@ fn emit_flash_task_failed(
 }
 
 pub async fn clear_conversation(state: &AppState, conv_id: String) -> Result<(), String> {
-    state
-        .fault_captures
-        .invalidate(&conv_id, "capture-history-cleared");
     state.conversation_histories.lock().await.remove(&conv_id);
     state.conversation_snapshots.lock().await.remove(&conv_id);
     state.session_ids.lock().await.remove(&conv_id);
@@ -38,9 +35,6 @@ pub async fn clear_conversation(state: &AppState, conv_id: String) -> Result<(),
 }
 
 pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<(), String> {
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.cancel();
-    }
     // Wake the selected conversation immediately. Descendant discovery reads
     // SQLite and must not delay cancellation of an in-flight model request.
     if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {

@@ -164,9 +164,6 @@ pub(super) fn proxy_tool_with_source_name(
                 let timeout = uses_runtime_timeout
                     .then(|| take_execution_timeout(&mut arguments))
                     .transpose()?;
-                let observation = crate::replay::session::active()
-                    .filter(|session| session.effects_enabled())
-                    .map(|session| (session, arguments.clone()));
                 let arguments = serde_json::to_string(&arguments).map_err(|error| {
                     ToolExecutionError::invalid_args(format!(
                         "failed to serialize MCP tool arguments: {error}"
@@ -174,30 +171,6 @@ pub(super) fn proxy_tool_with_source_name(
                     .with_source(error)
                 })?;
                 let execute = source.execute(&source_name, &arguments, context);
-                if let Some((session, effect_arguments)) = observation {
-                    // The existing timeout still surrounds capture execution.
-                    // Replay releases outcomes explicitly and never polls execute.
-                    let replaying = session.replaying();
-                    let observed = crate::replay::effect::observe(
-                        session,
-                        &exposed_name,
-                        effect_arguments,
-                        execute,
-                    );
-                    if replaying {
-                        return observed.await;
-                    }
-                    return if let Some(timeout) = timeout {
-                        tokio::time::timeout(timeout, observed).await.map_err(|_| {
-                            ToolExecutionError::timeout(format!(
-                                "Tool '{exposed_name}' timed out after {} seconds",
-                                timeout.as_secs()
-                            ))
-                        })?
-                    } else {
-                        observed.await
-                    };
-                }
                 let result = if let Some(timeout) = timeout {
                     tokio::time::timeout(timeout, execute).await.map_err(|_| {
                         ToolExecutionError::timeout(format!(

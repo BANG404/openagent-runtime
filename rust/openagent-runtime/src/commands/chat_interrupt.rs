@@ -143,11 +143,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     // Batched tool calls can expose several approval cards at once. Serialize
     // their resume commands so every caller observes the checkpoint produced
     // by the preceding approval instead of forking siblings from one stale tip.
-    let _resume_guard =
-        crate::replay::control::acquire_resume(&state.conversation_run_locks, &conv_id).await;
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.validate_resume_cut(state).await;
-    }
+    let _resume_guard = state.conversation_run_locks.acquire(&conv_id).await;
 
     let (config, workspace) = {
         let c = state.config.lock().await.clone();
@@ -495,33 +491,22 @@ pub(super) async fn resume_interrupted_chat_impl(
                 }),
             )
             .ok();
-        if let Some(capture) = state.fault_captures.get(&conv_id) {
-            capture.commit_terminal(&checkpoint_id);
-        }
         if let Some(request) = next_request {
             state.events.emit("chat-user-input-request", &request).ok();
         }
-        let capture_handoff =
-            crate::replay::control::before_handoff(&conv_id, &assistant_message_id, "interrupted")
-                .await;
-        emit_after_run_guard_released(_resume_guard, || {
-            if let Some(handoff) = capture_handoff {
-                handoff.finish_handoff();
-            }
-            state
-                .events
-                .emit(
-                    "chat-interrupted",
-                    serde_json::json!({
-                        "conv_id": conv_id,
-                        "request_id": next.id,
-                        "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" },
-                        "asst_msg_id": assistant_message_id,
-                        "turn_id": turn_response_message_id,
-                    }),
-                )
-                .ok();
-        });
+        state
+            .events
+            .emit(
+                "chat-interrupted",
+                serde_json::json!({
+                    "conv_id": conv_id,
+                    "request_id": next.id,
+                    "kind": if next.name == "ask_user" { "ask_user" } else { "tool_approval" },
+                    "asst_msg_id": assistant_message_id,
+                    "turn_id": turn_response_message_id,
+                }),
+            )
+            .ok();
         return Ok(());
     }
 
@@ -1003,27 +988,7 @@ pub(super) async fn resume_interrupted_chat_impl(
 
     // A terminal event permits clients to dispatch their next queued turn.
     // Release the resumed transition's guard before exposing that handoff.
-    if let Some(capture) = state.fault_captures.get(&conv_id) {
-        capture.commit_terminal(&emitted_checkpoint_id);
-    }
-    let capture_handoff = crate::replay::control::before_handoff(
-        &conv_id,
-        &assistant_message_id,
-        if was_cancelled {
-            "final_cancelled"
-        } else if interrupt.is_some() {
-            "interrupted"
-        } else if stream_error.is_some() {
-            "final_failed"
-        } else {
-            "final_completed"
-        },
-    )
-    .await;
     emit_after_run_guard_released(_resume_guard, || {
-        if let Some(handoff) = capture_handoff {
-            handoff.finish_handoff();
-        }
         if was_cancelled {
             state
                 .events
