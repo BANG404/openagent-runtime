@@ -21,8 +21,6 @@ pub const LOCAL_SKILL_SCOPE: &str = "local";
 pub struct SkillMetadata {
     pub name: String,
     pub description: String,
-    #[serde(default)]
-    pub category: Option<String>,
     pub dir_name: String,
     pub path: String,
     pub scope: String,
@@ -70,18 +68,6 @@ struct SkillFrontmatter {
     name: String,
     #[serde(default)]
     description: String,
-    /// Compatibility with existing skills that use a top-level extension.
-    #[serde(default)]
-    category: Option<String>,
-    /// The Agent Skills specification reserves this map for client extensions.
-    #[serde(default)]
-    metadata: BTreeMap<String, serde_yaml::Value>,
-}
-
-fn normalized_category(category: Option<String>) -> Option<String> {
-    category
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 fn frontmatter_yaml(content: &str) -> Option<String> {
@@ -101,24 +87,17 @@ fn frontmatter_yaml(content: &str) -> Option<String> {
     None
 }
 
-// Returns (name, description, category) parsed from YAML frontmatter.
-fn parse_frontmatter(content: &str) -> (String, String, Option<String>) {
+// Discovery needs only the standard name and description fields.
+fn parse_frontmatter(content: &str) -> (String, String) {
     let Some(yaml) = frontmatter_yaml(content) else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new());
     };
     let Ok(frontmatter) = serde_yaml::from_str::<SkillFrontmatter>(&yaml) else {
-        return (String::new(), String::new(), None);
+        return (String::new(), String::new());
     };
-    let metadata_category = frontmatter
-        .metadata
-        .get("category")
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::to_string);
     (
         frontmatter.name.trim().to_string(),
         frontmatter.description.trim().to_string(),
-        normalized_category(metadata_category)
-            .or_else(|| normalized_category(frontmatter.category)),
     )
 }
 
@@ -144,12 +123,11 @@ pub async fn discover_skills(root: &Path, scope: &str) -> Vec<SkillMetadata> {
             Ok(c) => c,
             Err(_) => continue,
         };
-        let (name, description, category) = parse_frontmatter(&content);
+        let (name, description) = parse_frontmatter(&content);
         if !name.is_empty() {
             skills.push(SkillMetadata {
                 name,
                 description,
-                category,
                 dir_name: entry.file_name().to_string_lossy().to_string(),
                 path: entry.path().to_string_lossy().to_string(),
                 scope: scope.to_string(),
@@ -213,113 +191,6 @@ pub async fn load_all_skills_with_plugins(
     skills
 }
 
-fn frontmatter_bounds(content: &str) -> Option<(usize, usize)> {
-    let mut lines = content.split_inclusive('\n');
-    let first = lines.next()?;
-    if !matches!(first.trim(), "---" | "...") {
-        return None;
-    }
-
-    let mut offset = first.len();
-    for line in lines {
-        if matches!(line.trim(), "---" | "...") {
-            return Some((first.len(), offset));
-        }
-        offset += line.len();
-    }
-    None
-}
-
-fn yaml_string(value: &str) -> Result<String, String> {
-    serde_yaml::to_string(value)
-        .map(|value| value.trim_end().to_string())
-        .map_err(|error| format!("failed to serialize skill category: {error}"))
-}
-
-fn content_with_metadata_category(content: &str, category: &str) -> Result<Option<String>, String> {
-    if parse_frontmatter(content).2.is_some() {
-        return Ok(None);
-    }
-    let (yaml_start, closing_start) = frontmatter_bounds(content)
-        .ok_or_else(|| "SKILL.md does not contain valid YAML frontmatter".to_string())?;
-    let yaml = &content[yaml_start..closing_start];
-    let line_ending = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let serialized_category = yaml_string(category)?;
-    let metadata_key = serde_yaml::Value::String("metadata".to_string());
-    let category_key = serde_yaml::Value::String("category".to_string());
-    let metadata_has_category = serde_yaml::from_str::<serde_yaml::Mapping>(yaml)
-        .ok()
-        .and_then(|root| root.get(&metadata_key)?.as_mapping().cloned())
-        .is_some_and(|metadata| metadata.contains_key(&category_key));
-
-    let mut relative_offset = 0;
-    for line in yaml.split_inclusive('\n') {
-        let without_ending = line.trim_end_matches(['\r', '\n']);
-        let trimmed = without_ending.trim_start();
-        let is_top_level = trimmed.len() == without_ending.len();
-        let metadata_block = trimmed
-            .strip_prefix("metadata:")
-            .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'));
-        if is_top_level && metadata_block && !metadata_has_category {
-            let insert_at = yaml_start + relative_offset + line.len();
-            let prefix = if line.ends_with('\n') {
-                ""
-            } else {
-                line_ending
-            };
-            let insertion = format!("{prefix}  category: {serialized_category}{line_ending}");
-            let mut updated = String::with_capacity(content.len() + insertion.len());
-            updated.push_str(&content[..insert_at]);
-            updated.push_str(&insertion);
-            updated.push_str(&content[insert_at..]);
-            return Ok(Some(updated));
-        }
-        relative_offset += line.len();
-    }
-
-    if !yaml.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.len() == line.len() && trimmed.starts_with("metadata:")
-    }) {
-        let prefix = if yaml.is_empty() || yaml.ends_with('\n') {
-            ""
-        } else {
-            line_ending
-        };
-        let insertion =
-            format!("{prefix}metadata:{line_ending}  category: {serialized_category}{line_ending}");
-        let mut updated = String::with_capacity(content.len() + insertion.len());
-        updated.push_str(&content[..closing_start]);
-        updated.push_str(&insertion);
-        updated.push_str(&content[closing_start..]);
-        return Ok(Some(updated));
-    }
-
-    // Inline metadata maps are valid YAML but cannot be extended textually without
-    // changing their value. Rewrite only the frontmatter in this uncommon case.
-    let mut root = serde_yaml::from_str::<serde_yaml::Mapping>(yaml)
-        .map_err(|error| format!("failed to parse skill frontmatter: {error}"))?;
-    let metadata = root
-        .get_mut(&metadata_key)
-        .and_then(serde_yaml::Value::as_mapping_mut)
-        .ok_or_else(|| "skill metadata must be a YAML map".to_string())?;
-    metadata.insert(
-        category_key,
-        serde_yaml::Value::String(category.to_string()),
-    );
-    let updated_yaml = serde_yaml::to_string(&root)
-        .map_err(|error| format!("failed to serialize skill frontmatter: {error}"))?;
-    let mut updated = String::with_capacity(content.len() + updated_yaml.len());
-    updated.push_str(&content[..yaml_start]);
-    updated.push_str(&updated_yaml.replace('\n', line_ending));
-    updated.push_str(&content[closing_start..]);
-    Ok(Some(updated))
-}
-
 pub async fn write_skill_content(path: &Path, content: &str) -> Result<(), String> {
     let _guard = skill_file_write_lock().lock().await;
     fs::write(path, content)
@@ -327,140 +198,108 @@ pub async fn write_skill_content(path: &Path, content: &str) -> Result<(), Strin
         .map_err(|error| error.to_string())
 }
 
-pub async fn persist_skill_categories(skills: &[SkillMetadata]) -> Result<usize, String> {
-    let _guard = skill_file_write_lock().lock().await;
-    let mut updated_count = 0;
-    for skill in skills {
-        let Some(category) = skill.category.as_deref() else {
-            continue;
-        };
-        let skill_path = Path::new(&skill.path).join("SKILL.md");
-        let current = fs::read_to_string(&skill_path)
-            .await
-            .map_err(|error| format!("failed to read {}: {error}", skill_path.display()))?;
-        let Some(updated) = content_with_metadata_category(&current, category)? else {
-            continue;
-        };
-        fs::write(&skill_path, updated)
-            .await
-            .map_err(|error| format!("failed to write {}: {error}", skill_path.display()))?;
-        updated_count += 1;
+/// Shell-readable paths must not expose Windows verbatim prefixes as wildcards.
+fn prompt_directory(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
     }
-    Ok(updated_count)
 }
 
-pub async fn load_skills_for_lookup(workspace: Option<&str>) -> Vec<SkillMetadata> {
-    load_all_skills(workspace).await
-}
-
-pub fn format_skills_for_prompt(skills: &[SkillMetadata], language: &str) -> String {
-    if skills.is_empty() {
-        return String::new();
-    }
+pub fn format_skills_for_prompt(
+    skills: &[SkillMetadata],
+    workspace: Option<&str>,
+    language: &str,
+) -> String {
     let is_en = language == "en";
-    let has_find_skills = skills.iter().any(|skill| skill.name == "find-skills");
-    let mut categorized = BTreeMap::<String, Vec<&SkillMetadata>>::new();
-    let mut uncategorized = Vec::new();
+    let mut directories = BTreeMap::<(String, String), Vec<&SkillMetadata>>::new();
+    directories.insert(
+        (
+            GLOBAL_SKILL_SCOPE.to_string(),
+            prompt_directory(&global_skills_dir()),
+        ),
+        Vec::new(),
+    );
+    if let Some(workspace) = workspace {
+        directories.insert(
+            (
+                LOCAL_SKILL_SCOPE.to_string(),
+                prompt_directory(&local_skills_dir(workspace)),
+            ),
+            Vec::new(),
+        );
+    }
     for skill in skills {
-        if let Some(category) = skill
-            .category
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-        {
-            categorized
-                .entry(category.to_string())
-                .or_default()
-                .push(skill);
-        } else {
-            uncategorized.push(skill);
-        }
+        let directory = match skill.scope.as_str() {
+            GLOBAL_SKILL_SCOPE => prompt_directory(&global_skills_dir()),
+            LOCAL_SKILL_SCOPE => workspace
+                .map(local_skills_dir)
+                .map(|directory| prompt_directory(&directory))
+                .unwrap_or_else(|| {
+                    prompt_directory(Path::new(&skill.path).parent().unwrap_or(Path::new(".")))
+                }),
+            _ => prompt_directory(Path::new(&skill.path).parent().unwrap_or(Path::new("."))),
+        };
+        directories
+            .entry((skill.scope.clone(), directory))
+            .or_default()
+            .push(skill);
     }
-    for grouped_skills in categorized.values_mut() {
-        grouped_skills.sort_by(|a, b| a.name.cmp(&b.name).then(a.scope.cmp(&b.scope)));
-    }
-
-    let grouped_list = categorized
-        .iter()
-        .map(|(category, grouped_skills)| {
-            let names = grouped_skills
-                .iter()
-                .map(|skill| {
-                    let scope_tag = if skill.scope == "local" {
-                        if is_en {
-                            " [project]"
-                        } else {
-                            " [项目]"
-                        }
-                    } else {
-                        ""
-                    };
-                    format!("  - {}{}", skill.name, scope_tag)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("- **{category}**\n{names}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let detailed_list = uncategorized
-        .iter()
-        .map(|s| {
-            if is_en {
-                let scope_tag = if s.scope == "local" { " [project]" } else { "" };
-                format!(
-                    "- **{}**{}: {}\n  Path: {}/SKILL.md",
-                    s.name, scope_tag, s.description, s.path
-                )
-            } else {
-                let scope_tag = if s.scope == "local" { " [项目]" } else { "" };
-                format!(
-                    "- **{}**{}: {}\n  路径: {}/SKILL.md",
-                    s.name, scope_tag, s.description, s.path
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let mut sections = Vec::new();
-    if !grouped_list.is_empty() {
-        let title = if is_en {
-            "### Categories"
-        } else {
-            "### 技能分组"
+    for ((scope, directory), mut entries) in directories {
+        entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.dir_name.cmp(&b.dir_name)));
+        let label = match (scope.as_str(), is_en) {
+            (GLOBAL_SKILL_SCOPE, true) => "Global skills",
+            (GLOBAL_SKILL_SCOPE, false) => "全局技能",
+            (LOCAL_SKILL_SCOPE, true) => "Project skills",
+            (LOCAL_SKILL_SCOPE, false) => "项目技能",
+            _ => &scope,
         };
-        sections.push(format!("{title}\n\n{grouped_list}"));
-    }
-    if !detailed_list.is_empty() {
-        let title = if is_en {
-            "### Uncategorized skills"
+        let names = entries
+            .iter()
+            .map(|skill| {
+                if skill.name == skill.dir_name {
+                    format!("- {}", skill.name)
+                } else if is_en {
+                    format!("- {} (directory: {})", skill.name, skill.dir_name)
+                } else {
+                    format!("- {}（子目录：{}）", skill.name, skill.dir_name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let heading = if is_en {
+            format!(
+                "### {label}\n\nDirectory: {directory}\nAvailable skills: {}",
+                entries.len()
+            )
         } else {
-            "### 未分组技能"
+            format!(
+                "### {label}\n\n目录：{directory}\n可用技能数：{}",
+                entries.len()
+            )
         };
-        sections.push(format!("{title}\n\n{detailed_list}"));
+        sections.push(if names.is_empty() {
+            heading
+        } else {
+            format!("{heading}\n{names}")
+        });
     }
-
-    let proactive_discovery = if !has_find_skills {
+    let discovery = if !skills.iter().any(|skill| skill.name == "find-skills") {
         ""
     } else if is_en {
-        "\n\nFor a specialized, complex, or deep task, check whether an available skill fits before substantial execution. If a material capability or workflow is missing, load `find-skills` and proactively search for a suitable skill. Prefer project scope for repository-specific skills and global scope only for capabilities reusable across unrelated workspaces; review third-party content and obtain installation consent unless the user already authorized it."
+        "\n\nFor a material capability or workflow gap in specialized, complex, or deep work, inspect `find-skills` and proactively search for a suitable skill. Prefer project scope for repository-specific skills and global scope for reusable capabilities; review third-party content and obtain installation consent unless already authorized."
     } else {
-        "\n\n对于专业、复杂或需要深入处理的任务，在开始大量执行前先判断现有技能是否适用。若存在实质性的能力或工作流缺口，请加载 `find-skills` 并主动寻找合适技能。仓库专用技能优先安装到项目作用域，只有可跨无关工作区复用的能力才安装到全局作用域；安装前需审查第三方内容，并在用户尚未授权时征得同意。"
+        "\n\n专业、复杂或深入任务存在实质性的能力或工作流缺口时，查看 `find-skills` 并主动寻找合适技能。仓库专用技能优先安装到项目作用域，可复用能力可安装到全局作用域；审查第三方内容，用户尚未授权时征得安装同意。"
     };
-
-    if is_en {
-        format!(
-            "## Available Skills\n\nSkills with a category are disclosed compactly by category and name. Call `get_skill_descriptions` with the category and one or more skill names to retrieve their descriptions, scopes, and SKILL.md paths. Uncategorized skills retain their full discovery metadata. A selected skill's complete instructions are available at its SKILL.md path and can be inspected with `exec_command` when needed.{proactive_discovery}\n\n{}",
-            sections.join("\n\n")
-        )
+    let instructions = if is_en {
+        "## Available Skills\n\nThe directories below list the names and counts of skills available to this conversation. Discover them progressively: choose candidates by name, use `exec_command` to inspect only their SKILL.md frontmatter for descriptions, then read the complete instructions of relevant skills and only the referenced resources needed for the task. Each skill is at <directory>/<skill subdirectory>/SKILL.md; the subdirectory equals its name unless indicated. Use only listed skills; counts reflect the active role's visibility. Quote paths and use `Get-Content -LiteralPath` in PowerShell."
     } else {
-        format!(
-            "## 可用 Skills\n\n已分组技能仅按分组和名称展示。需要详细了解时，调用 `get_skill_descriptions`，传入分组和一个或多个技能名称，即可获取描述、作用域与 SKILL.md 路径。未分组技能保留完整发现信息。选定技能的完整指令位于其 SKILL.md 路径，需要时可使用 `exec_command` 查看。{proactive_discovery}\n\n{}",
-            sections.join("\n\n")
-        )
-    }
+        "## 可用 Skills\n\n以下目录列出本对话可用技能的名称和数量。请渐进式了解：先根据名称选择候选，用 `exec_command` 只查看候选 SKILL.md 的 YAML 头部以了解描述，再读取相关技能的完整指令，仅按任务需要查看引用资源。技能文件位于 <目录>/<技能子目录>/SKILL.md，未特别注明时子目录与名称相同。仅使用列出的技能，数量已按当前角色的可见范围计算。路径需加引号，PowerShell 使用 `Get-Content -LiteralPath`。"
+    };
+    format!("{instructions}{discovery}\n\n{}", sections.join("\n\n"))
 }
 
 /// Convert a skill name to a safe directory name.
@@ -482,8 +321,8 @@ pub fn name_to_dir(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        content_with_metadata_category, ensure_default_skills_in, format_skills_for_prompt,
-        global_skills_dir_from, parse_frontmatter, retain_role_skills, SkillMetadata,
+        ensure_default_skills_in, format_skills_for_prompt, global_skills_dir_from,
+        parse_frontmatter, prompt_directory, retain_role_skills, SkillMetadata,
         DEFAULT_FIND_SKILLS,
     };
     use std::path::Path;
@@ -492,9 +331,8 @@ mod tests {
         SkillMetadata {
             name: dir_name.to_string(),
             description: format!("{dir_name} description"),
-            category: None,
             dir_name: dir_name.to_string(),
-            path: format!("{scope}/{dir_name}/SKILL.md"),
+            path: format!("{scope}/{dir_name}"),
             scope: scope.to_string(),
         }
     }
@@ -578,130 +416,85 @@ mod tests {
     }
 
     #[test]
-    fn parses_standard_metadata_category_and_legacy_top_level_category() {
-        let standard = r#"---
-name: documents
-description: >
-  Create and edit documents.
-metadata:
-  category: productivity
----
-"#;
-        assert_eq!(
-            parse_frontmatter(standard),
-            (
-                "documents".to_string(),
-                "Create and edit documents.\n".trim().to_string(),
-                Some("productivity".to_string())
-            )
-        );
-
-        let legacy = "---\nname: browser\ndescription: Browse pages.\ncategory: web\n---\n";
-        assert_eq!(
-            parse_frontmatter(legacy),
-            (
-                "browser".to_string(),
-                "Browse pages.".to_string(),
-                Some("web".to_string())
-            )
-        );
+    fn discovery_ignores_category_extensions() {
+        for extension in [
+            "category: web",
+            "metadata:\n  category: productivity",
+            "metadata: arbitrary-extension",
+        ] {
+            let content =
+                format!("---\nname: documents\ndescription: Create documents.\n{extension}\n---\n");
+            assert_eq!(
+                parse_frontmatter(&content),
+                ("documents".into(), "Create documents.".into())
+            );
+        }
     }
 
     #[test]
-    fn prompt_groups_categorized_skills_and_preserves_uncategorized_details() {
+    fn prompt_discloses_directories_counts_and_names_without_descriptions() {
         let skills = vec![
-            SkillMetadata {
-                name: "find-skills".to_string(),
-                description: "Discover skills".to_string(),
-                category: Some("skill-management".to_string()),
-                dir_name: "find-skills".to_string(),
-                path: "global/find-skills".to_string(),
-                scope: "global".to_string(),
-            },
-            SkillMetadata {
-                name: "documents".to_string(),
-                description: "Create documents".to_string(),
-                category: Some("productivity".to_string()),
-                dir_name: "documents".to_string(),
-                path: "global/documents".to_string(),
-                scope: "global".to_string(),
-            },
-            SkillMetadata {
-                name: "custom".to_string(),
-                description: "A custom workflow".to_string(),
-                category: None,
-                dir_name: "custom".to_string(),
-                path: "project/custom".to_string(),
-                scope: "local".to_string(),
-            },
+            skill("find-skills", "global"),
+            skill("documents", "global"),
+            skill("custom", "local"),
+            skill("chat-groups", "plugin:chat-groups"),
         ];
-
-        let prompt = format_skills_for_prompt(&skills, "en");
-        assert!(prompt.contains("- **productivity**\n  - documents"));
-        assert!(!prompt.contains("documents: Create documents"));
-        assert!(prompt.contains("custom** [project]: A custom workflow"));
-        assert!(prompt.contains("project/custom/SKILL.md"));
-        assert!(prompt.contains("get_skill_descriptions"));
-        assert!(prompt.contains("load `find-skills` and proactively search"));
-        assert!(prompt.contains("Prefer project scope"));
-
-        let chinese_prompt = format_skills_for_prompt(&skills, "zh-CN");
-        assert!(chinese_prompt.contains("加载 `find-skills` 并主动寻找"));
-        assert!(chinese_prompt.contains("优先安装到项目作用域"));
+        for language in ["en", "zh-CN"] {
+            let prompt = format_skills_for_prompt(&skills, Some("project"), language);
+            assert!(prompt.contains(&super::global_skills_dir().to_string_lossy().to_string()));
+            assert!(prompt.contains(
+                &Path::new("project")
+                    .join(".agents")
+                    .join("skills")
+                    .to_string_lossy()
+                    .to_string()
+            ));
+            assert!(prompt.contains("- documents\n- find-skills"));
+            assert!(prompt.contains("- custom"));
+            assert!(prompt.contains("plugin:chat-groups"));
+            assert!(prompt.contains("- chat-groups"));
+            assert!(prompt.contains(if language == "en" {
+                "Available skills: 2"
+            } else {
+                "可用技能数：2"
+            }));
+            assert!(!prompt.contains("documents description"));
+            assert!(!prompt.contains("get_skill_descriptions"));
+            assert!(prompt.contains("-LiteralPath"));
+        }
     }
 
     #[test]
-    fn persisted_category_adds_standard_metadata_without_rewriting_skill_body() {
-        let original =
-            "---\nname: browser\ndescription: Browse pages.\n---\n\n# Keep this body unchanged\n";
-        let updated = content_with_metadata_category(original, "web")
-            .expect("category insertion should succeed")
-            .expect("uncategorized skill should change");
-
-        assert!(updated.contains("metadata:\n  category: web\n---"));
-        assert!(updated.ends_with("\n# Keep this body unchanged\n"));
-        assert_eq!(parse_frontmatter(&updated).2.as_deref(), Some("web"));
+    fn empty_and_role_filtered_directories_have_accurate_counts() {
+        let mut skills = vec![skill("browser", "global"), skill("custom", "local")];
+        super::retain_role_skills(&mut skills, Some(&[]));
+        let prompt = format_skills_for_prompt(&skills, Some("project"), "en");
+        assert!(prompt.contains("### Global skills"));
+        assert!(prompt.contains("Available skills: 0"));
+        assert!(prompt.contains("Available skills: 1"));
+        assert!(!prompt.contains("- browser"));
+        let empty = format_skills_for_prompt(&[], None, "en");
+        assert!(empty.contains("Available skills: 0"));
+        assert!(!empty.contains("Project skills"));
     }
 
     #[test]
-    fn persisted_category_extends_existing_metadata_and_keeps_existing_category() {
-        let with_metadata =
-            "---\nname: browser\ndescription: Browse pages.\nmetadata:\n  owner: team\n---\n";
-        let updated = content_with_metadata_category(with_metadata, "web")
-            .expect("category insertion should succeed")
-            .expect("uncategorized skill should change");
-        assert!(updated.contains("metadata:\n  category: web\n  owner: team\n"));
+    fn prompt_preserves_skill_directory_when_name_differs() {
+        let mut skill = skill("browser-tools", "global");
+        skill.name = "Browser Tools".into();
+        assert!(format_skills_for_prompt(&[skill], None, "en")
+            .contains("Browser Tools (directory: browser-tools)"));
+    }
 
-        let already_categorized =
-            "---\nname: browser\ndescription: Browse pages.\nmetadata:\n  category: research\n---\n";
+    #[test]
+    fn prompt_paths_remove_windows_verbatim_prefix_without_losing_unc_host() {
         assert_eq!(
-            content_with_metadata_category(already_categorized, "web")
-                .expect("existing category should be accepted"),
-            None
+            prompt_directory(Path::new(r"\\?\C:\Users\person\skills")),
+            r"C:\Users\person\skills"
         );
-    }
-
-    #[test]
-    fn persisted_category_supports_inline_metadata_maps() {
-        let original =
-            "---\nname: browser\ndescription: Browse pages.\nmetadata: { owner: team }\n---\n";
-        let updated = content_with_metadata_category(original, "web")
-            .expect("inline metadata should be rewritten")
-            .expect("uncategorized skill should change");
-
-        assert_eq!(parse_frontmatter(&updated).2.as_deref(), Some("web"));
-        assert!(updated.contains("owner: team"));
-    }
-
-    #[test]
-    fn persisted_category_replaces_an_empty_metadata_category() {
-        let original =
-            "---\nname: browser\ndescription: Browse pages.\nmetadata:\n  category: \"\"\n---\n";
-        let updated = content_with_metadata_category(original, "web")
-            .expect("empty category should be replaced")
-            .expect("empty category should change");
-
-        assert_eq!(parse_frontmatter(&updated).2.as_deref(), Some("web"));
-        assert_eq!(updated.matches("category:").count(), 1);
+        assert_eq!(
+            prompt_directory(Path::new(r"\\?\UNC\server\share\skills")),
+            r"\\server\share\skills"
+        );
     }
 }

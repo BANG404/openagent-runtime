@@ -412,7 +412,7 @@ pub struct ModelRetryConfig {
     /// Fallbacks used for interactive chat requests.
     #[serde(default)]
     pub chat_queue: Vec<DefaultModelBinding>,
-    /// Fallbacks used by title, memory, skill-category, hook, approval, and compaction agents.
+    /// Fallbacks used by title, memory, hook, approval, and compaction agents.
     #[serde(default)]
     pub flash_queue: Vec<DefaultModelBinding>,
 }
@@ -459,9 +459,6 @@ pub struct FlashAgentsConfig {
     pub title: FlashAgentConfig,
     #[serde(default)]
     pub memory: FlashAgentConfig,
-    /// Assigns and persists compact discovery categories for skills that do not declare one.
-    #[serde(default)]
-    pub skill_category: FlashAgentConfig,
     /// Classifies MCP servers for the deferred `load` capability catalog.
     #[serde(default)]
     pub mcp_server_category: FlashAgentConfig,
@@ -1569,6 +1566,21 @@ mod tests {
         FileSystemAccess, FileSystemPermissionPath, NetworkAccess, PermissionProfile,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn retired_skill_classifier_loads_and_is_discarded_without_changing_other_tasks() {
+        let mut original = Config::default();
+        original.flash_agents.memory.enabled = false;
+        original.flash_agents.memory.prompt = "Keep my memory rules".into();
+        let legacy = format!(
+            "{}\n[flash_agents.skill_category]\nenabled = true\nprompt = \"Old taxonomy\"\n",
+            toml::to_string(&original).unwrap()
+        );
+        let loaded: Config = toml::from_str(&legacy).unwrap();
+        assert!(!loaded.flash_agents.memory.enabled);
+        assert_eq!(loaded.flash_agents.memory.prompt, "Keep my memory rules");
+        assert!(!toml::to_string(&loaded).unwrap().contains("skill_category"));
+    }
 
     #[test]
     fn default_config_root_follows_the_user_home() {

@@ -71,7 +71,6 @@ fn config() -> Config {
     config.memory_retrieval_enabled = false;
     config.flash_agents.title.enabled = false;
     config.flash_agents.memory.enabled = false;
-    config.flash_agents.skill_category.enabled = false;
     config.flash_agents.suggestions.enabled = false;
     config.flash_agents.hook.enabled = false;
     config.flash_agents.tool_approval.enabled = false;

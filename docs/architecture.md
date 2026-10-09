@@ -417,8 +417,17 @@ desktop access.
   backends.
 - OpenAgent product bootstrap is one consumer of `RuntimeBuilder`; execution
   code must not depend on `openagent-app` or rediscover product defaults.
+- Skill discovery discloses directory paths, visible counts, and names for global,
+  workspace, and enabled plugin skills. Role filtering precedes inventory
+  formatting. Models inspect candidate SKILL.md frontmatter, complete relevant
+  instructions, and only needed references progressively through filesystem
+  tools. Name/directory mismatches retain an explicit directory mapping; Windows
+  verbatim prefixes are removed from prompt paths. No category lookup tool or
+  background skill classifier exists, and discovery never rewrites user files.
+  Legacy category metadata is ignored; the retired Flash configuration table
+  loads without affecting other settings and disappears on the next save.
 - When the bundled `find-skills` skill is available, skill discovery guidance
-  is always visible even if category compaction hides its description. Agents
+  is always visible alongside the directory inventory. Agents
   should proactively search only for material capability gaps in specialized,
   complex, or deep work, prefer project installation for repository-specific
   skills, reserve global installation for cross-workspace capabilities, and

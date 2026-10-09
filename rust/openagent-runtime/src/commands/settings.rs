@@ -125,13 +125,6 @@ pub async fn save_settings(
     if presentation_only {
         return Ok(saved);
     }
-    let workspace = state.current_workspace.lock().await.clone();
-    super::memory_drafts_agents::spawn_skill_category_persistence(
-        state.events.clone(),
-        state.config.clone(),
-        workspace,
-        state.model_backends.clone(),
-    );
     super::memory_drafts_agents::spawn_mcp_catalog_refresh(
         state.runtime_handle.clone(),
         state.model_backends.clone(),
@@ -229,13 +222,6 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             continue;
         }
 
-        let workspace = runtime.state().current_workspace.lock().await.clone();
-        super::memory_drafts_agents::spawn_skill_category_persistence(
-            runtime.state().events.clone(),
-            runtime.state().config.clone(),
-            workspace,
-            runtime.state().model_backends.clone(),
-        );
         super::memory_drafts_agents::spawn_mcp_catalog_refresh(
             runtime.state().runtime_handle.clone(),
             runtime.state().model_backends.clone(),

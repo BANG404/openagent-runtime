@@ -974,22 +974,6 @@ struct MemorySearchQueryResponse {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct SkillCategoryResponse {
-    /// One category assignment for every supplied uncategorized skill id.
-    assignments: Vec<SkillCategoryAssignment>,
-}
-
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SkillCategoryAssignment {
-    /// Stable id copied exactly from the skill input.
-    skill_id: String,
-    /// Concise category name. Reuse an existing category whenever it fits.
-    category: String,
-}
-
-#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct McpServerCategoryResponse {
     /// A stable, broad capability family for discovery (not a tool name).
     category: String,
@@ -1088,31 +1072,6 @@ fn validate_memory_search_query_response(
     }
 }
 
-fn validate_skill_category_response(response: &SkillCategoryResponse) -> Result<(), String> {
-    if response.assignments.is_empty() {
-        return Err("skill category assignments must not be empty".to_string());
-    }
-    let mut ids = std::collections::HashSet::new();
-    for assignment in &response.assignments {
-        let skill_id = assignment.skill_id.trim();
-        let category = assignment.category.trim();
-        if skill_id.is_empty() || category.is_empty() {
-            return Err("skill ids and categories must not be empty".to_string());
-        }
-        if !ids.insert(skill_id) {
-            return Err(format!(
-                "duplicate skill category assignment for {skill_id}"
-            ));
-        }
-        if category.chars().count() > 80 || category.contains(['\n', '\r']) {
-            return Err(
-                "skill categories must be single-line values up to 80 characters".to_string(),
-            );
-        }
-    }
-    Ok(())
-}
-
 fn validate_mcp_server_category_response(
     response: &McpServerCategoryResponse,
 ) -> Result<(), String> {
@@ -1131,67 +1090,6 @@ fn validate_mcp_server_category_response(
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod skill_category_tests {
-    use super::{
-        build_skill_category_task, validate_skill_category_response, SkillCategoryAssignment,
-        SkillCategoryResponse,
-    };
-    use crate::skills::SkillMetadata;
-
-    #[test]
-    fn category_task_exposes_existing_taxonomy_and_stable_missing_ids() {
-        let skills = vec![
-            SkillMetadata {
-                name: "documents".to_string(),
-                description: "Create documents".to_string(),
-                category: Some("productivity".to_string()),
-                dir_name: "documents".to_string(),
-                path: "global/documents".to_string(),
-                scope: "global".to_string(),
-            },
-            SkillMetadata {
-                name: "browser".to_string(),
-                description: "Browse pages".to_string(),
-                category: None,
-                dir_name: "browser".to_string(),
-                path: "global/browser".to_string(),
-                scope: "global".to_string(),
-            },
-        ];
-
-        let task = build_skill_category_task(&skills, "en");
-        assert!(task.contains("\"category\": \"productivity\""));
-        assert!(task.contains("\"skill_id\": \"skill-1\""));
-        assert!(task.contains("\"name\": \"browser\""));
-    }
-
-    #[test]
-    fn category_response_rejects_duplicate_ids_and_multiline_categories() {
-        let duplicate = SkillCategoryResponse {
-            assignments: vec![
-                SkillCategoryAssignment {
-                    skill_id: "skill-1".to_string(),
-                    category: "web".to_string(),
-                },
-                SkillCategoryAssignment {
-                    skill_id: "skill-1".to_string(),
-                    category: "research".to_string(),
-                },
-            ],
-        };
-        assert!(validate_skill_category_response(&duplicate).is_err());
-
-        let multiline = SkillCategoryResponse {
-            assignments: vec![SkillCategoryAssignment {
-                skill_id: "skill-1".to_string(),
-                category: "web\nresearch".to_string(),
-            }],
-        };
-        assert!(validate_skill_category_response(&multiline).is_err());
-    }
 }
 
 fn validate_memory_flash_response(response: &MemoryFlashResponse) -> Result<(), String> {
@@ -1363,157 +1261,6 @@ pub(super) async fn rewrite_memory_search_query(config: &Config, message: &str) 
     }
 }
 
-fn build_skill_category_task(skills: &[SkillMetadata], language: &str) -> String {
-    let existing = skills
-        .iter()
-        .filter_map(|skill| {
-            skill.category.as_deref().map(|category| {
-                serde_json::json!({
-                    "category": category,
-                    "name": skill.name,
-                    "description": skill.description,
-                    "scope": skill.scope,
-                })
-            })
-        })
-        .collect::<Vec<_>>();
-    let uncategorized = skills
-        .iter()
-        .enumerate()
-        .filter(|(_, skill)| skill.category.is_none())
-        .map(|(index, skill)| {
-            serde_json::json!({
-                "skill_id": format!("skill-{index}"),
-                "name": skill.name,
-                "description": skill.description,
-                "scope": skill.scope,
-            })
-        })
-        .collect::<Vec<_>>();
-    let catalog = serde_json::to_string_pretty(&serde_json::json!({
-        "existing_categorized_skills": existing,
-        "uncategorized_skills": uncategorized,
-    }))
-    .unwrap_or_else(|_| "{}".to_string());
-
-    if language == "en" {
-        format!(
-            "Assign a concise discovery category to every item in `uncategorized_skills`.\n\n\
-Rules:\n\
-1. Reuse categories from `existing_categorized_skills` whenever their meaning fits.\n\
-2. Create a new category only when no existing category is suitable.\n\
-3. Keep categories stable, broad, and short; do not use the skill name as its own category.\n\
-4. Copy every `skill_id` exactly and submit exactly one assignment per id.\n\
-5. Categories organize skill discovery only; do not rewrite descriptions or infer permissions.\n\n\
-Skill catalog:\n{catalog}"
-        )
-    } else {
-        format!(
-            "请为 `uncategorized_skills` 中的每个技能分配一个简洁的发现分组。\n\n\
-规则：\n\
-1. 含义合适时优先复用 `existing_categorized_skills` 中已有的分组。\n\
-2. 只有现有分组都不适用时才新建分组。\n\
-3. 分组名称应稳定、宽泛、简短，不要直接把技能名称当作独立分组。\n\
-4. 原样复制每个 `skill_id`，每个 id 必须且只能提交一次。\n\
-5. 分组仅用于技能发现，不要改写描述或推断权限。\n\n\
-技能目录：\n{catalog}"
-        )
-    }
-}
-
-fn skill_category_preamble(language: &str) -> &'static str {
-    if language == "en" {
-        "You organize an Agent Skills catalog for compact progressive disclosure. Use the supplied taxonomy and skill descriptions, then call submit exactly once. Do not answer in plain text."
-    } else {
-        "你负责整理 Agent Skills 目录，以便进行紧凑的渐进披露。请参考已有分类和技能描述，并且只调用一次 submit。不要直接输出文本。"
-    }
-}
-
-pub(crate) async fn categorize_skills_with_flash(
-    config: &Config,
-    skills: &mut [SkillMetadata],
-    cancellation: Option<&Arc<crate::state::ChatCancellation>>,
-) -> Result<(), String> {
-    let missing_ids = skills
-        .iter()
-        .enumerate()
-        .filter(|(_, skill)| skill.category.is_none())
-        .map(|(index, _)| format!("skill-{index}"))
-        .collect::<Vec<_>>();
-    if missing_ids.is_empty() || !config.flash_agents.skill_category.enabled {
-        return Ok(());
-    }
-
-    let agent = effective_flash_agent_config(config)?;
-    if !crate::model::model_credentials_available(&agent) {
-        return Err("flash model API key is not configured".to_string());
-    }
-    let task = append_user_flash_prompt(
-        build_skill_category_task(skills, &config.language),
-        &config.flash_agents.skill_category,
-        &config.language,
-    );
-    let request = request_flash_structured_output::<SkillCategoryResponse>(
-        config,
-        &agent,
-        skill_category_preamble(&config.language),
-        &task,
-        "skill_category",
-        validate_skill_category_response,
-    );
-    let response = if let Some(cancellation) = cancellation {
-        if cancellation.is_cancelled() {
-            return Err("skill category flash task cancelled".to_string());
-        }
-        let mut receiver = cancellation.subscribe();
-        tokio::pin!(request);
-        tokio::select! {
-            response = &mut request => response?,
-            _ = async {
-                loop {
-                    if *receiver.borrow() {
-                        break;
-                    }
-                    if receiver.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => return Err("skill category flash task cancelled".to_string()),
-        }
-    } else {
-        request.await?
-    };
-
-    let mut assignments = response
-        .assignments
-        .into_iter()
-        .map(|assignment| {
-            (
-                assignment.skill_id.trim().to_string(),
-                assignment.category.trim().to_string(),
-            )
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    let missing_assignment = missing_ids
-        .iter()
-        .find(|skill_id| !assignments.contains_key(*skill_id));
-    if let Some(skill_id) = missing_assignment {
-        return Err(format!(
-            "flash task omitted category assignment for {skill_id}"
-        ));
-    }
-    if assignments.len() != missing_ids.len() {
-        return Err("flash task returned unknown skill category ids".to_string());
-    }
-
-    for (index, skill) in skills.iter_mut().enumerate() {
-        if skill.category.is_none() {
-            skill.category = assignments.remove(&format!("skill-{index}"));
-        }
-    }
-    Ok(())
-}
-
 fn build_mcp_server_category_task(
     server: &McpServerConfig,
     probe: &mcp::McpProbeResult,
@@ -1657,74 +1404,6 @@ pub(crate) async fn refresh_mcp_catalogs(state: &AppState) {
                 "category": event_catalog.category,
             }),
         );
-    }
-}
-
-static SKILL_CATEGORY_TASK_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-    std::sync::OnceLock::new();
-
-pub(crate) fn spawn_skill_category_persistence(
-    events: crate::RuntimeEventEmitter,
-    config: Arc<tokio::sync::Mutex<Config>>,
-    workspace: Option<String>,
-    model_backends: crate::model::ModelBackendRegistry,
-) {
-    tokio::spawn(crate::model::scope_model_backends(
-        model_backends,
-        persist_skill_categories(events, config, workspace),
-    ));
-}
-
-async fn persist_skill_categories(
-    events: crate::RuntimeEventEmitter,
-    config: Arc<tokio::sync::Mutex<Config>>,
-    workspace: Option<String>,
-) {
-    let task_lock = SKILL_CATEGORY_TASK_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = task_lock.lock().await;
-    let config = config.lock().await.clone();
-    if !config.flash_agents.skill_category.enabled {
-        return;
-    }
-
-    let mut categorized = skills::load_all_skills(workspace.as_deref()).await;
-    if categorized.iter().all(|skill| skill.category.is_some()) {
-        return;
-    }
-    if let Err(error) = categorize_skills_with_flash(&config, &mut categorized, None).await {
-        tracing::warn!(
-            workspace = workspace.as_deref().unwrap_or(""),
-            %error,
-            "background skill category task failed"
-        );
-        return;
-    }
-
-    match skills::persist_skill_categories(&categorized).await {
-        Ok(0) => {}
-        Ok(updated_count) => {
-            tracing::info!(
-                workspace = workspace.as_deref().unwrap_or(""),
-                updated_count,
-                "background skill categories persisted"
-            );
-            events
-                .emit(
-                    "skills-updated",
-                    serde_json::json!({
-                        "workspace": workspace,
-                        "updated_count": updated_count,
-                    }),
-                )
-                .ok();
-        }
-        Err(error) => {
-            tracing::warn!(
-                workspace = workspace.as_deref().unwrap_or(""),
-                %error,
-                "failed to persist background skill categories"
-            );
-        }
     }
 }
 
@@ -1971,33 +1650,6 @@ pub(crate) async fn run_flash_benchmark_task(
                 &prompt,
                 "memory",
                 validate_memory_flash_response,
-            )
-            .await
-        }
-        FlashBenchmarkTask::SkillCategory { skills: input } => {
-            let skills = input
-                .into_iter()
-                .enumerate()
-                .map(|(index, skill)| SkillMetadata {
-                    name: skill.name,
-                    description: skill.description,
-                    category: skill.category,
-                    dir_name: format!("benchmark-skill-{index}"),
-                    path: format!("benchmark/skill-{index}"),
-                    scope: skill.scope,
-                })
-                .collect::<Vec<_>>();
-            let prompt = append_user_flash_prompt(
-                build_skill_category_task(&skills, language),
-                &config.flash_agents.skill_category,
-                language,
-            );
-            structured::<SkillCategoryResponse>(
-                config,
-                skill_category_preamble(language),
-                &prompt,
-                "skill_category",
-                validate_skill_category_response,
             )
             .await
         }

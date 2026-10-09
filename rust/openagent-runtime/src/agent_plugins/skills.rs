@@ -132,7 +132,6 @@ pub(super) fn discover_skills(
         skills.push(SkillMetadata {
             name: frontmatter.name,
             description: frontmatter.description,
-            category: None,
             dir_name: directory_name,
             path: entry.path().to_string_lossy().into_owned(),
             scope: format!("plugin:{plugin_name}"),

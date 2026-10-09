@@ -1,6 +1,5 @@
 //! Public MCP contracts, connection handles, and composed domain owners.
 
-use crate::agent_plugins::AgentPluginRoots;
 use crate::config::{Config, McpServerConfig, McpToolMode, McpTransport};
 use crate::conversation_memory::ConversationMemory;
 use crate::mcp_oauth::McpOAuthCapability;
@@ -17,9 +16,9 @@ use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRu
 use crate::sub_agent::{CreateRoleTool, SearchRolesTool};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    ApplyPatchTool, AskUserTool, GetSkillDescriptionsTool, ManageChatHooksTool, RenderMermaidTool,
-    ScheduleChatHookTool, SearchAgentMemoryTool, SearchConversationMessagesTool,
-    UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc,
+    ApplyPatchTool, AskUserTool, ManageChatHooksTool, RenderMermaidTool, ScheduleChatHookTool,
+    SearchAgentMemoryTool, SearchConversationMessagesTool, UpdateAgentMemoryTool, ViewImageTool,
+    WorkspaceArc,
 };
 use ::http::{HeaderName, HeaderValue};
 use base64::Engine;

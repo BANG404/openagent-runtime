@@ -359,12 +359,6 @@ pub async fn get_startup_bootstrap(
 
     let workspace_value = (!workspace_path.is_empty()).then(|| workspace_path.clone());
     *state.current_workspace.lock().await = workspace_value.clone();
-    super::memory_drafts_agents::spawn_skill_category_persistence(
-        state.events.clone(),
-        state.config.clone(),
-        workspace_value.clone(),
-        state.model_backends.clone(),
-    );
     if !is_detached_workspace_window_process() {
         if let Err(error) =
             register_workspace_window(runtime.clone(), workspace_value.as_deref()).await
@@ -577,12 +571,6 @@ pub async fn set_workspace(
     }
     let state = runtime.state();
     *state.current_workspace.lock().await = path.clone();
-    super::memory_drafts_agents::spawn_skill_category_persistence(
-        state.events.clone(),
-        state.config.clone(),
-        path.clone(),
-        state.model_backends.clone(),
-    );
     if !is_detached_workspace_window_process() {
         if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
             tracing::warn!(%error, "failed to register workspace window");

@@ -6,7 +6,7 @@ enum ValidationFailure {
     InvalidArguments,
     WrongArgumentType,
     UnknownArgument,
-    MissingSkillCategory,
+    MissingNestedField,
     MissingCallId,
     UnknownToolMissingCallId,
     BlankCallId,
@@ -18,7 +18,7 @@ impl ValidationFailure {
             Self::InvalidArguments => Some("arguments.value is required"),
             Self::WrongArgumentType => Some("arguments.value must be"),
             Self::UnknownArgument => Some("arguments.typo is not a recognized argument"),
-            Self::MissingSkillCategory => Some("arguments.requests[0].category is required"),
+            Self::MissingNestedField => Some("arguments.requests[0].label is required"),
             _ => None,
         }
     }
@@ -113,9 +113,8 @@ impl ModelBackend for ToolValidationModel {
                 call_id: self.failure.call_id(invalid, round),
                 name: if invalid && self.failure.unknown_tool() {
                     "unknown_echo"
-                } else if invalid && matches!(self.failure, ValidationFailure::MissingSkillCategory)
-                {
-                    "get_skill_descriptions"
+                } else if invalid && matches!(self.failure, ValidationFailure::MissingNestedField) {
+                    "host_nested"
                 } else {
                     "host_echo"
                 }
@@ -127,8 +126,8 @@ impl ModelBackend for ToolValidationModel {
                         ValidationFailure::UnknownArgument => {
                             serde_json::json!({"value":"bad", "typo": true})
                         }
-                        ValidationFailure::MissingSkillCategory => {
-                            serde_json::json!({"requests":[{"skill_names":["example"]}]})
+                        ValidationFailure::MissingNestedField => {
+                            serde_json::json!({"requests":[{}]})
                         }
                         _ => serde_json::json!({"value":"repaired"}),
                     }
@@ -179,10 +178,7 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
                 .tool(HostEchoTool {
                     calls: calls.clone(),
                 })
-                .tool(openagent_runtime::tools::GetSkillDescriptionsTool {
-                    workspace: Arc::new(tokio::sync::Mutex::new(None)),
-                    plugin_roots: None,
-                })
+                .tool(HostNestedTool)
                 .run(),
             RuntimeToolRegistry::new().run(),
         )
@@ -329,8 +325,8 @@ async fn unknown_arguments_return_feedback_without_executing_the_invalid_call() 
 }
 
 #[tokio::test]
-async fn missing_skill_category_returns_the_nested_field_error_without_rewind() {
-    run_validation_case(ValidationFailure::MissingSkillCategory, false).await;
+async fn missing_nested_field_returns_the_nested_field_error_without_rewind() {
+    run_validation_case(ValidationFailure::MissingNestedField, false).await;
 }
 
 #[tokio::test]
@@ -491,5 +487,39 @@ async fn invalid_arguments_bypass_manual_and_batch_approval() {
             checkpoints.last().unwrap().data.phase,
             Some(CheckpointPhase::FinalCompleted)
         );
+    }
+}
+
+#[derive(Deserialize)]
+struct HostNestedArgs {
+    requests: Vec<HostNestedEntry>,
+}
+#[derive(Deserialize)]
+struct HostNestedEntry {
+    label: String,
+}
+struct HostNestedTool;
+impl RuntimeTool for HostNestedTool {
+    const NAME: &'static str = "host_nested";
+    type Error = Infallible;
+    type Args = HostNestedArgs;
+    type Output = String;
+    fn description(&self) -> String {
+        "A nested-schema validation fixture".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{"requests":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}}},"required":["requests"]})
+    }
+    async fn call(
+        &self,
+        _context: &mut RuntimeToolContext,
+        args: Self::Args,
+    ) -> Result<String, Self::Error> {
+        Ok(args
+            .requests
+            .into_iter()
+            .map(|entry| entry.label)
+            .collect::<Vec<_>>()
+            .join(","))
     }
 }

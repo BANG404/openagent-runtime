@@ -30,20 +30,6 @@ pub struct BenchmarkMemory {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BenchmarkSkill {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default = "default_skill_scope")]
-    pub scope: String,
-}
-
-fn default_skill_scope() -> String {
-    "global".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "task", rename_all = "snake_case")]
 pub enum FlashBenchmarkTask {
     Title {
@@ -64,9 +50,6 @@ pub enum FlashBenchmarkTask {
         global_agent_memories: Vec<BenchmarkMemory>,
         #[serde(default)]
         project_agent_memories: Vec<BenchmarkMemory>,
-    },
-    SkillCategory {
-        skills: Vec<BenchmarkSkill>,
     },
     McpServerCategory {
         server_id: String,

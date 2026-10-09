@@ -278,7 +278,7 @@ print('hello')\n\
         &mut loaded_skills,
         active_role.map(|role| role.skill_ids.as_slice()),
     );
-    let skills_section = skills::format_skills_for_prompt(&loaded_skills, language);
+    let skills_section = skills::format_skills_for_prompt(&loaded_skills, workspace_path, language);
     if !skills_section.is_empty() {
         parts.push(skills_section);
     }
@@ -722,7 +722,6 @@ mod title_tests {
         let _home = ScopedHome::take();
         let mut config = Config::default();
         config.language = "en".to_string();
-        config.flash_agents.skill_category.enabled = false;
         let prompt = build_system_prompt(None, &config, false, None, None, None).await;
 
         assert!(prompt.starts_with("## Collaboration Principles"));

@@ -62,7 +62,6 @@ pub async fn create_skill(
     Ok(SkillMetadata {
         name,
         description,
-        category: None,
         dir_name,
         path: skill_dir.to_string_lossy().to_string(),
         scope,
@@ -343,7 +342,6 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
         state.embedding_model.clone(),
         false,
         state.cancel_flags.clone(),
-        state.agent_plugin_roots.clone(),
     );
     let new_recall_server = mcp::build_base_tool_server(
         state.config.clone(),
@@ -357,7 +355,6 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
         state.embedding_model.clone(),
         true,
         state.cancel_flags.clone(),
-        state.agent_plugin_roots.clone(),
     );
 
     *state.tool_server.lock().await = new_server.clone();

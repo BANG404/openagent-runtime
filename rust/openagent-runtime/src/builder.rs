@@ -192,7 +192,6 @@ impl RuntimeBuilder {
                     embedding_model.clone(),
                     false,
                     cancel_flags.clone(),
-                    self.agent_plugin_roots.clone(),
                 ),
                 mcp::build_base_tool_server(
                     config.clone(),
@@ -206,7 +205,6 @@ impl RuntimeBuilder {
                     embedding_model.clone(),
                     true,
                     cancel_flags.clone(),
-                    self.agent_plugin_roots.clone(),
                 ),
             )
         });

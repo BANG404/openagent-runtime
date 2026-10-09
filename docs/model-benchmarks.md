@@ -54,7 +54,7 @@ IDs must be unique across every file passed to a run.
   inputs must not be copied into prompts, public reports, or tuning notes.
 
 Flash inputs use `kind: "flash"` and one of `title`,
-`memory_query_rewrite`, `memory_maintenance`, `skill_category`,
+`memory_query_rewrite`, `memory_maintenance`,
 `follow_up_suggestions`, `new_conversation_suggestions`, `hook`,
 `tool_approval`, or `context_compaction`.
 

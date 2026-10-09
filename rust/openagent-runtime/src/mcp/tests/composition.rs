@@ -559,7 +559,6 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         Arc::new(Mutex::new(None)),
         true,
         Arc::new(Mutex::new(HashMap::new())),
-        None,
     );
     let definitions = server
         .get_tool_defs(None)
@@ -575,6 +574,7 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         assert_portable_schema(&definition.parameters, &definition.name);
     }
     assert!(names.contains("search_conversation_messages"));
+    assert!(!names.contains("get_skill_descriptions"));
     for name in [
         "read_file",
         "write_file",

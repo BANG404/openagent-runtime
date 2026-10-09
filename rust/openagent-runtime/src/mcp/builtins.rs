@@ -14,7 +14,6 @@ pub fn build_base_tool_server(
     embedding_model: EmbeddingModel,
     conversation_recall_enabled: bool,
     _cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
-    agent_plugin_roots: Option<AgentPluginRoots>,
 ) -> ToolServerHandle {
     let server = ToolServer::new()
         .tool(ApplyPatchTool {
@@ -24,10 +23,6 @@ pub fn build_base_tool_server(
         .tool(ViewImageTool {
             workspace: workspace.clone(),
             config: config.clone(),
-        })
-        .tool(GetSkillDescriptionsTool {
-            workspace: workspace.clone(),
-            plugin_roots: agent_plugin_roots.clone(),
         });
     let multi_agent_context = MultiAgentV2ToolContext {
         config: config.clone(),
