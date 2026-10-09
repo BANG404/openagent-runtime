@@ -94,6 +94,8 @@ pub struct RuntimeInitial {
     pub language: String,
     pub retry_count: usize,
     pub retry_delay_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_models: Vec<RuntimeRetryModel>,
     pub conversation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<super::RuntimeAnchor>,
@@ -103,6 +105,14 @@ pub struct RuntimeInitial {
     pub effects: Vec<ScriptedEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<RuntimeApprovalSettings>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRetryModel {
+    pub model: String,
+    pub reasoning_effort: Option<crate::config::ReasoningEffort>,
+    pub supports_reasoning_effort: bool,
+    pub supports_vision: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -329,10 +339,14 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                     .map_err(|_| ReplayError::new("invalid_case", "runtime-action"))?;
             }
             "request.begin" => {
-                if let Some(operation) = record.payload["operation"]
-                    .as_str()
-                    .filter(|op| [super::control::RESUME, super::control::HANDOFF].contains(op))
-                {
+                if let Some(operation) = record.payload["operation"].as_str().filter(|op| {
+                    [
+                        super::control::RESUME,
+                        super::control::HANDOFF,
+                        super::control::RETRY,
+                    ]
+                    .contains(op)
+                }) {
                     super::control::validate_input(operation, &record.payload["input"])?;
                     if requests.contains_key(record.correlation.as_str())
                         || effects.contains_key(record.correlation.as_str())
@@ -392,11 +406,19 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                         || (*operation == super::control::RESUME && !*acquired)
                         || (*operation == super::control::HANDOFF
                             && record.kind != "request.resolve")
+                        || (*operation == super::control::RETRY && record.kind != "request.resolve")
                     {
                         return Err(ReplayError::new("invalid_case", "control-outcome-order"));
                     }
                     if record.kind == "request.resolve" {
-                        require_keys(&record.payload["output"], &[])?;
+                        if *operation == super::control::RETRY {
+                            require_keys(&record.payload["output"], &["cancelled"])?;
+                            if !record.payload["output"]["cancelled"].is_boolean() {
+                                return Err(ReplayError::new("invalid_case", "retry-outcome"));
+                            }
+                        } else {
+                            require_keys(&record.payload["output"], &[])?;
+                        }
                     } else {
                         admit_wire(
                             record.payload["error"]

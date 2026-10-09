@@ -1357,7 +1357,21 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     }),
                 )
                 .ok();
-            if wait_for_chat_retry(retry_delay, &cancel_flag).await {
+            if crate::replay::retry::wait(
+                crate::replay::retry::RetryInput {
+                    conversation_id: conv_id.clone(),
+                    request_sequence: failed_request_sequence.unwrap_or_default(),
+                    attempt: attempt_number,
+                    max_attempts: total_attempts,
+                    provider: attempt_agent.provider.clone(),
+                    model: attempt_agent.model.clone(),
+                    delay_ms: config.model_retry.retry_delay_ms,
+                },
+                &cancel_flag,
+                wait_for_chat_retry(retry_delay, &cancel_flag),
+            )
+            .await
+            {
                 was_cancelled = true;
                 break 'attempts;
             }

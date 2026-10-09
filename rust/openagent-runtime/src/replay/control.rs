@@ -1,4 +1,4 @@
-//! Observe canonical approval responses; only the run handoff is scheduled.
+//! Observe canonical approval responses and wait results; schedule scoped dependencies.
 use super::{contract::admit_wire, session, ModelIoSession, Record, ReplayError};
 use openagent_protocol::ResumeInterruptRequest;
 use serde::{Deserialize, Serialize};
@@ -12,12 +12,15 @@ pub(super) const HANDOFF: &str = "runtime.handoff";
 pub(super) const ACQUIRED: &str = "runtime.resume-acquired";
 pub(super) const WAITING: &str = "runtime.resume-waiting";
 pub(super) const APPROVAL: &str = "runtime.approval-request";
+pub(super) const RETRY: &str = "runtime.retry-wait";
 /// Bounded metadata for private recorder diagnostics; no response payloads.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RuntimeControlStatus {
     pub resume_requests: usize,
     pub resume_waits: usize,
     pub handoffs: usize,
+    pub retry_waits: usize,
+    pub retry_wait_active: bool,
 }
 tokio::task_local! { static RESUME_ID: String; }
 
@@ -79,6 +82,21 @@ pub(super) fn validate_input(operation: &str, input: &Value) -> Result<(), Repla
                 return Err(ReplayError::new("unsupported", "handoff-input"));
             }
         }
+        RETRY => {
+            let input: super::retry::RetryInput = serde_json::from_value(input.clone())
+                .map_err(|_| ReplayError::new("invalid_case", "retry-input"))?;
+            if input.conversation_id.is_empty()
+                || input.request_sequence < 1
+                || input.model.is_empty()
+                || !["openai", "ollama"].contains(&input.provider.as_str())
+                || input.attempt < 1
+                || input.attempt >= input.max_attempts
+                || input.max_attempts > 121
+                || input.delay_ms == 0
+            {
+                return Err(ReplayError::new("unsupported", "retry-input"));
+            }
+        }
         _ => return Err(ReplayError::new("unsupported", "control-operation")),
     }
     super::contract::admit_json(input, 0)
@@ -100,6 +118,7 @@ struct Tape {
     observed: BTreeSet<String>,
     pending: HashMap<String, oneshot::Sender<()>>,
     events: VecDeque<Record>,
+    active_retry: Option<String>,
 }
 impl ControlTape {
     pub(super) fn configure(&self, records: &[Record]) {
@@ -108,7 +127,8 @@ impl ControlTape {
             .iter()
             .filter(|r| {
                 r.kind == "request.begin"
-                    && [RESUME, HANDOFF].contains(&r.payload["operation"].as_str().unwrap_or(""))
+                    && [RESUME, HANDOFF, RETRY]
+                        .contains(&r.payload["operation"].as_str().unwrap_or(""))
             })
             .map(|r| r.correlation.clone())
             .collect();
@@ -147,7 +167,7 @@ impl ControlTape {
     pub(super) fn enabled(&self) -> bool {
         self.inner.lock().unwrap().enabled
     }
-    fn begin(&self, operation: &str, input: &Value) -> Result<String, ReplayError> {
+    pub(super) fn begin(&self, operation: &str, input: &Value) -> Result<String, ReplayError> {
         let mut tape = self.inner.lock().unwrap();
         let record = tape
             .begins
@@ -187,36 +207,60 @@ impl ControlTape {
         tape.observed.insert(record.record_id);
         Ok(())
     }
-    fn finished(&self, correlation: &str, kind: &str, payload: &Value) -> Result<(), ReplayError> {
+    pub(super) fn finished(
+        &self,
+        correlation: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<(), ReplayError> {
         let mut tape = self.inner.lock().unwrap();
+        tape.pending.remove(correlation);
+        if tape.active_retry.as_deref() == Some(correlation) {
+            tape.active_retry = None;
+        }
         let record = tape
             .outcomes
             .remove(correlation)
             .filter(|r| r.kind == kind && r.payload == *payload)
-            .ok_or_else(|| failure("resume-outcome-mismatch"))?;
+            .ok_or_else(|| failure("control-observation-mismatch"))?;
         tape.observed.insert(record.record_id);
         Ok(())
     }
-    fn wait_handoff(&self, correlation: String) -> oneshot::Receiver<()> {
+    pub(super) fn wait_release(&self, correlation: String) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
         let mut tape = self.inner.lock().unwrap();
         tape.issued.insert(correlation.clone());
         tape.pending.insert(correlation, sender);
         receiver
     }
-    pub(super) fn pending_handoff(&self, correlation: &str) -> bool {
+    pub(super) fn set_retry(&self, correlation: Option<String>) {
+        self.inner.lock().unwrap().active_retry = correlation;
+    }
+    pub(super) fn retry_gate(&self) -> Option<super::EventGate> {
+        self.inner
+            .lock()
+            .unwrap()
+            .active_retry
+            .as_ref()
+            .map(|id| super::EventGate {
+                name: RETRY.into(),
+                fields: serde_json::from_value(json!({"correlation":id})).unwrap(),
+                occurrence: 1,
+            })
+    }
+    pub(super) fn pending_release(&self, correlation: &str) -> bool {
         self.inner.lock().unwrap().pending.contains_key(correlation)
     }
-    pub(super) fn release_handoff(&self, record: &Record) -> Result<(), ReplayError> {
+    pub(super) fn release_dependency(&self, record: &Record) -> Result<(), ReplayError> {
         let mut tape = self.inner.lock().unwrap();
         if tape.outcomes.get(&record.correlation) != Some(record) {
-            return Err(failure("handoff-outcome-mismatch"));
+            return Err(failure("control-outcome-mismatch"));
         }
         tape.pending
             .remove(&record.correlation)
-            .ok_or_else(|| failure("handoff-not-issued"))?
+            .ok_or_else(|| failure("control-not-issued"))?
             .send(())
-            .map_err(|_| failure("handoff-consumer-closed"))?;
+            .map_err(|_| failure("control-consumer-closed"))?;
         Ok(())
     }
     pub(super) fn check(&self) -> Result<(), ReplayError> {
@@ -381,7 +425,7 @@ pub(crate) async fn before_handoff(
     let id = if session.replaying() {
         match session.controls().begin(HANDOFF, &input) {
             Ok(id) => {
-                if session.controls().wait_handoff(id.clone()).await.is_err() {
+                if session.controls().wait_release(id.clone()).await.is_err() {
                     session.fail("handoff-outcome-unavailable");
                     return None;
                 }

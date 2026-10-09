@@ -116,16 +116,23 @@ impl ModelIoSession {
             .filter(|r| r.payload["event"] == "runtime.prompt-context")
             .map(|r| r.payload["data"].clone())
             .collect();
-        let resume_correlations: BTreeSet<_> = records
+        let observed_correlations: BTreeSet<_> = records
             .iter()
-            .filter(|record| record.payload["operation"] == super::control::RESUME)
+            .filter(|record| {
+                record.payload["operation"] == super::control::RESUME
+                    || (record.payload["operation"] == super::control::RETRY
+                        && records.iter().any(|outcome| {
+                            outcome.correlation == record.correlation
+                                && outcome.payload["output"]["cancelled"] == true
+                        }))
+            })
             .map(|record| &record.correlation)
             .collect();
         let releases = records
             .iter()
             .filter(|r| {
                 ((r.kind == "request.resolve" || r.kind == "request.reject")
-                    && !resume_correlations.contains(&r.correlation))
+                    && !observed_correlations.contains(&r.correlation))
                     || r.payload["event"]
                         .as_str()
                         .is_some_and(|e| e.starts_with("model.http."))
@@ -314,6 +321,12 @@ impl ModelIoSession {
                 .iter()
                 .filter(|r| r.payload["operation"] == super::control::HANDOFF)
                 .count(),
+            retry_waits: state
+                .records
+                .iter()
+                .filter(|r| r.payload["operation"] == super::control::RETRY)
+                .count(),
+            retry_wait_active: state.controls.retry_gate().is_some(),
         }
     }
     pub(crate) fn record(&self, kind: &str, correlation: &str, payload: Value) {
@@ -546,7 +559,7 @@ impl ModelIoSession {
     }
     pub fn release(&self, record: &Record) -> Result<(), ReplayError> {
         let controls = self.controls();
-        if controls.pending_handoff(&record.correlation) {
+        if controls.pending_release(&record.correlation) {
             let mut state = self.0.lock().unwrap();
             let Mode::Replay { releases, .. } = &mut state.mode else {
                 unreachable!()
@@ -554,7 +567,7 @@ impl ModelIoSession {
             if releases.front() != Some(record) {
                 return Err(ReplayError::new("runner_failed", "control-release-order"));
             }
-            controls.release_handoff(record)?;
+            controls.release_dependency(record)?;
             releases.pop_front();
             return Ok(());
         }

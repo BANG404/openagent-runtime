@@ -17,11 +17,17 @@ use std::{
 
 pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     if case.format_version != 1
-        || ![1, 2, 3, 4].contains(&case.target_version)
+        || ![1, 2, 3, 4, 5].contains(&case.target_version)
         || (case.target_version >= 2) != case.initial.anchor.is_some()
         || (case.target_version >= 2) != case.initial.settings.is_some()
         || (case.target_version >= 2) != case.provenance.is_some()
-        || (case.target_version == 4) != case.initial.approvals.is_some()
+        || (case.target_version < 5
+            && (case.target_version == 4) != case.initial.approvals.is_some())
+        || (case.target_version < 5
+            && (!case.initial.retry_models.is_empty() || case.initial.retry_delay_ms != 0))
+        || (case.target_version == 5
+            && case.initial.retry_delay_ms == 0
+            && case.initial.retry_models.is_empty())
     {
         return Err(ReplayError::new("unsupported", "case-version"));
     }
@@ -52,6 +58,11 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
             .iter()
             .any(|r| r.payload["operation"] == "tool.effect"))
         || (case.target_version >= 3 && !initial.effects.is_empty())
+        || (case.target_version < 5
+            && case
+                .records
+                .iter()
+                .any(|r| r.payload["operation"] == super::control::RETRY))
         || (case.target_version < 4
             && case.records.iter().any(|r| {
                 [super::control::RESUME, super::control::HANDOFF]
@@ -103,6 +114,9 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
         {
             return Err(ReplayError::new("unsupported", "approval-settings"));
         }
+        if approvals.mode == ApprovalMode::Auto && initial.retry_delay_ms != 0 {
+            return Err(ReplayError::new("unsupported", "classifier-retry-clock"));
+        }
     }
     if let Some(anchor) = &initial.anchor {
         anchor.validate(&initial.conversation_id)?;
@@ -112,7 +126,11 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
         || !["zh", "en"].contains(&initial.language.as_str())
         || initial.conversation_id.is_empty()
         || initial.retry_count > 10
-        || initial.retry_delay_ms != 0
+        || initial.retry_models.len() > 10
+        || initial
+            .retry_models
+            .iter()
+            .any(|binding| binding.model.is_empty())
     {
         return Err(ReplayError::new("unsupported", "runtime-profile"));
     }
@@ -236,13 +254,27 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
             } => {
                 cancellations += 1;
                 if conversation_id != initial.conversation_id
-                    || ![
+                    || (![
                         "chat-chunk",
                         "chat-thinking-chunk",
                         "chat-tool-call",
                         "chat-model-error",
                     ]
                     .contains(&after_event.name.as_str())
+                        && !(case.target_version == 5
+                            && after_event.name == super::control::RETRY
+                            && after_event.occurrence == 1
+                            && after_event.fields.len() == 1
+                            && after_event
+                                .fields
+                                .get("correlation")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| {
+                                    case.records.iter().any(|r| {
+                                        r.correlation == id
+                                            && r.payload["operation"] == super::control::RETRY
+                                    })
+                                })))
                     || after_event.fields.is_empty()
                     || !(1..=10000).contains(&after_event.occurrence)
                     || (case.target_version == 1 && after_event.occurrence != 1)
@@ -251,7 +283,10 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                 }
             }
             RuntimeAction::Resume { request } => {
-                if case.target_version != 4 || request.conv_id != initial.conversation_id {
+                if case.target_version < 4
+                    || initial.approvals.is_none()
+                    || request.conv_id != initial.conversation_id
+                {
                     return Err(ReplayError::new("unsupported", "resume-action"));
                 }
                 super::control::validate_input(super::control::RESUME, &record.payload["request"])?;
@@ -298,11 +333,20 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                 let resume = requests
                     .get(record.correlation.as_str())
                     .is_some_and(|begin| begin.payload["operation"] == super::control::RESUME);
-                if case.target_version != 4
+                let cancelled_wait =
+                    requests
+                        .get(record.correlation.as_str())
+                        .is_some_and(|begin| {
+                            begin.payload["operation"] == super::control::RETRY
+                                && record.kind == "request.resolve"
+                                && record.payload["output"]["cancelled"] == true
+                        });
+                if case.target_version < 4
                     || !scheduled.insert(&record.record_id)
                     || step.request.is_some()
                     || step.assertion.is_some()
-                    || !(record.payload["event"] == super::control::APPROVAL
+                    || !(cancelled_wait
+                        || record.payload["event"] == super::control::APPROVAL
                         || (resume
                             && ["request.resolve", "request.reject", "event.deliver"]
                                 .contains(&record.kind.as_str())))
@@ -322,7 +366,11 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                 if record.kind != kind
                     || requests
                         .get(record.correlation.as_str())
-                        .is_some_and(|begin| begin.payload["operation"] == super::control::RESUME)
+                        .is_some_and(|begin| {
+                            begin.payload["operation"] == super::control::RESUME
+                                || (begin.payload["operation"] == super::control::RETRY
+                                    && record.payload["output"]["cancelled"] == true)
+                        })
                     || !scheduled.insert(&record.record_id)
                     || step.request.is_some()
                     || step.assertion.is_some()
@@ -447,7 +495,7 @@ impl Execution {
         if case.target_version >= 3 {
             session.enable_effects();
         }
-        if case.target_version == 4 {
+        if case.target_version >= 4 {
             session.controls().enable();
         }
         let initial = &case.initial;
@@ -525,6 +573,27 @@ impl Execution {
         config.model_retry.retry_count = initial.retry_count;
         config.model_retry.retry_delay_ms = initial.retry_delay_ms;
         config.model_retry.chat_queue.clear();
+        for queued in &initial.retry_models {
+            config.model_retry.chat_queue.push(DefaultModelBinding {
+                provider_id: "fault-replay".into(),
+                model: queued.model.clone(),
+            });
+            let provider = &mut config.providers[0];
+            if !provider.models.contains(&queued.model) {
+                provider.models.push(queued.model.clone());
+            }
+            provider
+                .model_reasoning_effort_enabled
+                .insert(queued.model.clone(), queued.supports_reasoning_effort);
+            provider
+                .model_vision_enabled
+                .insert(queued.model.clone(), queued.supports_vision);
+            if let Some(effort) = queued.reasoning_effort {
+                provider
+                    .model_reasoning_efforts
+                    .insert(queued.model.clone(), effort);
+            }
+        }
         let effects = Arc::new(Mutex::new(VecDeque::from(initial.effects.clone())));
         let effect_failure = Arc::new(Mutex::new(false));
         let mut registry = RuntimeToolRegistry::new();
@@ -737,7 +806,9 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
         code: None,
         assertions_passed: Vec::new(),
         steps_completed: 0,
-        coverage: if case.target_version == 4 {
+        coverage: if case.target_version == 5 {
+            "runtime-provider-effect-approval-retry-clock-and-persistence"
+        } else if case.target_version == 4 {
             "runtime-provider-effect-approval-and-persistence"
         } else if case.target_version == 3 {
             "runtime-provider-effect-and-persistence"
@@ -792,27 +863,37 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                             conversation_id,
                             after_event,
                         } => {
-                            let mut observed = 0;
-                            bounded(async {
-                                loop {
-                                    let event = execution
-                                        .events
-                                        .recv()
-                                        .await
-                                        .map_err(|_| failure("event-observation-gap"))?;
-                                    if event.name == after_event.name
-                                        && after_event.fields.iter().all(|(key, value)| {
-                                            event.payload.get(key) == Some(value)
-                                        })
-                                    {
-                                        observed += 1;
-                                        if observed == after_event.occurrence {
-                                            return Ok::<_, ReplayError>(());
+                            if after_event.name == super::control::RETRY {
+                                let gate = execution.session.controls().retry_gate();
+                                if gate
+                                    .as_ref()
+                                    .is_none_or(|gate| gate.fields != after_event.fields)
+                                {
+                                    return Err(failure("retry-cancel-gate"));
+                                }
+                            } else {
+                                let mut observed = 0;
+                                bounded(async {
+                                    loop {
+                                        let event = execution
+                                            .events
+                                            .recv()
+                                            .await
+                                            .map_err(|_| failure("event-observation-gap"))?;
+                                        if event.name == after_event.name
+                                            && after_event.fields.iter().all(|(key, value)| {
+                                                event.payload.get(key) == Some(value)
+                                            })
+                                        {
+                                            observed += 1;
+                                            if observed == after_event.occurrence {
+                                                return Ok::<_, ReplayError>(());
+                                            }
                                         }
                                     }
-                                }
-                            })
-                            .await??;
+                                })
+                                .await??;
+                            }
                             execution
                                 .runtime
                                 .facade()
@@ -857,7 +938,9 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                     execution.session.release(record)?;
                     if case.records.iter().any(|begin| {
                         begin.correlation == record.correlation
-                            && begin.payload["operation"] == super::control::HANDOFF
+                            && [super::control::HANDOFF, super::control::RETRY]
+                                .iter()
+                                .any(|operation| begin.payload["operation"] == *operation)
                     }) {
                         bounded(async {
                             while !execution.session.controls().observed(&record.record_id) {

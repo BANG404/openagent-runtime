@@ -8,6 +8,7 @@ pub(crate) mod control;
 pub(crate) mod effect;
 pub(crate) mod http;
 mod journal;
+pub(crate) mod retry;
 mod runner;
 pub(crate) mod session;
 pub use anchor::{read_runtime_anchor, AnchorCheckpoint, RuntimeAnchor};
@@ -16,7 +17,7 @@ pub use capture::{read_runtime_capture, RuntimeCapture, RuntimeCaptureManifest};
 pub use contract::{
     EventGate, ReplayAssertion, ReplayCase, ReplayReport, ReplayStep, RuntimeAction,
     RuntimeApprovalSettings, RuntimeCaptureProvenance, RuntimeInitial, RuntimeReplaySettings,
-    ScriptedEffect,
+    RuntimeRetryModel, ScriptedEffect,
 };
 pub use contract::{ModelHttpRequest, ModelHttpResponse, Record, RecordedHttpError, ReplayError};
 pub use control::RuntimeControlStatus;

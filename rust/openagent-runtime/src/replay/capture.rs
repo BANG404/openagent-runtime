@@ -312,7 +312,11 @@ impl ActiveCapture {
         if lifecycle.closed {
             return;
         }
-        let gate = self.gates.lock().unwrap().1.clone();
+        let gate = self
+            .session
+            .controls()
+            .retry_gate()
+            .or_else(|| self.gates.lock().unwrap().1.clone());
         match gate {
             Some(after_event) if lifecycle.running == 1 => self.session.record(
                 "action",
@@ -448,8 +452,10 @@ impl RuntimeCapture {
             || config.context_compaction_enabled
             || config.memory_retrieval_enabled
             || config.multi_agent_v2.enabled
-            || config.model_retry.retry_delay_ms != 0
-            || !config.model_retry.chat_queue.is_empty()
+            || config.model_retry.retry_count > 10
+            || config.model_retry.chat_queue.len() > 10
+            || (config.approval_mode == crate::config::ApprovalMode::Auto
+                && config.model_retry.retry_delay_ms != 0)
             || !config.model_retry.flash_queue.is_empty()
             || !config.automation_hooks.is_empty()
             || config.flash_agents.title.enabled
@@ -487,6 +493,24 @@ impl RuntimeCapture {
         .await?;
         drop(memory);
         let initial = RuntimeInitial {
+            retry_models: config
+                .model_retry
+                .chat_queue
+                .iter()
+                .map(|queued| {
+                    if queued.provider_id != binding.provider_id {
+                        return Err(ReplayError::new("unsupported", "capture-retry-provider"));
+                    }
+                    let agent = crate::config::agent_for_binding(&config, queued)
+                        .map_err(|_| error("capture-retry-binding"))?;
+                    Ok(RuntimeRetryModel {
+                        model: agent.model,
+                        reasoning_effort: agent.reasoning_effort,
+                        supports_reasoning_effort: agent.supports_reasoning_effort,
+                        supports_vision: agent.supports_vision,
+                    })
+                })
+                .collect::<Result<Vec<_>, ReplayError>>()?,
             approvals: if config.approval_mode == crate::config::ApprovalMode::Off {
                 None
             } else {
@@ -534,7 +558,7 @@ impl RuntimeCapture {
             model: binding.model.clone(),
             language: config.language.clone(),
             retry_count: config.model_retry.retry_count,
-            retry_delay_ms: 0,
+            retry_delay_ms: config.model_retry.retry_delay_ms,
             conversation_id: conversation.into(),
             anchor: Some(anchor),
             tools,
@@ -547,7 +571,9 @@ impl RuntimeCapture {
             return Err(error("capture-initial-budget"));
         }
         let journal = LiveModelCapture::start(&root, source_revision, true).await?;
-        let target_version = if initial.approvals.is_some() {
+        let target_version = if initial.retry_delay_ms != 0 || !initial.retry_models.is_empty() {
+            5
+        } else if initial.approvals.is_some() {
             4
         } else if initial.tools.is_empty() {
             2
@@ -557,7 +583,7 @@ impl RuntimeCapture {
         if target_version >= 3 {
             journal.session().enable_effects();
         }
-        if target_version == 4 {
+        if target_version >= 4 {
             journal.session().controls().enable();
         }
         let directory = journal.directory().to_owned();
@@ -774,7 +800,7 @@ pub async fn read_runtime_capture(
     let bytes = fixed_read(directory, "initial.json", 16 * 1024 * 1024).await?;
     if manifest.version != 1
         || manifest.session_id != model.session_id
-        || ![2, 3, 4].contains(&manifest.target_version)
+        || ![2, 3, 4, 5].contains(&manifest.target_version)
         || !manifest.runtime_replayable
         || manifest.source_revision != model.source_revision
         || manifest.journal_sha256 != model.journal_sha256
@@ -820,12 +846,15 @@ fn case_from_capture(
         });
     };
     for record in &records {
-        let resume_outcome = ["request.resolve", "request.reject"].contains(&record.kind.as_str())
+        let observed_outcome = ["request.resolve", "request.reject"]
+            .contains(&record.kind.as_str())
             && records.iter().any(|begin| {
                 begin.correlation == record.correlation
-                    && begin.payload["operation"] == super::control::RESUME
+                    && (begin.payload["operation"] == super::control::RESUME
+                        || (begin.payload["operation"] == super::control::RETRY
+                            && record.payload["output"]["cancelled"] == true))
             });
-        if resume_outcome {
+        if observed_outcome {
             add("await-observed", Some(record.record_id.clone()), None, None);
             continue;
         }

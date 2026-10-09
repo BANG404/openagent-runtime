@@ -184,10 +184,12 @@ consumer or invalidate that capability, never silently omit its requests.
 The private target uses the common version-1 fields `format_version`, `target`,
 `target_version`, `id`, `completeness`, `allowed_pending`, `initial`, `records`,
 `schedule` and `assertions`. `target` is `runtime`. Target schema version 1 is the
-existing empty-store model/effect profile; versions 2 through 4 require the bounded durable
+existing empty-store model/effect profile; versions 2 through 5 require the bounded durable
 anchor, explicit replay settings and private capture provenance. Version 3 replaces
 handwritten effect outcomes with automatically recorded, scheduled dispatch outcomes.
-Version 4 adds explicit approval settings and observed resume lifetimes. Unknown versions
+Version 4 adds explicit approval settings and observed resume lifetimes.
+Version 5 adds configured chat retry delays and same-provider retry bindings.
+Unknown versions
 or mismatched capabilities refuse validation; a version-1 case cannot smuggle an
 anchor into its empty-store profile.
 Record identity, producer sequence/epoch, monotonic offset, correlation and
@@ -204,7 +206,7 @@ The initial profiles contain only provider/model, locale, retry policy, qualifie
 conversation anchors/settings, tool definitions and scripted effect outcomes.
 It accepts one ordinary text submission with supplied message IDs and an
 optional canonical cancellation gated on an observed Runtime event. It currently
-supports OpenAI Responses and Ollama, zero retry delay, no attachments, quoted
+supports OpenAI Responses and Ollama, no attachments, quoted
 contexts, drafts or slash commands. Version 2 restores the qualified terminal
 history and branches into a new isolated store before entering the same facade;
 its input must reference the captured selected tip and matching branch head.
@@ -244,18 +246,40 @@ separate sanitized regression fixture.
 
 ## Qualification and remaining capture boundary
 
-### Retry clocks (proposed)
+### Retry clocks
 
-Retry waiting needs a scoped dependency used by the existing retry loop. Observe
-the distinct request sequence, attempt/binding, entered configured delay and
-its release/cancellation. The proposed replay scheduler acknowledges delay
-entry before releasing it or applying Stop. It never sleeps the captured wall
-time, sets delay to zero, patches Tokio's global clock, or fabricates a retry
-checkpoint. Record model-queue changes as distinct bindings and retain the
-canonical per-request budget reset. Ordinary completion, exhaustion, Stop before
-retry release and a tool result preceding a later failed request each require
-an actual captured trajectory and twenty independent replays. An uninstrumented
-internal race stays unsupported.
+The version-5 profile observes the existing chat retry loop after checkpoint
+rewind and durable failed-attempt reduction. `runtime.retry-wait` records the
+actual request sequence, failed attempt, budget, provider/model and configured
+delay. Its outcome records the canonical wait's cancellation result. Replay
+opens a one-shot timer at that same boundary. A scheduled elapsed timer only
+releases this dependency; the running command produces and verifies its own
+wait result. A cancelled wait outcome is `await-observed`: only ordinary Stop
+can produce it. The controller's active wait identity supplies Stop's producer
+gate, independent of UI broadcast delivery or wall-clock approximation.
+
+Unarmed waits use the existing Tokio sleep and watch cancellation. Offline
+waits never poll that ordinary future, sleep the captured wall time, zero the
+configured delay, patch Tokio's global clock or fabricate a checkpoint.
+Missing/changed waits, abandoned consumers, unused outcomes and a closed timer
+fail qualification. The task-local scope isolates the dependency per execution.
+Version 5 captures the explicit same-provider chat queue with each model's
+reasoning and vision settings. Current code still builds/deduplicates that
+queue and resets the retry budget per distinct provider request. Cross-provider
+queues refuse capture. Automatic approval with a nonzero delay refuses capture
+until the classifier's own retry clock is instrumented; its timer cannot be
+silently omitted from a complete recording.
+
+Qualification covers actual captured completion, exhaustion, Stop before retry
+release, a successful tool round followed by a later failed request, and a
+fallback-model transition, and retry followed by manual tool approval and
+successful resume. Each extracted case replays twenty times, including pairs
+executing concurrently in separate sessions, with
+independent terminal, retry and paired-tool assertions and unchanged source
+provider/effect counters. Wrong assertions, changed timer inputs and an omitted
+gate fail. A separate scoped test panics if offline replay polls the ordinary
+timer future, including a recorded 60-second delay released without waiting.
+These fixtures establish coverage, not historic affected-revision provenance.
 
 For every adapter, declare whether durable state, host-only ToolContext metadata,
 deferred mounts and external resource handles affect later behavior. Version 3
@@ -310,7 +334,7 @@ observer tests exclude registry contention and prove FIFO acquisition.
 
 A scoped tape alone is not a qualified desktop capture. Native arming,
 reload/consumer epochs, general persisted branch fixtures, expanded approval adapters, deterministic
-retry clocks, failure codecs beyond supported HTTP status, general tool-effect capture,
+classifier and cross-provider retry clocks, failure codecs beyond supported HTTP status, general tool-effect capture,
 resource denial and additional target capabilities remain separate required
 boundaries. The common host CLI already dispatches qualified Runtime cases to
 the current SDK source. The embedded controller qualifies nonempty anchors and

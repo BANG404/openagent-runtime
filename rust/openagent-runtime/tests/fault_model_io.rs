@@ -28,6 +28,325 @@ struct EchoArgs {
 }
 
 #[tokio::test]
+async fn controller_records_retry_clocks_cancellation_exhaustion_and_budget_reset() {
+    for profile in [
+        "complete",
+        "exhausted",
+        "cancel",
+        "tool-budget",
+        "fallback",
+        "approval",
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let count = calls.clone();
+        let observed_models = models.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let count = count.clone();
+            let models = observed_models.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                models
+                    .lock()
+                    .unwrap()
+                    .push(body["model"].as_str().unwrap().into());
+                if index == 1
+                    || (profile == "exhausted" && index == 2)
+                    || (profile == "tool-budget" && index == 3)
+                {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        "{\"error\":\"temporary\"}".into(),
+                    );
+                }
+                let wire = if ["tool-budget", "approval"].contains(&profile) && index == 2 {
+                    responses_wire(Some("call_fixed"))
+                } else {
+                    responses_wire(None)
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    wire,
+                )
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let mut settings = config(&origin, true, usize::from(profile != "fallback"));
+        settings.multi_agent_v2.enabled = false;
+        if profile == "approval" {
+            settings.approval_mode = ApprovalMode::Manual;
+        }
+        settings.model_retry.retry_delay_ms = if profile == "cancel" { 60_000 } else { 25 };
+        if profile == "fallback" {
+            settings.providers[0].models.push("fixture-fallback".into());
+            settings.model_retry.chat_queue.push(DefaultModelBinding {
+                provider_id: "recorded-provider".into(),
+                model: "fixture-fallback".into(),
+            });
+        }
+        let source = runtime(
+            settings,
+            effects.clone(),
+            root.path(),
+            workspace.path().to_str().unwrap(),
+        )
+        .await;
+        source.facade().submit_agent_input(request()).await.unwrap();
+        let tip = source
+            .facade()
+            .active_branch_tip("recorded-turn".into())
+            .await
+            .unwrap()
+            .unwrap();
+        source
+            .facade()
+            .create_branch(
+                "clock-branch".into(),
+                "recorded-turn".into(),
+                None,
+                Some(tip.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        source
+            .facade()
+            .set_branch_head("clock-branch".into(), tip.clone())
+            .await
+            .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let capture = RuntimeCapture::start(
+            source.clone(),
+            journal_root.path(),
+            "recorded-turn",
+            &"3".repeat(40),
+            true,
+        )
+        .await
+        .unwrap();
+        let directory = capture.directory().to_owned();
+        let mut input = request();
+        input.parent_checkpoint_id = Some(tip);
+        input.branch_id = Some("clock-branch".into());
+        input.user_message_id = Some("clock-user".into());
+        input.assistant_message_id = Some("clock-assistant".into());
+        let facade = source.facade();
+        let run = tokio::spawn(async move { facade.submit_agent_input(input).await });
+        if profile == "cancel" {
+            wait_observed(|| capture.control_status().retry_wait_active).await;
+            source
+                .facade()
+                .cancel_conversation("recorded-turn".into())
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(std::time::Duration::from_secs(20), run)
+            .await
+            .unwrap()
+            .unwrap();
+        result.unwrap();
+        if profile == "approval" {
+            source
+                .facade()
+                .resume_interrupt(openagent_runtime::ResumeInterruptRequest {
+                    conv_id: "recorded-turn".into(),
+                    interrupt_id: "fc_fixed".into(),
+                    response: json!({"values":{"approved":true}}).to_string(),
+                    branch_id: Some("clock-branch".into()),
+                    assistant_message_id: "clock-resumed".into(),
+                    model_binding: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(capture.finish().await.unwrap().target_version, 5);
+        let expected_calls = if profile == "cancel" {
+            2
+        } else if profile == "tool-budget" {
+            5
+        } else if profile == "approval" {
+            4
+        } else {
+            3
+        };
+        let expected_tools = usize::from(["tool-budget", "approval"].contains(&profile));
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(effects.load(Ordering::SeqCst), expected_tools);
+        let phase = match profile {
+            "exhausted" => "final_failed",
+            "cancel" => "final_cancelled",
+            _ => "final_completed",
+        };
+        let assertions = vec![
+            ReplayAssertion {
+                id: "terminal".into(),
+                path: vec!["phase".into()],
+                equals: json!(phase),
+            },
+            ReplayAssertion {
+                id: "retry-budget".into(),
+                path: vec!["retry_records".into()],
+                equals: json!(if profile == "tool-budget" { 2 } else { 1 }),
+            },
+            ReplayAssertion {
+                id: "one-effect".into(),
+                path: vec!["tool_call_count".into()],
+                equals: json!(expected_tools),
+            },
+            ReplayAssertion {
+                id: "one-result".into(),
+                path: vec!["tool_result_count".into()],
+                equals: json!(expected_tools),
+            },
+            ReplayAssertion {
+                id: "paired".into(),
+                path: vec!["paired_tool_results".into()],
+                equals: json!(true),
+            },
+            ReplayAssertion {
+                id: "failure-record".into(),
+                path: vec!["errors".into()],
+                equals: json!(usize::from(profile == "exhausted")),
+            },
+            ReplayAssertion {
+                id: "cancel-record".into(),
+                path: vec!["interruptions".into()],
+                equals: json!(usize::from(profile == "cancel")),
+            },
+            ReplayAssertion {
+                id: "logical-turn".into(),
+                path: vec!["turn_response_message_id".into()],
+                equals: json!("clock-assistant"),
+            },
+        ];
+        let label = format!("retry-clock-{profile}");
+        let case = read_runtime_capture(&directory, &label, assertions)
+            .await
+            .unwrap();
+        let waits: Vec<_> = case
+            .records
+            .iter()
+            .filter(|r| r.payload["operation"] == "runtime.retry-wait")
+            .collect();
+        assert_eq!(waits.len(), if profile == "tool-budget" { 2 } else { 1 });
+        if profile == "tool-budget" {
+            assert_eq!(waits[0].payload["input"]["attempt"], 1);
+            assert_eq!(waits[1].payload["input"]["attempt"], 1);
+            assert!(
+                waits[1].payload["input"]["request_sequence"]
+                    .as_i64()
+                    .unwrap()
+                    > waits[0].payload["input"]["request_sequence"]
+                        .as_i64()
+                        .unwrap()
+            );
+        }
+        if profile == "fallback" {
+            assert_eq!(models.lock().unwrap().last().unwrap(), "fixture-fallback");
+            assert_eq!(case.initial.retry_models[0].model, "fixture-fallback");
+        }
+        save_evidence(&label, &case, root.path()).await;
+        save_capture_evidence(&case, &directory).await;
+        for _ in 0..10 {
+            let (first, second) = tokio::join!(run_case(&case), run_case(&case));
+            for report in [first, second] {
+                assert_eq!(report.status, "passed", "{profile}: {report:?}");
+            }
+        }
+        let mut wrong = case.clone();
+        wrong.assertions[0].equals = json!("interrupted");
+        assert_eq!(run_case(&wrong).await.status, "assertion_failed");
+        let mut changed = case.clone();
+        let wait = changed
+            .records
+            .iter_mut()
+            .find(|r| r.payload["operation"] == "runtime.retry-wait")
+            .unwrap();
+        wait.payload["input"]["delay_ms"] = json!(26);
+        assert_eq!(run_case(&changed).await.status, "runner_failed");
+        let mut missing = case.clone();
+        missing
+            .schedule
+            .retain(|step| step.request.as_deref() != Some(&waits[0].correlation));
+        let mut previous = None;
+        for step in &mut missing.schedule {
+            step.after = previous.into_iter().collect();
+            previous = Some(step.step.clone());
+        }
+        let report = run_case(&missing).await;
+        assert!(matches!(
+            report.code.as_deref(),
+            Some("unscheduled-request" | "schedule-operation")
+        ));
+        if profile == "cancel" {
+            let mut injected = case.clone();
+            let outcome = case
+                .records
+                .iter()
+                .find(|r| r.payload["output"]["cancelled"] == true)
+                .unwrap();
+            injected
+                .schedule
+                .iter_mut()
+                .find(|s| s.record.as_deref() == Some(&outcome.record_id))
+                .unwrap()
+                .r#do = "resolve".into();
+            let report = run_case(&injected).await;
+            assert_eq!(report.code.as_deref(), Some("schedule-operation"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(effects.load(Ordering::SeqCst), expected_tools);
+        if profile == "complete" {
+            {
+                let mut config = source.state().config.lock().await;
+                config.approval_mode = ApprovalMode::Auto;
+                config.flash_agents.tool_approval.enabled = true;
+            }
+            let result = RuntimeCapture::start(
+                source.clone(),
+                journal_root.path(),
+                "recorded-turn",
+                &"3".repeat(40),
+                true,
+            )
+            .await;
+            assert_eq!(result.err().unwrap().code, "capture-runtime-profile");
+            {
+                let mut config = source.state().config.lock().await;
+                config.approval_mode = ApprovalMode::Off;
+                config.flash_agents.tool_approval.enabled = false;
+                let mut foreign = config.providers[0].clone();
+                foreign.id = "foreign-provider".into();
+                config.providers.push(foreign);
+                config.model_retry.chat_queue.push(DefaultModelBinding {
+                    provider_id: "foreign-provider".into(),
+                    model: "fixture-model".into(),
+                });
+            }
+            let result = RuntimeCapture::start(
+                source.clone(),
+                journal_root.path(),
+                "recorded-turn",
+                &"3".repeat(40),
+                true,
+            )
+            .await;
+            assert_eq!(result.err().unwrap().code, "capture-retry-provider");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn controller_records_approval_allow_deny_and_duplicate_replies() {
     for (approved, duplicate, early, incomplete, unsupported_reply) in [
         (true, false, false, false, false),
@@ -1900,6 +2219,7 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
         completeness: "full".into(),
         allowed_pending: vec![],
         initial: RuntimeInitial {
+            retry_models: vec![],
             approvals: None,
             anchor: None,
             settings: None,
