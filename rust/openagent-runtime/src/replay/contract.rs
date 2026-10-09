@@ -225,6 +225,12 @@ pub(crate) fn validate_error(error: &RecordedHttpError) -> Result<(), ReplayErro
 /// Prove producer order, causal references, exactly one outcome/closure and
 /// bounded wire payloads before any replay can run or capture can be exported.
 pub(crate) fn validate_records(records: &[Record]) -> Result<(), ReplayError> {
+    validate_records_boundary(records, true)
+}
+pub(super) fn validate_prefix(records: &[Record]) -> Result<(), ReplayError> {
+    validate_records_boundary(records, false)
+}
+fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result<(), ReplayError> {
     if records.len() > 10000 {
         return Err(ReplayError::new("invalid_case", "record-budget"));
     }
@@ -370,7 +376,7 @@ pub(crate) fn validate_records(records: &[Record]) -> Result<(), ReplayError> {
         }
     }
     for (_, (_, closed, body)) in requests {
-        if !closed {
+        if require_closed && !closed {
             return Err(ReplayError::new(
                 "capture_incomplete",
                 "unclosed-model-request",

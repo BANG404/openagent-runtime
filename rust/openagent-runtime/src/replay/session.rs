@@ -57,6 +57,9 @@ struct State {
     request_count: u64,
     started: Instant,
     sticky: Option<ReplayError>,
+    journal: Option<super::journal::JournalSink>,
+    journal_sent: usize,
+    frozen: bool,
 }
 
 /// One scoped model consumer. Payloads remain private; reports contain only codes.
@@ -137,11 +140,18 @@ impl ModelIoSession {
             request_count: 0,
             started: Instant::now(),
             sticky: None,
+            journal: None,
+            journal_sent: 0,
+            frozen: false,
         })))
     }
     pub fn records(&self) -> Result<Vec<Record>, ReplayError> {
         let state = self.0.lock().unwrap();
         if !state.reasons.is_empty()
+            || state
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.failed())
             || matches!(&state.mode, Mode::Capture { pending } if !pending.is_empty())
         {
             return Err(ReplayError::new(
@@ -156,7 +166,83 @@ impl ModelIoSession {
         self.0.lock().unwrap().reasons.iter().cloned().collect()
     }
     pub fn invalidate(&self, code: &str) {
-        self.0.lock().unwrap().reasons.insert(code.to_string());
+        let mut state = self.0.lock().unwrap();
+        if state.frozen {
+            return;
+        }
+        state.reasons.insert(code.to_string());
+        if let Some(journal) = &state.journal {
+            journal.invalidate(code);
+        }
+    }
+    pub(super) fn attach_journal(
+        &self,
+        journal: super::journal::JournalSink,
+    ) -> Result<(), ReplayError> {
+        let mut state = self.0.lock().unwrap();
+        if !matches!(&state.mode, Mode::Capture { pending } if pending.is_empty())
+            || !state.records.is_empty()
+            || state.journal.is_some()
+            || state.frozen
+        {
+            return Err(ReplayError::new("unsupported", "journal-attach-boundary"));
+        }
+        state.journal = Some(journal);
+        Ok(())
+    }
+    pub(super) fn freeze_capture(&self) -> Result<(usize, u64), ReplayError> {
+        let mut state = self.0.lock().unwrap();
+        if !matches!(&state.mode, Mode::Capture { pending } if pending.is_empty())
+            || !state.reasons.is_empty()
+            || state
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.failed())
+        {
+            return Err(ReplayError::new(
+                "capture_incomplete",
+                "model-capture-incomplete",
+            ));
+        }
+        validate_records(&state.records)?;
+        Self::flush_journal(&mut state, true);
+        if !state.reasons.is_empty() {
+            return Err(ReplayError::new(
+                "capture_incomplete",
+                "journal-queue-failed",
+            ));
+        }
+        state.frozen = true;
+        Ok((
+            state.records.len(),
+            state.records.last().map_or(0, |record| record.seq),
+        ))
+    }
+    fn flush_journal(state: &mut State, all_admitted: bool) {
+        let Some(journal) = &state.journal else {
+            return;
+        };
+        if !state.reasons.is_empty() {
+            return;
+        }
+        while let Some(record) = state.records.get(state.journal_sent) {
+            // A key can span raw chunks. Admit the complete observed wire body
+            // before any chunk enters persistent storage; retain causal order
+            // by holding every later record behind this boundary.
+            if !all_admitted
+                && record.payload["event"]
+                    .as_str()
+                    .is_some_and(|event| event.starts_with("model.http."))
+            {
+                break;
+            }
+            if let Err(error) = journal.append(record) {
+                state.reasons.insert(error.code.into());
+                journal.invalidate(error.code);
+                break;
+            }
+            state.journal_sent += 1;
+        }
     }
     pub(crate) fn fail(&self, code: &'static str) {
         self.0
@@ -170,11 +256,15 @@ impl ModelIoSession {
     }
     pub(crate) fn record(&self, kind: &str, correlation: &str, payload: Value) {
         let mut state = self.0.lock().unwrap();
-        if !matches!(state.mode, Mode::Capture { .. }) || !state.reasons.is_empty() {
+        if !matches!(state.mode, Mode::Capture { .. }) || !state.reasons.is_empty() || state.frozen
+        {
             return;
         }
         if let Err(error) = admit_json(&payload, 0) {
             state.reasons.insert(error.code.into());
+            if let Some(journal) = &state.journal {
+                journal.invalidate(error.code);
+            }
             return;
         }
         let encoded = serde_json::to_vec(&payload).unwrap();
@@ -183,6 +273,9 @@ impl ModelIoSession {
             || state.records.len() >= 10000
         {
             state.reasons.insert("capture-budget-exceeded".into());
+            if let Some(journal) = &state.journal {
+                journal.invalidate("capture-budget-exceeded");
+            }
             return;
         }
         state.bytes += encoded.len();
@@ -206,14 +299,17 @@ impl ModelIoSession {
             monotonic_offset_us: offset,
             payload,
         });
+        Self::flush_journal(&mut state, false);
     }
     pub(crate) fn capture_begin(&self, request: &ModelHttpRequest) -> String {
         let id = {
             let mut state = self.0.lock().unwrap();
             state.request_count += 1;
             let id = format!("http-{}", state.request_count);
-            if let Mode::Capture { pending } = &mut state.mode {
-                pending.insert(id.clone());
+            if !state.frozen {
+                if let Mode::Capture { pending } = &mut state.mode {
+                    pending.insert(id.clone());
+                }
             }
             id
         };
@@ -234,8 +330,23 @@ impl ModelIoSession {
         id
     }
     pub(crate) fn close_capture(&self, correlation: &str) {
-        if let Mode::Capture { pending } = &mut self.0.lock().unwrap().mode {
+        let mut state = self.0.lock().unwrap();
+        if let Mode::Capture { pending } = &mut state.mode {
             pending.remove(correlation);
+        }
+        if state.journal.is_some()
+            && state.reasons.is_empty()
+            && matches!(&state.mode, Mode::Capture { pending } if pending.is_empty())
+        {
+            match validate_records(&state.records) {
+                Ok(()) => Self::flush_journal(&mut state, true),
+                Err(error) => {
+                    state.reasons.insert(error.code.into());
+                    if let Some(journal) = &state.journal {
+                        journal.invalidate(error.code);
+                    }
+                }
+            }
         }
     }
     pub(crate) fn begin_replay(&self, input: &ModelHttpRequest) -> Result<Reply, ReplayError> {

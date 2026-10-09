@@ -5,8 +5,8 @@ use openagent_runtime::{
     checkpoint::{CheckpointPhase, SerializableContent},
     config::{ApprovalMode, Config, DefaultModelBinding, OpenAiApiMode, ProviderConfig},
     replay::{
-        run_case, scope_model_io, EventGate, ModelIoSession, Record, ReplayAssertion, ReplayCase,
-        ReplayStep, RuntimeAction, RuntimeInitial,
+        run_case, scope_model_io, EventGate, LiveModelCapture, ModelIoSession, Record,
+        ReplayAssertion, ReplayCase, ReplayStep, RuntimeAction, RuntimeInitial,
     },
     AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, RuntimeTool,
     RuntimeToolContext, RuntimeToolRegistry,
@@ -468,7 +468,11 @@ async fn real_protocol_failure_rewinds_and_replays_tools_without_repeating_the_e
         workspace.path().to_str().unwrap(),
     )
     .await;
-    let capture = ModelIoSession::capture(true).unwrap();
+    let journal_root = tempfile::tempdir().unwrap();
+    let live_capture = LiveModelCapture::start(journal_root.path(), &"1".repeat(40), true)
+        .await
+        .unwrap();
+    let capture = live_capture.session();
     scope_model_io(
         capture.clone(),
         source.facade().submit_agent_input(request()),
@@ -486,7 +490,12 @@ async fn real_protocol_failure_rewinds_and_replays_tools_without_repeating_the_e
         3,
         "rewound request plus valid tool follow-up"
     );
-    let records = capture.records().unwrap();
+    let directory = live_capture.directory().to_owned();
+    live_capture.finish().await.unwrap();
+    let (_, records) = openagent_runtime::replay::read_model_capture(&directory)
+        .await
+        .unwrap();
+    assert_eq!(records, capture.records().unwrap());
     let mut case = extracted_case(&records, true, false);
     case.initial.provider = "openai".into();
     let tip = source
@@ -588,7 +597,11 @@ async fn real_runtime_completion_and_http_retry_replay_without_provider_io() {
             workspace,
         )
         .await;
-        let capture = ModelIoSession::capture(true).unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let live_capture = LiveModelCapture::start(journal_root.path(), &"1".repeat(40), true)
+            .await
+            .unwrap();
+        let capture = live_capture.session();
         scope_model_io(
             capture.clone(),
             source.facade().submit_agent_input(request()),
@@ -596,7 +609,15 @@ async fn real_runtime_completion_and_http_retry_replay_without_provider_io() {
         .await
         .unwrap();
         assert_persisted(&source, CheckpointPhase::FinalCompleted, "hello", false).await;
-        let records = capture.records().expect("complete real boundary recording");
+        let directory = live_capture.directory().to_owned();
+        live_capture.finish().await.unwrap();
+        let (_, records) = openagent_runtime::replay::read_model_capture(&directory)
+            .await
+            .unwrap();
+        assert_eq!(
+            records,
+            capture.records().expect("complete real boundary recording")
+        );
         let case = extracted_case(&records, retry, false);
         save_evidence(
             if retry { "http-retry" } else { "completion" },
@@ -716,7 +737,11 @@ async fn real_partial_stream_stop_replays_canonical_cancellation_and_durable_not
         workspace,
     )
     .await;
-    let capture = ModelIoSession::capture(true).unwrap();
+    let journal_root = tempfile::tempdir().unwrap();
+    let live_capture = LiveModelCapture::start(journal_root.path(), &"1".repeat(40), true)
+        .await
+        .unwrap();
+    let capture = live_capture.session();
     let session = capture.clone();
     let facade = source.facade();
     let mut events = source.subscribe();
@@ -741,7 +766,12 @@ async fn real_partial_stream_stop_replays_canonical_cancellation_and_durable_not
         .unwrap();
     run.await.unwrap().unwrap();
     assert_persisted(&source, CheckpointPhase::FinalCancelled, "partial", true).await;
-    let records = capture.records().unwrap();
+    let directory = live_capture.directory().to_owned();
+    live_capture.finish().await.unwrap();
+    let (_, records) = openagent_runtime::replay::read_model_capture(&directory)
+        .await
+        .unwrap();
+    assert_eq!(records, capture.records().unwrap());
     save_evidence(
         "cancel",
         &extracted_case(&records, false, true),

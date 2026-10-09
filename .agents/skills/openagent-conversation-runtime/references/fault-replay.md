@@ -35,6 +35,38 @@ model tape cannot invent a durable execution anchor or observed user actions.
 This exporter is a final snapshot sealer, not the required live async producer
 journal. A crash before sealing has no durable model tape.
 
+`LiveModelCapture::start(existing_private_root, source_revision, true)` arms a
+bounded async journal before entering `scope_model_io(capture.session(), turn)`.
+The observer uses nonblocking admission to a 10,000-record / 16 MiB queue; the
+session retains the existing 10,000-record / 128 MiB boundary. Queue overflow,
+writer failure and unsupported capture inputs invalidate the session. The
+worker writes and syncs records, then atomically publishes `watermark.json` with
+its actual committed sequence, byte length and SHA-256. No observer callback
+awaits file IO. Status and `failure.json` contain bounded reason codes and loss
+counts, never private payloads. A source revision is supplied by the caller;
+fixture revisions are not proof of incident provenance.
+
+Raw model chunks stay in the bounded observation buffer until all outstanding
+model consumers close and the joined bodies pass credential admission. Every
+later record waits behind those chunks so the journal preserves producer order.
+Request/context/header prefixes can be durable while a stream remains open;
+process loss cannot imply that its omitted wire bytes were captured. `finish`
+freezes an idle validated observer, drains the actual writer within five seconds,
+verifies hash and watermark, and publishes completion only after successful
+drain. Dropping the owner before atomic publication or an open consumer prevents
+complete qualification. Atomic publication and owner cancellation share one
+decision boundary; a completed commit remains a complete tape.
+A failed journal remains diagnostic evidence and is never overwritten by a new
+session. Private directory/file permissions match the snapshot sealer.
+
+`read_model_journal_prefix` is read-only diagnostic salvage. It validates the
+manifest/version and exact watermark prefix, ignores an uncommitted tail and
+rejects changed committed bytes. It permits open request prefixes but cannot
+make them full model tapes or Runtime cases. `read_model_capture` still requires
+finalization and refuses a failure marker. Live model journals retain
+`runtime_replayable: false` until user actions and durable execution anchors are
+qualified by a capture controller.
+
 The date/offset on submitted messages and external prompt context (memory,
 workspace branch and discovered skills) are observed at existing dependency
 boundaries. Offline replay supplies these observed facts while current code
@@ -101,7 +133,8 @@ separate sanitized regression fixture.
 ## Qualification and remaining capture boundary
 
 `tests/fault_model_io.rs` records real loopback provider responses through the
-actual observer and canonical Runtime. It covers completion, HTTP rejection and
+actual live journal and canonical Runtime. It reads the persisted admitted tape
+back before deriving and replaying cases. It covers completion, HTTP rejection and
 retry, partial output followed by Stop, protocol rewind and scripted tool effects.
 Replay uses a live sentinel server or unreachable origin to prove zero provider
 calls and never executes the original effect callback. Each accepted trajectory
@@ -110,10 +143,12 @@ through the actual compatibility layer and Rig decoder, asserting restored late
 tool arguments independently.
 
 A scoped tape alone is not a qualified desktop capture. Native arming, a
-consistent nonempty durable anchor, bounded async journal/hash finalization,
+consistent nonempty durable anchor, capture-controller lifecycle,
 reload/consumer epochs, persisted branch fixtures, approval/resume, deterministic
 retry clocks, failure codecs beyond supported HTTP status, tool-effect capture,
-resource denial and target dispatch remain separate required boundaries. Do not
+resource denial and additional target capabilities remain separate required
+boundaries. The common host CLI already dispatches qualified Runtime cases to
+the current SDK source. Do not
 claim any of them from a passing model replay. Keep the complete original
 recording when minimizing a case; historic regression qualification additionally
 requires the same independent assertion to fail on the affected revision.

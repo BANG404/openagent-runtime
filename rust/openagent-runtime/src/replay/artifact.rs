@@ -29,7 +29,11 @@ pub struct ModelCaptureManifest {
 fn error(status: &'static str, code: &'static str) -> ReplayError {
     ReplayError::new(status, code)
 }
-async fn fixed_read(directory: &Path, name: &str, limit: u64) -> Result<Vec<u8>, ReplayError> {
+pub(super) async fn fixed_read(
+    directory: &Path,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, ReplayError> {
     let path = directory.join(name);
     let metadata = tokio::fs::symlink_metadata(&path)
         .await
@@ -50,7 +54,7 @@ async fn fixed_read(directory: &Path, name: &str, limit: u64) -> Result<Vec<u8>,
     }
     Ok(bytes)
 }
-async fn canonical_directory(path: &Path) -> Result<PathBuf, ReplayError> {
+pub(super) async fn canonical_directory(path: &Path) -> Result<PathBuf, ReplayError> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|_| error("invalid_case", "capture-directory"))?;
@@ -72,7 +76,7 @@ async fn canonical_directory(path: &Path) -> Result<PathBuf, ReplayError> {
         .await
         .map_err(|_| error("invalid_case", "capture-directory"))
 }
-async fn private_create(path: &Path) -> Result<tokio::fs::File, ReplayError> {
+pub(super) async fn private_create(path: &Path) -> Result<tokio::fs::File, ReplayError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -191,6 +195,12 @@ pub async fn read_model_capture(
     directory: &Path,
 ) -> Result<(ModelCaptureManifest, Vec<Record>), ReplayError> {
     let directory = canonical_directory(directory).await?;
+    if tokio::fs::try_exists(directory.join("failure.json"))
+        .await
+        .map_err(|_| error("invalid_case", "capture-failure-marker"))?
+    {
+        return Err(error("capture_incomplete", "capture-failed"));
+    }
     let manifest: ModelCaptureManifest =
         serde_json::from_slice(&fixed_read(&directory, "finalized.json", 16 * 1024 * 1024).await?)
             .map_err(|_| error("invalid_case", "capture-manifest"))?;
