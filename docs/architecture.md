@@ -4,6 +4,32 @@ OpenAgent exposes one application contract through multiple transports. A
 frontend selects a transport once and calls `OpenAgentClient`; product code does
 not select Tauri commands, HTTP routes, or event sources.
 
+## Release footprint
+
+The SDK workspace owns the standalone Runtime's release profile; the desktop
+shell's Cargo profile does not apply to this independent build. Release builds
+use size optimization, ThinLTO, one codegen unit and stripped symbols. Keep
+panic unwinding: Tokio must continue converting a failed task into a `JoinError`
+instead of aborting the entire supervised process. ThinLTO bounds linking cost
+while allowing optimization across Rust crates. Prebuilt native libraries are
+not rebuilt or optimized by Rust LTO.
+
+Embedding inference loads the verified local model through
+`TextEmbedding::try_new_from_user_defined`. Disable fastembed's default
+Hugging Face download features; `openagent-app` remains the single owner of
+resource downloads, provenance, checksums and installation. Retain the static
+ONNX Runtime dependency and the existing model identity and vectors.
+
+Measure changes with `cargo build --locked --release -p openagent-server` on
+the same SDK revision, target and toolchain before and after optimization. Use
+isolated build output and preserve the baseline executable before rebuilding.
+Compare both executable bytes and identically compressed bytes: executable size
+alone does not establish installer savings. Validate the optimized release with
+isolated desktop bootstrap/startup/shutdown and real bundled-model inference
+through the authenticated plugin HTTP scenario documented in
+[plugin-embedding.md](plugin-embedding.md). Cargo's test harness retains its own
+panic strategy; do not use a debug test alone to qualify release packaging.
+
 ## Layers
 
 | Layer | Location | Responsibility |
