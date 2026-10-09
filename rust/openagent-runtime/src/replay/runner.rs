@@ -16,7 +16,12 @@ use std::{
 };
 
 pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
-    if case.format_version != 1 || case.target_version != 1 {
+    if case.format_version != 1
+        || ![1, 2].contains(&case.target_version)
+        || (case.target_version == 2) != case.initial.anchor.is_some()
+        || (case.target_version == 2) != case.initial.settings.is_some()
+        || (case.target_version == 2) != case.provenance.is_some()
+    {
         return Err(ReplayError::new("unsupported", "case-version"));
     }
     if case.target != "runtime" {
@@ -40,6 +45,30 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     }
     admit_json(&serde_json::to_value(case).expect("case JSON"), 0)?;
     let initial = &case.initial;
+    if let Some(provenance) = &case.provenance {
+        if provenance.source_revision.len() != 40
+            || !provenance
+                .source_revision
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || uuid::Uuid::parse_str(&provenance.session_id).is_err()
+            || [&provenance.initial_sha256, &provenance.journal_sha256]
+                .iter()
+                .any(|hash| hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(ReplayError::new("invalid_case", "capture-provenance"));
+        }
+    }
+    if initial
+        .settings
+        .as_ref()
+        .is_some_and(|settings| !(1..=1000).contains(&settings.agent_max_turns))
+    {
+        return Err(ReplayError::new("unsupported", "runtime-settings"));
+    }
+    if let Some(anchor) = &initial.anchor {
+        anchor.validate(&initial.conversation_id)?;
+    }
     if !["openai", "ollama"].contains(&initial.provider.as_str())
         || initial.model.is_empty()
         || !["zh", "en"].contains(&initial.language.as_str())
@@ -131,8 +160,13 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                     || !openagent_protocol::extract_mentions(&input.text).is_empty()
                     || input.text.starts_with('/')
                     || input.text.trim().is_empty()
-                    || input.parent_checkpoint_id.is_some()
-                    || input.branch_id.is_some()
+                    || match &initial.anchor {
+                        Some(anchor) => !anchor.permits_parent(
+                            input.parent_checkpoint_id.as_deref(),
+                            input.branch_id.as_deref(),
+                        ),
+                        None => input.parent_checkpoint_id.is_some() || input.branch_id.is_some(),
+                    }
                     || !input.attachments.is_empty()
                     || !input.contexts.is_empty()
                     || input.model_binding.is_some()
@@ -159,6 +193,8 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                     ]
                     .contains(&after_event.name.as_str())
                     || after_event.fields.is_empty()
+                    || !(1..=10000).contains(&after_event.occurrence)
+                    || (case.target_version == 1 && after_event.occurrence != 1)
                 {
                     return Err(ReplayError::new("unsupported", "cancel-gate"));
                 }
@@ -344,6 +380,23 @@ impl Execution {
             model: initial.model.clone(),
         };
         config.defaults.chat_model = binding.clone();
+        if let Some(settings) = &initial.settings {
+            config.multi_agent_v2.enabled = false;
+            config.agent_turn_limit_enabled = settings.agent_turn_limit_enabled;
+            config.agent_max_turns = settings.agent_max_turns;
+            let provider = &mut config.providers[0];
+            provider
+                .model_reasoning_effort_enabled
+                .insert(initial.model.clone(), settings.supports_reasoning_effort);
+            provider
+                .model_vision_enabled
+                .insert(initial.model.clone(), settings.supports_vision);
+            if let Some(effort) = settings.reasoning_effort {
+                provider
+                    .model_reasoning_efforts
+                    .insert(initial.model.clone(), effort);
+            }
+        }
         config.defaults.flash_model = binding;
         config.language = initial.language.clone();
         config.approval_mode = ApprovalMode::Off;
@@ -412,6 +465,15 @@ impl Execution {
             .await
             .map_err(|_| failure("conversation-anchor"))?;
         let events = runtime.subscribe();
+        if let Some(anchor) = &initial.anchor {
+            let memory = runtime.state().conversation_memory.lock().await;
+            anchor
+                .restore(
+                    memory.as_ref().ok_or_else(|| failure("anchor-store"))?,
+                    &initial.conversation_id,
+                )
+                .await?;
+        }
         Ok(Self {
             session,
             runtime,
@@ -555,6 +617,7 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                             conversation_id,
                             after_event,
                         } => {
+                            let mut observed = 0;
                             bounded(async {
                                 loop {
                                     let event = execution
@@ -567,7 +630,10 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                                             event.payload.get(key) == Some(value)
                                         })
                                     {
-                                        return Ok::<_, ReplayError>(());
+                                        observed += 1;
+                                        if observed == after_event.occurrence {
+                                            return Ok::<_, ReplayError>(());
+                                        }
                                     }
                                 }
                             })

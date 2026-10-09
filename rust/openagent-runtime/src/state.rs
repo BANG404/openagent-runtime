@@ -316,6 +316,7 @@ pub struct AppState {
     /// events to their clients.
     pub event_bus: RuntimeEventBus,
     pub events: RuntimeEventEmitter,
+    pub(crate) fault_captures: crate::replay::capture::CaptureRegistry,
     pub config: Arc<Mutex<Config>>,
     /// Completion backends supplied by an embedding host, keyed by configured
     /// provider ID. Registered backends take precedence over built-in provider
@@ -412,8 +413,14 @@ impl AppState {
         process_sandbox: Option<SharedProcessSandbox>,
         agent_plugin_roots: Option<AgentPluginRoots>,
     ) -> Self {
+        let fault_captures = crate::replay::capture::CaptureRegistry::default();
+        let events = RuntimeEventEmitter::new(Arc::new(crate::replay::capture::CaptureEventSink {
+            bus: event_bus.clone(),
+            registry: fault_captures.clone(),
+        }));
         AppState {
-            events: event_bus.emitter(),
+            events,
+            fault_captures,
             event_bus,
             config,
             model_backends,

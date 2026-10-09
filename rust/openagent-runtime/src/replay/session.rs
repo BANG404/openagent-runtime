@@ -84,6 +84,12 @@ impl ModelIoSession {
         }))
     }
     pub fn replay(records: &[Record]) -> Result<Self, ReplayError> {
+        if records.iter().any(|record| record.kind == "action") {
+            return Err(ReplayError::new(
+                "unsupported",
+                "runtime-actions-require-case",
+            ));
+        }
         validate_records(records)?;
         let mut begins = VecDeque::new();
         for record in records {
@@ -286,6 +292,13 @@ impl ModelIoSession {
             .iter()
             .rev()
             .find(|r| r.correlation == correlation)
+            .or_else(|| {
+                state
+                    .records
+                    .iter()
+                    .rev()
+                    .find(|record| record.kind == "action")
+            })
             .map(|r| vec![r.record_id.clone()])
             .unwrap_or_default();
         state.records.push(Record {

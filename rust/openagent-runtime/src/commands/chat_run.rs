@@ -303,6 +303,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .map_err(|_| "A chat run is already active for this conversation".to_string())?
     };
     // Package control input cannot abandon approval or restart a stopped run.
+    if let Some(capture) = state.fault_captures.get(&conv_id) {
+        capture.validate_execution_cut(state).await;
+    }
     // Inspect the selected branch under the ordinary conversation run guard.
     if (run_profile.plugin_owned && run_profile.plugin_message.is_some())
         || run_profile.control_tag.is_some()
@@ -886,6 +889,13 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .get_tool_defs(None)
         .await
         .unwrap_or_default();
+    // Canonical composition always advertises the deferred loader, even with
+    // an empty catalog. Capture admits that descriptor, not tool execution.
+    if tool_defs.iter().any(|tool| tool.name != "load_tool") {
+        state
+            .fault_captures
+            .invalidate(&conv_id, "capture-tool-registry-changed");
+    }
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
@@ -1566,6 +1576,9 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .and_then(|turn| turn.duration_ms)
         .unwrap_or(-1);
     let terminal_ready_at = std::time::Instant::now();
+    if let Some(capture) = state.fault_captures.get(&conv_id) {
+        capture.commit_terminal(&emitted_checkpoint_id);
+    }
     tracing::info!(
         target: "openagent::app",
         parent: None,

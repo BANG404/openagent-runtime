@@ -130,6 +130,9 @@ pub async fn create_branch(
     forked_from_checkpoint_id: Option<String>,
     forked_from_message_id: Option<String>,
 ) -> Result<(), String> {
+    state
+        .fault_captures
+        .invalidate(&conv_id, "capture-branch-mutation");
     let mem = state.conversation_memory.lock().await;
     if let Some(cm) = mem.as_ref() {
         let now = now_secs();
@@ -163,6 +166,7 @@ pub async fn set_branch_head(
     branch_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
+    state.fault_captures.invalidate_branch(&branch_id);
     let mem = state.conversation_memory.lock().await;
     match mem.as_ref() {
         Some(cm) => cm
@@ -178,6 +182,9 @@ pub async fn set_active_branch_tip(
     conv_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
+    state
+        .fault_captures
+        .invalidate(&conv_id, "capture-tip-mutation");
     let mem = state.conversation_memory.lock().await;
     if let Some(ref cm) = *mem {
         cm.set_active_branch_tip(conv_id, checkpoint_id)
@@ -203,6 +210,9 @@ pub async fn get_active_branch_tip(
 }
 
 pub async fn delete_conversation(state: &AppState, conv_id: String) -> Result<(), String> {
+    state
+        .fault_captures
+        .invalidate(&conv_id, "capture-conversation-deleted");
     state.conversation_histories.lock().await.remove(&conv_id);
     state.conversation_snapshots.lock().await.remove(&conv_id);
     state.session_ids.lock().await.remove(&conv_id);
@@ -295,6 +305,9 @@ pub async fn rollback_to_checkpoint(
     conv_id: String,
     checkpoint_id: String,
 ) -> Result<(), String> {
+    state
+        .fault_captures
+        .invalidate(&conv_id, "capture-history-restored");
     // The checkpoint stores state AFTER the turn (user msg + assistant response).
     // To re-execute from that turn, we need state BEFORE it, which is in the parent checkpoint.
     let snapshot = {
@@ -348,6 +361,9 @@ pub async fn restore_agent_history(
     conv_id: String,
     checkpoint_id: Option<String>,
 ) -> Result<(), String> {
+    state
+        .fault_captures
+        .invalidate(&conv_id, "capture-history-restored");
     tracing::info!(
         target: "openagent::app",
         conversation_id = %conv_id,

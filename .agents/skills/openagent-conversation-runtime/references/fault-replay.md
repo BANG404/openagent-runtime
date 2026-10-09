@@ -67,6 +67,53 @@ finalization and refuses a failure marker. Live model journals retain
 `runtime_replayable: false` until user actions and durable execution anchors are
 qualified by a capture controller.
 
+`RuntimeCapture::start(runtime, existing_private_root, conversation_id,
+source_revision, true)` owns one explicit capture. It holds the canonical run
+guard through a read-only SQLite transaction and writer registration; execution
+rechecks that same durable cut after acquiring its normal run guard. The anchor
+contains the selected terminal checkpoint, all bounded conversation-owned
+checkpoints and branches (including unselected siblings), rather than choosing
+the newest-created node. Capture refuses active runs, empty/nonterminal anchors,
+foreign or cyclic references, attachment/file/package state and unsupported
+capabilities. It captures the real ordinary facade input with its parent, branch
+and supplied message IDs. Stop is observed at `cancel_chat_message`; its gate
+comes from the actual event producer, including the matching occurrence count
+when equal deltas repeat. No lossy subscription or wall-clock approximation
+establishes that gate. Gate observation never performs disk IO.
+
+The current controller qualifies one ordinary provider-only turn: OpenAI
+Responses/Ollama, zero retry delay, disabled Flash, Multi-Agent V2, compaction, retrieval and
+automation, no MCP connections/packages, and empty base tool registries. Canonical
+composition still advertises its empty-catalog `load_tool` descriptor; any observed
+tool call/result invalidates this provider-only profile. Existing model-only effect fixtures keep
+their separate qualification. Configuration/workspace changes, branch/history
+mutations, dropped submission futures, additional inputs and unsupported Stop
+gates invalidate the journal. The controller does not modify or block the
+underlying user operation on an observation failure. A terminal checkpoint must
+be committed by this captured execution before finalization. Finalization and
+ingress share a lifecycle mutex, so an input cannot slip between the idle check
+and freeze; atomic runtime publication shares the owner-cancellation boundary.
+
+Private `initial.json` is fsynced and hashed before ingress observation starts.
+`runtime-manifest.json` remains unqualified; only `runtime-finalized.json` joins
+that anchor with the actual complete journal hash/watermark and session identity.
+The independent model manifest remains model-scoped and `runtime_replayable:
+false`. Dropping/losing the Runtime owner or failing target qualification cannot
+upgrade it into a complete Runtime capture. Retention refuses start at 16 local
+capture directories without deleting prior evidence. Source revisions are still
+caller-supplied; do not claim independently authenticated build provenance.
+
+`read_runtime_capture(directory, id, independently_authored_assertions)` verifies
+both artifacts and automatically schedules recorded actions and wire outcomes.
+It never manufactures actions from checkpoint outcomes, or derives expectations
+from captured failures. The private CLI adds `extract --capture <directory>
+--assertions <json> --out <new-private-case.json> --id <case-id> --private-reviewed`:
+it replays with those assertions before creating a bounded new private file.
+An existing output, source-tree destination, failed assertion, unsupported or
+incomplete capture refuses extraction. Review acknowledges private content only;
+it is not permission to publish. Preserve the complete incident beside minimized
+cases and their exact private capture provenance.
+
 The date/offset on submitted messages and external prompt context (memory,
 workspace branch and discovered skills) are observed at existing dependency
 boundaries. Offline replay supplies these observed facts while current code
@@ -82,7 +129,11 @@ consumer or invalidate that capability, never silently omit its requests.
 
 The private target uses the common version-1 fields `format_version`, `target`,
 `target_version`, `id`, `completeness`, `allowed_pending`, `initial`, `records`,
-`schedule` and `assertions`. `target` is `runtime`; target schema version is 1.
+`schedule` and `assertions`. `target` is `runtime`. Target schema version 1 is the
+existing empty-store model/effect profile; version 2 requires the bounded durable
+anchor, explicit replay settings and private capture provenance. Unknown versions
+or mismatched capabilities refuse validation; a version-1 case cannot smuggle an
+anchor into its empty-store profile.
 Record identity, producer sequence/epoch, monotonic offset, correlation and
 causal references are validated before execution. Schedule steps use the shared
 `action`, `await-request`, `resolve`, `reject`, `deliver`, `drain` and `assert`
@@ -90,13 +141,15 @@ vocabulary. Only a current-code request can open its recorded outcome gate.
 Duplicate/unmatched responses, reordered wire releases and unconsumed inputs
 fail. Closing a recorded abandoned stream requires the real consumer to close.
 
-The initial profile contains only provider/model, locale, retry policy, empty
-conversation anchor, tool definitions and explicitly scripted effect outcomes.
+The initial profiles contain only provider/model, locale, retry policy, qualified
+conversation anchors/settings, tool definitions and scripted effect outcomes.
 It accepts one ordinary text submission with supplied message IDs and an
 optional canonical cancellation gated on an observed Runtime event. It currently
 supports OpenAI Responses and Ollama, zero retry delay, no attachments, quoted
-contexts, drafts, prior checkpoint, branch or slash command. Unknown capabilities
-and prefix cases refuse validation. Extend this schema with fixtures and
+contexts, drafts or slash commands. Version 2 restores the qualified terminal
+history and branches into a new isolated store before entering the same facade;
+its input must reference the captured selected tip and matching branch head.
+Unknown capabilities and prefix cases refuse validation. Extend this schema with fixtures and
 qualification before accepting another capability.
 
 `run_case` constructs a new temporary workspace and SQLite store, enters
@@ -142,13 +195,21 @@ is replayed repeatedly. The Responses adapter test feeds recorded wire frames
 through the actual compatibility layer and Rig decoder, asserting restored late
 tool arguments independently.
 
-A scoped tape alone is not a qualified desktop capture. Native arming, a
-consistent nonempty durable anchor, capture-controller lifecycle,
-reload/consumer epochs, persisted branch fixtures, approval/resume, deterministic
+Controller qualification records a real continuation from a selected terminal
+anchor with a newer unselected sibling, and Stop after the second identical
+delta. Each captured case replays twenty times with no additional source-provider
+calls. Opt-in, active-run, duplicate-owner, empty lifecycle, owner drop, foreign
+and cyclic anchors, selected-tip substitution, mutation, retention and artifact
+tampering reject qualification. A mutation-invalidated capture leaves the
+ordinary submission operational and cannot publish Runtime completion.
+
+A scoped tape alone is not a qualified desktop capture. Native arming,
+reload/consumer epochs, general persisted branch fixtures, approval/resume, deterministic
 retry clocks, failure codecs beyond supported HTTP status, tool-effect capture,
 resource denial and additional target capabilities remain separate required
 boundaries. The common host CLI already dispatches qualified Runtime cases to
-the current SDK source. Do not
+the current SDK source. The embedded controller qualifies nonempty anchors and
+one observed input/Stop lifecycle; desktop arming remains a separate boundary. Do not
 claim any of them from a passing model replay. Keep the complete original
 recording when minimizing a case; historic regression qualification additionally
 requires the same independent assertion to fail on the affected revision.

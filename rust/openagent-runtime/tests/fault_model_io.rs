@@ -5,8 +5,9 @@ use openagent_runtime::{
     checkpoint::{CheckpointPhase, SerializableContent},
     config::{ApprovalMode, Config, DefaultModelBinding, OpenAiApiMode, ProviderConfig},
     replay::{
-        run_case, scope_model_io, EventGate, LiveModelCapture, ModelIoSession, Record,
-        ReplayAssertion, ReplayCase, ReplayStep, RuntimeAction, RuntimeInitial,
+        read_runtime_capture, run_case, scope_model_io, EventGate, LiveModelCapture,
+        ModelIoSession, Record, ReplayAssertion, ReplayCase, ReplayStep, RuntimeAction,
+        RuntimeCapture, RuntimeInitial,
     },
     AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, RuntimeTool,
     RuntimeToolContext, RuntimeToolRegistry,
@@ -24,6 +25,517 @@ use std::{
 #[derive(Deserialize)]
 struct EchoArgs {
     value: String,
+}
+
+#[tokio::test]
+async fn controller_observes_real_input_and_restores_the_selected_nonlatest_durable_anchor() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let router = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(move || {
+            let count = count.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                    ndjson(
+                        match index {
+                            0 => "seed",
+                            1 => "distractor",
+                            _ => "captured",
+                        },
+                        true,
+                    ),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let source = runtime(
+        config(&origin, false, 0),
+        Arc::new(AtomicUsize::new(0)),
+        root.path(),
+        workspace.path().to_str().unwrap(),
+    )
+    .await;
+    *source.state().tool_server.lock().await = RuntimeToolRegistry::new().run();
+    source.state().config.lock().await.multi_agent_v2.enabled = false;
+    source.facade().submit_agent_input(request()).await.unwrap();
+    let selected = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    source
+        .facade()
+        .create_branch(
+            "selected-branch".into(),
+            "recorded-turn".into(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    source
+        .facade()
+        .set_branch_head("selected-branch".into(), selected.clone())
+        .await
+        .unwrap();
+    let mut sibling = request();
+    sibling.text = "Different root branch".into();
+    sibling.user_message_id = Some("sibling-input".into());
+    sibling.assistant_message_id = Some("sibling-output".into());
+    source.facade().submit_agent_input(sibling).await.unwrap();
+    let unselected = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(unselected, selected);
+    source
+        .facade()
+        .set_active_branch_tip("recorded-turn".into(), selected.clone())
+        .await
+        .unwrap();
+    let journals = tempfile::tempdir().unwrap();
+    let capture = RuntimeCapture::start(
+        source.clone(),
+        journals.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let directory = capture.directory().to_owned();
+    let mut input = request();
+    input.parent_checkpoint_id = Some(selected.clone());
+    input.branch_id = Some("selected-branch".into());
+    input.user_message_id = Some("captured-input".into());
+    input.assistant_message_id = Some("captured-output".into());
+    source
+        .facade()
+        .submit_agent_input(input.clone())
+        .await
+        .unwrap();
+    assert!(capture.status().failure.is_none(), "{:?}", capture.status());
+    assert!(capture.finish().await.unwrap().runtime_replayable);
+    let assertions = vec![
+        ReplayAssertion {
+            id: "phase".into(),
+            path: vec!["phase".into()],
+            equals: json!("final_completed"),
+        },
+        ReplayAssertion {
+            id: "selected-context".into(),
+            path: vec!["assistant_text".into()],
+            equals: json!("seedcaptured"),
+        },
+        ReplayAssertion {
+            id: "ids".into(),
+            path: vec!["unique_message_ids".into()],
+            equals: json!(true),
+        },
+    ];
+    let case = read_runtime_capture(&directory, "actual-anchored-input", assertions)
+        .await
+        .unwrap();
+    assert_eq!(case.target_version, 2);
+    let anchor = case.initial.anchor.as_ref().unwrap();
+    assert_eq!(anchor.active_tip, selected);
+    assert!(anchor
+        .checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.meta.checkpoint_id == unselected));
+    let actual: RuntimeAction = serde_json::from_value(
+        case.records
+            .iter()
+            .find(|record| record.kind == "action")
+            .unwrap()
+            .payload
+            .clone(),
+    )
+    .unwrap();
+    let RuntimeAction::Submit { input: actual } = actual else {
+        panic!("actual submission")
+    };
+    assert_eq!(
+        serde_json::to_value(actual).unwrap(),
+        serde_json::to_value(input).unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    for _ in 0..20 {
+        let report = run_case(&case).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "offline candidate never contacts source"
+    );
+    save_evidence("controller-anchor", &case, root.path()).await;
+    if let Some(root) = std::env::var_os("OPENAGENT_FAULT_TEST_ARTIFACT_ROOT") {
+        let archive = tempfile::tempdir_in(root).unwrap().keep();
+        for name in [
+            "manifest.json",
+            "records.jsonl",
+            "finalized.json",
+            "initial.json",
+            "runtime-manifest.json",
+            "runtime-finalized.json",
+        ] {
+            tokio::fs::copy(directory.join(name), archive.join(name))
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(
+            archive.join("assertions.json"),
+            serde_json::to_vec_pretty(&case.assertions).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let private_root = tempfile::tempdir().unwrap();
+    assert!(RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        false
+    )
+    .await
+    .is_err());
+    assert!(tokio::fs::read_dir(private_root.path())
+        .await
+        .unwrap()
+        .next_entry()
+        .await
+        .unwrap()
+        .is_none());
+    let guard = source
+        .state()
+        .conversation_run_locks
+        .try_acquire("recorded-turn")
+        .await
+        .unwrap();
+    assert!(RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true
+    )
+    .await
+    .is_err());
+    drop(guard);
+    let empty_capture = RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let empty_directory = empty_capture.directory().to_owned();
+    assert!(empty_capture.finish().await.is_err());
+    assert!(
+        !tokio::fs::try_exists(empty_directory.join("runtime-finalized.json"))
+            .await
+            .unwrap()
+    );
+    let owner = RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true
+    )
+    .await
+    .is_err());
+    let dropped_directory = owner.directory().to_owned();
+    drop(owner);
+    assert!(
+        !tokio::fs::try_exists(dropped_directory.join("runtime-finalized.json"))
+            .await
+            .unwrap()
+    );
+    let mutated = RuntimeCapture::start(
+        source.clone(),
+        private_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let mutated_directory = mutated.directory().to_owned();
+    let current = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    source
+        .facade()
+        .set_active_branch_tip("recorded-turn".into(), current.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        mutated.status().failure.as_deref(),
+        Some("capture-tip-mutation")
+    );
+    let mut uncaptured = request();
+    uncaptured.parent_checkpoint_id = Some(current);
+    uncaptured.user_message_id = Some("after-invalidation-input".into());
+    uncaptured.assistant_message_id = Some("after-invalidation-output".into());
+    source
+        .facade()
+        .submit_agent_input(uncaptured)
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert!(mutated.finish().await.is_err());
+    assert!(
+        !tokio::fs::try_exists(mutated_directory.join("runtime-finalized.json"))
+            .await
+            .unwrap()
+    );
+    let full_root = tempfile::tempdir().unwrap();
+    source.state().config.lock().await.multi_agent_v2.enabled = true;
+    assert!(RuntimeCapture::start(
+        source.clone(),
+        full_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .is_err());
+    source.state().config.lock().await.multi_agent_v2.enabled = false;
+    for index in 0..16 {
+        tokio::fs::create_dir(full_root.path().join(index.to_string()))
+            .await
+            .unwrap();
+    }
+    assert!(RuntimeCapture::start(
+        source.clone(),
+        full_root.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .is_err());
+    let mut foreign = case.clone();
+    foreign.initial.anchor.as_mut().unwrap().checkpoints[0]
+        .meta
+        .thread_id = "foreign".into();
+    assert_ne!(run_case(&foreign).await.status, "passed");
+    let mut cyclic = case.clone();
+    let cp = &mut cyclic.initial.anchor.as_mut().unwrap().checkpoints[0];
+    cp.meta.parent_checkpoint_id = Some(cp.meta.checkpoint_id.clone());
+    assert_ne!(run_case(&cyclic).await.status, "passed");
+    let mut wrong = case.clone();
+    wrong.initial.anchor.as_mut().unwrap().active_tip = unselected;
+    assert_ne!(
+        run_case(&wrong).await.status,
+        "passed",
+        "cannot substitute latest for selected"
+    );
+    let mut damaged = tokio::fs::read(directory.join("initial.json"))
+        .await
+        .unwrap();
+    damaged[0] = b' ';
+    tokio::fs::write(directory.join("initial.json"), damaged)
+        .await
+        .unwrap();
+    assert!(
+        read_runtime_capture(&directory, "changed-anchor", case.assertions)
+            .await
+            .is_err()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn controller_records_the_second_identical_delta_as_the_real_stop_gate() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let second = Arc::new(tokio::sync::Notify::new());
+    let release_second = second.clone();
+    let router = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(move || {
+            let count = count.clone();
+            let second = release_second.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                if index == 0 {
+                    return axum::response::Response::builder()
+                        .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
+                        .body(axum::body::Body::from(ndjson("seed", true)))
+                        .unwrap();
+                }
+                let frames =
+                    futures::stream::once(
+                        async move { Ok::<_, Infallible>(ndjson("repeat", false)) },
+                    );
+                let rest = futures::stream::once(async move {
+                    second.notified().await;
+                    Ok::<_, Infallible>(ndjson("repeat", false))
+                })
+                .chain(futures::stream::pending());
+                axum::response::Response::builder()
+                    .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
+                    .body(axum::body::Body::from_stream(frames.chain(rest)))
+                    .unwrap()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let source = runtime(
+        config(&origin, false, 0),
+        Arc::new(AtomicUsize::new(0)),
+        root.path(),
+        workspace.path().to_str().unwrap(),
+    )
+    .await;
+    *source.state().tool_server.lock().await = RuntimeToolRegistry::new().run();
+    source.state().config.lock().await.multi_agent_v2.enabled = false;
+    source.facade().submit_agent_input(request()).await.unwrap();
+    let selected = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let journals = tempfile::tempdir().unwrap();
+    let capture = RuntimeCapture::start(
+        source.clone(),
+        journals.path(),
+        "recorded-turn",
+        &"1".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let directory = capture.directory().to_owned();
+    let mut input = request();
+    input.parent_checkpoint_id = Some(selected);
+    input.user_message_id = Some("stop-input".into());
+    input.assistant_message_id = Some("stop-output".into());
+    let mut events = source.subscribe();
+    let facade = source.facade();
+    let run = tokio::spawn(async move { facade.submit_agent_input(input).await });
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut repeats = 0;
+        while repeats < 2 {
+            let event = events.recv().await.unwrap();
+            if event.name == "chat-chunk" && event.payload["text"] == "repeat" {
+                repeats += 1;
+                if repeats == 1 {
+                    second.notify_one();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    source
+        .facade()
+        .cancel_conversation("recorded-turn".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(capture.status().failure.is_none(), "{:?}", capture.status());
+    assert!(capture.finish().await.unwrap().runtime_replayable);
+    let case = read_runtime_capture(
+        &directory,
+        "stop-on-second-identical-delta",
+        vec![
+            ReplayAssertion {
+                id: "phase".into(),
+                path: vec!["phase".into()],
+                equals: json!("final_cancelled"),
+            },
+            ReplayAssertion {
+                id: "both-deltas".into(),
+                path: vec!["assistant_text".into()],
+                equals: json!("seedrepeatrepeat"),
+            },
+            ReplayAssertion {
+                id: "stop-notice".into(),
+                path: vec!["interruptions".into()],
+                equals: json!(1),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let cancel = case
+        .records
+        .iter()
+        .find(|record| record.payload["operation"] == "agent.cancel")
+        .unwrap();
+    assert_eq!(cancel.payload["after_event"]["occurrence"], 2);
+    for _ in 0..20 {
+        let report = run_case(&case).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    save_evidence("controller-stop-occurrence", &case, root.path()).await;
+    if let Some(root) = std::env::var_os("OPENAGENT_FAULT_TEST_ARTIFACT_ROOT") {
+        let archive = tempfile::tempdir_in(root).unwrap().keep();
+        for name in [
+            "manifest.json",
+            "records.jsonl",
+            "finalized.json",
+            "initial.json",
+            "runtime-manifest.json",
+            "runtime-finalized.json",
+        ] {
+            tokio::fs::copy(directory.join(name), archive.join(name))
+                .await
+                .unwrap();
+        }
+        tokio::fs::write(
+            archive.join("assertions.json"),
+            serde_json::to_vec_pretty(&case.assertions).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    server.abort();
 }
 struct Echo(Arc<AtomicUsize>);
 impl RuntimeTool for Echo {
@@ -260,6 +772,7 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
         payload: serde_json::to_value(RuntimeAction::Cancel {
             conversation_id: "recorded-turn".into(),
             after_event: EventGate {
+                occurrence: 1,
                 name: "chat-chunk".into(),
                 fields: serde_json::from_value(json!({"text":"partial","conv_id":"recorded-turn"}))
                     .unwrap(),
@@ -371,6 +884,7 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
     }
     let echo = Echo(Arc::new(AtomicUsize::new(0)));
     ReplayCase {
+        provenance: None,
         format_version: 1,
         target: "runtime".into(),
         target_version: 1,
@@ -378,6 +892,8 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
         completeness: "full".into(),
         allowed_pending: vec![],
         initial: RuntimeInitial {
+            anchor: None,
+            settings: None,
             provider: "ollama".into(),
             model: "fixture-model".into(),
             language: Config::default().language,

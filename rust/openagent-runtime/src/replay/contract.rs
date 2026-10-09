@@ -56,6 +56,16 @@ pub struct ReplayCase {
     pub records: Vec<Record>,
     pub schedule: Vec<ReplayStep>,
     pub assertions: Vec<ReplayAssertion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<RuntimeCaptureProvenance>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeCaptureProvenance {
+    pub source_revision: String,
+    pub session_id: String,
+    pub initial_sha256: String,
+    pub journal_sha256: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,8 +95,21 @@ pub struct RuntimeInitial {
     pub retry_count: usize,
     pub retry_delay_ms: u64,
     pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<super::RuntimeAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RuntimeReplaySettings>,
     pub tools: Vec<rig::completion::ToolDefinition>,
     pub effects: Vec<ScriptedEffect>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeReplaySettings {
+    pub agent_turn_limit_enabled: bool,
+    pub agent_max_turns: usize,
+    pub reasoning_effort: Option<crate::config::ReasoningEffort>,
+    pub supports_reasoning_effort: bool,
+    pub supports_vision: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +137,11 @@ pub enum RuntimeAction {
 pub struct EventGate {
     pub name: String,
     pub fields: serde_json::Map<String, Value>,
+    #[serde(default = "first_occurrence")]
+    pub occurrence: usize,
+}
+fn first_occurrence() -> usize {
+    1
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ReplayReport {
@@ -258,6 +286,12 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
         }
         admit_json(&record.payload, 0)?;
         let expected = match record.kind.as_str() {
+            "action" if record.payload["operation"] == "agent.submit_input" => {
+                &["operation", "input"][..]
+            }
+            "action" if record.payload["operation"] == "agent.cancel" => {
+                &["operation", "conversation_id", "after_event"][..]
+            }
             "request.begin" => &["operation", "input"][..],
             "request.resolve" => &["output"][..],
             "event.deliver" => &["event", "data"][..],
@@ -266,6 +300,10 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
         };
         require_keys(&record.payload, expected)?;
         match record.kind.as_str() {
+            "action" => {
+                let _: RuntimeAction = serde_json::from_value(record.payload.clone())
+                    .map_err(|_| ReplayError::new("invalid_case", "runtime-action"))?;
+            }
             "request.begin" => {
                 if record.payload["operation"] != "model.http" {
                     return Err(ReplayError::new("unsupported", "model-operation"));

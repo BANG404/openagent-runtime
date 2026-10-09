@@ -1,15 +1,19 @@
 //! Private, explicit model-boundary recording and offline execution support.
 //! Normal model clients retain their existing transport when no scope is armed.
+mod anchor;
 mod artifact;
+pub(crate) mod capture;
 mod contract;
 pub(crate) mod http;
 mod journal;
 mod runner;
 pub(crate) mod session;
+pub use anchor::{read_runtime_anchor, AnchorCheckpoint, RuntimeAnchor};
 pub use artifact::{read_model_capture, seal_model_capture, ModelCaptureManifest};
+pub use capture::{read_runtime_capture, RuntimeCapture, RuntimeCaptureManifest};
 pub use contract::{
     EventGate, ReplayAssertion, ReplayCase, ReplayReport, ReplayStep, RuntimeAction,
-    RuntimeInitial, ScriptedEffect,
+    RuntimeCaptureProvenance, RuntimeInitial, RuntimeReplaySettings, ScriptedEffect,
 };
 pub use contract::{ModelHttpRequest, ModelHttpResponse, Record, RecordedHttpError, ReplayError};
 pub use journal::{read_model_journal_prefix, LiveModelCapture, ModelJournalStatus};

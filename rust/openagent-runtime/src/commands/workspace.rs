@@ -358,6 +358,9 @@ pub async fn get_startup_bootstrap(
     config.workspace = workspace_path.clone();
 
     let workspace_value = (!workspace_path.is_empty()).then(|| workspace_path.clone());
+    state
+        .fault_captures
+        .invalidate_all("capture-workspace-changed");
     *state.current_workspace.lock().await = workspace_value.clone();
     if !is_detached_workspace_window_process() {
         if let Err(error) =
@@ -571,6 +574,9 @@ pub async fn set_workspace(
     }
     let state = runtime.state();
     *state.current_workspace.lock().await = path.clone();
+    state
+        .fault_captures
+        .invalidate_all("capture-workspace-changed");
     if !is_detached_workspace_window_process() {
         if let Err(error) = register_workspace_window(runtime.clone(), path.as_deref()).await {
             tracing::warn!(%error, "failed to register workspace window");

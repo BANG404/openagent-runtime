@@ -33,11 +33,26 @@ impl OpenAgentFacade {
         &self,
         request: AgentInputRequest,
     ) -> Result<SubmissionOutcome, String> {
-        crate::model::scope_model_backends(
+        let capture = self.runtime.state().fault_captures.get(&request.conv_id);
+        let mut observation = capture
+            .as_ref()
+            .and_then(|capture| capture.submit(&request));
+        // The canonical Rig submission future is large. Keep optional capture
+        // scoping from duplicating it inside this facade's branch state.
+        let turn = Box::pin(crate::model::scope_model_backends(
             self.runtime.state().model_backends.clone(),
             submit_agent_input_impl(self.runtime.clone(), self.runtime.state(), request),
-        )
-        .await
+        ));
+        let result = match capture {
+            Some(capture) if observation.is_some() => {
+                crate::replay::scope_model_io(capture.session(), turn).await
+            }
+            _ => turn.await,
+        };
+        if let Some(observation) = &mut observation {
+            observation.finish();
+        }
+        result
     }
 
     /// Execute one package-owned wake. Package state and scheduling stay in
