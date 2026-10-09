@@ -28,6 +28,671 @@ struct EchoArgs {
 }
 
 #[tokio::test]
+async fn controller_records_approval_allow_deny_and_duplicate_replies() {
+    for (approved, duplicate, early, incomplete, unsupported_reply) in [
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (true, true, true, false, false),
+        (true, false, false, true, false),
+        (true, false, false, false, true),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(move || {
+            let count = count.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    responses_wire(if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                        Some("call_fixed")
+                    } else {
+                        None
+                    }),
+                )
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let mut settings = config(&origin, true, 0);
+        settings.multi_agent_v2.enabled = false;
+        settings.approval_mode = ApprovalMode::Manual;
+        let source = runtime(
+            settings,
+            effects.clone(),
+            root.path(),
+            workspace.path().to_str().unwrap(),
+        )
+        .await;
+        let entered_effect = Arc::new(tokio::sync::Notify::new());
+        let release_effect = Arc::new(tokio::sync::Notify::new());
+        if duplicate {
+            let echo = Echo(effects.clone());
+            let entered = entered_effect.clone();
+            let release = release_effect.clone();
+            let count = effects.clone();
+            *source.state().tool_server.lock().await = RuntimeToolRegistry::new()
+                .dynamic_tool(openagent_runtime::RuntimeDynamicTool::new(
+                    "echo",
+                    echo.description(),
+                    echo.parameters(),
+                    move |_, _| {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        let count = count.clone();
+                        Box::pin(async move {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            entered.notify_one();
+                            release.notified().await;
+                            Ok(rig::tool::ToolOutput::text("tool-effect"))
+                        })
+                    },
+                ))
+                .run();
+        }
+        source.facade().submit_agent_input(request()).await.unwrap();
+        let tip = source
+            .facade()
+            .active_branch_tip("recorded-turn".into())
+            .await
+            .unwrap()
+            .unwrap();
+        source
+            .facade()
+            .create_branch(
+                "approval-branch".into(),
+                "recorded-turn".into(),
+                None,
+                Some(tip.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        source
+            .facade()
+            .set_branch_head("approval-branch".into(), tip.clone())
+            .await
+            .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let capture = RuntimeCapture::start(
+            source.clone(),
+            journal_root.path(),
+            "recorded-turn",
+            &"4".repeat(40),
+            true,
+        )
+        .await
+        .unwrap();
+        let directory = capture.directory().to_owned();
+        let mut events = source.subscribe();
+        let mut input = request();
+        input.parent_checkpoint_id = Some(tip);
+        input.branch_id = Some("approval-branch".into());
+        input.user_message_id = Some("approval-user".into());
+        input.assistant_message_id = Some("approval-assistant".into());
+        let facade = source.facade();
+        let mut initial = tokio::spawn(async move { facade.submit_agent_input(input).await });
+        let interrupt_id = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.name == "chat-user-input-request" {
+                    break event.payload["request_id"].as_str().unwrap().to_owned();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if !early {
+            (&mut initial).await.unwrap().unwrap();
+        }
+        let response = openagent_protocol::ResumeInterruptRequest {
+            conv_id: "recorded-turn".into(),
+            interrupt_id,
+            response: json!({"values":{"approved":approved}}).to_string(),
+            branch_id: Some("approval-branch".into()),
+            assistant_message_id: "approval-resumed".into(),
+            model_binding: None,
+        };
+        if unsupported_reply {
+            let mut invalid = response.clone();
+            invalid.response = json!({"access_token":"NEVER_RECORD_RESUME_SECRET"}).to_string();
+            // The canonical command treats a missing approval value as denial;
+            // recorder rejection must preserve that ordinary command result.
+            source.facade().resume_interrupt(invalid).await.unwrap();
+            assert_eq!(
+                capture.status().failure.as_deref(),
+                Some("approval-response")
+            );
+            assert!(capture.finish().await.is_err());
+            assert!(!directory.join("runtime-finalized.json").exists());
+            let journal = tokio::fs::read(directory.join("records.jsonl"))
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&journal).contains("NEVER_RECORD_RESUME_SECRET"));
+            assert_eq!(effects.load(Ordering::SeqCst), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            server.abort();
+            continue;
+        }
+        if incomplete {
+            assert_eq!(
+                capture.finish().await.unwrap_err().code,
+                "capture-terminal-not-committed"
+            );
+            assert!(!directory.join("runtime-finalized.json").exists());
+            assert!(
+                read_runtime_capture(&directory, "incomplete-approval", vec![])
+                    .await
+                    .is_err()
+            );
+            // Failed observation must not prevent the user's ordinary recovery.
+            source.facade().resume_interrupt(response).await.unwrap();
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            server.abort();
+            continue;
+        }
+        let facade = source.facade();
+        let first_input = response.clone();
+        let first = tokio::spawn(async move { facade.resume_interrupt(first_input).await });
+        let second = if duplicate {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                entered_effect.notified(),
+            )
+            .await
+            .unwrap();
+            let facade = source.facade();
+            Some(tokio::spawn(async move {
+                facade.resume_interrupt(response).await
+            }))
+        } else {
+            None
+        };
+        if duplicate {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while capture.control_status().resume_waits == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            release_effect.notify_one();
+        }
+        first.await.unwrap().unwrap();
+        if let Some(second) = second {
+            assert!(second.await.unwrap().is_err());
+        }
+        if early {
+            initial.await.unwrap().unwrap();
+        }
+        capture.finish().await.unwrap();
+        let label = if duplicate {
+            "approval-queued-duplicate"
+        } else if approved {
+            "approval-allow"
+        } else {
+            "approval-deny"
+        };
+        let feedback = if approved {
+            "tool-effect"
+        } else {
+            "Tool 'echo' was denied by the user; it was not executed."
+        };
+        let assertions = vec![
+            ReplayAssertion {
+                id: "terminal".into(),
+                path: vec!["phase".into()],
+                equals: json!("final_completed"),
+            },
+            ReplayAssertion {
+                id: "single-paired-call".into(),
+                path: vec!["paired_tool_results".into()],
+                equals: json!(true),
+            },
+            ReplayAssertion {
+                id: "one-result".into(),
+                path: vec!["tool_result_count".into()],
+                equals: json!(1),
+            },
+            ReplayAssertion {
+                id: "actual-approval-feedback".into(),
+                path: vec![
+                    "tool_results".into(),
+                    "0".into(),
+                    "content".into(),
+                    "0".into(),
+                    "text".into(),
+                ],
+                equals: json!(feedback),
+            },
+            ReplayAssertion {
+                id: "preserved-turn-response".into(),
+                path: vec!["turn_response_message_id".into()],
+                equals: json!("approval-assistant"),
+            },
+        ];
+        let case = read_runtime_capture(&directory, label, assertions)
+            .await
+            .unwrap();
+        assert_eq!(case.target_version, 4);
+        assert!(case.initial.effects.is_empty());
+        assert_eq!(
+            case.records
+                .iter()
+                .filter(|r| r.payload["operation"] == "tool.effect")
+                .count(),
+            usize::from(approved)
+        );
+        if duplicate {
+            assert!(
+                case.records
+                    .iter()
+                    .any(|r| r.payload["event"] == "runtime.resume-waiting"),
+                "early responses must actually wait for the existing run guard"
+            );
+            assert_eq!(
+                case.records
+                    .iter()
+                    .filter(|r| r.kind == "request.reject" && r.payload.get("error").is_some())
+                    .count(),
+                1
+            );
+        }
+        save_evidence(label, &case, root.path()).await;
+        save_capture_evidence(&case, &directory).await;
+        for _ in 0..20 {
+            let report = run_case(&case).await;
+            assert_eq!(report.status, "passed", "{report:?}");
+        }
+        assert_eq!(effects.load(Ordering::SeqCst), usize::from(approved));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let mut wrong = case.clone();
+        wrong.assertions.last_mut().unwrap().equals = json!("approval-resumed");
+        assert_eq!(run_case(&wrong).await.status, "assertion_failed");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn controller_records_batched_approvals_without_reusing_a_resolved_reply() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || {
+        let count = count.clone();
+        async move {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                    responses_batch_wire()
+                } else {
+                    responses_wire(None)
+                },
+            )
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut settings = config(&origin, true, 0);
+    settings.multi_agent_v2.enabled = false;
+    settings.approval_mode = ApprovalMode::Manual;
+    let source = runtime(
+        settings,
+        effects.clone(),
+        root.path(),
+        workspace.path().to_str().unwrap(),
+    )
+    .await;
+    source.facade().submit_agent_input(request()).await.unwrap();
+    let tip = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let journal_root = tempfile::tempdir().unwrap();
+    let capture = RuntimeCapture::start(
+        source.clone(),
+        journal_root.path(),
+        "recorded-turn",
+        &"4".repeat(40),
+        true,
+    )
+    .await
+    .unwrap();
+    let directory = capture.directory().to_owned();
+    let mut input = request();
+    input.parent_checkpoint_id = Some(tip);
+    input.user_message_id = Some("batch-user".into());
+    input.assistant_message_id = Some("batch-assistant".into());
+    source.facade().submit_agent_input(input).await.unwrap();
+    let reply =
+        |id: &str, approved: bool, assistant: &str| openagent_protocol::ResumeInterruptRequest {
+            conv_id: "recorded-turn".into(),
+            interrupt_id: id.into(),
+            response: json!({"values":{"approved":approved}}).to_string(),
+            branch_id: None,
+            assistant_message_id: assistant.into(),
+            model_binding: None,
+        };
+    source
+        .facade()
+        .resume_interrupt(reply("fc_second", true, "batch-first-resumed"))
+        .await
+        .unwrap();
+    assert!(
+        !source
+            .state()
+            .conversation_run_locks
+            .is_active("recorded-turn")
+            .await
+    );
+    let checkpoint = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let checkpoints = source
+        .facade()
+        .renderable_checkpoints("recorded-turn".into())
+        .await
+        .unwrap();
+    let intermediate = checkpoints
+        .iter()
+        .find(|checkpoint_data| checkpoint_data.meta.checkpoint_id == checkpoint)
+        .unwrap();
+    assert_eq!(intermediate.data.phase, Some(CheckpointPhase::Interrupted));
+    assert_eq!(
+        intermediate
+            .data
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|c| matches!(c, SerializableContent::ToolResult { .. }))
+            .count(),
+        1
+    );
+    assert!(source
+        .facade()
+        .resume_interrupt(reply("fc_second", true, "batch-duplicate-resumed"))
+        .await
+        .is_err());
+    source
+        .facade()
+        .resume_interrupt(reply("fc_fixed", false, "batch-final-resumed"))
+        .await
+        .unwrap();
+    capture.finish().await.unwrap();
+    let assertions = vec![
+        ReplayAssertion {
+            id: "terminal".into(),
+            path: vec!["phase".into()],
+            equals: json!("final_completed"),
+        },
+        ReplayAssertion {
+            id: "paired".into(),
+            path: vec!["paired_tool_results".into()],
+            equals: json!(true),
+        },
+        ReplayAssertion {
+            id: "exact-result-count".into(),
+            path: vec!["tool_result_count".into()],
+            equals: json!(2),
+        },
+        ReplayAssertion {
+            id: "allowed-call-identity".into(),
+            path: vec!["tool_results".into(), "0".into(), "tool_use_id".into()],
+            equals: json!("fc_second"),
+        },
+        ReplayAssertion {
+            id: "allowed-feedback".into(),
+            path: vec![
+                "tool_results".into(),
+                "0".into(),
+                "content".into(),
+                "0".into(),
+                "text".into(),
+            ],
+            equals: json!("second-effect"),
+        },
+        ReplayAssertion {
+            id: "denied-call-identity".into(),
+            path: vec!["tool_results".into(), "1".into(), "tool_use_id".into()],
+            equals: json!("fc_fixed"),
+        },
+        ReplayAssertion {
+            id: "denied-feedback".into(),
+            path: vec![
+                "tool_results".into(),
+                "1".into(),
+                "content".into(),
+                "0".into(),
+                "text".into(),
+            ],
+            equals: json!("Tool 'echo' was denied by the user; it was not executed."),
+        },
+        ReplayAssertion {
+            id: "logical-turn".into(),
+            path: vec!["turn_response_message_id".into()],
+            equals: json!("batch-assistant"),
+        },
+    ];
+    let case = read_runtime_capture(
+        &directory,
+        "approval-batch-allow-deny-duplicate",
+        assertions,
+    )
+    .await
+    .unwrap();
+    save_evidence(&case.id, &case, root.path()).await;
+    save_capture_evidence(&case, &directory).await;
+    for _ in 0..20 {
+        let report = run_case(&case).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let mut wrong = case.clone();
+    let action = wrong
+        .records
+        .iter_mut()
+        .find(|record| record.payload["operation"] == "agent.resume_interrupt")
+        .unwrap();
+    action.payload["request"]["response"] = json!(json!({"values":{"approved":false}}).to_string());
+    assert_ne!(run_case(&wrong).await.status, "passed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn controller_records_classifier_model_io_instead_of_injecting_approval_decisions() {
+    for decision in ["allow", "deny", "manual_review"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let classifier_calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let classifiers = classifier_calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let count = count.clone(); let classifiers = classifiers.clone();
+            async move {
+                if body["model"] == "fixture-approval" {
+                    classifiers.fetch_add(1, Ordering::SeqCst);
+                    let item = json!({"id":"fc_approval","type":"function_call","call_id":"classifier_call","name":"submit","arguments":json!({"decision":decision,"reason":"fixture policy"}).to_string(),"status":"completed"});
+                    return ([(axum::http::header::CONTENT_TYPE,"application/json")],
+                        json!({"id":"resp_classifier","object":"response","created_at":0,"model":"fixture-approval","status":"completed","output":[item],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5},"tools":[]}).to_string());
+                }
+                ([(axum::http::header::CONTENT_TYPE,"text/event-stream")],
+                    responses_wire(if count.fetch_add(1, Ordering::SeqCst) == 1 { Some("call_fixed") } else { None }))
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let mut settings = config(&origin, true, 0);
+        settings.multi_agent_v2.enabled = false;
+        settings.approval_mode = ApprovalMode::Auto;
+        settings.flash_agents.tool_approval.enabled = true;
+        settings.flash_agents.tool_approval.prompt = "fixture policy".into();
+        settings.providers[0].models.push("fixture-approval".into());
+        settings.defaults.flash_model.model = "fixture-approval".into();
+        let source = runtime(
+            settings,
+            effects.clone(),
+            root.path(),
+            workspace.path().to_str().unwrap(),
+        )
+        .await;
+        source.facade().submit_agent_input(request()).await.unwrap();
+        let tip = source
+            .facade()
+            .active_branch_tip("recorded-turn".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let journal_root = tempfile::tempdir().unwrap();
+        let capture = RuntimeCapture::start(
+            source.clone(),
+            journal_root.path(),
+            "recorded-turn",
+            &"5".repeat(40),
+            true,
+        )
+        .await
+        .unwrap();
+        let directory = capture.directory().to_owned();
+        let mut input = request();
+        input.parent_checkpoint_id = Some(tip);
+        input.user_message_id = Some("classifier-user".into());
+        input.assistant_message_id = Some("classifier-assistant".into());
+        source.facade().submit_agent_input(input).await.unwrap();
+        if decision == "manual_review" {
+            let checkpoints = source
+                .facade()
+                .renderable_checkpoints("recorded-turn".into())
+                .await
+                .unwrap();
+            let tip = source
+                .facade()
+                .active_branch_tip("recorded-turn".into())
+                .await
+                .unwrap()
+                .unwrap();
+            let checkpoint = checkpoints
+                .iter()
+                .find(|c| c.meta.checkpoint_id == tip)
+                .unwrap();
+            assert_eq!(checkpoint.data.phase, Some(CheckpointPhase::Interrupted));
+            let interrupt_id = checkpoint
+                .data
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|content| match content {
+                    SerializableContent::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            source
+                .facade()
+                .resume_interrupt(openagent_protocol::ResumeInterruptRequest {
+                    conv_id: "recorded-turn".into(),
+                    interrupt_id,
+                    response: json!({"values":{"approved":true}}).to_string(),
+                    branch_id: None,
+                    assistant_message_id: "classifier-resumed".into(),
+                    model_binding: None,
+                })
+                .await
+                .unwrap();
+        }
+        capture.finish().await.unwrap();
+        let label = format!("approval-classifier-{decision}");
+        let assertions = vec![
+            ReplayAssertion {
+                id: "terminal".into(),
+                path: vec!["phase".into()],
+                equals: json!("final_completed"),
+            },
+            ReplayAssertion {
+                id: "paired-calls".into(),
+                path: vec!["paired_tool_results".into()],
+                equals: json!(true),
+            },
+            ReplayAssertion {
+                id: "one-result".into(),
+                path: vec!["tool_result_count".into()],
+                equals: json!(1),
+            },
+            ReplayAssertion {
+                id: "preserved-turn".into(),
+                path: vec!["turn_response_message_id".into()],
+                equals: json!("classifier-assistant"),
+            },
+        ];
+        let case = read_runtime_capture(&directory, &label, assertions)
+            .await
+            .unwrap();
+        assert_eq!(
+            case.initial
+                .approvals
+                .as_ref()
+                .unwrap()
+                .classifier_model
+                .as_deref(),
+            Some("fixture-approval")
+        );
+        assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            case.records
+                .iter()
+                .filter(|record| record.payload["operation"] == "model.http"
+                    && serde_json::from_str::<serde_json::Value>(
+                        record.payload["input"]["body"].as_str().unwrap()
+                    )
+                    .unwrap()["model"]
+                        == "fixture-approval")
+                .count(),
+            1
+        );
+        assert_eq!(
+            case.records
+                .iter()
+                .filter(|r| r.payload["operation"] == "tool.effect")
+                .count(),
+            usize::from(decision != "deny")
+        );
+        save_evidence(&label, &case, root.path()).await;
+        save_capture_evidence(&case, &directory).await;
+        for _ in 0..20 {
+            let report = run_case(&case).await;
+            assert_eq!(report.status, "passed", "{report:?}");
+        }
+        assert_eq!(
+            effects.load(Ordering::SeqCst),
+            usize::from(decision != "deny")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn controller_records_execution_errors_and_refusals_without_live_effects_on_replay() {
     for refused in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1235,6 +1900,7 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
         completeness: "full".into(),
         allowed_pending: vec![],
         initial: RuntimeInitial {
+            approvals: None,
             anchor: None,
             settings: None,
             provider: "ollama".into(),
@@ -1254,6 +1920,31 @@ fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
         schedule,
         assertions,
     }
+}
+
+fn responses_batch_wire() -> String {
+    let items = vec![
+        json!({"id":"fc_fixed","type":"function_call","status":"completed","call_id":"call_fixed","name":"echo","arguments":"{\"value\":\"tool-effect\"}"}),
+        json!({"id":"fc_second","type":"function_call","status":"completed","call_id":"call_second","name":"echo","arguments":"{\"value\":\"second-effect\"}"}),
+    ];
+    let mut events = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut added = item.clone();
+        added["status"] = json!("in_progress");
+        added["arguments"] = json!("");
+        events.push(json!({"type":"response.output_item.added","sequence_number":events.len()+1,"output_index":index,"item":added}));
+        events.push(json!({"type":"response.output_item.done","sequence_number":events.len()+1,"output_index":index,"item":item}));
+    }
+    events.push(json!({"type":"response.completed","sequence_number":events.len()+1,"response":{"id":"resp_fixed","object":"response","created_at":0,"model":"fixture-model","status":"completed","output":items,"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5},"tools":[]}}));
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
 }
 
 fn responses_wire(call_id: Option<&str>) -> String {

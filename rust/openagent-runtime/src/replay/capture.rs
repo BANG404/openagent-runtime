@@ -76,6 +76,7 @@ pub(crate) struct CaptureEventSink {
 }
 impl EventSink for CaptureEventSink {
     fn emit(&self, event: RuntimeEvent) -> Result<(), EventSinkError> {
+        super::control::observe_event(&event);
         if let Some(active) = event.payload["conv_id"]
             .as_str()
             .and_then(|id| self.registry.get(id))
@@ -106,6 +107,39 @@ impl ActiveCapture {
     }
     pub(crate) fn session(&self) -> ModelIoSession {
         self.session.clone()
+    }
+    pub(crate) fn resume(
+        self: &Arc<Self>,
+        request: &openagent_protocol::ResumeInterruptRequest,
+    ) -> Option<CaptureSubmission> {
+        let mut lifecycle = self.lifecycle.lock().unwrap();
+        if lifecycle.closed {
+            return None;
+        }
+        lifecycle.running += 1;
+        if self.initial.approvals.is_none() || request.conv_id != self.initial.conversation_id {
+            self.session.invalidate("capture-resume-profile");
+        }
+        // Admit the response's narrow schema before an action can enter the
+        // live journal; unsupported reply text must not leak into its prefix.
+        if let Err(error) = super::control::validate_input(
+            super::control::RESUME,
+            &serde_json::to_value(request).expect("resume input"),
+        ) {
+            self.session.invalidate(error.code);
+        }
+        self.session.record(
+            "action",
+            "user-resume",
+            serde_json::to_value(RuntimeAction::Resume {
+                request: request.clone(),
+            })
+            .expect("resume action"),
+        );
+        Some(CaptureSubmission {
+            active: self.clone(),
+            finished: false,
+        })
     }
     pub(crate) fn submit(
         self: &Arc<Self>,
@@ -181,6 +215,38 @@ impl ActiveCapture {
             != serde_json::to_value(self.initial.anchor.as_ref().unwrap()).ok()
         {
             self.session.invalidate("capture-anchor-changed");
+        }
+    }
+    pub(crate) async fn validate_resume_cut(&self, state: &AppState) {
+        if serde_json::to_value(&*state.config.lock().await).ok()
+            != serde_json::to_value(&self.config).ok()
+            || *state.current_workspace.lock().await != self.workspace
+        {
+            self.session.invalidate("capture-configuration-changed");
+        }
+        let definitions = state.tool_server.lock().await.get_tool_defs(None).await;
+        if definitions
+            .ok()
+            .and_then(|definitions| serde_json::to_value(definitions).ok())
+            != serde_json::to_value(&self.initial.tools).ok()
+        {
+            self.session.invalidate("capture-tool-registry-changed");
+        }
+        let memory = state.conversation_memory.lock().await;
+        let checkpoint = match memory.as_ref() {
+            Some(memory) => memory
+                .get_interrupt_resume_checkpoint(self.initial.conversation_id.clone(), None)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.0.checkpoint_id.as_str())
+            != self.terminal.lock().unwrap().as_deref()
+        {
+            self.session.invalidate("capture-resume-tip-changed");
         }
     }
     pub(crate) fn validate_tool_definitions(
@@ -379,18 +445,19 @@ impl RuntimeCapture {
             || state.model_backends.contains_key(&provider.id)
             || state.agent_plugin_roots.is_some()
             || !state.mcp_join_handles.lock().await.is_empty()
-            || config.approval_mode != crate::config::ApprovalMode::Off
             || config.context_compaction_enabled
             || config.memory_retrieval_enabled
             || config.multi_agent_v2.enabled
             || config.model_retry.retry_delay_ms != 0
             || !config.model_retry.chat_queue.is_empty()
+            || !config.model_retry.flash_queue.is_empty()
             || !config.automation_hooks.is_empty()
             || config.flash_agents.title.enabled
             || config.flash_agents.memory.enabled
             || config.flash_agents.suggestions.enabled
             || config.flash_agents.hook.enabled
-            || config.flash_agents.tool_approval.enabled
+            || (config.flash_agents.tool_approval.enabled
+                && config.approval_mode != crate::config::ApprovalMode::Auto)
         {
             return Err(ReplayError::new("unsupported", "capture-runtime-profile"));
         }
@@ -420,6 +487,38 @@ impl RuntimeCapture {
         .await?;
         drop(memory);
         let initial = RuntimeInitial {
+            approvals: if config.approval_mode == crate::config::ApprovalMode::Off {
+                None
+            } else {
+                let classifier = if config.approval_mode == crate::config::ApprovalMode::Auto {
+                    if config.defaults.flash_model.provider_id != binding.provider_id {
+                        return Err(ReplayError::new(
+                            "unsupported",
+                            "capture-classifier-provider",
+                        ));
+                    }
+                    Some(
+                        crate::commands::effective_flash_agent_config(&config)
+                            .map_err(|_| error("capture-classifier-binding"))?,
+                    )
+                } else {
+                    None
+                };
+                Some(RuntimeApprovalSettings {
+                    mode: config.approval_mode,
+                    prompt: config.flash_agents.tool_approval.prompt.clone(),
+                    classifier_model: classifier.as_ref().map(|agent| agent.model.clone()),
+                    classifier_reasoning_effort: classifier
+                        .as_ref()
+                        .and_then(|agent| agent.reasoning_effort),
+                    classifier_supports_reasoning_effort: classifier
+                        .as_ref()
+                        .is_some_and(|agent| agent.supports_reasoning_effort),
+                    classifier_supports_vision: classifier
+                        .as_ref()
+                        .is_some_and(|agent| agent.supports_vision),
+                })
+            },
             settings: {
                 let agent = crate::config::agent_for_binding(&config, binding)
                     .map_err(|_| error("capture-model-binding"))?;
@@ -448,9 +547,18 @@ impl RuntimeCapture {
             return Err(error("capture-initial-budget"));
         }
         let journal = LiveModelCapture::start(&root, source_revision, true).await?;
-        let target_version = if initial.tools.is_empty() { 2 } else { 3 };
-        if target_version == 3 {
+        let target_version = if initial.approvals.is_some() {
+            4
+        } else if initial.tools.is_empty() {
+            2
+        } else {
+            3
+        };
+        if target_version >= 3 {
             journal.session().enable_effects();
+        }
+        if target_version == 4 {
+            journal.session().controls().enable();
         }
         let directory = journal.directory().to_owned();
         let mut file = private_create(&directory.join("initial.json")).await?;
@@ -507,6 +615,9 @@ impl RuntimeCapture {
     }
     pub fn status(&self) -> ModelJournalStatus {
         self.journal.as_ref().expect("live journal").status()
+    }
+    pub fn control_status(&self) -> super::control::RuntimeControlStatus {
+        self.active.session.control_status()
     }
     pub async fn finish(mut self) -> Result<RuntimeCaptureManifest, ReplayError> {
         let state = self.runtime.state();
@@ -663,7 +774,7 @@ pub async fn read_runtime_capture(
     let bytes = fixed_read(directory, "initial.json", 16 * 1024 * 1024).await?;
     if manifest.version != 1
         || manifest.session_id != model.session_id
-        || ![2, 3].contains(&manifest.target_version)
+        || ![2, 3, 4].contains(&manifest.target_version)
         || !manifest.runtime_replayable
         || manifest.source_revision != model.source_revision
         || manifest.journal_sha256 != model.journal_sha256
@@ -709,6 +820,15 @@ fn case_from_capture(
         });
     };
     for record in &records {
+        let resume_outcome = ["request.resolve", "request.reject"].contains(&record.kind.as_str())
+            && records.iter().any(|begin| {
+                begin.correlation == record.correlation
+                    && begin.payload["operation"] == super::control::RESUME
+            });
+        if resume_outcome {
+            add("await-observed", Some(record.record_id.clone()), None, None);
+            continue;
+        }
         match record.kind.as_str() {
             "action" => add("action", Some(record.record_id.clone()), None, None),
             "request.begin" => add(
@@ -719,6 +839,17 @@ fn case_from_capture(
             ),
             "request.resolve" => add("resolve", Some(record.record_id.clone()), None, None),
             "request.reject" => add("reject", Some(record.record_id.clone()), None, None),
+            "event.deliver"
+                if [
+                    super::control::ACQUIRED,
+                    super::control::WAITING,
+                    super::control::APPROVAL,
+                ]
+                .iter()
+                .any(|event| record.payload["event"] == *event) =>
+            {
+                add("await-observed", Some(record.record_id.clone()), None, None)
+            }
             "event.deliver"
                 if record.payload["event"]
                     .as_str()

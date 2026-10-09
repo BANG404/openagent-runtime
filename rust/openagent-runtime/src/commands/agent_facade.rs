@@ -76,11 +76,28 @@ impl OpenAgentFacade {
     }
 
     pub async fn resume_interrupt(&self, request: ResumeInterruptRequest) -> Result<(), String> {
-        crate::model::scope_model_backends(
+        let capture = self.runtime.state().fault_captures.get(&request.conv_id);
+        let mut observation = capture
+            .as_ref()
+            .and_then(|capture| capture.resume(&request));
+        let action = request.clone();
+        let turn = Box::pin(crate::model::scope_model_backends(
             self.runtime.state().model_backends.clone(),
-            resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request),
-        )
-        .await
+            crate::replay::control::observe_resume(
+                &action,
+                resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request),
+            ),
+        ));
+        let result = match capture {
+            Some(capture) if observation.is_some() => {
+                crate::replay::scope_model_io(capture.session(), turn).await
+            }
+            _ => turn.await,
+        };
+        if let Some(observation) = &mut observation {
+            observation.finish();
+        }
+        result
     }
 
     pub async fn submit_interrupt_response(

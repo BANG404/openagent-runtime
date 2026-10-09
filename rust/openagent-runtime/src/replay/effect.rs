@@ -22,6 +22,8 @@ pub(super) struct EffectInput {
 pub(super) enum EffectOutcome {
     Success {
         content: rig::OneOrMany<ToolResultContent>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        plain_text_indices: Vec<usize>,
     },
     Error {
         error: EffectError,
@@ -36,6 +38,8 @@ pub(super) struct EffectError {
     kind: String,
     message: String,
     content: rig::OneOrMany<ToolResultContent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plain_text_indices: Vec<usize>,
     retryable: Option<bool>,
     code: Option<String>,
     http_status: Option<u16>,
@@ -43,12 +47,46 @@ pub(super) struct EffectError {
 fn invalid(code: &'static str) -> ReplayError {
     ReplayError::new("unsupported", code)
 }
+fn plain_text_indices(content: &rig::OneOrMany<ToolResultContent>) -> Vec<usize> {
+    content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| {
+            matches!(block, ToolResultContent::Text(text) if text.additional_params.is_none())
+                .then_some(index)
+        })
+        .collect()
+}
+fn decode_output(
+    content: &rig::OneOrMany<ToolResultContent>,
+    plain: &[usize],
+) -> Result<ToolOutput, ReplayError> {
+    let mut content = content.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for &index in plain {
+        if !seen.insert(index) {
+            return Err(invalid("effect-text-shape"));
+        }
+        match content.iter_mut().nth(index) {
+            Some(ToolResultContent::Text(text))
+                if text.additional_params.as_ref().is_none_or(|value| {
+                    value.as_object().is_some_and(|object| object.is_empty())
+                }) =>
+            {
+                text.additional_params = None
+            }
+            _ => return Err(invalid("effect-text-shape")),
+        }
+    }
+    Ok(ToolOutput::content(content))
+}
 impl EffectError {
     fn capture(error: &ToolExecutionError) -> Self {
         Self {
             kind: error.kind().as_str().into(),
             message: error.message().into(),
             content: error.model_output().as_content().clone(),
+            plain_text_indices: plain_text_indices(error.model_output().as_content()),
             retryable: error.retryable(),
             code: error.code().map(str::to_owned),
             http_status: error.http_status(),
@@ -89,7 +127,7 @@ impl EffectError {
             }
             error = error.with_http_status(status);
         }
-        Ok(error.with_model_output(ToolOutput::content(self.content.clone())))
+        Ok(error.with_model_output(decode_output(&self.content, &self.plain_text_indices)?))
     }
 }
 impl EffectOutcome {
@@ -105,6 +143,7 @@ impl EffectOutcome {
         } else if result.is_success() {
             Self::Success {
                 content: result.output().as_content().clone(),
+                plain_text_indices: plain_text_indices(result.output().as_content()),
             }
         } else {
             return Err(invalid("effect-skipped-execution"));
@@ -116,7 +155,7 @@ impl EffectOutcome {
         let value = serde_json::to_value(self).map_err(|_| invalid("effect-output-json"))?;
         admit_json(&value, 0)?;
         let content = match self {
-            Self::Success { content } => content,
+            Self::Success { content, .. } => content,
             Self::Error { error } | Self::Refused { error } => {
                 admit_wire(error.message.as_bytes())?;
                 &error.content
@@ -134,7 +173,10 @@ impl EffectOutcome {
     }
     pub(super) fn decode(&self) -> Result<Result<ToolOutput, ToolExecutionError>, ReplayError> {
         Ok(match self {
-            Self::Success { content } => Ok(ToolOutput::content(content.clone())),
+            Self::Success {
+                content,
+                plain_text_indices,
+            } => Ok(decode_output(content, plain_text_indices)?),
             Self::Error { error } => Err(error.decode(false)?),
             Self::Refused { error } => Err(error.decode(true)?),
         })
@@ -214,6 +256,30 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn serialized_outcomes_preserve_plain_text_and_explicit_empty_text_parameters() {
+        for params in [None, Some(json!({})), Some(json!({"source":"fixture"}))] {
+            let output = ToolOutput::one(ToolResultContent::Text(rig::message::Text {
+                text: "fixture text".into(),
+                additional_params: params,
+            }));
+            let outcome = EffectOutcome::capture(&ToolResult::success(output.clone())).unwrap();
+            let decoded: EffectOutcome =
+                serde_json::from_slice(&serde_json::to_vec(&outcome).unwrap()).unwrap();
+            let restored = decoded.decode().unwrap().unwrap();
+            assert_eq!(restored, output);
+            assert_eq!(restored.render(), output.render());
+            let failed =
+                ToolExecutionError::network("fixture failure").with_model_output(output.clone());
+            let outcome = EffectOutcome::capture(&ToolResult::failed(failed)).unwrap();
+            let decoded: EffectOutcome =
+                serde_json::from_slice(&serde_json::to_vec(&outcome).unwrap()).unwrap();
+            assert_eq!(
+                decoded.decode().unwrap().unwrap_err().model_output(),
+                &output
+            );
+        }
+    }
     #[test]
     fn errors_and_refusals_preserve_typed_content_and_disposition() {
         for refused in [false, true] {

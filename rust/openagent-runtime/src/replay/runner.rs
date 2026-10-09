@@ -17,10 +17,11 @@ use std::{
 
 pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
     if case.format_version != 1
-        || ![1, 2, 3].contains(&case.target_version)
+        || ![1, 2, 3, 4].contains(&case.target_version)
         || (case.target_version >= 2) != case.initial.anchor.is_some()
         || (case.target_version >= 2) != case.initial.settings.is_some()
         || (case.target_version >= 2) != case.provenance.is_some()
+        || (case.target_version == 4) != case.initial.approvals.is_some()
     {
         return Err(ReplayError::new("unsupported", "case-version"));
     }
@@ -50,7 +51,20 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
             .records
             .iter()
             .any(|r| r.payload["operation"] == "tool.effect"))
-        || (case.target_version == 3 && !initial.effects.is_empty())
+        || (case.target_version >= 3 && !initial.effects.is_empty())
+        || (case.target_version < 4
+            && case.records.iter().any(|r| {
+                [super::control::RESUME, super::control::HANDOFF]
+                    .iter()
+                    .any(|operation| r.payload["operation"] == *operation)
+                    || [
+                        super::control::ACQUIRED,
+                        super::control::WAITING,
+                        super::control::APPROVAL,
+                    ]
+                    .iter()
+                    .any(|event| r.payload["event"] == *event)
+            }))
     {
         return Err(ReplayError::new("unsupported", "effect-target-version"));
     }
@@ -74,6 +88,21 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
         .is_some_and(|settings| !(1..=1000).contains(&settings.agent_max_turns))
     {
         return Err(ReplayError::new("unsupported", "runtime-settings"));
+    }
+    if let Some(approvals) = &initial.approvals {
+        if ![ApprovalMode::Manual, ApprovalMode::Auto].contains(&approvals.mode)
+            || (approvals.mode == ApprovalMode::Auto) != approvals.classifier_model.is_some()
+            || approvals
+                .classifier_model
+                .as_ref()
+                .is_some_and(|model| model.is_empty())
+            || (approvals.mode == ApprovalMode::Manual
+                && (approvals.classifier_reasoning_effort.is_some()
+                    || approvals.classifier_supports_reasoning_effort
+                    || approvals.classifier_supports_vision))
+        {
+            return Err(ReplayError::new("unsupported", "approval-settings"));
+        }
     }
     if let Some(anchor) = &initial.anchor {
         anchor.validate(&initial.conversation_id)?;
@@ -221,6 +250,12 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                     return Err(ReplayError::new("unsupported", "cancel-gate"));
                 }
             }
+            RuntimeAction::Resume { request } => {
+                if case.target_version != 4 || request.conv_id != initial.conversation_id {
+                    return Err(ReplayError::new("unsupported", "resume-action"));
+                }
+                super::control::validate_input(super::control::RESUME, &record.payload["request"])?;
+            }
         }
     }
     if submissions != 1 || cancellations > 1 {
@@ -257,6 +292,24 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
             .as_deref()
             .and_then(|id| records.get(id).copied());
         match step.r#do.as_str() {
+            "await-observed" => {
+                let record =
+                    record.ok_or_else(|| ReplayError::new("invalid_case", "schedule-record"))?;
+                let resume = requests
+                    .get(record.correlation.as_str())
+                    .is_some_and(|begin| begin.payload["operation"] == super::control::RESUME);
+                if case.target_version != 4
+                    || !scheduled.insert(&record.record_id)
+                    || step.request.is_some()
+                    || step.assertion.is_some()
+                    || !(record.payload["event"] == super::control::APPROVAL
+                        || (resume
+                            && ["request.resolve", "request.reject", "event.deliver"]
+                                .contains(&record.kind.as_str())))
+                {
+                    return Err(ReplayError::new("invalid_case", "schedule-observation"));
+                }
+            }
             "action" | "resolve" | "reject" | "deliver" => {
                 let record =
                     record.ok_or_else(|| ReplayError::new("invalid_case", "schedule-record"))?;
@@ -267,6 +320,9 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
                     _ => "event.deliver",
                 };
                 if record.kind != kind
+                    || requests
+                        .get(record.correlation.as_str())
+                        .is_some_and(|begin| begin.payload["operation"] == super::control::RESUME)
                     || !scheduled.insert(&record.record_id)
                     || step.request.is_some()
                     || step.assertion.is_some()
@@ -322,9 +378,16 @@ pub fn validate_case(case: &ReplayCase) -> Result<(), ReplayError> {
             if !awaited.contains(&record.correlation) {
                 return Err(ReplayError::new("invalid_case", "unscheduled-request"));
             }
-        } else if !record.payload["event"]
-            .as_str()
-            .is_some_and(|e| e.starts_with("runtime."))
+        } else if ([
+            super::control::APPROVAL,
+            super::control::WAITING,
+            super::control::ACQUIRED,
+        ]
+        .iter()
+        .any(|event| record.payload["event"] == *event)
+            || !record.payload["event"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("runtime.")))
             && !scheduled.contains(&record.record_id)
         {
             return Err(ReplayError::new("invalid_case", "unscheduled-record"));
@@ -340,7 +403,7 @@ struct Execution {
     session: ModelIoSession,
     runtime: Arc<OpenAgentRuntime>,
     events: crate::RuntimeEventReceiver,
-    run: Option<tokio::task::JoinHandle<Result<crate::SubmissionOutcome, String>>>,
+    runs: Vec<tokio::task::JoinHandle<()>>,
     effects: Arc<Mutex<VecDeque<ScriptedEffect>>>,
     failure: Arc<Mutex<bool>>,
     _root: tempfile::TempDir,
@@ -348,7 +411,7 @@ struct Execution {
 }
 impl Drop for Execution {
     fn drop(&mut self) {
-        if let Some(run) = &self.run {
+        for run in &self.runs {
             run.abort();
         }
     }
@@ -381,8 +444,11 @@ impl Execution {
             })
             .collect();
         let session = ModelIoSession::replay(&io)?;
-        if case.target_version == 3 {
+        if case.target_version >= 3 {
             session.enable_effects();
+        }
+        if case.target_version == 4 {
+            session.controls().enable();
         }
         let initial = &case.initial;
         let mut config = Config::default();
@@ -432,6 +498,30 @@ impl Execution {
         config.flash_agents.suggestions.enabled = false;
         config.flash_agents.hook.enabled = false;
         config.flash_agents.tool_approval.enabled = false;
+        if let Some(approvals) = &initial.approvals {
+            config.approval_mode = approvals.mode;
+            config.flash_agents.tool_approval.enabled = approvals.mode == ApprovalMode::Auto;
+            config.flash_agents.tool_approval.prompt = approvals.prompt.clone();
+            if let Some(model) = &approvals.classifier_model {
+                config.defaults.flash_model.model = model.clone();
+                let provider = &mut config.providers[0];
+                if !provider.models.contains(model) {
+                    provider.models.push(model.clone());
+                }
+                provider.model_reasoning_effort_enabled.insert(
+                    model.clone(),
+                    approvals.classifier_supports_reasoning_effort,
+                );
+                provider
+                    .model_vision_enabled
+                    .insert(model.clone(), approvals.classifier_supports_vision);
+                if let Some(effort) = approvals.classifier_reasoning_effort {
+                    provider
+                        .model_reasoning_efforts
+                        .insert(model.clone(), effort);
+                }
+            }
+        }
         config.model_retry.retry_count = initial.retry_count;
         config.model_retry.retry_delay_ms = initial.retry_delay_ms;
         config.model_retry.chat_queue.clear();
@@ -443,7 +533,7 @@ impl Execution {
             let failed = effect_failure.clone();
             let effect_session = session.clone();
             let name = definition.name.clone();
-            let scheduled = case.target_version == 3;
+            let scheduled = case.target_version >= 3;
             registry = registry.dynamic_tool(DynamicTool::new(
                 name.clone(),
                 definition.description.clone(),
@@ -508,7 +598,7 @@ impl Execution {
             session,
             runtime,
             events,
-            run: None,
+            runs: Vec::new(),
             effects,
             failure: effect_failure,
             _root: root,
@@ -516,15 +606,15 @@ impl Execution {
         })
     }
     async fn drain(&mut self, conversation: &str) -> Result<(), ReplayError> {
-        let run = self
-            .run
-            .as_mut()
-            .ok_or_else(|| failure("no-active-input"))?;
-        let result = bounded(run).await?.map_err(|_| failure("runtime-task"))?;
+        if self.runs.is_empty() {
+            return Err(failure("no-active-input"));
+        }
+        for run in &mut self.runs {
+            bounded(run).await?.map_err(|_| failure("runtime-task"))?;
+        }
         // Canonical provider failures can return Err after persisting a failed
         // checkpoint. Assertions, rather than Rust return type, grade that state.
-        let _ = result;
-        self.run = None;
+        self.runs.clear();
         self.session.check(true)?;
         if *self.failure.lock().unwrap() || !self.effects.lock().unwrap().is_empty() {
             return Err(failure("effect-consumption"));
@@ -541,7 +631,7 @@ impl Execution {
         Ok(())
     }
     async fn view(&self, conversation: &str) -> Result<Value, ReplayError> {
-        if self.run.is_some() {
+        if !self.runs.is_empty() {
             return Err(failure("assert-before-drain"));
         }
         let tip = self
@@ -615,6 +705,13 @@ impl Execution {
                 .count()
                 == 1
         });
+        let turn_response_message_id = serde_json::from_str::<Value>(&checkpoint.meta.metadata)
+            .ok()
+            .and_then(|metadata| {
+                metadata["turn"]["response_message_id"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
         let retry_records = messages
             .iter()
             .filter_map(|m| m.items.as_ref())
@@ -623,7 +720,7 @@ impl Execution {
             .filter(|item| item["type"] == "retry")
             .count();
         Ok(
-            json!({"phase":checkpoint.data.phase,"assistant_text":text,"interruptions":interruptions,"errors":errors,"message_count":messages.len(),"unique_message_ids":ids.len() == messages.len() && messages.iter().all(|m| !m.id.is_empty()),"run_active":false,"messages":messages,"tool_call_count":tool_uses.len(),"tool_result_count":tool_results.len(),"paired_tool_results":paired_tool_results,"tool_results":tool_results,"retry_records":retry_records}),
+            json!({"phase":checkpoint.data.phase,"assistant_text":text,"interruptions":interruptions,"errors":errors,"message_count":messages.len(),"unique_message_ids":ids.len() == messages.len() && messages.iter().all(|m| !m.id.is_empty()),"run_active":false,"messages":messages,"tool_call_count":tool_uses.len(),"tool_result_count":tool_results.len(),"paired_tool_results":paired_tool_results,"tool_results":tool_results,"retry_records":retry_records,"turn_response_message_id":turn_response_message_id}),
         )
     }
 }
@@ -640,7 +737,9 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
         code: None,
         assertions_passed: Vec::new(),
         steps_completed: 0,
-        coverage: if case.target_version == 3 {
+        coverage: if case.target_version == 4 {
+            "runtime-provider-effect-approval-and-persistence"
+        } else if case.target_version == 3 {
             "runtime-provider-effect-and-persistence"
         } else {
             "runtime-provider-and-persistence"
@@ -684,8 +783,9 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                         RuntimeAction::Submit { input } => {
                             let facade = execution.runtime.facade();
                             let session = execution.session.clone();
-                            execution.run = Some(tokio::spawn(async move {
-                                scope_model_io(session, facade.submit_agent_input(input)).await
+                            execution.runs.push(tokio::spawn(async move {
+                                let _ =
+                                    scope_model_io(session, facade.submit_agent_input(input)).await;
                             }));
                         }
                         RuntimeAction::Cancel {
@@ -720,6 +820,14 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                                 .await
                                 .map_err(|_| failure("canonical-cancel"))?;
                         }
+                        RuntimeAction::Resume { request } => {
+                            let facade = execution.runtime.facade();
+                            let session = execution.session.clone();
+                            execution.runs.push(tokio::spawn(async move {
+                                let _ =
+                                    scope_model_io(session, facade.resume_interrupt(request)).await;
+                            }));
+                        }
                     }
                 }
                 "await-request" => {
@@ -733,9 +841,34 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
                     })
                     .await??;
                 }
-                "resolve" | "reject" => execution
-                    .session
-                    .release(&io[step.record.as_deref().unwrap()])?,
+                "await-observed" => {
+                    let record = step.record.as_deref().unwrap();
+                    bounded(async {
+                        while !execution.session.controls().observed(record) {
+                            execution.session.check(false)?;
+                            tokio::task::yield_now().await;
+                        }
+                        Ok::<_, ReplayError>(())
+                    })
+                    .await??;
+                }
+                "resolve" | "reject" => {
+                    let record = &io[step.record.as_deref().unwrap()];
+                    execution.session.release(record)?;
+                    if case.records.iter().any(|begin| {
+                        begin.correlation == record.correlation
+                            && begin.payload["operation"] == super::control::HANDOFF
+                    }) {
+                        bounded(async {
+                            while !execution.session.controls().observed(&record.record_id) {
+                                execution.session.check(false)?;
+                                tokio::task::yield_now().await;
+                            }
+                            Ok::<_, ReplayError>(())
+                        })
+                        .await??;
+                    }
+                }
                 "deliver" => {
                     let record = &io[step.record.as_deref().unwrap()];
                     if record.payload["event"] == "model.http.abandoned" {
@@ -784,7 +917,7 @@ pub async fn run_case(case: &ReplayCase) -> ReplayReport {
             execution.session.check(false)?;
             report.steps_completed += 1;
         }
-        if execution.run.is_some() {
+        if !execution.runs.is_empty() {
             return Err(failure("undrained-runtime"));
         }
         execution.session.check(true)?;

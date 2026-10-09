@@ -64,6 +64,7 @@ struct State {
     journal_sent: usize,
     frozen: bool,
     effects_enabled: bool,
+    controls: Arc<super::control::ControlTape>,
 }
 
 /// One scoped model consumer. Payloads remain private; reports contain only codes.
@@ -115,11 +116,16 @@ impl ModelIoSession {
             .filter(|r| r.payload["event"] == "runtime.prompt-context")
             .map(|r| r.payload["data"].clone())
             .collect();
+        let resume_correlations: BTreeSet<_> = records
+            .iter()
+            .filter(|record| record.payload["operation"] == super::control::RESUME)
+            .map(|record| &record.correlation)
+            .collect();
         let releases = records
             .iter()
             .filter(|r| {
-                r.kind == "request.resolve"
-                    || r.kind == "request.reject"
+                ((r.kind == "request.resolve" || r.kind == "request.reject")
+                    && !resume_correlations.contains(&r.correlation))
                     || r.payload["event"]
                         .as_str()
                         .is_some_and(|e| e.starts_with("model.http."))
@@ -147,6 +153,7 @@ impl ModelIoSession {
             effect_begins,
             effect_pending: HashMap::new(),
         });
+        session.controls().configure(records);
         if records
             .iter()
             .any(|record| record.payload["operation"] == "tool.effect")
@@ -168,6 +175,7 @@ impl ModelIoSession {
             journal_sent: 0,
             frozen: false,
             effects_enabled: false,
+            controls: Arc::new(super::control::ControlTape::default()),
         })))
     }
     pub fn records(&self) -> Result<Vec<Record>, ReplayError> {
@@ -285,6 +293,29 @@ impl ModelIoSession {
     pub(crate) fn effects_enabled(&self) -> bool {
         self.0.lock().unwrap().effects_enabled
     }
+    pub(super) fn controls(&self) -> Arc<super::control::ControlTape> {
+        self.0.lock().unwrap().controls.clone()
+    }
+    pub(super) fn control_status(&self) -> super::control::RuntimeControlStatus {
+        let state = self.0.lock().unwrap();
+        super::control::RuntimeControlStatus {
+            resume_requests: state
+                .records
+                .iter()
+                .filter(|r| r.payload["operation"] == super::control::RESUME)
+                .count(),
+            resume_waits: state
+                .records
+                .iter()
+                .filter(|r| r.payload["event"] == super::control::WAITING)
+                .count(),
+            handoffs: state
+                .records
+                .iter()
+                .filter(|r| r.payload["operation"] == super::control::HANDOFF)
+                .count(),
+        }
+    }
     pub(crate) fn record(&self, kind: &str, correlation: &str, payload: Value) {
         let mut state = self.0.lock().unwrap();
         if !matches!(state.mode, Mode::Capture { .. }) || !state.reasons.is_empty() || state.frozen
@@ -364,6 +395,26 @@ impl ModelIoSession {
             "request.begin",
             &id,
             json!({ "operation": "model.http", "input": request }),
+        );
+        id
+    }
+    pub(super) fn capture_control_begin(&self, operation: &str, input: Value) -> String {
+        let id = {
+            let mut state = self.0.lock().unwrap();
+            state.request_count += 1;
+            let id = format!("control-{}", state.request_count);
+            if let Mode::Capture { pending } = &mut state.mode {
+                pending.insert(id.clone());
+            }
+            id
+        };
+        if let Err(error) = super::control::validate_input(operation, &input) {
+            self.invalidate(error.code);
+        }
+        self.record(
+            "request.begin",
+            &id,
+            json!({"operation":operation,"input":input}),
         );
         id
     }
@@ -491,8 +542,22 @@ impl ModelIoSession {
     pub fn has_issued(&self, correlation: &str) -> bool {
         let state = self.0.lock().unwrap();
         matches!(&state.mode, Mode::Replay { issued, .. } if issued.contains(correlation))
+            || state.controls.issued(correlation)
     }
     pub fn release(&self, record: &Record) -> Result<(), ReplayError> {
+        let controls = self.controls();
+        if controls.pending_handoff(&record.correlation) {
+            let mut state = self.0.lock().unwrap();
+            let Mode::Replay { releases, .. } = &mut state.mode else {
+                unreachable!()
+            };
+            if releases.front() != Some(record) {
+                return Err(ReplayError::new("runner_failed", "control-release-order"));
+            }
+            controls.release_handoff(record)?;
+            releases.pop_front();
+            return Ok(());
+        }
         {
             let mut state = self.0.lock().unwrap();
             if let Mode::Replay {
@@ -677,6 +742,9 @@ impl ModelIoSession {
         Some(String::new())
     }
     pub fn check(&self, finish: bool) -> Result<(), ReplayError> {
+        if finish {
+            self.controls().check()?;
+        }
         let state = self.0.lock().unwrap();
         if let Some(error) = &state.sticky {
             return Err(error.clone());

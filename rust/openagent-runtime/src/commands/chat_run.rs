@@ -1619,7 +1619,26 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // Terminal events are the client's handoff signal for a queued follow-up.
     // Release the per-conversation guard first so an event handler can submit
     // that follow-up immediately without colliding with this completed run.
+    let capture_handoff = crate::replay::control::before_handoff(
+        &conv_id,
+        terminal_assistant_message_id.unwrap_or(""),
+        checkpoint_data
+            .phase
+            .as_ref()
+            .map(|phase| match phase {
+                CheckpointPhase::Interrupted => "interrupted",
+                CheckpointPhase::FinalCompleted => "final_completed",
+                CheckpointPhase::FinalFailed => "final_failed",
+                CheckpointPhase::FinalCancelled => "final_cancelled",
+                _ => "unsupported",
+            })
+            .unwrap_or("unsupported"),
+    )
+    .await;
     emit_after_run_guard_released(_run_guard, || {
+        if let Some(handoff) = capture_handoff {
+            handoff.finish_handoff();
+        }
         let emit_result = if was_cancelled {
             state.events.emit(
                 "chat-cancelled",

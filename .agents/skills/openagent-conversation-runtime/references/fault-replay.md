@@ -127,8 +127,35 @@ requests, wrong release order, unused outcomes and a closed consumer fail the
 run. Runtime tool validation, timeout argument stripping, protocol rewind and
 checkpoint persistence still execute. This profile does not qualify arbitrary
 tools, host-only result metadata, deferred mounts, plugins, processes, files,
-concurrent effect ordering or approvals. Extend the adapter contract and actual
+concurrent effect ordering. Approval recording requires the version-4 profile below. Extend the adapter contract and actual
 recorded fixtures before admitting those capabilities.
+
+The version-4 approval profile records actual facade resume actions before queue
+acquisition, then observes waiting on the conversation mutex, acquisition and
+the canonical accepted/rejected result. Registry lookup contention is excluded;
+the observer polls the same Tokio lock future without changing FIFO order. The
+run handoff opens after durable persistence and resolves after the actual guard
+release, before terminal-event emission. Replay schedules that handoff while
+actual resume execution produces and verifies its own result. It never supplies
+the recorded accepted/rejected result to the command. All submission/resume
+lifetimes must close before finalization, and the selected final terminal must
+belong to the capture. An intermediate interrupted batch cannot be finalized.
+
+Manual approval preserves the actual response, interrupt, branch, streamed
+assistant and logical Turn response identifiers. Automatic approval records the
+ordinary classifier's model IO, with an explicitly captured binding and policy;
+it does not inject an allow/deny decision. The current profile supports a
+classifier on the chat provider, including a distinct model, with no fallback
+queue and all other Flash work disabled. Other classifier providers and any
+unobserved dependency refuse qualification. The external effect allowlist stays
+`echo`; denial produces no effect request. Tools skipped by argument validation
+produce neither classifier nor effect request.
+
+Typed effect outcomes also retain which text blocks have no additional
+parameters. Rig's flattened JSON decode can turn `None` into an empty object;
+approval recovery renders those shapes differently. Preserve explicit empty
+parameters as well as plain text rather than normalizing both forms, otherwise
+the resumed provider request differs from the actual captured request.
 
 `read_runtime_capture(directory, id, independently_authored_assertions)` verifies
 both artifacts and automatically schedules recorded actions and wire outcomes.
@@ -157,15 +184,19 @@ consumer or invalidate that capability, never silently omit its requests.
 The private target uses the common version-1 fields `format_version`, `target`,
 `target_version`, `id`, `completeness`, `allowed_pending`, `initial`, `records`,
 `schedule` and `assertions`. `target` is `runtime`. Target schema version 1 is the
-existing empty-store model/effect profile; versions 2 and 3 require the bounded durable
+existing empty-store model/effect profile; versions 2 through 4 require the bounded durable
 anchor, explicit replay settings and private capture provenance. Version 3 replaces
-handwritten effect outcomes with automatically recorded, scheduled dispatch outcomes. Unknown versions
+handwritten effect outcomes with automatically recorded, scheduled dispatch outcomes.
+Version 4 adds explicit approval settings and observed resume lifetimes. Unknown versions
 or mismatched capabilities refuse validation; a version-1 case cannot smuggle an
 anchor into its empty-store profile.
 Record identity, producer sequence/epoch, monotonic offset, correlation and
 causal references are validated before execution. Schedule steps use the shared
 `action`, `await-request`, `resolve`, `reject`, `deliver`, `drain` and `assert`
 vocabulary. Only a current-code request can open its recorded outcome gate.
+Version 4 uses `await-observed` for actual approval emission, resume queue/acquire
+and resume completion. These are observations, not injected dependency results;
+each must be scheduled and consumed exactly once.
 Duplicate/unmatched responses, reordered wire releases and unconsumed inputs
 fail. Closing a recorded abandoned stream requires the real consumer to close.
 
@@ -213,31 +244,7 @@ separate sanitized regression fixture.
 
 ## Qualification and remaining capture boundary
 
-### Next profiles: approval/resume and retry clocks (proposed)
-
-Keep these extensions separate from version 3. Approval introduces actual
-`ResumeInterruptRequest` actions and intermediate `Interrupted` checkpoints;
-the current one-submit/terminal-only controller must not accept them implicitly.
-Observe actions at the facade before the existing acquire/queue operation, keep
-request begin and accepted/rejected outcomes distinct, and scope recording into
-the canonical `chat_interrupt` execution. A submitted response before the run
-lock releases is an observed queued request, not a direct snapshot mutation.
-Preserve branch, interrupt, resumed assistant and logical Turn response IDs.
-Duplicate/stale replies are recorded as rejected outcomes without consuming any
-other unresolved call. A batched approval may persist another interrupted
-checkpoint before the final continuation; finalization must own all runs and
-wait for the final selected durable terminal and released run lock.
-
-An approval classifier is a separate dependency from the tool effect. With
-ApprovalMode::Auto, record the ordinary classifier input and its model IO at
-the existing classifier route, including batch decisions; with other modes,
-current deterministic policy still executes. Replay must not supply the desired
-allow/deny decision directly to the reducer. Record the actual user response at
-the shared input boundary, then let the current resume implementation validate
-and execute/deny the call. Propagate the capture scope to every spawned
-classifier/model task or refuse that profile. A denied call has no external
-effect begin; a skipped validation call has neither classifier nor effect begin.
-Do not reinterpret the framework's approval envelope as a tool execution error.
+### Retry clocks (proposed)
 
 Retry waiting needs a scoped dependency used by the existing retry loop. Observe
 the distinct request sequence, attempt/binding, entered configured delay and
@@ -288,8 +295,21 @@ request and forbidden tool name refuse execution. Outcome codec tests also
 cover credential-shaped text, unknown fields/kinds and error metadata fidelity.
 These are coverage-only cases; no historic affected revision has been qualified.
 
+Version-4 qualification covers manual allow/deny, a duplicate response queued
+behind a real held tool execution, a two-call batch with allow/deny and rejection
+of a resolved reply, and classifier allow/deny/manual-review using a distinct
+model. Each of these seven actual captured trajectories replays twenty times
+without further source-provider or source-effect calls. Independent assertions
+check exact tool identity/feedback, paired result count, terminal phase and the
+original logical Turn response ID. Wrong assertions and a changed approval
+input fail. Ending capture at an unresolved interrupted checkpoint refuses
+Runtime publication while ordinary user recovery remains available. Unsupported
+reply structure is rejected before action journaling, including a credential
+payload that must not appear in the durable prefix. The lock
+observer tests exclude registry contention and prove FIFO acquisition.
+
 A scoped tape alone is not a qualified desktop capture. Native arming,
-reload/consumer epochs, general persisted branch fixtures, approval/resume, deterministic
+reload/consumer epochs, general persisted branch fixtures, expanded approval adapters, deterministic
 retry clocks, failure codecs beyond supported HTTP status, general tool-effect capture,
 resource denial and additional target capabilities remain separate required
 boundaries. The common host CLI already dispatches qualified Runtime cases to

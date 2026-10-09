@@ -101,6 +101,18 @@ pub struct RuntimeInitial {
     pub settings: Option<RuntimeReplaySettings>,
     pub tools: Vec<rig::completion::ToolDefinition>,
     pub effects: Vec<ScriptedEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<RuntimeApprovalSettings>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeApprovalSettings {
+    pub mode: crate::config::ApprovalMode,
+    pub prompt: String,
+    pub classifier_model: Option<String>,
+    pub classifier_reasoning_effort: Option<crate::config::ReasoningEffort>,
+    pub classifier_supports_reasoning_effort: bool,
+    pub classifier_supports_vision: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +142,10 @@ pub enum RuntimeAction {
     Cancel {
         conversation_id: String,
         after_event: EventGate,
+    },
+    #[serde(rename = "agent.resume_interrupt")]
+    Resume {
+        request: openagent_protocol::ResumeInterruptRequest,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -265,6 +281,7 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
     let mut seen = HashSet::new();
     let mut requests: HashMap<&str, (bool, bool, Vec<u8>)> = HashMap::new();
     let mut effects: HashMap<&str, bool> = HashMap::new();
+    let mut controls: HashMap<&str, (&str, bool, bool, bool)> = HashMap::new();
     let mut bytes = 0;
     let mut offset = 0;
     for (index, record) in records.iter().enumerate() {
@@ -293,9 +310,15 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
             "action" if record.payload["operation"] == "agent.cancel" => {
                 &["operation", "conversation_id", "after_event"][..]
             }
+            "action" if record.payload["operation"] == "agent.resume_interrupt" => {
+                &["operation", "request"][..]
+            }
             "request.begin" => &["operation", "input"][..],
             "request.resolve" => &["output"][..],
             "event.deliver" => &["event", "data"][..],
+            "request.reject" if controls.contains_key(record.correlation.as_str()) => {
+                &["error"][..]
+            }
             "request.reject" => &["category", "status", "body"][..],
             _ => return Err(ReplayError::new("unsupported", "sdk-record-kind")),
         };
@@ -306,6 +329,21 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                     .map_err(|_| ReplayError::new("invalid_case", "runtime-action"))?;
             }
             "request.begin" => {
+                if let Some(operation) = record.payload["operation"]
+                    .as_str()
+                    .filter(|op| [super::control::RESUME, super::control::HANDOFF].contains(op))
+                {
+                    super::control::validate_input(operation, &record.payload["input"])?;
+                    if requests.contains_key(record.correlation.as_str())
+                        || effects.contains_key(record.correlation.as_str())
+                        || controls
+                            .insert(&record.correlation, (operation, false, false, false))
+                            .is_some()
+                    {
+                        return Err(ReplayError::new("invalid_case", "duplicate-request"));
+                    }
+                    continue;
+                }
                 if record.payload["operation"] == "tool.effect" {
                     let input: super::effect::EffectInput =
                         serde_json::from_value(record.payload["input"].clone())
@@ -314,7 +352,8 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                     if effects.values().any(|closed| !closed) {
                         return Err(ReplayError::new("unsupported", "concurrent-effect-profile"));
                     }
-                    if requests.contains_key(record.correlation.as_str())
+                    if controls.contains_key(record.correlation.as_str())
+                        || requests.contains_key(record.correlation.as_str())
                         || effects.insert(&record.correlation, false).is_some()
                     {
                         return Err(ReplayError::new("invalid_case", "duplicate-request"));
@@ -336,7 +375,8 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                 let body: Value = serde_json::from_str(&request.body)
                     .map_err(|_| ReplayError::new("unsupported", "model-request-body"))?;
                 admit_json(&body, 0)?;
-                if effects.contains_key(record.correlation.as_str())
+                if controls.contains_key(record.correlation.as_str())
+                    || effects.contains_key(record.correlation.as_str())
                     || requests
                         .insert(&record.correlation, (false, false, Vec::new()))
                         .is_some()
@@ -345,6 +385,29 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                 }
             }
             "request.resolve" | "request.reject" => {
+                if let Some((operation, closed, acquired, _)) =
+                    controls.get_mut(record.correlation.as_str())
+                {
+                    if *closed
+                        || (*operation == super::control::RESUME && !*acquired)
+                        || (*operation == super::control::HANDOFF
+                            && record.kind != "request.resolve")
+                    {
+                        return Err(ReplayError::new("invalid_case", "control-outcome-order"));
+                    }
+                    if record.kind == "request.resolve" {
+                        require_keys(&record.payload["output"], &[])?;
+                    } else {
+                        admit_wire(
+                            record.payload["error"]
+                                .as_str()
+                                .ok_or_else(|| ReplayError::new("invalid_case", "resume-error"))?
+                                .as_bytes(),
+                        )?;
+                    }
+                    *closed = true;
+                    continue;
+                }
                 if let Some(closed) = effects.get_mut(record.correlation.as_str()) {
                     if *closed || record.kind != "request.resolve" {
                         return Err(ReplayError::new("invalid_case", "effect-outcome-order"));
@@ -402,6 +465,36 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
                     return Err(ReplayError::new("invalid_case", "user-metadata"));
                 }
             }
+            "event.deliver" if record.payload["event"] == super::control::APPROVAL => {
+                require_keys(&record.payload["data"], &["conversation_id", "request_id"])?;
+                if ["conversation_id", "request_id"].iter().any(|field| {
+                    record.payload["data"][field]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                }) {
+                    return Err(ReplayError::new("invalid_case", "approval-event"));
+                }
+            }
+            "event.deliver"
+                if [super::control::ACQUIRED, super::control::WAITING]
+                    .iter()
+                    .any(|event| record.payload["event"] == *event) =>
+            {
+                require_keys(&record.payload["data"], &[])?;
+                let (operation, closed, acquired, waiting) = controls
+                    .get_mut(record.correlation.as_str())
+                    .ok_or_else(|| ReplayError::new("invalid_case", "resume-acquire-order"))?;
+                if *operation != super::control::RESUME || *closed || *acquired {
+                    return Err(ReplayError::new("invalid_case", "resume-acquire-order"));
+                }
+                if record.payload["event"] == super::control::ACQUIRED {
+                    *acquired = true;
+                } else if *waiting {
+                    return Err(ReplayError::new("invalid_case", "resume-acquire-order"));
+                } else {
+                    *waiting = true;
+                }
+            }
             "event.deliver" => {
                 let entry = requests
                     .get_mut(record.correlation.as_str())
@@ -440,6 +533,12 @@ fn validate_records_boundary(records: &[Record], require_closed: bool) -> Result
             }
             _ => return Err(ReplayError::new("unsupported", "sdk-record-kind")),
         }
+    }
+    if require_closed && controls.values().any(|(_, closed, _, _)| !closed) {
+        return Err(ReplayError::new(
+            "capture_incomplete",
+            "unclosed-runtime-control",
+        ));
     }
     if require_closed && effects.values().any(|closed| !closed) {
         return Err(ReplayError::new(

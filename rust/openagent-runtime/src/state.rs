@@ -288,6 +288,29 @@ impl ConversationRunLocks {
         self.lock_for(conv_id).await.lock_owned().await
     }
 
+    /// Observe only contention on the conversation lock, after registry lookup.
+    /// Poll the same owned-lock future to retain Tokio's FIFO queue position.
+    pub(crate) async fn acquire_observed(
+        &self,
+        conv_id: &str,
+        mut observe: impl FnMut(bool),
+    ) -> OwnedMutexGuard<()> {
+        let lock = self.lock_for(conv_id).await;
+        let mut future = std::pin::pin!(lock.lock_owned());
+        let mut waiting = false;
+        let guard = std::future::poll_fn(|context| {
+            let result = std::future::Future::poll(future.as_mut(), context);
+            if result.is_pending() && !waiting {
+                waiting = true;
+                observe(false);
+            }
+            result
+        })
+        .await;
+        observe(true);
+        guard
+    }
+
     pub async fn active_conversations(&self) -> Vec<String> {
         let locks = self
             .inner
@@ -501,6 +524,51 @@ impl AppState {
 #[cfg(test)]
 mod conversation_run_lock_tests {
     use super::ConversationRunLocks;
+
+    #[tokio::test]
+    async fn observed_acquisition_excludes_registry_contention_and_preserves_fifo() {
+        let locks = ConversationRunLocks::default();
+        let observations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = locks.inner.lock().await;
+        let observed = observations.clone();
+        let mut lookup = std::pin::pin!(
+            locks.acquire_observed("lookup", move |value| observed.lock().unwrap().push(value))
+        );
+        assert!(futures::poll!(lookup.as_mut()).is_pending());
+        assert!(observations.lock().unwrap().is_empty());
+        drop(registry);
+        drop(lookup.await);
+        assert_eq!(*observations.lock().unwrap(), vec![true]);
+
+        let held = locks.acquire("queue").await;
+        let first_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_observed = first_events.clone();
+        let second_observed = second_events.clone();
+        let mut first =
+            std::pin::pin!(locks.acquire_observed("queue", move |value| first_observed
+                .lock()
+                .unwrap()
+                .push(value)));
+        let mut second =
+            std::pin::pin!(locks.acquire_observed("queue", move |value| second_observed
+                .lock()
+                .unwrap()
+                .push(value)));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert_eq!(*first_events.lock().unwrap(), vec![false]);
+        assert_eq!(*second_events.lock().unwrap(), vec![false]);
+        drop(held);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        let first_guard = first.await;
+        assert_eq!(*first_events.lock().unwrap(), vec![false, true]);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(first_guard);
+        drop(second.await);
+        assert_eq!(*second_events.lock().unwrap(), vec![false, true]);
+    }
 
     #[tokio::test]
     async fn rejects_overlapping_runs_for_one_conversation_only() {
