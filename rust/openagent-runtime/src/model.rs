@@ -132,6 +132,15 @@ impl CompletionModel for RuntimeCompletionModel {
         &self,
         mut request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        if let Some(session) = crate::replay::session::active() {
+            if session.replaying() {
+                session.fail("unrecorded-host-model-backend");
+                return Err(CompletionError::ProviderError(
+                    "unrecorded-host-model-backend".into(),
+                ));
+            }
+            session.invalidate("unsupported-host-model-backend");
+        }
         request.model = Some(self.model.clone());
         self.backend.completion(&self.model, request).await
     }
@@ -140,6 +149,15 @@ impl CompletionModel for RuntimeCompletionModel {
         &self,
         mut request: CompletionRequest,
     ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+        if let Some(session) = crate::replay::session::active() {
+            if session.replaying() {
+                session.fail("unrecorded-host-model-backend");
+                return Err(CompletionError::ProviderError(
+                    "unrecorded-host-model-backend".into(),
+                ));
+            }
+            session.invalidate("unsupported-host-model-backend");
+        }
         request.model = Some(self.model.clone());
         self.backend.stream(&self.model, request).await
     }
@@ -148,13 +166,18 @@ impl CompletionModel for RuntimeCompletionModel {
 /// Ollama does not supply tool-call IDs. Assign them before Rig accumulates
 /// history so approval routes, checkpoints, and results share one identity.
 #[derive(Clone)]
-pub(crate) struct IdentifiedOllamaModel(pub rig::providers::ollama::CompletionModel);
+pub(crate) struct IdentifiedOllamaModel<C = rig::http_client::ReqwestClient>(
+    pub rig::providers::ollama::CompletionModel<C>,
+);
 
-impl CompletionModel for IdentifiedOllamaModel {
-    type Response = <rig::providers::ollama::CompletionModel as CompletionModel>::Response;
+impl<C> CompletionModel for IdentifiedOllamaModel<C>
+where
+    C: rig::http_client::HttpClientExt + Clone + Default + std::fmt::Debug + Send + 'static,
+{
+    type Response = <rig::providers::ollama::CompletionModel<C> as CompletionModel>::Response;
     type StreamingResponse =
-        <rig::providers::ollama::CompletionModel as CompletionModel>::StreamingResponse;
-    type Client = <rig::providers::ollama::CompletionModel as CompletionModel>::Client;
+        <rig::providers::ollama::CompletionModel<C> as CompletionModel>::StreamingResponse;
+    type Client = <rig::providers::ollama::CompletionModel<C> as CompletionModel>::Client;
 
     fn make(client: &Self::Client, model: impl Into<String>) -> Self {
         Self(rig::providers::ollama::CompletionModel::make(client, model))

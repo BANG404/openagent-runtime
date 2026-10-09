@@ -12,6 +12,10 @@ lifetime are one durable boundary. Do not encode display-only UI as user input.
 Apply these rules before editing runtime conversation code. Prefer one canonical
 state transition over reconciliation or reconstruction heuristics.
 
+Model-boundary recording and offline fault cases follow
+[fault-replay.md](references/fault-replay.md). Qualify capture and replay
+separately; a scoped model tape does not prove a complete desktop incident.
+
 ## Crate boundary
 
 - Durable conversation behavior and live event production belong in

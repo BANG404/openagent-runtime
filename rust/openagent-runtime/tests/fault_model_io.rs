@@ -1,0 +1,798 @@
+//! Capture the actual HTTP observer, then replay through Rig and the canonical
+//! Runtime with a live sentinel server proving replay never contacts it.
+use futures::StreamExt;
+use openagent_runtime::{
+    checkpoint::{CheckpointPhase, SerializableContent},
+    config::{ApprovalMode, Config, DefaultModelBinding, OpenAiApiMode, ProviderConfig},
+    replay::{
+        run_case, scope_model_io, EventGate, ModelIoSession, Record, ReplayAssertion, ReplayCase,
+        ReplayStep, RuntimeAction, RuntimeInitial,
+    },
+    AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, RuntimeTool,
+    RuntimeToolContext, RuntimeToolRegistry,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Deserialize)]
+struct EchoArgs {
+    value: String,
+}
+struct Echo(Arc<AtomicUsize>);
+impl RuntimeTool for Echo {
+    const NAME: &'static str = "echo";
+    type Args = EchoArgs;
+    type Output = String;
+    type Error = Infallible;
+    fn description(&self) -> String {
+        "Return the value".into()
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false})
+    }
+    async fn call(&self, _: &mut RuntimeToolContext, args: EchoArgs) -> Result<String, Infallible> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(args.value)
+    }
+}
+fn config(base_url: &str, responses: bool, retry: usize) -> Config {
+    let mut config = Config::default();
+    config.providers = vec![ProviderConfig {
+        id: "recorded-provider".into(),
+        name: "Recorded provider".into(),
+        provider: if responses { "openai" } else { "ollama" }.into(),
+        api_key: "SENTINEL_AUTH_MUST_NOT_BE_RECORDED".into(),
+        base_url: base_url.into(),
+        openai_api_mode: OpenAiApiMode::Responses,
+        enabled: true,
+        models: vec!["fixture-model".into()],
+        model_context_compaction_thresholds: Default::default(),
+        model_reasoning_efforts: Default::default(),
+        model_reasoning_effort_enabled: Default::default(),
+        model_vision_enabled: Default::default(),
+    }];
+    let binding = DefaultModelBinding {
+        provider_id: "recorded-provider".into(),
+        model: "fixture-model".into(),
+    };
+    config.defaults.chat_model = binding.clone();
+    config.defaults.flash_model = binding;
+    config.approval_mode = ApprovalMode::Off;
+    config.context_compaction_enabled = false;
+    config.memory_retrieval_enabled = false;
+    config.flash_agents.title.enabled = false;
+    config.flash_agents.memory.enabled = false;
+    config.flash_agents.suggestions.enabled = false;
+    config.flash_agents.hook.enabled = false;
+    config.flash_agents.tool_approval.enabled = false;
+    config.model_retry.retry_count = retry;
+    config.model_retry.retry_delay_ms = 0;
+    config.model_retry.chat_queue.clear();
+    config
+}
+fn request() -> AgentInputRequest {
+    AgentInputRequest {
+        conv_id: "recorded-turn".into(),
+        text: "Return hello".into(),
+        parent_checkpoint_id: None,
+        branch_id: None,
+        attachments: Vec::new(),
+        contexts: Vec::new(),
+        model_binding: None,
+        user_message_id: Some("input-1".into()),
+        assistant_message_id: Some("output-1".into()),
+    }
+}
+async fn runtime(
+    config: Config,
+    effects: Arc<AtomicUsize>,
+    root: &std::path::Path,
+    workspace: &str,
+) -> Arc<OpenAgentRuntime> {
+    let runtime = OpenAgentRuntime::builder(config)
+        .tool_servers(
+            RuntimeToolRegistry::new().tool(Echo(effects)).run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(workspace)
+        .sqlite_store(root)
+        .unwrap()
+        .build()
+        .unwrap()
+        .runtime;
+    runtime
+        .facade()
+        .create_conversation(CreateConversationRequest {
+            id: "recorded-turn".into(),
+            title: "Fault replay".into(),
+            workspace: workspace.into(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .unwrap();
+    runtime
+}
+async fn wait_observed(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !predicate() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recorded causal gate");
+}
+async fn release(session: &ModelIoSession, record: &Record) {
+    match record.kind.as_str() {
+        "request.begin" => wait_observed(|| session.has_issued(&record.correlation)).await,
+        "request.resolve" | "request.reject" => session.release(record).unwrap(),
+        "event.deliver"
+            if record.payload["event"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("model.http.")) =>
+        {
+            if record.payload["event"] == "model.http.abandoned" {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        match session.deliver(record) {
+                            Ok(()) => break,
+                            Err(error) if error.code == "http-consumer-still-open" => {
+                                tokio::task::yield_now().await
+                            }
+                            Err(error) => panic!("{}", error.code),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                session.deliver(record).unwrap();
+            }
+        }
+        _ => {}
+    }
+    session.check(false).unwrap();
+}
+async fn assert_persisted(
+    runtime: &Arc<OpenAgentRuntime>,
+    phase: CheckpointPhase,
+    partial: &str,
+    interrupted: bool,
+) {
+    let checkpoints = runtime
+        .facade()
+        .renderable_checkpoints("recorded-turn".into())
+        .await
+        .unwrap();
+    let tip = runtime
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let checkpoint = checkpoints
+        .iter()
+        .find(|c| c.meta.checkpoint_id == tip)
+        .expect("selected durable tip");
+    assert_eq!(checkpoint.data.phase, Some(phase));
+    let value = serde_json::to_value(&checkpoint.data).unwrap();
+    let serialized = value.to_string();
+    assert!(
+        serialized.contains(partial),
+        "partial/final response survives persistence"
+    );
+    let notices = checkpoint
+        .data
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|item| matches!(item, SerializableContent::RuntimeInterrupted { .. }))
+        .count();
+    assert_eq!(notices, usize::from(interrupted));
+    assert!(
+        !runtime
+            .state()
+            .conversation_run_locks
+            .is_active("recorded-turn")
+            .await
+    );
+}
+fn ndjson(text: &str, done: bool) -> String {
+    format!(
+        "{}\n",
+        json!({"model":"fixture-model","created_at":"2026-10-09T00:00:00Z","message":{"role":"assistant","content":text},"done":done,"done_reason":if done {Some("stop")} else {None},"prompt_eval_count":3,"eval_count":2})
+    )
+}
+
+// Explicit task-owned diagnostic output for CLI and read-only checkpoint
+// qualification. Routine tests keep all state in self-cleaning temp dirs.
+async fn save_evidence(label: &str, case: &ReplayCase, store: &std::path::Path) {
+    let Some(root) = std::env::var_os("OPENAGENT_FAULT_TEST_ARTIFACT_ROOT") else {
+        return;
+    };
+    let directory = tempfile::tempdir_in(root)
+        .expect("task-owned artifact root")
+        .keep();
+    let case_bytes = serde_json::to_vec_pretty(case).unwrap();
+    tokio::fs::write(directory.join(format!("{label}.json")), case_bytes)
+        .await
+        .unwrap();
+    let store = store.to_owned();
+    let destination = directory.join("messages.db");
+    tokio::task::spawn_blocking(move || {
+        openagent_runtime::conversation_memory::backup_conversation_database(&store, &destination)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+// Assertions are authored here from the expected product behavior, never copied
+// from captured checkpoints. Only ingress and external outcomes become a tape.
+fn extracted_case(records: &[Record], retry: bool, cancel: bool) -> ReplayCase {
+    let submit = Record {
+        record_id: "input-action".into(),
+        producer: "sdk".into(),
+        epoch: 0,
+        seq: 1,
+        kind: "action".into(),
+        correlation: "input".into(),
+        caused_by: vec![],
+        monotonic_offset_us: 0,
+        payload: serde_json::to_value(RuntimeAction::Submit { input: request() }).unwrap(),
+    };
+    let cancel_action = Record {
+        record_id: "cancel-action".into(),
+        producer: "sdk".into(),
+        epoch: 0,
+        seq: 0,
+        kind: "action".into(),
+        correlation: "cancel".into(),
+        caused_by: vec!["input-action".into()],
+        monotonic_offset_us: 0,
+        payload: serde_json::to_value(RuntimeAction::Cancel {
+            conversation_id: "recorded-turn".into(),
+            after_event: EventGate {
+                name: "chat-chunk".into(),
+                fields: serde_json::from_value(json!({"text":"partial","conv_id":"recorded-turn"}))
+                    .unwrap(),
+            },
+        })
+        .unwrap(),
+    };
+    let mut tape = vec![submit];
+    let mut schedule = vec![];
+    let add = |schedule: &mut Vec<ReplayStep>,
+               operation: &str,
+               record: Option<String>,
+               request: Option<String>,
+               assertion: Option<String>| {
+        let step = format!("step-{}", schedule.len() + 1);
+        let after = schedule
+            .last()
+            .map(|s| vec![s.step.clone()])
+            .unwrap_or_default();
+        schedule.push(ReplayStep {
+            step,
+            r#do: operation.into(),
+            record,
+            request,
+            assertion,
+            after,
+        });
+    };
+    add(
+        &mut schedule,
+        "action",
+        Some("input-action".into()),
+        None,
+        None,
+    );
+    for original in records {
+        if cancel && original.payload["event"] == "model.http.abandoned" {
+            let mut action = cancel_action.clone();
+            action.seq = tape.len() as u64 + 1;
+            action.monotonic_offset_us = original.monotonic_offset_us;
+            tape.push(action);
+            add(
+                &mut schedule,
+                "action",
+                Some("cancel-action".into()),
+                None,
+                None,
+            );
+        }
+        let mut record = original.clone();
+        record.seq = tape.len() as u64 + 1;
+        tape.push(record.clone());
+        match record.kind.as_str() {
+            "request.begin" => add(
+                &mut schedule,
+                "await-request",
+                None,
+                Some(record.correlation),
+                None,
+            ),
+            "request.resolve" => add(&mut schedule, "resolve", Some(record.record_id), None, None),
+            "request.reject" => add(&mut schedule, "reject", Some(record.record_id), None, None),
+            "event.deliver"
+                if record.payload["event"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("model.http.") =>
+            {
+                add(&mut schedule, "deliver", Some(record.record_id), None, None)
+            }
+            _ => {}
+        }
+    }
+    add(&mut schedule, "drain", None, None, None);
+    let assertions = vec![
+        ReplayAssertion {
+            id: "phase".into(),
+            path: vec!["phase".into()],
+            equals: json!(if cancel {
+                "final_cancelled"
+            } else {
+                "final_completed"
+            }),
+        },
+        ReplayAssertion {
+            id: "text".into(),
+            path: vec!["assistant_text".into()],
+            equals: json!(if cancel { "partial" } else { "hello" }),
+        },
+        ReplayAssertion {
+            id: "interruptions".into(),
+            path: vec!["interruptions".into()],
+            equals: json!(usize::from(cancel)),
+        },
+        ReplayAssertion {
+            id: "unique-ids".into(),
+            path: vec!["unique_message_ids".into()],
+            equals: json!(true),
+        },
+    ];
+    for assertion in &assertions {
+        add(
+            &mut schedule,
+            "assert",
+            None,
+            None,
+            Some(assertion.id.clone()),
+        );
+    }
+    let echo = Echo(Arc::new(AtomicUsize::new(0)));
+    ReplayCase {
+        format_version: 1,
+        target: "runtime".into(),
+        target_version: 1,
+        id: "real-model-boundary".into(),
+        completeness: "full".into(),
+        allowed_pending: vec![],
+        initial: RuntimeInitial {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            language: Config::default().language,
+            retry_count: usize::from(retry),
+            retry_delay_ms: 0,
+            conversation_id: "recorded-turn".into(),
+            tools: vec![rig::completion::ToolDefinition {
+                name: "echo".into(),
+                description: echo.description(),
+                parameters: echo.parameters(),
+            }],
+            effects: vec![],
+        },
+        records: tape,
+        schedule,
+        assertions,
+    }
+}
+
+fn responses_wire(call_id: Option<&str>) -> String {
+    let item = match call_id {
+        Some(id) => {
+            json!({"id":"fc_fixed","type":"function_call","status":"completed","call_id":id,"name":"echo","arguments":"{\"value\":\"tool-effect\"}"})
+        }
+        None => {
+            json!({"id":"msg_fixed","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]})
+        }
+    };
+    let mut added = item.clone();
+    added["status"] = json!("in_progress");
+    if call_id.is_some() {
+        added["arguments"] = json!("");
+    } else {
+        added["content"] = json!([]);
+    }
+    let mut events = vec![
+        json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":added}),
+        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":item}),
+        json!({"type":"response.completed","sequence_number":3,"response":{"id":"resp_fixed","object":"response","created_at":0,"model":"fixture-model","status":"completed","output":[item],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5},"tools":[]}}),
+    ];
+    if call_id.is_none() {
+        events.insert(1,json!({"type":"response.output_text.delta","sequence_number":2,"output_index":0,"item_id":"msg_fixed","content_index":0,"delta":"hello"}));
+    }
+    for (index, event) in events.iter_mut().enumerate() {
+        event["sequence_number"] = json!(index + 1);
+    }
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn real_protocol_failure_rewinds_and_replays_tools_without_repeating_the_external_effect() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || {
+        let calls = observed.clone();
+        async move {
+            let response = match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => responses_wire(Some("   ")),
+                1 => responses_wire(Some("call_fixed")),
+                _ => responses_wire(None),
+            };
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                response,
+            )
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let source = runtime(
+        config(&base_url, true, 1),
+        effects.clone(),
+        root.path(),
+        workspace.path().to_str().unwrap(),
+    )
+    .await;
+    let capture = ModelIoSession::capture(true).unwrap();
+    scope_model_io(
+        capture.clone(),
+        source.facade().submit_agent_input(request()),
+    )
+    .await
+    .unwrap();
+    assert_persisted(&source, CheckpointPhase::FinalCompleted, "hello", false).await;
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "malformed provider call must not execute"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "rewound request plus valid tool follow-up"
+    );
+    let records = capture.records().unwrap();
+    let mut case = extracted_case(&records, true, false);
+    case.initial.provider = "openai".into();
+    let tip = source
+        .facade()
+        .active_branch_tip("recorded-turn".into())
+        .await
+        .unwrap()
+        .unwrap();
+    let checkpoints = source
+        .facade()
+        .renderable_checkpoints("recorded-turn".into())
+        .await
+        .unwrap();
+    let selected = checkpoints
+        .iter()
+        .find(|c| c.meta.checkpoint_id == tip)
+        .unwrap();
+    let source_text: String = selected
+        .data
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            SerializableContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(source_text, "hello", "source terminal text");
+    case.initial
+        .effects
+        .push(openagent_runtime::replay::ScriptedEffect {
+            tool: "echo".into(),
+            arguments: json!({"value":"tool-effect"}),
+            content: rig::OneOrMany::one(rig::message::ToolResultContent::text("tool-effect")),
+        });
+    save_evidence("protocol-retry", &case, root.path()).await;
+    for _ in 0..5 {
+        let report = run_case(&case).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "replay replaces the real effect boundary"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "replay cannot contact the source server"
+    );
+    let mut forbidden = case.clone();
+    forbidden.initial.effects.clear();
+    let report = run_case(&forbidden).await;
+    assert_eq!(report.status, "runner_failed");
+    assert_eq!(report.code.as_deref(), Some("unrecorded-replay-effect"));
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn real_runtime_completion_and_http_retry_replay_without_provider_io() {
+    for retry in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().fallback(move || {
+            let calls = observed.clone();
+            async move {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                if retry && index == 0 {
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        "{\"error\":\"synthetic rate limit\"}".into(),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                        ndjson("hello", true),
+                    )
+                }
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace = workspace.path().to_str().unwrap();
+        let source_root = tempfile::tempdir().unwrap();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let source = runtime(
+            config(&base_url, false, usize::from(retry)),
+            effects.clone(),
+            source_root.path(),
+            workspace,
+        )
+        .await;
+        let capture = ModelIoSession::capture(true).unwrap();
+        scope_model_io(
+            capture.clone(),
+            source.facade().submit_agent_input(request()),
+        )
+        .await
+        .unwrap();
+        assert_persisted(&source, CheckpointPhase::FinalCompleted, "hello", false).await;
+        let records = capture.records().expect("complete real boundary recording");
+        let case = extracted_case(&records, retry, false);
+        save_evidence(
+            if retry { "http-retry" } else { "completion" },
+            &case,
+            source_root.path(),
+        )
+        .await;
+        let archive = tempfile::tempdir().unwrap();
+        let path = openagent_runtime::replay::seal_model_capture(
+            archive.path(),
+            &records,
+            &"1".repeat(40),
+        )
+        .await
+        .unwrap();
+        let (manifest, roundtrip) = openagent_runtime::replay::read_model_capture(&path)
+            .await
+            .unwrap();
+        assert!(!manifest.runtime_replayable);
+        assert_eq!(roundtrip, records);
+        let mut tampered = tokio::fs::read(path.join("records.jsonl")).await.unwrap();
+        tampered[0] = b' ';
+        tokio::fs::write(path.join("records.jsonl"), tampered)
+            .await
+            .unwrap();
+        assert_eq!(
+            openagent_runtime::replay::read_model_capture(&path)
+                .await
+                .unwrap_err()
+                .code,
+            "journal-integrity"
+        );
+        let mut wrong_assertion = case.clone();
+        wrong_assertion.assertions[0].equals = json!("final_cancelled");
+        assert_eq!(run_case(&wrong_assertion).await.status, "assertion_failed");
+        let mut wrong_input = case.clone();
+        wrong_input.records[0].payload["input"]["text"] = json!("A different unrecorded request");
+        let report = run_case(&wrong_input).await;
+        assert_eq!(report.code.as_deref(), Some("model-request-mismatch"));
+        let mut opaque = case.clone();
+        opaque.records[0].payload["input"]["unexpected"] = json!(true);
+        assert_eq!(run_case(&opaque).await.status, "invalid_case");
+        let mut unsupported = case.clone();
+        unsupported.initial.retry_delay_ms = 1;
+        assert_eq!(run_case(&unsupported).await.status, "unsupported");
+        let encoded = serde_json::to_string(&records).unwrap();
+        assert!(!encoded.contains("SENTINEL_AUTH"));
+        assert!(!encoded.contains(&base_url));
+        assert_eq!(calls.load(Ordering::SeqCst), if retry { 2 } else { 1 });
+        for _ in 0..5 {
+            let replay_root = tempfile::tempdir().unwrap();
+            let replay = runtime(
+                config(&base_url, false, usize::from(retry)),
+                effects.clone(),
+                replay_root.path(),
+                workspace,
+            )
+            .await;
+            let session = ModelIoSession::replay(&records).unwrap();
+            let run_session = session.clone();
+            let facade = replay.facade();
+            let run = tokio::spawn(async move {
+                scope_model_io(run_session, facade.submit_agent_input(request())).await
+            });
+            for record in &records {
+                release(&session, record).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(20), run)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            session.check(true).unwrap();
+            assert_persisted(&replay, CheckpointPhase::FinalCompleted, "hello", false).await;
+            let report = run_case(&extracted_case(&records, retry, false)).await;
+            assert_eq!(report.status, "passed", "{report:?}");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if retry { 2 } else { 1 },
+            "offline replay must not send HTTP"
+        );
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn real_partial_stream_stop_replays_canonical_cancellation_and_durable_notice() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async {
+            let stream =
+                futures::stream::once(async { Ok::<_, Infallible>(ndjson("partial", false)) })
+                    .chain(futures::stream::pending());
+            axum::response::Response::builder()
+                .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap()
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace = workspace.path().to_str().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let effects = Arc::new(AtomicUsize::new(0));
+    let source = runtime(
+        config(&base_url, false, 0),
+        effects.clone(),
+        root.path(),
+        workspace,
+    )
+    .await;
+    let capture = ModelIoSession::capture(true).unwrap();
+    let session = capture.clone();
+    let facade = source.facade();
+    let mut events = source.subscribe();
+    let run =
+        tokio::spawn(
+            async move { scope_model_io(session, facade.submit_agent_input(request())).await },
+        );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.name == "chat-chunk" && event.payload["text"] == "partial" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    source
+        .facade()
+        .cancel_conversation("recorded-turn".into())
+        .await
+        .unwrap();
+    run.await.unwrap().unwrap();
+    assert_persisted(&source, CheckpointPhase::FinalCancelled, "partial", true).await;
+    let records = capture.records().unwrap();
+    save_evidence(
+        "cancel",
+        &extracted_case(&records, false, true),
+        root.path(),
+    )
+    .await;
+    assert!(records
+        .iter()
+        .any(|r| r.payload["event"] == "model.http.abandoned"));
+    for _ in 0..5 {
+        let root = tempfile::tempdir().unwrap();
+        let replay = runtime(
+            config(&base_url, false, 0),
+            effects.clone(),
+            root.path(),
+            workspace,
+        )
+        .await;
+        let session = ModelIoSession::replay(&records).unwrap();
+        let run_session = session.clone();
+        let facade = replay.facade();
+        let mut events = replay.subscribe();
+        let run = tokio::spawn(async move {
+            scope_model_io(run_session, facade.submit_agent_input(request())).await
+        });
+        for record in &records {
+            if record.payload["event"] == "model.http.abandoned" {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        let event = events.recv().await.unwrap();
+                        if event.name == "chat-chunk" && event.payload["text"] == "partial" {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                replay
+                    .facade()
+                    .cancel_conversation("recorded-turn".into())
+                    .await
+                    .unwrap();
+            }
+            release(&session, record).await;
+        }
+        run.await.unwrap().unwrap();
+        session.check(true).unwrap();
+        assert_persisted(&replay, CheckpointPhase::FinalCancelled, "partial", true).await;
+        let report = run_case(&extracted_case(&records, false, true)).await;
+        assert_eq!(report.status, "passed", "{report:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
