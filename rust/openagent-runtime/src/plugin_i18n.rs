@@ -73,6 +73,23 @@ pub fn parse_manifest_i18n(manifest: &Value) -> Result<Option<AgentPluginI18n>, 
             }
         }
     }
+    if let Some(fields) = manifest
+        .pointer("/extensions/openagent/configuration/fields")
+        .and_then(Value::as_array)
+    {
+        for field in fields {
+            if let Some(key) = field.get("key").and_then(Value::as_str) {
+                required.insert(format!("configuration.{key}.label"));
+                if field
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+                {
+                    required.insert(format!("configuration.{key}.description"));
+                }
+            }
+        }
+    }
     let mut keys = None;
     let mut parameters = None;
     let placeholders = regex::Regex::new(r"\{([A-Za-z0-9_]+)\}").expect("constant pattern");

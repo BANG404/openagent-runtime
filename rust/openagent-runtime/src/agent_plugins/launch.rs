@@ -183,7 +183,7 @@ pub async fn resolve_installed_plugin_daemon(
         transport: resolved.daemon.transport,
         capabilities: resolved.daemon.capabilities,
         data_root: resolved.executable.data_root.clone(),
-        environment: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
+        environment: plugin_child_environment(&process_identity, launch.plugin_bridge_config())?,
         process_policy: launch.resolve(&process_identity),
     })
 }
@@ -322,7 +322,7 @@ pub async fn resolve_installed_plugin_command(
         argument: command.summary.argument,
         command: plugin_process_path(&executable),
         timeout_secs: command.summary.timeout_secs,
-        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()),
+        env: plugin_child_environment(&process_identity, launch.plugin_bridge_config()).ok()?,
         process_policy: launch.resolve(&process_identity),
     })
 }

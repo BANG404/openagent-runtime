@@ -28,9 +28,18 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
     #[serde(deny_unknown_fields)]
     struct Compatibility {
         plugin_protocol: PluginProtocolRange,
+        #[serde(default)]
+        features: Vec<String>,
     }
     let parsed: Compatibility = serde_json::from_value(value.clone())
         .map_err(|error| format!("invalid extensions.openagent.compatibility: {error}"))?;
+    for feature in &parsed.features {
+        if !matches!(feature.as_str(), "configuration-v1" | "plugin-oauth-v1") {
+            return Err(format!(
+                "Plugin requires unsupported Runtime feature '{feature}'"
+            ));
+        }
+    }
     let range = parsed.plugin_protocol;
     if range.min == 0 || range.min > range.max {
         return Err("plugin_protocol requires 1 <= min <= max".into());

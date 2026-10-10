@@ -97,4 +97,5 @@ tokio = { version = "1", features = ["test-util"] }
 ctor = "1"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
 codex-windows-sandbox = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf67547860f2e5c5a605009a70026796b2b" }

@@ -364,7 +364,7 @@ desktop access.
   refresh cannot remount that package during the mutation. A failed shutdown,
   validation, replacement or removal refreshes connections so the
   remaining package can recover while preserving the original error. Persistent
-  `plugin-data` is retained. Hosts stop their own declared daemons before sending
+  `plugin-data` and private `plugin-settings` are retained. See [plugin configuration](plugin-configuration.md) for parameter bindings, secret storage and OAuth ownership. Hosts stop their own declared daemons before sending
   a package removal or replacement to Runtime.
   Direct plugin tool calls clone their live peer and release the connection
   registry before invoking package code. Holding that lock across a Host Bridge

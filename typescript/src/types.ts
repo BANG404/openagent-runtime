@@ -96,6 +96,7 @@ export interface AgentPluginInstallProgress {
 }
 
 export interface AgentPluginSummary {
+  configuration?: PluginConfiguration | null;
   ui_components?: ConversationUiComponent[];
   mcp_tool_mode?: "direct" | "relay";
   i18n?: AgentPluginI18n | null;
@@ -125,6 +126,49 @@ export interface AgentPluginSummary {
   error: string | null;
 }
 
+export interface PluginConfigurationField {
+  key: string;
+  label: string;
+  description: string;
+  type: "string" | "boolean" | "integer" | "enum";
+  required: boolean;
+  secret: boolean;
+  default?: string | boolean | number;
+  options: string[];
+  minimum?: number;
+  maximum?: number;
+  env?: string;
+  mcp?: { server: string; property: "oauth_client_id" | "oauth_scope" | "bearer_token" };
+}
+export interface PluginConfiguration {
+  version: 1;
+  fields: PluginConfigurationField[];
+}
+export interface PluginConfigurationStatus {
+  schema: PluginConfiguration;
+  values: Record<string, string | boolean | number>;
+  secrets_set: string[];
+  missing_required: string[];
+  invalid_fields: string[];
+  revision: string;
+}
+export interface PluginOAuthStatus {
+  authorized: boolean;
+  expires_at: number | null;
+  error: string | null;
+}
+export interface PluginOAuthStart {
+  authorization_url: string;
+  redirect_uri: string;
+  state: string;
+  client_id: string;
+}
+export interface PluginConnectorProbe {
+  probe?: { tools: string[]; resources: string[] } | null;
+  error?: string | null;
+  oauth: "not_applicable" | "not_required" | "required" | "unsupported" | "unknown";
+}
+
 export interface AgentPluginI18n {
   supported_locales: string[];
   default_locale: string;
@@ -140,10 +184,7 @@ export interface AgentPluginI18n {
  * properties of that one plugin.
  */
 export type AgentPluginUpdateErrorKind =
-  | "rate_limited"
-  | "network_failed"
-  | "repository_unsupported"
-  | "release_unavailable";
+  "rate_limited" | "network_failed" | "repository_unsupported" | "release_unavailable";
 
 /**
  * The worst condition one update check met.
@@ -152,11 +193,7 @@ export type AgentPluginUpdateErrorKind =
  * reported on the check itself, because a quota can run out partway through the
  * loop and leave a mixture of per-plugin results that no single plugin explains.
  */
-export type AgentPluginUpdateCheckStatus =
-  | "ok"
-  | "partial"
-  | "rate_limited"
-  | "network_failed";
+export type AgentPluginUpdateCheckStatus = "ok" | "partial" | "rate_limited" | "network_failed";
 
 export interface AgentPluginUpdateSummary {
   id: string;
@@ -221,12 +258,7 @@ export interface AgentPluginMarketplaceSummary {
 }
 
 export type ContextCompactionStage =
-  | "checking"
-  | "summarizing"
-  | "creating"
-  | "done"
-  | "skipped"
-  | "failed";
+  "checking" | "summarizing" | "creating" | "done" | "skipped" | "failed";
 
 export type AgentMessageTag =
   | "context_compaction"
@@ -269,12 +301,7 @@ export interface CheckpointMeta {
   created_at: number;
 }
 
-export type CheckpointTurnStatus =
-  | "running"
-  | "interrupted"
-  | "completed"
-  | "cancelled"
-  | "failed";
+export type CheckpointTurnStatus = "running" | "interrupted" | "completed" | "cancelled" | "failed";
 
 export interface CheckpointTurnMetadata {
   id: string;
@@ -314,7 +341,13 @@ export interface CheckpointData {
   format_version?: number;
   messages: CheckpointMessage[];
   file_change_ids: string[];
-  phase: "before_completion" | "interrupted" | "final_completed" | "final_cancelled" | "final_failed" | null;
+  phase:
+    | "before_completion"
+    | "interrupted"
+    | "final_completed"
+    | "final_cancelled"
+    | "final_failed"
+    | null;
   flow?: {
     /** Legacy Goal/Graph values remain readable; new packages use `plugin`. */
     kind: "goal" | "graph" | "plugin";
@@ -404,9 +437,30 @@ export interface AgentMemoryEntry {
 }
 
 export type AskUserField =
-  | { type: "text"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }
-  | { type: "textarea"; name: string; label: string; placeholder?: string; default?: string; required?: boolean }
-  | { type: "select"; name: string; label: string; options: string[]; default?: string; required?: boolean }
+  | {
+      type: "text";
+      name: string;
+      label: string;
+      placeholder?: string;
+      default?: string;
+      required?: boolean;
+    }
+  | {
+      type: "textarea";
+      name: string;
+      label: string;
+      placeholder?: string;
+      default?: string;
+      required?: boolean;
+    }
+  | {
+      type: "select";
+      name: string;
+      label: string;
+      options: string[];
+      default?: string;
+      required?: boolean;
+    }
   | { type: "checkbox"; name: string; label: string; default?: boolean }
   | { type: "checkbox_group"; name: string; label: string; options: string[]; default?: string[] }
   | { type: "date"; name: string; label: string; default?: string; required?: boolean }

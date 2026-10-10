@@ -1,5 +1,9 @@
 import type {
   AgentRole,
+  PluginConfigurationStatus,
+  PluginOAuthStatus,
+  PluginOAuthStart,
+  PluginConnectorProbe,
   AgentPluginSummary,
   AgentPluginInstallProgress,
   AgentPluginUpdateReport,
@@ -435,6 +439,34 @@ export interface DesktopProductCommandMap {
     request: Record<string, never>;
     response: AgentPluginSummary[];
   };
+  get_agent_plugin_configuration: {
+    request: { plugin_id: string };
+    response: PluginConfigurationStatus;
+  };
+  save_agent_plugin_configuration: {
+    request: {
+      plugin_id: string;
+      values: Record<string, string | boolean | number | null>;
+      revision: string;
+    };
+    response: PluginConfigurationStatus;
+  };
+  test_agent_plugin_connector: {
+    request: { plugin_id: string; server_name: string };
+    response: PluginConnectorProbe;
+  };
+  begin_agent_plugin_oauth: {
+    request: { plugin_id: string; server_name: string };
+    response: PluginOAuthStart;
+  };
+  get_agent_plugin_oauth_status: {
+    request: { plugin_id: string; server_name: string };
+    response: PluginOAuthStatus;
+  };
+  revoke_agent_plugin_oauth: {
+    request: { plugin_id: string; server_name: string };
+    response: void;
+  };
   list_agent_plugin_marketplaces: {
     request: Record<string, never>;
     response: AgentPluginMarketplaceSummary[];
@@ -465,7 +497,12 @@ export interface DesktopProductCommandMap {
     response: { content: string; mime: string };
   };
   set_conversation_ui_props: {
-    request: { convId: string; branchId: string; messageId: string; props: Record<string, unknown> };
+    request: {
+      convId: string;
+      branchId: string;
+      messageId: string;
+      props: Record<string, unknown>;
+    };
     response: { id: string; checkpoint_id: string };
   };
   save_agent_role: {
@@ -648,6 +685,12 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_agent_roles_for_workspace",
   "list_skills",
   "list_agent_plugins",
+  "get_agent_plugin_configuration",
+  "save_agent_plugin_configuration",
+  "test_agent_plugin_connector",
+  "begin_agent_plugin_oauth",
+  "get_agent_plugin_oauth_status",
+  "revoke_agent_plugin_oauth",
   "list_agent_plugin_marketplaces",
   "check_agent_plugin_updates",
   "update_agent_plugin",

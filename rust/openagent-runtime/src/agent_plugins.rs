@@ -484,6 +484,7 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    pub configuration: Option<configuration::PluginConfiguration>,
     pub ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     pub mcp_tool_mode: McpToolMode,
     pub i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
@@ -524,6 +525,7 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    configuration: Option<configuration::PluginConfiguration>,
     ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,
@@ -697,6 +699,7 @@ pub use builtins::{
     builtin_plugin_for_command_name, builtin_plugin_for_tool, builtin_plugin_registry,
     builtin_tool_enabled, extend_advertised_tool_names, retain_enabled_commands,
 };
+pub mod configuration;
 mod loader;
 use loader::*;
 pub use loader::{

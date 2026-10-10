@@ -29,6 +29,7 @@ pub(super) fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAg
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            configuration: None,
             ui_components: Vec::new(),
             mcp_tool_mode: McpToolMode::Direct,
             i18n: None,
@@ -94,6 +95,21 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         manifest.mcp_file.as_deref(),
         &mut warnings,
     );
+    if let Some(schema) = &manifest.configuration {
+        if let Err(error) =
+            configuration::apply_mcp(data_root, &manifest.name, schema, &mut mcp_servers)
+        {
+            let mut invalid = invalid_summary(&root, error);
+            invalid.summary.id = manifest.name.clone();
+            invalid.summary.name = manifest.name;
+            invalid.summary.version = manifest.version;
+            invalid.summary.repository = manifest.repository;
+            invalid.summary.description = manifest.description;
+            invalid.summary.i18n = manifest.i18n;
+            invalid.summary.configuration = manifest.configuration;
+            return invalid;
+        }
+    }
     for server in &mut mcp_servers {
         server.tool_mode = Some(manifest.mcp_tool_mode);
     }
@@ -183,6 +199,7 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        configuration: manifest.configuration,
         ui_components,
         mcp_tool_mode: manifest.mcp_tool_mode,
         i18n: manifest.i18n,

@@ -140,7 +140,8 @@ async fn execute_hook(
                     crate::agent_plugins::plugin_child_environment(
                         &identity,
                         plugin_bridge.as_ref(),
-                    ),
+                    )
+                    .ok()?,
                 )
             } else {
                 (None, Vec::new())

@@ -169,6 +169,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        configuration: configuration::parse(&value)?,
         ui_components,
         plugin_protocol,
         mcp_tool_mode: value

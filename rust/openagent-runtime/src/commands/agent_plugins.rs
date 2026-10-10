@@ -22,6 +22,124 @@ fn roots(state: &AppState) -> Result<agent_plugins::AgentPluginRoots, String> {
         .ok_or_else(|| "Agent Plugin support is not configured for this Runtime".to_string())
 }
 
+fn installed_settings_schema(
+    roots: &agent_plugins::AgentPluginRoots,
+    plugin_id: &str,
+) -> Result<agent_plugins::configuration::PluginConfiguration, String> {
+    // Inspect the manifest directly so a malformed user value can be repaired
+    // even when its process cannot load. Package containment remains mandatory.
+    agent_plugins::configuration::installed_schema(roots, plugin_id)
+}
+
+pub async fn get_agent_plugin_configuration(
+    state: &AppState,
+    plugin_id: String,
+) -> Result<agent_plugins::configuration::PluginConfigurationStatus, String> {
+    let roots = roots(state)?;
+    tokio::task::spawn_blocking(move || {
+        let schema = installed_settings_schema(&roots, &plugin_id)?;
+        agent_plugins::configuration::status(&roots.data, &plugin_id, &schema)
+    })
+    .await
+    .map_err(|_| "Plugin configuration task failed".to_string())?
+}
+
+pub async fn save_agent_plugin_configuration(
+    state: &AppState,
+    plugin_id: String,
+    values: std::collections::BTreeMap<String, serde_json::Value>,
+    revision: String,
+) -> Result<agent_plugins::configuration::PluginConfigurationStatus, String> {
+    let roots = roots(state)?;
+    let (status, connectors) = tokio::task::spawn_blocking(move || {
+        let schema = installed_settings_schema(&roots, &plugin_id)?;
+        let connectors: std::collections::BTreeSet<_> = schema
+            .fields
+            .iter()
+            .filter(|field| values.contains_key(&field.key))
+            .filter_map(|field| field.mcp.as_ref())
+            .map(|binding| format!("plugin:{plugin_id}:{}", binding.server))
+            .collect();
+        let status = agent_plugins::configuration::save(
+            &roots.data,
+            &plugin_id,
+            &schema,
+            values,
+            &revision,
+        )?;
+        Ok::<_, String>((status, connectors))
+    })
+    .await
+    .map_err(|_| "Plugin configuration task failed".to_string())??;
+    for connector in connectors {
+        crate::mcp_oauth::revoke_authorization(&crate::config::config_dir(), &connector).await?;
+    }
+    refresh_plugin_automation_hooks(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    Ok(status)
+}
+
+async fn installed_http_server(
+    state: &AppState,
+    plugin_id: &str,
+    server_name: &str,
+    require_enabled: bool,
+) -> Result<crate::config::McpServerConfig, String> {
+    let roots = roots(state)?;
+    if !agent_plugins::configuration::valid_plugin_id(plugin_id) {
+        return Err("Invalid plugin identity".into());
+    }
+    let config = state.config.lock().await.clone();
+    if require_enabled && !crate::config::agent_plugin_enabled(&config, plugin_id) {
+        return Err("Enable the plugin before using its connector".into());
+    }
+    let plugin = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
+        .await
+        .into_iter()
+        .find(|plugin| plugin.summary.id == plugin_id && plugin.summary.error.is_none())
+        .ok_or("Installed plugin is unavailable")?;
+    let id = format!("plugin:{plugin_id}:{server_name}");
+    plugin
+        .mcp_servers
+        .into_iter()
+        .find(|server| server.id == id && server.transport == crate::config::McpTransport::Http)
+        .ok_or_else(|| "Plugin HTTP connector is unavailable".into())
+}
+
+pub async fn test_agent_plugin_connector(
+    state: &AppState,
+    plugin_id: String,
+    server_name: String,
+) -> Result<crate::mcp::McpProbeOutcome, String> {
+    let server = installed_http_server(state, &plugin_id, &server_name, true).await?;
+    super::skills_files_mcp::test_mcp_server(state, server).await
+}
+pub async fn begin_agent_plugin_oauth(
+    state: &AppState,
+    plugin_id: String,
+    server_name: String,
+) -> Result<crate::mcp_oauth::OAuthAuthorizationStart, String> {
+    let server = installed_http_server(state, &plugin_id, &server_name, true).await?;
+    super::skills_files_mcp::begin_mcp_oauth(server).await
+}
+pub async fn get_agent_plugin_oauth_status(
+    state: &AppState,
+    plugin_id: String,
+    server_name: String,
+) -> Result<crate::mcp_oauth::OAuthAuthorizationStatus, String> {
+    let server = installed_http_server(state, &plugin_id, &server_name, false).await?;
+    super::skills_files_mcp::get_mcp_oauth_status(server.id).await
+}
+pub async fn revoke_agent_plugin_oauth(
+    state: &AppState,
+    plugin_id: String,
+    server_name: String,
+) -> Result<(), String> {
+    let server = installed_http_server(state, &plugin_id, &server_name, false).await?;
+    crate::mcp_oauth::revoke_authorization(&crate::config::config_dir(), &server.id).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state).await
+}
+
 pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
     let roots = roots(state)?;
     let mut config = state.config.lock().await;
@@ -786,6 +904,7 @@ mod tests {
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
+            configuration: None,
             ui_components: Vec::new(),
             mcp_tool_mode: crate::config::McpToolMode::Direct,
             i18n: None,

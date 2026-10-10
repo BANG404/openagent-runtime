@@ -160,6 +160,7 @@ pub enum McpAuthProbe {
 
 #[derive(Clone, Debug)]
 struct PendingAuthorization {
+    epoch: u64,
     server_id: String,
     state: String,
     verifier: String,
@@ -172,6 +173,51 @@ struct PendingAuthorization {
 
 static PENDING_AUTHORIZATIONS: OnceLock<Mutex<HashMap<String, PendingAuthorization>>> =
     OnceLock::new();
+static TOKEN_EPOCHS: OnceLock<tokio::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+static AUTHORIZATION_ERRORS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+fn authorization_errors() -> &'static Mutex<HashMap<String, String>> {
+    AUTHORIZATION_ERRORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn token_epochs() -> &'static tokio::sync::Mutex<HashMap<String, u64>> {
+    TOKEN_EPOCHS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+pub(crate) async fn token_epoch(server_id: &str) -> u64 {
+    *token_epochs()
+        .lock()
+        .await
+        .entry(server_id.into())
+        .or_default()
+}
+pub(crate) async fn save_token_if_current(
+    root: &Path,
+    server_id: &str,
+    token: &StoredToken,
+    epoch: u64,
+) -> Result<(), String> {
+    let mut epochs = token_epochs().lock().await;
+    if *epochs.entry(server_id.into()).or_default() != epoch {
+        return Err("MCP authorization was cancelled or revoked".into());
+    }
+    save_token(root, server_id, token).await
+}
+pub async fn revoke_authorization(root: &Path, server_id: &str) -> Result<(), String> {
+    let mut epochs = token_epochs().lock().await;
+    let epoch = epochs.entry(server_id.into()).or_default();
+    *epoch = epoch.wrapping_add(1);
+    pending_authorizations()
+        .lock()
+        .map_err(|_| "OAuth pending state lock is poisoned")?
+        .retain(|_, pending| pending.server_id != server_id);
+    authorization_errors()
+        .lock()
+        .map_err(|_| "OAuth status lock is poisoned")?
+        .remove(server_id);
+    match tokio::fs::remove_file(token_path(root, server_id)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Cannot remove MCP authorization".into()),
+    }
+}
 
 fn pending_authorizations() -> &'static Mutex<HashMap<String, PendingAuthorization>> {
     PENDING_AUTHORIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -748,15 +794,17 @@ pub async fn refresh_token(
     refresh_token: &str,
     resource: &str,
 ) -> Result<StoredToken, String> {
-    let mut request = client.post(&metadata.token_endpoint).form(&[
+    let mut form = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("resource", resource),
-    ]);
+    ];
+    if client_secret.is_none_or(|secret| secret.is_empty()) {
+        form.push(("client_id", client_id));
+    }
+    let mut request = client.post(&metadata.token_endpoint).form(&form);
     if let Some(secret) = client_secret.filter(|value| !value.is_empty()) {
         request = request.basic_auth(client_id, Some(secret));
-    } else {
-        request = request.form(&[("client_id", client_id)]);
     }
     token_response(
         request
@@ -802,7 +850,7 @@ pub async fn register_public_client(
         .map_err(|error| format!("failed to read OAuth client registration response: {error}"))?;
     if !status.is_success() {
         return Err(format!(
-            "OAuth client registration returned {status}: {body}"
+            "OAuth client registration returned {status}; check the registered client and provider requirements"
         ));
     }
     serde_json::from_str(&body)
@@ -817,6 +865,21 @@ pub async fn begin_loopback_authorization(
     configured_client_id: Option<&str>,
     scope: Option<&str>,
 ) -> Result<OAuthAuthorizationStart, String> {
+    // New attempts supersede earlier callbacks and in-flight token refreshes.
+    let epoch = {
+        let mut epochs = token_epochs().lock().await;
+        let epoch = epochs.entry(server_id.into()).or_default();
+        *epoch = epoch.wrapping_add(1);
+        pending_authorizations()
+            .lock()
+            .map_err(|_| "OAuth pending state lock is poisoned")?
+            .retain(|_, pending| pending.server_id != server_id);
+        authorization_errors()
+            .lock()
+            .map_err(|_| "OAuth status lock is poisoned")?
+            .remove(server_id);
+        *epoch
+    };
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
@@ -851,6 +914,7 @@ pub async fn begin_loopback_authorization(
         &pkce,
     )?;
     let pending = PendingAuthorization {
+        epoch,
         server_id: server_id.to_string(),
         state: state.clone(),
         verifier: pkce.verifier,
@@ -860,10 +924,19 @@ pub async fn begin_loopback_authorization(
         client_secret: registration.client_secret.clone(),
         metadata,
     };
+    let mut epochs = token_epochs().lock().await;
+    if *epochs.entry(server_id.into()).or_default() != epoch {
+        return Err("MCP authorization was cancelled".into());
+    }
+    authorization_errors()
+        .lock()
+        .map_err(|_| "OAuth status lock is poisoned")?
+        .remove(server_id);
     pending_authorizations()
         .lock()
         .map_err(|_| "OAuth pending state lock is poisoned".to_string())?
         .insert(state.clone(), pending.clone());
+    drop(epochs);
     tokio::spawn(wait_for_loopback_callback(listener, pending));
     Ok(OAuthAuthorizationStart {
         authorization_url: url.to_string(),
@@ -877,6 +950,30 @@ pub async fn authorization_status(
     root: &Path,
     server_id: &str,
 ) -> Result<OAuthAuthorizationStatus, String> {
+    if let Some(error) = authorization_errors()
+        .lock()
+        .map_err(|_| "OAuth status lock is poisoned")?
+        .get(server_id)
+        .cloned()
+    {
+        return Ok(OAuthAuthorizationStatus {
+            authorized: false,
+            expires_at: None,
+            error: Some(error),
+        });
+    }
+    if pending_authorizations()
+        .lock()
+        .map_err(|_| "OAuth pending state lock is poisoned")?
+        .values()
+        .any(|pending| pending.server_id == server_id)
+    {
+        return Ok(OAuthAuthorizationStatus {
+            authorized: false,
+            expires_at: None,
+            error: None,
+        });
+    }
     let token = load_token(root, server_id).await?;
     Ok(match token {
         Some(token) if token.valid_for(unix_now()) => OAuthAuthorizationStatus {
@@ -903,6 +1000,14 @@ pub async fn authorization_status(
 async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAuthorization) {
     let result = tokio::time::timeout(std::time::Duration::from_secs(600), listener.accept()).await;
     let Ok(Ok((mut stream, _))) = result else {
+        if token_epoch(&pending.server_id).await == pending.epoch {
+            if let Ok(mut errors) = authorization_errors().lock() {
+                errors.insert(
+                    pending.server_id.clone(),
+                    "MCP authorization timed out".into(),
+                );
+            }
+        }
         remove_pending(&pending.state);
         return;
     };
@@ -955,8 +1060,13 @@ async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAutho
                     Ok(mut token) => {
                         token.client_id = Some(pending.client_id.clone());
                         token.client_secret = pending.client_secret.clone();
-                        match save_token(&crate::config::config_dir(), &pending.server_id, &token)
-                            .await
+                        match save_token_if_current(
+                            &crate::config::config_dir(),
+                            &pending.server_id,
+                            &token,
+                            pending.epoch,
+                        )
+                        .await
                         {
                             Ok(()) => (
                                 200,
@@ -980,6 +1090,11 @@ async fn wait_for_loopback_callback(listener: TcpListener, pending: PendingAutho
         Err(_) => (400, "Invalid MCP OAuth callback"),
     };
     let body = message.as_bytes();
+    if status != 200 && token_epoch(&pending.server_id).await == pending.epoch {
+        if let Ok(mut errors) = authorization_errors().lock() {
+            errors.insert(pending.server_id.clone(), message.into());
+        }
+    }
     let response = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
         body.len()
@@ -1001,7 +1116,7 @@ async fn token_response(response: reqwest::Response) -> Result<StoredToken, Stri
         .await
         .map_err(|error| format!("failed to read OAuth token response: {error}"))?;
     if !status.is_success() {
-        return Err(format!("OAuth token endpoint returned {status}: {body}"));
+        return Err(format!("OAuth token endpoint returned {status}; restart authorization or check the provider requirements"));
     }
     let value: serde_json::Value = serde_json::from_str(&body)
         .map_err(|error| format!("invalid OAuth token response: {error}"))?;
@@ -1040,11 +1155,10 @@ pub fn token_path(root: &Path, server_id: &str) -> PathBuf {
 
 pub async fn load_token(root: &Path, server_id: &str) -> Result<Option<StoredToken>, String> {
     let path = token_path(root, server_id);
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("failed to read MCP OAuth token: {error}")),
-    };
+    let bytes = tokio::task::spawn_blocking(move || crate::secret_store::read(&path))
+        .await
+        .map_err(|_| "MCP token read task failed")??;
+    let Some(bytes) = bytes else { return Ok(None) };
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|error| format!("invalid MCP OAuth token store: {error}"))
@@ -1052,30 +1166,118 @@ pub async fn load_token(root: &Path, server_id: &str) -> Result<Option<StoredTok
 
 pub async fn save_token(root: &Path, server_id: &str, token: &StoredToken) -> Result<(), String> {
     let path = token_path(root, server_id);
-    let directory = path
-        .parent()
-        .ok_or_else(|| "MCP OAuth token path has no parent".to_string())?;
-    tokio::fs::create_dir_all(directory)
-        .await
-        .map_err(|error| format!("failed to create MCP OAuth token directory: {error}"))?;
     let bytes = serde_json::to_vec(token)
         .map_err(|error| format!("failed to encode MCP OAuth token: {error}"))?;
-    tokio::fs::write(&path, bytes)
+    tokio::task::spawn_blocking(move || crate::secret_store::write(&path, &bytes))
         .await
-        .map_err(|error| format!("failed to persist MCP OAuth token: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|error| format!("failed to restrict MCP OAuth token permissions: {error}"))?;
-    }
-    Ok(())
+        .map_err(|_| "MCP token write task failed".to_string())?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_client_refresh_preserves_grant_token_and_resource() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let expected = url.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer)
+                    .await
+                    .unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(split) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..split]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= split + 4 + length {
+                        let body = std::str::from_utf8(&request[split + 4..]).unwrap();
+                        let parsed = Url::parse(&format!("http://localhost/?{body}")).unwrap();
+                        let form: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+                        assert_eq!(form["grant_type"], "refresh_token");
+                        assert_eq!(form["refresh_token"], "fixture-refresh");
+                        assert_eq!(form["client_id"], "fixture-public");
+                        assert_eq!(form["resource"], expected);
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"access_token":"fixture-new","token_type":"Bearer","expires_in":3600}"#;
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let metadata: AuthorizationServerMetadata = serde_json::from_value(
+            serde_json::json!({"issuer":url,"authorization_endpoint":url,"token_endpoint":url}),
+        )
+        .unwrap();
+        let token = refresh_token(
+            &reqwest::Client::new(),
+            &metadata,
+            "fixture-public",
+            None,
+            "fixture-refresh",
+            &url,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.access_token, "fixture-new");
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn revocation_rejects_late_exchange_and_refresh_and_preserves_other_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let token = StoredToken {
+            access_token: "fixture-access".into(),
+            token_type: "Bearer".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: None,
+            scope: None,
+            client_id: None,
+            client_secret: None,
+        };
+        let server = "plugin:oauth-revoke:main";
+        let epoch = token_epoch(server).await;
+        save_token_if_current(root.path(), server, &token, epoch)
+            .await
+            .unwrap();
+        save_token(root.path(), "plugin:other:main", &token)
+            .await
+            .unwrap();
+        revoke_authorization(root.path(), server).await.unwrap();
+        assert!(load_token(root.path(), server).await.unwrap().is_none());
+        assert!(save_token_if_current(root.path(), server, &token, epoch)
+            .await
+            .is_err());
+        assert!(load_token(root.path(), "plugin:other:main")
+            .await
+            .unwrap()
+            .is_some());
+        save_token_if_current(root.path(), server, &token, token_epoch(server).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_token(root.path(), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .access_token,
+            "fixture-access"
+        );
+    }
 
     #[test]
     fn pkce_uses_s256_and_rfc_length() {

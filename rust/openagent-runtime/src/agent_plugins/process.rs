@@ -170,7 +170,7 @@ pub(super) fn plugin_process_identity(
 pub(crate) fn plugin_child_environment(
     identity: &PluginProcessIdentity,
     bridge: Option<&crate::plugin_bridge::PluginBridgeConfig>,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let mut environment = vec![
         (
             "PLUGIN_ROOT".to_string(),
@@ -182,7 +182,18 @@ pub(crate) fn plugin_child_environment(
         ),
     ];
     crate::plugin_bridge::append_environment(&mut environment, identity.plugin_id(), bridge);
-    environment
+    let manifest = validate_manifest(identity.package_root())?;
+    if let Some(schema) = &manifest.configuration {
+        environment.extend(configuration::environment(
+            identity
+                .data_root()
+                .parent()
+                .ok_or("Plugin data root unavailable")?,
+            identity.plugin_id(),
+            schema,
+        )?);
+    }
+    Ok(environment)
 }
 
 /// Resolve the trusted process identity for one installed package hook. Hooks

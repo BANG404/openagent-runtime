@@ -52,7 +52,11 @@ pub(super) async fn prepare_oauth_http_config(
     if cfg.transport != McpTransport::Http {
         return Ok(cfg.clone());
     }
+    if !cfg.bearer_token.trim().is_empty() {
+        return Ok(cfg.clone());
+    }
     let token_root = crate::config::config_dir();
+    let epoch = crate::mcp_oauth::token_epoch(&cfg.id).await;
     let stored_token = crate::mcp_oauth::load_token(&token_root, &cfg.id).await?;
     let oauth_configured = !cfg.oauth_resource.trim().is_empty()
         || !cfg.oauth_authorization_server.trim().is_empty()
@@ -118,7 +122,8 @@ pub(super) async fn prepare_oauth_http_config(
             }
             refreshed.client_id = Some(client_id.to_string());
             refreshed.client_secret = token.client_secret.clone();
-            crate::mcp_oauth::save_token(&token_root, &cfg.id, &refreshed).await?;
+            crate::mcp_oauth::save_token_if_current(&token_root, &cfg.id, &refreshed, epoch)
+                .await?;
             refreshed
         }
         _ => {

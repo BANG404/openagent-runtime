@@ -462,6 +462,68 @@ pub(super) async fn desktop_product_operation(
             "list_agent_plugins" => {
                 desktop_operation_value(crate::commands::list_agent_plugins(runtime_state).await?)
             }
+            "get_agent_plugin_configuration" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                desktop_operation_value(
+                    crate::commands::get_agent_plugin_configuration(runtime_state, plugin_id)
+                        .await?,
+                )
+            }
+            "save_agent_plugin_configuration" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                let values = desktop_operation_arg(&request.args, "values")?;
+                let revision = desktop_operation_arg(&request.args, "revision")?;
+                desktop_operation_value(
+                    crate::commands::save_agent_plugin_configuration(
+                        runtime_state,
+                        plugin_id,
+                        values,
+                        revision,
+                    )
+                    .await?,
+                )
+            }
+            "test_agent_plugin_connector"
+            | "begin_agent_plugin_oauth"
+            | "get_agent_plugin_oauth_status"
+            | "revoke_agent_plugin_oauth" => {
+                let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
+                let server_name = desktop_operation_arg(&request.args, "server_name")?;
+                match request.operation.as_str() {
+                    "test_agent_plugin_connector" => desktop_operation_value(
+                        crate::commands::test_agent_plugin_connector(
+                            runtime_state,
+                            plugin_id,
+                            server_name,
+                        )
+                        .await?,
+                    ),
+                    "begin_agent_plugin_oauth" => desktop_operation_value(
+                        crate::commands::begin_agent_plugin_oauth(
+                            runtime_state,
+                            plugin_id,
+                            server_name,
+                        )
+                        .await?,
+                    ),
+                    "get_agent_plugin_oauth_status" => desktop_operation_value(
+                        crate::commands::get_agent_plugin_oauth_status(
+                            runtime_state,
+                            plugin_id,
+                            server_name,
+                        )
+                        .await?,
+                    ),
+                    _ => desktop_operation_value(
+                        crate::commands::revoke_agent_plugin_oauth(
+                            runtime_state,
+                            plugin_id,
+                            server_name,
+                        )
+                        .await?,
+                    ),
+                }
+            }
             "list_agent_plugin_marketplaces" => desktop_operation_value(
                 crate::commands::list_agent_plugin_marketplaces(runtime_state).await?,
             ),
