@@ -541,3 +541,63 @@ fn resolves_only_namespaced_installed_plugin_policies() {
     )
     .is_none());
 }
+
+#[test]
+fn plugin_categories_validate_and_reach_installed_summaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("categorized");
+    for category in [
+        "development",
+        "productivity",
+        "communication",
+        "automation",
+        "data",
+        "design",
+        "other",
+    ] {
+        write(
+            &root.join("plugin.json"),
+            &serde_json::json!({
+                "$schema": PLUGIN_SCHEMA_1_0, "name": "categorized",
+                "extensions": {"openagent": {"category": category}}
+            })
+            .to_string(),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none());
+        assert_eq!(loaded.summary.category.as_deref(), Some(category));
+        assert_eq!(
+            serde_json::to_value(&loaded.summary).unwrap()["category"],
+            category
+        );
+    }
+    write(
+        &root.join("plugin.json"),
+        &serde_json::json!({
+            "$schema": PLUGIN_SCHEMA_1_0, "name": "categorized"
+        })
+        .to_string(),
+    );
+    assert!(load_one(&root, &temp.path().join("data"))
+        .summary
+        .category
+        .is_none());
+    for category in [
+        serde_json::json!(null),
+        serde_json::json!("unknown"),
+        serde_json::json!(["data"]),
+        serde_json::json!(""),
+    ] {
+        write(
+            &root.join("plugin.json"),
+            &serde_json::json!({
+                "$schema": PLUGIN_SCHEMA_1_0, "name": "categorized",
+                "extensions": {"openagent": {"category": category}}
+            })
+            .to_string(),
+        );
+        let summary = load_one(&root, &temp.path().join("data")).summary;
+        assert!(summary.error.unwrap().contains("category"));
+        assert!(summary.category.is_none());
+    }
+}

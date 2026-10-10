@@ -185,6 +185,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
             homepage: None,
             license: None,
             author: None,
+            category: None,
             keywords: Vec::new(),
             capabilities: plugin
                 .capabilities

@@ -923,6 +923,7 @@ mod tests {
                 email: None,
                 url: None,
             }),
+            category: None,
             keywords: vec![id.to_string()],
             capabilities: vec![format!("{id}-overlay")],
             commands: vec![format!("{id}:portable")],

@@ -169,6 +169,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     Ok(Manifest {
+        category: parse_category(&value)?,
         configuration: configuration::parse(&value)?,
         ui_components,
         plugin_protocol,
@@ -251,5 +252,19 @@ pub(super) fn parse_mcp_tool_mode(value: &Value, field: &str) -> Result<McpToolM
         _ => Err(format!(
             "extensions.openagent.{field} must be 'direct' or 'relay'"
         )),
+    }
+}
+
+/// Categories are optional discovery metadata, independent of trust and execution.
+fn parse_category(value: &Value) -> Result<Option<String>, String> {
+    let Some(category) = value.pointer("/extensions/openagent/category") else {
+        return Ok(None);
+    };
+    match category.as_str() {
+        Some(
+            category @ ("development" | "productivity" | "communication" | "automation" | "data"
+            | "design" | "other"),
+        ) => Ok(Some(category.to_string())),
+        _ => Err("extensions.openagent.category must be a recognized category ID".to_string()),
     }
 }

@@ -44,6 +44,7 @@ pub(super) fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAg
             homepage: None,
             license: None,
             author: None,
+            category: None,
             keywords: Vec::new(),
             capabilities: Vec::new(),
             commands: Vec::new(),
@@ -214,6 +215,7 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         homepage: manifest.homepage,
         license: manifest.license,
         author: manifest.author,
+        category: manifest.category,
         keywords: manifest.keywords,
         capabilities: manifest.capabilities,
         commands: commands
