@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) const PLUGIN_RELEASE_INDEX_URL: &str =
-    "https://bang404.github.io/openagent/plugin-releases.json";
+    "https://github.com/BANG404/openagent/releases/download/plugin-index/plugin-releases.json";
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const INDEX_MAX_AGE: u64 = 48 * 60 * 60;
 

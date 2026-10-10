@@ -2,8 +2,15 @@
 
 `agent_plugins/release_index.rs` owns the public static release-feed resolver.
 Both `check_plugin_updates` and `prepare_plugin_update` enter this resolver before
-any GitHub request. The feed is `https://bang404.github.io/openagent/plugin-releases.json`;
-the public host's Pages workflow owns collection and daily publication.
+any GitHub API request. The feed is
+`https://github.com/BANG404/openagent/releases/download/plugin-index/plugin-releases.json`;
+the public host's dedicated index workflow owns collection and publication every
+30 minutes. This fixed Release-asset URL follows public download redirects without
+REST discovery or client credentials. The rolling `plugin-index` channel stays a
+prerelease and is never the latest application release. The publisher backs up the
+previous bytes before replacement and attempts restoration on upload failure;
+Release assets have a brief replacement window, so request failures use the same
+stale-snapshot rules below. There is no Pages fallback.
 
 Schema version 1 carries Unix-seconds `generated_at` and `repositories`, a map
 from lowercase `owner/repo` to stable release records. Preserve tag, release URL,
