@@ -195,7 +195,7 @@ jobs:
         run: |
           sdk_sha="$(git rev-parse HEAD)"
           dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          gh workflow run plugin-releases.yml --repo BANG404/openagent --ref master \
+          gh workflow run plugin-releases.yml --repo BANG404/openagent --ref main \
             -f "sdk_sha=$sdk_sha"
           run_id=""
           for attempt in {1..60}; do

@@ -87,7 +87,7 @@ jobs:
           args=(
             --method POST
             repos/BANG404/openagent/actions/workflows/sdk-ci.yml/dispatches
-            -f ref=master
+            -f ref=main
             -f "inputs[sdk_sha]=$SDK_SHA"
             -f "inputs[full]=$SDK_CI_FULL"
             -f "inputs[rust]=${{ steps.changes.outputs.rust }}"
@@ -98,7 +98,7 @@ jobs:
             -f "inputs[typescript]=${{ steps.changes.outputs.typescript }}"
             -f "inputs[host]=${{ steps.changes.outputs.host }}"
           )
-          workflow="$(gh api repos/BANG404/openagent/contents/.github/workflows/sdk-ci.yml?ref=master --jq '.content' | base64 --decode)"
+          workflow="$(gh api repos/BANG404/openagent/contents/.github/workflows/sdk-ci.yml?ref=main --jq '.content' | base64 --decode)"
           if grep -q '^      publish_dev:$' <<<"$workflow"; then
             args+=(-f "inputs[publish_dev]=$SDK_PUBLISH_DEV")
           fi
