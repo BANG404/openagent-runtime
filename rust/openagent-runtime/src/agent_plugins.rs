@@ -639,7 +639,7 @@ enum ReleaseFetch {
 
 /// A failed release-metadata request, classified so the surface can tell a
 /// machine-wide condition apart from one unreadable repository.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ReleaseFetchError {
     kind: AgentPluginUpdateErrorKind,
     message: String,
@@ -744,6 +744,8 @@ pub use launch::{
 };
 mod update_cache;
 use update_cache::*;
+mod release_index;
+use release_index::*;
 mod releases;
 use releases::*;
 mod updates;

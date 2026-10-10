@@ -1,0 +1,30 @@
+# Static plugin update metadata
+
+`agent_plugins/release_index.rs` owns the public static release-feed resolver.
+Both `check_plugin_updates` and `prepare_plugin_update` enter this resolver before
+any GitHub request. The feed is `https://bang404.github.io/openagent/plugin-releases.json`;
+the public host's Pages workflow owns collection and daily publication.
+
+Schema version 1 carries Unix-seconds `generated_at` and `repositories`, a map
+from lowercase `owner/repo` to stable release records. Preserve tag, release URL,
+publisher protocol comment, archive name, HTTPS GitHub download URL and SHA-256.
+Select the highest version accepted by this Runtime's plugin protocol. Empty
+covered histories mean no compatible published release, never direct API fallback.
+Repositories absent from a successful snapshot use the existing GitHub resolver.
+
+Bound streamed input to 4 MiB and validate repository identity, URL containment,
+digests, schema and timestamp before saving the snapshot. Cache a complete feed
+for ten minutes in derived `plugin-release-index-cache.json`. Refresh rejects a
+feed older than 48 hours; a failed refresh retains the prior snapshot for at most
+seven days with its failure and stale marker. Stale metadata cannot authorize an
+update. On cold failure no direct API fan-out occurs. Unknown or malformed cache
+content is discarded; cache-write failures do not invalidate a successful fetch.
+The per-repository GitHub cache remains separate so its ETags cannot be used for
+the static feed. Client requests never carry credentials.
+
+Archive download, digest verification, manifest identity/version validation,
+atomic activation and plugin-data preservation remain on the common updater.
+Tests in `agent_plugins/tests/release_index.rs` exercise the production check and
+shared resolution with loopback servers: one feed request, cached reuse,
+protocol selection, explicit empty histories, third-party checks, expired or
+malformed feed handling, and no API requests on feed failure.

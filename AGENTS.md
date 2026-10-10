@@ -101,6 +101,10 @@ touches the host application's transcript UI, read the host repository's
 
 ## Runtime and transport rules
 
+- Plugin update checks and activation share the static release-feed resolver;
+  read [plugin release index](docs/plugin-release-index.md) for source routing,
+  cache freshness, stale handling and verification.
+
 - `submit_agent_input` is the single route for ordinary chat, `/compact`, and
   every package-provided slash command. The Runtime resolves a package command
   only from the installed manifest and never selects a domain implementation.

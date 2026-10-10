@@ -113,12 +113,13 @@ pub async fn check_plugin_updates(
     data_root: PathBuf,
     cache_path: PathBuf,
 ) -> AgentPluginUpdateReport {
-    check_plugin_updates_at(
+    check_plugin_updates_with_index_at(
         packages_root,
         data_root,
         cache_path,
         GITHUB_API_BASE,
         PLUGIN_UPDATE_FRESH_TTL,
+        Some(PLUGIN_RELEASE_INDEX_URL),
     )
     .await
 }
@@ -126,12 +127,32 @@ pub async fn check_plugin_updates(
 /// The check with its base URL and freshness window injected, so tests can aim
 /// it at a loopback server and control the window. Classification, caching,
 /// locking, and staleness all stay on the production path.
+#[cfg(test)]
 pub(super) async fn check_plugin_updates_at(
     packages_root: PathBuf,
     data_root: PathBuf,
     cache_path: PathBuf,
     api_base: &str,
     fresh_ttl: Duration,
+) -> AgentPluginUpdateReport {
+    check_plugin_updates_with_index_at(
+        packages_root,
+        data_root,
+        cache_path,
+        api_base,
+        fresh_ttl,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn check_plugin_updates_with_index_at(
+    packages_root: PathBuf,
+    data_root: PathBuf,
+    cache_path: PathBuf,
+    api_base: &str,
+    fresh_ttl: Duration,
+    index_url: Option<&str>,
 ) -> AgentPluginUpdateReport {
     // One round of requests per Runtime, so overlapping triggers and the
     // window processes of one session do not each spend the same quota.
@@ -174,6 +195,15 @@ pub(super) async fn check_plugin_updates_at(
     };
 
     let remembered = load_update_cache(&cache_path);
+    let static_source = if plugins.iter().any(|plugin| plugin.repository.is_some()) {
+        if let Some(endpoint) = index_url {
+            Some(load_static_release_source(&client, &cache_path, endpoint, fresh_ttl).await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // Repositories still worth remembering, so the cache does not accumulate
     // entries for plugins the user has removed.
     let live: BTreeSet<String> = plugins
@@ -206,12 +236,13 @@ pub(super) async fn check_plugin_updates_at(
             ));
             continue;
         };
-        let resolved = resolve_release(
+        let resolved = resolve_plugin_release(
             &client,
             api_base,
             &repository_path,
             remembered.entries.get(&repository_path),
             fresh_ttl,
+            static_source.as_ref(),
         )
         .await;
         checked += 1;
@@ -352,12 +383,14 @@ pub(crate) async fn prepare_plugin_update(
         .build()
         .map_err(|error| error.to_string())?;
     let remembered = load_update_cache(&cache_path);
-    let resolved = resolve_release(
+    let static_source = public_release_source(&metadata_client, &cache_path).await;
+    let resolved = resolve_plugin_release(
         &metadata_client,
         GITHUB_API_BASE,
         &repository_path,
         remembered.entries.get(&repository_path),
         PLUGIN_UPDATE_FRESH_TTL,
+        Some(&static_source),
     )
     .await;
     let ResolvedRelease {
