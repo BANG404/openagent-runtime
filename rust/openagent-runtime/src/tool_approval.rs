@@ -282,7 +282,6 @@ fn bypasses_approval(tool_name: &str) -> bool {
 fn has_missing_required_arguments(tool_name: &str, args: &str) -> bool {
     let required = match tool_name {
         "exec_command" => &["cmd"][..],
-        "apply_patch" => &["patch"][..],
         "create_file" => &["path", "content"][..],
         "edit_file" => &["path", "edits"][..],
         "view_image" => &["path"][..],
@@ -348,7 +347,7 @@ mod tests {
     #[test]
     fn malformed_required_tool_calls_bypass_approval_for_model_recovery() {
         assert!(has_missing_required_arguments("exec_command", "{}"));
-        assert!(has_missing_required_arguments("apply_patch", "{}"));
+        assert!(has_missing_required_arguments("edit_file", "{}"));
         assert!(has_missing_required_arguments(
             "terminal_write",
             r#"{"session_id":"s"}"#
@@ -384,8 +383,8 @@ mod tests {
                 args: "{}".into(),
             },
             ApprovalCall {
-                id: "patch".into(),
-                tool_name: "apply_patch".into(),
+                id: "edit".into(),
+                tool_name: "edit_file".into(),
                 args: "{}".into(),
             },
         ];
@@ -397,7 +396,7 @@ mod tests {
             Some(ApprovalDecision::Allow)
         ));
         assert!(matches!(
-            decisions.get("patch"),
+            decisions.get("edit"),
             Some(ApprovalDecision::Allow)
         ));
     }

@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
     #[tokio::test]
-    async fn json_edits_and_patch_share_locks_and_read_only_permissions() {
+    async fn concurrent_edits_share_locks_and_read_only_permissions() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("file.txt");
         fs::write(&path, "one\ntwo\n").await.unwrap();
@@ -289,13 +289,13 @@ mod tests {
             workspace: workspace.clone(),
             config: config.clone(),
         };
-        let patch_tool = crate::tools::ApplyPatchTool {
+        let second_edit_tool = EditTextFileTool {
             workspace: workspace.clone(),
             config: config.clone(),
         };
         let mut edit_context = ToolContext::new();
-        let mut patch_context = ToolContext::new();
-        let (edited, patched) = tokio::join!(
+        let mut second_context = ToolContext::new();
+        let (edited, second_edit) = tokio::join!(
             edit_tool.call(
                 &mut edit_context,
                 EditArgs {
@@ -303,17 +303,16 @@ mod tests {
                     edits: vec![edit("one", "ONE")]
                 }
             ),
-            patch_tool.call(
-                &mut patch_context,
-                crate::tools::ApplyPatchArgs {
-                    patch:
-                        "*** Begin Patch\n*** Update File: file.txt\n@@\n-two\n+TWO\n*** End Patch"
-                            .into()
+            second_edit_tool.call(
+                &mut second_context,
+                EditArgs {
+                    path: "file.txt".into(),
+                    edits: vec![edit("two", "TWO")]
                 }
             )
         );
         edited.unwrap();
-        patched.unwrap();
+        second_edit.unwrap();
         assert_eq!(fs::read_to_string(&path).await.unwrap(), "ONE\nTWO\n");
         config.lock().await.permission_profile = crate::permissions::PermissionProfile::read_only();
         let denied = edit_tool

@@ -576,6 +576,7 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
     assert!(names.contains("search_conversation_messages"));
     assert!(!names.contains("get_skill_descriptions"));
     for name in [
+        "apply_patch",
         "read_file",
         "write_file",
         "ls",
@@ -595,7 +596,6 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         "edit_file",
         "exec_command",
         "write_stdin",
-        "apply_patch",
         "view_image",
         "manage_chat_hooks",
     ] {

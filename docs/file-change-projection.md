@@ -1,7 +1,7 @@
 # Checkpoint-derived file display
 
-File display is an estimate from successful, paired `create_file`, `edit_file`
-and `apply_patch` calls in checkpoint messages. Historical `write_file` and
+File display is an estimate from successful, paired `create_file` and `edit_file`
+calls in checkpoint messages. Historical `apply_patch`, `write_file` and
 legacy replacement arguments can still be interpreted. Terminal writes and
 failed or unpaired calls cannot establish file effects.
 

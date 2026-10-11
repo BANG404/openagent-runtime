@@ -1,8 +1,8 @@
 # Model-neutral file editing
 
 Every primary, resumed and delegated registry exposes `create_file`
-and `edit_file`. Prefer these ordinary JSON tools for model-neutral edits;
-`apply_patch` remains available for models that generate its format reliably.
+and `edit_file`. These ordinary JSON tools are the file-editing interface;
+`apply_patch` has no executable implementation or registry entry.
 There is no provider-name heuristic that changes editing semantics.
 
 The retired `read_file`, `write_file`, single-replacement `edit_file`, `ls`,
@@ -10,6 +10,8 @@ The retired `read_file`, `write_file`, single-replacement `edit_file`, `ls`,
 use installed commands through `exec_command`; there is one `edit_file`
 implementation and one JSON replacement contract. Historical tool names in
 saved checkpoints remain inputs to read-only file estimates.
+The patch parser and in-memory patch application serve those saved estimates
+only; they cannot write files or register a callable tool.
 
 Read source through `exec_command` and follow-up `write_stdin` sessions. `create_file` rejects existing files. `edit_file` accepts a nonempty
 `edits` array of `old_text` / `new_text` replacements against one original file.

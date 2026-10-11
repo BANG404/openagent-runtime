@@ -24,10 +24,6 @@ pub fn build_base_tool_server(
             workspace: workspace.clone(),
             config: config.clone(),
         })
-        .tool(ApplyPatchTool {
-            workspace: workspace.clone(),
-            config: config.clone(),
-        })
         .tool(ViewImageTool {
             workspace: workspace.clone(),
             config: config.clone(),

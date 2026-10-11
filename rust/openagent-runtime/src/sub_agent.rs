@@ -10,7 +10,7 @@ use crate::mcp::compose_tool_server_for_role_with_embedding;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    ApplyPatchTool, AskUserTool, ManageChatHooksTool, RenderMermaidTool, ScheduleChatHookTool,
+    AskUserTool, ManageChatHooksTool, RenderMermaidTool, ScheduleChatHookTool,
     SearchAgentMemoryTool, ToolCallError, UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc,
     ACTIVE_CONV_ID,
 };
@@ -531,10 +531,6 @@ impl Tool for DispatchRoleTool {
                     config: tool.config.clone(),
                 })
                 .tool(EditTextFileTool {
-                    workspace: tool.workspace.clone(),
-                    config: tool.config.clone(),
-                })
-                .tool(ApplyPatchTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),
                 })
