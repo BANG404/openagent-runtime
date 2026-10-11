@@ -1594,11 +1594,14 @@ pub fn checkpoint_has_tag(messages: &[CheckpointMessage], tag: AgentMessageTag) 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileChange {
+    /// Derived presentation only; SQLite retains per-operation snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<crate::file_change_projection::FileChangeProjection>,
     pub id: String,
     pub conv_id: String,
     pub checkpoint_id: String,
     pub path: String,
-    /// "write" | "edit" | "apply_patch" | "delete"
+    /// "write" | "edit" | "apply_patch" | "delete" | "revert"
     pub operation: String,
     /// Reverse unified diff (new → old). None = new file (rollback = delete)
     pub old_patch: Option<String>,

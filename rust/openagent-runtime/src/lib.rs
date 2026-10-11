@@ -12,6 +12,7 @@ pub mod conversation_hooks;
 pub mod conversation_memory;
 pub mod conversation_ui;
 pub mod embedding;
+pub mod file_change_projection;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
@@ -39,6 +40,7 @@ mod builder;
 mod cancellation;
 mod events;
 mod openai_compat;
+mod patch_text;
 mod secret_store;
 mod workspace_fs;
 

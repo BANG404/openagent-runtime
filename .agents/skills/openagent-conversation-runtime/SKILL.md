@@ -9,6 +9,9 @@ Conversation components follow [conversation-ui.md](../../../docs/conversation-u
 format-2 UI records, provider omission, authenticated upserts and active-writer
 lifetime are one durable boundary. Do not encode display-only UI as user input.
 
+File snapshots, cumulative projections and whole-file rollback follow
+[file-change-projection.md](../../../docs/file-change-projection.md).
+
 Apply these rules before editing runtime conversation code. Prefer one canonical
 state transition over reconciliation or reconstruction heuristics.
 

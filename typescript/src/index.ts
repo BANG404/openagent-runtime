@@ -70,6 +70,7 @@ export type {
   ContextCompactionStage,
   ConvPatch,
   FileChange,
+  FileChangeProjection,
   RenderableCheckpoint,
   TaskTokenUsage,
   UserInputRequest,

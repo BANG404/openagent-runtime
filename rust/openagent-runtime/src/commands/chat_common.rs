@@ -710,6 +710,7 @@ pub(super) async fn file_changes_from_snapshots(
         };
         let new_content_z = zstd::encode_all(new_text.as_bytes(), 3).ok();
         changes.push(FileChange {
+            projection: None,
             id: uuid::Uuid::new_v4().to_string(),
             conv_id: conv_id.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
@@ -732,6 +733,34 @@ fn bind_file_changes_to_checkpoint(changes: &mut [FileChange], checkpoint_id: &s
     for change in changes.iter_mut() {
         change.checkpoint_id = checkpoint_id.to_string();
     }
+}
+
+pub(super) async fn project_live_file_change(
+    state: &AppState,
+    conv_id: &str,
+    tracking_id: &str,
+    pending: &[FileChange],
+    mut change: FileChange,
+) -> FileChange {
+    let memory = state.conversation_memory.lock().await;
+    if let Some(memory) = memory.as_ref() {
+        match memory
+            .project_live_file_changes(conv_id.into(), tracking_id.into(), pending.to_vec())
+            .await
+        {
+            Ok(projected) => {
+                if let Some(projected) = projected.into_iter().find(|item| item.id == change.id) {
+                    return projected;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "file-change projection unavailable"),
+        }
+    }
+    let mut projection = crate::file_change_projection::project_file_chain(&[&change]);
+    projection.available = false;
+    projection.diff = None;
+    change.projection = Some(projection);
+    change
 }
 
 pub(super) async fn persist_terminal_file_changes(
@@ -1328,6 +1357,7 @@ mod draft_mention_tests {
     #[test]
     fn terminal_file_changes_replace_temporary_tracking_checkpoint() {
         let mut changes = vec![FileChange {
+            projection: None,
             id: "change-1".into(),
             conv_id: "conversation-1".into(),
             checkpoint_id: "request-tracking-id".into(),

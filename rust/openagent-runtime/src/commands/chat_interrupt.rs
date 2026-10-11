@@ -597,6 +597,14 @@ pub(super) async fn resume_interrupted_chat_impl(
         .await
         .insert(conv_id.clone(), approval_checkpoint_payload.clone());
     for change in &pending_fc {
+        let change = project_live_file_change(
+            &state,
+            &conv_id,
+            &approval_checkpoint_id,
+            &pending_fc,
+            change.clone(),
+        )
+        .await;
         state
             .events
             .emit(

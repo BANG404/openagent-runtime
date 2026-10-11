@@ -397,7 +397,17 @@ export interface ChatTaskUsage {
   created_at: number;
 }
 
+export interface FileChangeProjection {
+  kind: "created" | "edited" | "deleted" | "unchanged";
+  change_ids: string[];
+  diff: string | null;
+  content: string | null;
+  available: boolean;
+}
+
 export interface FileChange {
+  /** Runtime-owned cumulative projection on this operation's recovery path. */
+  projection?: FileChangeProjection | null;
   id: string;
   conv_id: string;
   checkpoint_id: string;

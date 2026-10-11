@@ -1361,6 +1361,13 @@ macro_rules! stream_chat_agent_tracked {
                                 .await
                                 {
                                     $pending_fc.push(file_change.clone());
+                                    let file_change = crate::commands::chat_common::project_live_file_change(
+                                        $runtime.state(),
+                                        $cid,
+                                        $ck_id,
+                                        &$pending_fc,
+                                        file_change,
+                                    ).await;
                                     runtime_events.emit("chat-file-change", serde_json::json!({
                                         "conv_id": $cid,
                                         "change": file_change,

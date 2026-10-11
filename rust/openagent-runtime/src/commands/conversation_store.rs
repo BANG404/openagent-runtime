@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub async fn get_conversations(
     state: &AppState,
@@ -445,29 +445,130 @@ pub async fn get_file_changes(
 }
 
 pub async fn revert_file_change(state: &AppState, change_id: String) -> Result<String, String> {
-    let change = load_file_change(&state, &change_id).await?;
-    let result = apply_revert(&change).await?;
-
-    // Remove the record from SQLite so it no longer appears after restart
-    let db_path = {
-        let mem = state.conversation_memory.lock().await;
-        mem.as_ref().map(|cm| cm.db_path.clone())
-    };
-    if let Some(db_path) = db_path {
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let conn = rusqlite::Connection::open(db_path).map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM file_changes WHERE id = ?1",
-                rusqlite::params![change_id],
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(())
-        })
+    let selected = load_file_change(state, &change_id).await?;
+    let _guard = state
+        .conversation_run_locks
+        .try_acquire(&selected.conv_id)
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|_| "Cannot revert files while a run is active".to_string())?;
+    let memory = state.conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or("Conversation storage is unavailable")?;
+    let tip = memory
+        .get_active_branch_tip(selected.conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("No selected checkpoint")?;
+    let changes = memory
+        .get_file_changes(selected.conv_id.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let path = memory
+        .file_change_path(selected.conv_id.clone(), tip.clone())
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Selected checkpoint ancestry is incomplete")?;
+    let mut chain: Vec<_> = changes
+        .iter()
+        .filter(|change| change.path == selected.path && path.contains(&change.checkpoint_id))
+        .collect();
+    chain.sort_by_key(|change| {
+        (
+            path.iter().position(|id| id == &change.checkpoint_id),
+            change.seq,
+        )
+    });
+    if chain.last().map(|change| change.id.as_str()) != Some(change_id.as_str()) {
+        return Err("File projection changed; refresh before reverting".into());
     }
+    let projection = crate::file_change_projection::project_file_chain(&chain);
+    if !projection.available {
+        return Err("Cannot revert an incomplete or externally changed snapshot chain".into());
+    }
+    let before = crate::file_change_projection::old_text(chain[0])
+        .map_err(|_| "Original file snapshot is unavailable")?;
+    let after = crate::file_change_projection::new_text(chain.last().unwrap())
+        .map_err(|_| "Latest file snapshot is unavailable")?;
+    // Reversal is itself a durable operation. Keep shared ancestors and sibling
+    // histories intact instead of deleting their rollback/replay records.
+    let reverse = FileChange {
+        projection: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        conv_id: selected.conv_id.clone(),
+        checkpoint_id: uuid::Uuid::new_v4().to_string(),
+        path: selected.path.clone(),
+        operation: if before.is_none() { "delete" } else { "revert" }.into(),
+        old_patch: after
+            .as_ref()
+            .map(|text| diffy::create_patch(before.as_deref().unwrap_or(""), text).to_string()),
+        old_content_z: after
+            .as_ref()
+            .map(|text| zstd::encode_all(text.as_bytes(), 3))
+            .transpose()
+            .map_err(|error| error.to_string())?,
+        new_content_z: before
+            .as_ref()
+            .map(|text| zstd::encode_all(text.as_bytes(), 3))
+            .transpose()
+            .map_err(|error| error.to_string())?,
+        new_hash: Some(format!(
+            "{:x}",
+            sha2::Sha256::digest(before.as_deref().unwrap_or("").as_bytes())
+        )),
+        seq: 0,
+        created_at: now_secs(),
+    };
+    restore_file_projection(&selected.path, before.as_deref(), after.as_deref()).await?;
+    let payload = match memory
+        .persist_file_projection_revert(reverse.clone(), tip)
+        .await
+    {
+        Ok(payload) => payload,
+        Err(error) => {
+            // Persistence failed: restore the pre-action state, without overwriting
+            // an external edit that arrived after our filesystem transition.
+            let compensation =
+                restore_file_projection(&selected.path, after.as_deref(), before.as_deref()).await;
+            return Err(format!(
+                "Cannot persist file reversal: {error}; compensation: {compensation:?}"
+            ));
+        }
+    };
+    state
+        .conversation_snapshots
+        .lock()
+        .await
+        .insert(selected.conv_id.clone(), payload);
+    Ok(format!(
+        "Reverted {} branch changes to {}",
+        chain.len(),
+        selected.path
+    ))
+}
 
-    Ok(result)
+async fn restore_file_projection(
+    path: &str,
+    target: Option<&str>,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let current = match tokio::fs::read_to_string(path).await {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Cannot inspect {path}: {error}")),
+    };
+    if current.as_deref() != expected {
+        return Err(format!(
+            "File changed outside this branch; refusing to overwrite {path}"
+        ));
+    }
+    match target {
+        Some(text) => atomic_write_str(path, text).await,
+        None if current.is_some() => tokio::fs::remove_file(path)
+            .await
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// Revert a single file change but keep the SQLite record so it can be replayed forward later.
@@ -510,6 +611,7 @@ pub(super) async fn load_file_change(
                 rusqlite::params![change_id],
                 |row| {
                     Ok(FileChange {
+                        projection: None,
                         id: row.get(0)?,
                         conv_id: row.get(1)?,
                         checkpoint_id: row.get(2)?,

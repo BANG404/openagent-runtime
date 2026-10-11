@@ -826,7 +826,7 @@ impl Tool for ApplyPatchTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Apply a Codex-compatible patch. Use *** Begin Patch and *** End Patch with one *** Add File: path, *** Update File: path, or *** Delete File: path operation per path. Add File requires one or more + lines; update hunks may use @@, @@ context, or standard @@ -old_start,old_count +new_start,new_count @@ headers. Updates may include *** Move to: path without hunks and *** End of File. Every blank content line must retain its + or leading-space marker. Paths are relative to the workspace.".to_string()
+        "Apply a Codex-compatible patch. Use *** Begin Patch and *** End Patch with one *** Add File: path, *** Update File: path, or *** Delete File: path operation per path. Add File requires one or more + lines; Prefer @@ or @@ context with distinctive surrounding lines for updates. Numeric @@ -old_start,old_count +new_start,new_count @@ ranges require the exact observed line and content; re-read before retrying a mismatch. Every update hunk must contain content; combine adjacent empty headers. Updates may include *** Move to: path without hunks and *** End of File. Every blank content line must retain its + or leading-space marker. Paths are relative to the workspace.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1267,7 +1267,7 @@ fn validate_patch_hunk(hunk: &PatchHunk, path: &str) -> Result<(), ToolCallError
     }
     if hunk.lines.is_empty() {
         return Err(ToolCallError(format!(
-            "Update File {path} contains an empty hunk"
+            "Update File {path} contains an empty hunk. Put changed/context lines directly after each @@ header; combine adjacent headers."
         )));
     }
     Ok(())
@@ -1278,14 +1278,12 @@ fn apply_update_contents(
     hunks: &[PatchHunk],
     path: &str,
 ) -> Result<String, ToolCallError> {
-    let mut lines = original.split('\n').map(str::to_string).collect::<Vec<_>>();
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
+    let mut file = crate::patch_text::PatchText::parse(original);
     let mut line_index = 0usize;
     let mut line_offset = 0isize;
 
     for hunk in hunks {
+        let lines = file.texts();
         if let Some(context) = &hunk.context {
             line_index =
                 seek_patch_sequence(&lines, std::slice::from_ref(context), line_index, false)
@@ -1313,6 +1311,7 @@ fn apply_update_contents(
         let expected_position = hunk
             .old_start
             .map(|start| (start.saturating_sub(1) as isize + line_offset).max(0) as usize);
+        let mut omitted_trailing_line = false;
         let position = if old.is_empty() {
             expected_position.unwrap_or_else(|| {
                 if hunk.context.is_some() {
@@ -1329,14 +1328,17 @@ fn apply_update_contents(
                 expected
             } else {
                 return Err(ToolCallError(format!(
-                    "Patch context did not match {path} at expected line {}",
-                    expected + 1
+                    "Patch context did not match {path} at expected line {}. Expected {:?}, found {:?}. Re-read the file and correct the range, or use @@ with surrounding context.",
+                    expected + 1,
+                    old.first(),
+                    lines.get(expected),
                 )));
             }
         } else {
             let mut pattern = old.as_slice();
             let mut found = seek_patch_sequence(&lines, pattern, line_index, hunk.end_of_file);
             if found.is_none() && pattern.last().is_some_and(String::is_empty) {
+                omitted_trailing_line = true;
                 pattern = &pattern[..pattern.len() - 1];
                 found = seek_patch_sequence(&lines, pattern, line_index, hunk.end_of_file);
             }
@@ -1354,17 +1356,25 @@ fn apply_update_contents(
                 position + 1
             )));
         }
-        lines.splice(position..position + old.len(), new.clone());
+        let mut instructions = hunk.lines.clone();
+        if omitted_trailing_line {
+            let index = instructions
+                .iter()
+                .rposition(|line| line.starts_with(' ') || line.starts_with('-'))
+                .unwrap();
+            if instructions[index].starts_with(' ') {
+                new.pop();
+            }
+            instructions.remove(index);
+        }
+        file.replace(position, &instructions);
         line_index = position + new.len();
         if let (Some(old_count), Some(new_count)) = (hunk.old_count, hunk.new_count) {
             line_offset += new_count as isize - old_count as isize;
         }
     }
 
-    if !lines.last().is_some_and(String::is_empty) {
-        lines.push(String::new());
-    }
-    Ok(lines.join("\n"))
+    Ok(file.contents())
 }
 
 fn seek_patch_sequence(
@@ -3049,6 +3059,50 @@ async fn grep_native(args: &GrepArgs) -> Result<Vec<GrepMatch>, ToolCallError> {
 
 #[cfg(test)]
 mod agent_tool_surface_tests {
+    #[test]
+    fn eof_context_without_a_physical_blank_line_does_not_panic() {
+        let patch = "*** Begin Patch\n*** Update File: demo.txt\n@@\n-old\n+new\n \n*** End of File\n*** End Patch";
+        let operations = super::parse_apply_patch(patch).unwrap();
+        let super::PatchOperation::Update { hunks, .. } = &operations[0] else {
+            panic!()
+        };
+        assert_eq!(
+            super::apply_update_contents("old\n", hunks, "demo.txt").unwrap(),
+            "new\n"
+        );
+    }
+
+    #[test]
+    fn wrong_numeric_patch_range_reports_observed_content_without_relocating() {
+        let operations = super::parse_apply_patch(
+            "*** Begin Patch\n*** Update File: demo.txt\n@@ -2,1 +2,1 @@\n-third\n+THIRD\n*** End Patch",
+        ).unwrap();
+        let super::PatchOperation::Update { hunks, .. } = &operations[0] else {
+            panic!("update");
+        };
+        let error = super::apply_update_contents("first\nsecond\nthird\n", hunks, "demo.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected line 2"));
+        assert!(error.contains("second"));
+        assert!(error.contains("correct the range"));
+    }
+
+    #[test]
+    fn codex_context_edit_preserves_crlf_and_unmodified_context_spacing() {
+        let operations = super::parse_apply_patch(
+            "*** Begin Patch\n*** Update File: demo.txt\n@@\n context\n-old\n+new\n*** End Patch",
+        )
+        .unwrap();
+        let super::PatchOperation::Update { hunks, .. } = &operations[0] else {
+            panic!("update");
+        };
+        assert_eq!(
+            super::apply_update_contents("  context  \r\nold\r\nlast\r\n", hunks, "demo.txt")
+                .unwrap(),
+            "  context  \r\nnew\r\nlast\r\n"
+        );
+    }
     use super::{apply_update_contents, image_media_type, parse_apply_patch, PatchOperation};
     use rig::message::ImageMediaType;
 

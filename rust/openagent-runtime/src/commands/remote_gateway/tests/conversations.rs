@@ -121,3 +121,60 @@ fn run_request_accepts_transport_neutral_attachments_and_model_binding() {
     assert_eq!(request.attachments, ["C:/data/file.png"]);
     assert_eq!(request.model_binding.unwrap().provider_id, "provider-1");
 }
+
+#[tokio::test]
+async fn file_reversal_branch_replay_uses_ancestry_when_sequence_resets() {
+    let (_root, runtime, changes) =
+        crate::commands::conversation_store::tests::file_revert_fixture().await;
+    {
+        let guard = runtime.state().conversation_memory.lock().await;
+        let memory = guard.as_ref().unwrap();
+        let (_, mut sibling) = memory.get_checkpoint("tip".into()).await.unwrap().unwrap();
+        sibling.file_change_ids.clear();
+        memory
+            .create_checkpoint(
+                "conversation".into(),
+                "sibling".into(),
+                Some("tip".into()),
+                "{}".into(),
+                &sibling,
+            )
+            .await
+            .unwrap();
+    }
+    crate::commands::revert_file_change(runtime.state(), changes[1].id.clone())
+        .await
+        .unwrap();
+    let reversed_tip = {
+        let guard = runtime.state().conversation_memory.lock().await;
+        guard
+            .as_ref()
+            .unwrap()
+            .get_active_branch_tip("conversation".into())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    restore_local_conversation_branch(runtime.state(), "conversation", None, false)
+        .await
+        .unwrap();
+    {
+        let guard = runtime.state().conversation_memory.lock().await;
+        rusqlite::Connection::open(&guard.as_ref().unwrap().db_path).unwrap().execute("UPDATE conversations SET active_tip_checkpoint_id = NULL WHERE id = 'conversation'", []).unwrap();
+    }
+    switch_local_conversation_branch(runtime.state(), "conversation", &reversed_tip)
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&changes[0].path).exists());
+    switch_local_conversation_branch(runtime.state(), "conversation", "sibling")
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&changes[0].path).await.unwrap(),
+        "one\nTWO\nthree\nfour\n"
+    );
+    switch_local_conversation_branch(runtime.state(), "conversation", &reversed_tip)
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&changes[0].path).exists());
+}
