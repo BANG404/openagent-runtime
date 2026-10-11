@@ -106,7 +106,7 @@ required:
 | --- | --- | --- |
 | Ordinary response and instruction following | `chat_instruction_following`, `chat-direct-en-001` | exact response constraints, zero unnecessary tools |
 | Chinese, English, and mixed-language response | `chat_multilingual` | required terms and tool abstention |
-| Repository understanding | `chat_repository_understanding` | production `read_file`, answer grounded in seeded file |
+| Repository understanding | `chat_repository_understanding` | production `exec_command`, answer grounded in seeded file |
 | One tool call | `chat_single_tool` | exact tool, argument, call count, result |
 | Multi-step tools | `chat_multi_step_tools` | ordered resource/result state and final answer |
 | Code or file modification | `chat_file_edit_contract`, `chat_file_modification` | production `edit_file` tool and arguments first; separately labelled whole-file rewrite stress; final file bytes in both |
@@ -125,7 +125,7 @@ mapping to an existing row. Removing one of these suites fails the benchmark
 crate's fixture coverage test.
 
 The production file-edit gate uses `tool_profile: "production"` and exercises
-the real `edit_file(file_path, old_string, new_string, replace_all)` contract.
+the real `edit_file(path, edits: [{old_text, new_text}])` contract.
 It covers direct English editing and Chinese read-then-edit continuity, checks
 the exact proposed arguments, limits tool calls, and grades final bytes. The
 older `benchmark_write_file(path, content)` case remains a named whole-file

@@ -316,8 +316,10 @@ state transition over reconciliation or reconstruction heuristics.
   Preserve this boundary for both directly mounted and deferred MCP tools.
 - Model-neutral file tools and their failure semantics follow
   [file-editing.md](../../../docs/file-editing.md). Register `create_file` and `edit_file` consistently in primary, resumed and delegated
-  registries; retain `apply_patch` as an alternative. Do not register legacy
-  `read_file`, `write_file`, `ls`, `glob`, or `grep` helpers. Terminal work uses `exec_command`
+  registries; retain `apply_patch` as an alternative. Retired `read_file`,
+  `write_file`, single-replacement `edit_file`, `ls`, `glob`, and `grep` helpers
+  have no executable implementations; do not restore a second tool contract.
+  Historical checkpoint names remain read-only estimate inputs. Terminal work uses `exec_command`
   plus `write_stdin`; `view_image` returns authorized workspace images. A running
   `exec_command` returns a session id and a temporary observation; subsequent
   polling or stdin writes use `write_stdin` and preserve the existing

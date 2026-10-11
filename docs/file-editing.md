@@ -5,6 +5,12 @@ and `edit_file`. Prefer these ordinary JSON tools for model-neutral edits;
 `apply_patch` remains available for models that generate its format reliably.
 There is no provider-name heuristic that changes editing semantics.
 
+The retired `read_file`, `write_file`, single-replacement `edit_file`, `ls`,
+`glob` and `grep` implementations are removed. File discovery and text reads
+use installed commands through `exec_command`; there is one `edit_file`
+implementation and one JSON replacement contract. Historical tool names in
+saved checkpoints remain inputs to read-only file estimates.
+
 Read source through `exec_command` and follow-up `write_stdin` sessions. `create_file` rejects existing files. `edit_file` accepts a nonempty
 `edits` array of `old_text` / `new_text` replacements against one original file.
 Each target must be nonempty, exact and unique. Overlapping targets and unchanged
