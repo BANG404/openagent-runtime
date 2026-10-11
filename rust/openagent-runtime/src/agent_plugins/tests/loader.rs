@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn installed_presentation_packages_project_validated_type_and_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    for kind in ["theme", "integration"] {
+        let root = temp.path().join(kind);
+        let mut extension = serde_json::json!({"type":kind});
+        if kind == "theme" {
+            extension["theme"] = serde_json::json!({"version":1,
+                "tokens":{"--app-radius":"20px"}, "dark":{"--primary":"#cc99ff"}});
+        }
+        write(
+            &root.join("plugin.json"),
+            &serde_json::json!({
+                "$schema":PLUGIN_SCHEMA_1_0, "name":kind,
+                "extensions":{"openagent":extension}
+            })
+            .to_string(),
+        );
+        let loaded = load_one(&root, &temp.path().join("data"));
+        assert!(loaded.summary.error.is_none(), "{:?}", loaded.summary.error);
+        let projected = serde_json::to_value(&loaded.summary).unwrap();
+        assert_eq!(projected["plugin_type"], kind);
+        if kind == "theme" {
+            assert_eq!(projected["theme"]["tokens"]["--app-radius"], "20px");
+        } else {
+            assert!(projected["theme"].is_null());
+        }
+    }
+}
+
+#[test]
 fn sidebar_activation_tools_are_bounded_and_isolated() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conditional-sidebar");

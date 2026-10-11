@@ -904,6 +904,8 @@ mod tests {
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
+            plugin_type: Default::default(),
+            theme: None,
             configuration: None,
             ui_components: Vec::new(),
             mcp_tool_mode: crate::config::McpToolMode::Direct,

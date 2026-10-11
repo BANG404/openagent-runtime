@@ -484,6 +484,10 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    #[serde(default)]
+    pub plugin_type: AgentPluginType,
+    #[serde(default)]
+    pub theme: Option<AgentPluginTheme>,
     pub configuration: Option<configuration::PluginConfiguration>,
     pub ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     pub mcp_tool_mode: McpToolMode,
@@ -526,6 +530,8 @@ pub struct LoadedAgentPlugin {
 
 #[derive(Debug)]
 struct Manifest {
+    plugin_type: AgentPluginType,
+    theme: Option<AgentPluginTheme>,
     configuration: Option<configuration::PluginConfiguration>,
     ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
@@ -715,6 +721,8 @@ mod extensions;
 use extensions::*;
 mod openai;
 use openai::*;
+mod presentation;
+pub use presentation::{AgentPluginTheme, AgentPluginType};
 mod manifest;
 use manifest::*;
 mod skills;

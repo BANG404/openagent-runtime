@@ -34,7 +34,10 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
     let parsed: Compatibility = serde_json::from_value(value.clone())
         .map_err(|error| format!("invalid extensions.openagent.compatibility: {error}"))?;
     for feature in &parsed.features {
-        if !matches!(feature.as_str(), "configuration-v1" | "plugin-oauth-v1") {
+        if !matches!(
+            feature.as_str(),
+            "configuration-v1" | "plugin-oauth-v1" | "theme-v1" | "integration-v1"
+        ) {
             return Err(format!(
                 "Plugin requires unsupported Runtime feature '{feature}'"
             ));

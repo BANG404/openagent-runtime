@@ -168,7 +168,10 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     } else {
         None
     };
+    let (plugin_type, theme) = presentation::parse_presentation(&value)?;
     Ok(Manifest {
+        plugin_type,
+        theme,
         category: parse_category(&value)?,
         configuration: configuration::parse(&value)?,
         ui_components,

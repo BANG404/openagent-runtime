@@ -95,7 +95,16 @@ export interface AgentPluginInstallProgress {
   stage: "preparing" | "downloading" | "validating" | "installing" | "connecting" | "complete";
 }
 
+export interface AgentPluginTheme {
+  version: 1;
+  tokens: Record<string, string>;
+  light: Record<string, string>;
+  dark: Record<string, string>;
+}
+
 export interface AgentPluginSummary {
+  plugin_type?: "agent" | "theme" | "integration";
+  theme?: AgentPluginTheme | null;
   configuration?: PluginConfiguration | null;
   ui_components?: ConversationUiComponent[];
   mcp_tool_mode?: "direct" | "relay";
@@ -111,7 +120,15 @@ export interface AgentPluginSummary {
   homepage: string | null;
   license: string | null;
   author: AgentPluginAuthorSummary | null;
-  category?: "development" | "productivity" | "communication" | "automation" | "data" | "design" | "other" | null;
+  category?:
+    | "development"
+    | "productivity"
+    | "communication"
+    | "automation"
+    | "data"
+    | "design"
+    | "other"
+    | null;
   keywords: string[];
   capabilities: string[];
   commands: string[];
