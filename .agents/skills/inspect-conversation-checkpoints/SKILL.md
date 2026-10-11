@@ -26,7 +26,7 @@ Add `--json` for machine-readable output, `--include-content` only when payload-
 2. Locate the conversation metadata. Compare `active_tip_checkpoint_id` with branches' `head_checkpoint_id`; the active tip is the selected latest checkpoint for restoration and rendering.
 3. List checkpoint metadata for the conversation, newest first. For each relevant item, note `checkpoint_id`, `parent_checkpoint_id`, `created_at`, lifecycle phase, and turn grouping metadata.
 4. Read the target checkpoint payload. Check its complete `messages` snapshot, display metadata, summaries/compaction tags, tool calls and matching results, and continuation state.
-5. Correlate with `task_traces` and `file_changes` only when diagnosing model execution or rollback. These may contain sensitive prompts, tools, completions, and patches; report only the minimum relevant excerpts.
+5. Correlate model execution with `task_traces` and successful paired editing tools in checkpoint messages. File display is an estimate; legacy `file_changes` rows are inert historical snapshots, not an undo or current-state authority. These records may contain sensitive prompts, tools, completions, and patches; report only the minimum relevant excerpts.
 6. State the evidence, the most likely cause, and any uncertainty. Distinguish persisted facts from an inference.
 
 ## Runtime completion check

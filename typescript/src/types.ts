@@ -415,6 +415,8 @@ export interface ChatTaskUsage {
 }
 
 export interface FileChangeProjection {
+  /** False: tool fragments whose actual file line numbers are unknown. */
+  complete?: boolean;
   kind: "created" | "edited" | "deleted" | "unchanged";
   change_ids: string[];
   diff: string | null;
@@ -423,17 +425,13 @@ export interface FileChangeProjection {
 }
 
 export interface FileChange {
-  /** Runtime-owned cumulative projection on this operation's recovery path. */
+  /** Runtime-owned estimate from this checkpoint's tool records. */
   projection?: FileChangeProjection | null;
   id: string;
   conv_id: string;
   checkpoint_id: string;
   path: string;
   operation: string;
-  old_patch: string | null;
-  old_content_z: number[] | null;
-  new_content_z: number[] | null;
-  new_hash: string | null;
   seq: number;
   created_at: number;
 }

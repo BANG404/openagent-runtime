@@ -1,0 +1,25 @@
+# Model-neutral file editing
+
+Every primary, resumed and delegated registry exposes `create_file`
+and `edit_file`. Prefer these ordinary JSON tools for model-neutral edits;
+`apply_patch` remains available for models that generate its format reliably.
+There is no provider-name heuristic that changes editing semantics.
+
+Read source through `exec_command` and follow-up `write_stdin` sessions. `create_file` rejects existing files. `edit_file` accepts a nonempty
+`edits` array of `old_text` / `new_text` replacements against one original file.
+Each target must be nonempty, exact and unique. Overlapping targets and unchanged
+output fail before writing. Errors identify the failed edit and explain how to
+read again or disambiguate it. No automatic punctuation or indentation rewrite
+is performed; unrelated source bytes and line endings remain unchanged.
+
+Runtime applies workspace authorization before accessing files. Built-in file
+mutations use canonical-path process-local coordination; this does not lock
+external editors. Edits reread the source before writing and reject observed
+drift. Temporary write names are unique, avoiding fixed-name collisions. The
+existing Windows replacement fallback is not an all-or-nothing transaction.
+
+The model-facing success result reports applied status, path and operation, not
+full-file snapshots. Checkpoint tool input and its paired result are the source
+for inferred modification display. File restoration is not an editing-tool
+responsibility. Verify exact original-source replacement, ambiguous targets,
+overlap, no-op, permissions and concurrent mutations in `file_tools::tests`.

@@ -123,58 +123,43 @@ fn run_request_accepts_transport_neutral_attachments_and_model_binding() {
 }
 
 #[tokio::test]
-async fn file_reversal_branch_replay_uses_ancestry_when_sequence_resets() {
-    let (_root, runtime, changes) =
-        crate::commands::conversation_store::tests::file_revert_fixture().await;
+async fn branch_switch_restores_context_without_touching_workspace_files() {
+    let (root, runtime) = crate::commands::conversation_store::tests::fixture().await;
+    let path = root.path().join("sentinel.txt");
+    tokio::fs::write(&path, "external state").await.unwrap();
     {
         let guard = runtime.state().conversation_memory.lock().await;
         let memory = guard.as_ref().unwrap();
-        let (_, mut sibling) = memory.get_checkpoint("tip".into()).await.unwrap().unwrap();
-        sibling.file_change_ids.clear();
-        memory
-            .create_checkpoint(
-                "conversation".into(),
-                "sibling".into(),
-                Some("tip".into()),
-                "{}".into(),
-                &sibling,
-            )
+        for (id, text) in [("left", "left"), ("right", "right")] {
+            let messages = crate::checkpoint_file_projection::tests::operation(
+                id,
+                "create_file",
+                serde_json::json!({"path":path,"content":text}),
+                r#"{"status":"applied"}"#,
+            );
+            let data = CheckpointData {
+                messages,
+                file_change_ids: vec!["inert-old-id".into()],
+                phase: Some(CheckpointPhase::FinalCompleted),
+                flow: None,
+            };
+            memory
+                .create_checkpoint("conversation".into(), id.into(), None, "{}".into(), &data)
+                .await
+                .unwrap();
+        }
+    }
+    for tip in ["left", "right", "left"] {
+        switch_local_conversation_branch(runtime.state(), "conversation", tip)
             .await
             .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "external state"
+        );
+        assert_eq!(
+            runtime.state().conversation_snapshots.lock().await["conversation"].messages[0].id,
+            format!("{tip}:call")
+        );
     }
-    crate::commands::revert_file_change(runtime.state(), changes[1].id.clone())
-        .await
-        .unwrap();
-    let reversed_tip = {
-        let guard = runtime.state().conversation_memory.lock().await;
-        guard
-            .as_ref()
-            .unwrap()
-            .get_active_branch_tip("conversation".into())
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    restore_local_conversation_branch(runtime.state(), "conversation", None, false)
-        .await
-        .unwrap();
-    {
-        let guard = runtime.state().conversation_memory.lock().await;
-        rusqlite::Connection::open(&guard.as_ref().unwrap().db_path).unwrap().execute("UPDATE conversations SET active_tip_checkpoint_id = NULL WHERE id = 'conversation'", []).unwrap();
-    }
-    switch_local_conversation_branch(runtime.state(), "conversation", &reversed_tip)
-        .await
-        .unwrap();
-    assert!(!std::path::Path::new(&changes[0].path).exists());
-    switch_local_conversation_branch(runtime.state(), "conversation", "sibling")
-        .await
-        .unwrap();
-    assert_eq!(
-        tokio::fs::read_to_string(&changes[0].path).await.unwrap(),
-        "one\nTWO\nthree\nfour\n"
-    );
-    switch_local_conversation_branch(runtime.state(), "conversation", &reversed_tip)
-        .await
-        .unwrap();
-    assert!(!std::path::Path::new(&changes[0].path).exists());
 }

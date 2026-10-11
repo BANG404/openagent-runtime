@@ -283,10 +283,6 @@ export class OpenAgentClient {
     return this.transport.request("attachment.repair_blob", { blobId, name, contentBase64 });
   }
 
-  revertRemoteFileChange(convId: string, changeId: string): Promise<void> {
-    return this.transport.request("file_change.revert_remote", { convId, changeId });
-  }
-
   openWorkspacePath(path: string, convId?: string): Promise<void> {
     return this.transport.request("workspace.open_path", { path, convId });
   }

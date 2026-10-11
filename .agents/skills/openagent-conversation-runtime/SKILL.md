@@ -9,7 +9,7 @@ Conversation components follow [conversation-ui.md](../../../docs/conversation-u
 format-2 UI records, provider omission, authenticated upserts and active-writer
 lifetime are one durable boundary. Do not encode display-only UI as user input.
 
-File snapshots, cumulative projections and whole-file rollback follow
+Read-only checkpoint tool estimates follow
 [file-change-projection.md](../../../docs/file-change-projection.md).
 
 Apply these rules before editing runtime conversation code. Prefer one canonical
@@ -81,10 +81,10 @@ state transition over reconciliation or reconstruction heuristics.
 - Use the same terminal-snapshot path for success, interruption, cancellation,
   and failure. Preserve completed tool rounds even if no `FinalResponse`
   arrives.
-- Persist file changes only after the terminal checkpoint ID exists. Every
-  `file_change_ids` entry in a terminal snapshot must resolve to a durable file
-  change whose `checkpoint_id` is that same terminal checkpoint, including
-  turns resumed after `ask_user` or approval interrupts.
+- File display derives successful paired editing tools from durable checkpoints,
+  including approved calls and interrupted/resumed turns. New runs never populate
+  snapshot rows or `file_change_ids`; historical IDs are inert. Parent traversal
+  serves file estimation only and must never reconstruct conversation context.
 - Emit `chat-done`, `chat-cancelled`, and `chat-interrupted` only after the
   canonical in-memory snapshot is current and the per-conversation run guard is
   released. Clients use terminal events to dispatch queued follow-up turns, so
@@ -269,7 +269,7 @@ state transition over reconciliation or reconstruction heuristics.
   host, API root, or complete endpoint back to one API root before Rig appends
   `/responses` or `/chat/completions`; keep reasoning parameters and supported
   document inputs aligned with the selected dialect.
-- Normalize OpenAI-compatible Responses *frames* in the runtime's compatibility
+- Normalize OpenAI-compatible Responses _frames_ in the runtime's compatibility
   HTTP client before Rig decodes them, leaving every other byte of the event
   stream untouched. Rig silently skips a frame it cannot decode, and the
   terminal `response.completed` frame carries provider usage, so one undecodable
@@ -314,13 +314,11 @@ state transition over reconciliation or reconstruction heuristics.
   validation. Built-in tool proxies forward only business arguments after
   removing the execution timeout; keep their strict unknown-field rejection.
   Preserve this boundary for both directly mounted and deferred MCP tools.
-- Keep the built-in coding surface compact and consistent with the host agent:
-  expose `exec_command` plus `write_stdin` for foreground/background terminal
-  work, `apply_patch` for exact-context file mutation, and `view_image` for
-  workspace-authorized PNG/JPEG/GIF/WebP tool-result images. Do not register
-  the legacy `read_file`, `write_file`, `edit_file`, `ls`, `glob`, or `grep`
-  helpers in primary, resumed, or delegated-role registries; agents inspect
-  files through the terminal and mutate them through `apply_patch`. A running
+- Model-neutral file tools and their failure semantics follow
+  [file-editing.md](../../../docs/file-editing.md). Register `create_file` and `edit_file` consistently in primary, resumed and delegated
+  registries; retain `apply_patch` as an alternative. Do not register legacy
+  `read_file`, `write_file`, `ls`, `glob`, or `grep` helpers. Terminal work uses `exec_command`
+  plus `write_stdin`; `view_image` returns authorized workspace images. A running
   `exec_command` returns a session id and a temporary observation; subsequent
   polling or stdin writes use `write_stdin` and preserve the existing
   terminal-poll projection contract.
@@ -475,7 +473,7 @@ state transition over reconciliation or reconstruction heuristics.
   supplemental raw context cannot consume the summary budget.
   Keep the current system prompt exclusively in the provider preamble; never
   persist a new compaction system message. Continue reading legacy `system
-  summary + tagged user replay` boundaries without emitting that shape again.
+summary + tagged user replay` boundaries without emitting that shape again.
 - The combined boundary is a new application message with its own UUID.
   Preserve the replay's attachment references; never replace or deduplicate the
   original user message.

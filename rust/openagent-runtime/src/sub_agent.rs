@@ -5,6 +5,7 @@ use crate::commands::{
 };
 use crate::config::Config;
 use crate::conversation_memory::{AgentRole, ConversationMemory};
+use crate::file_tools::{CreateTextFileTool, EditTextFileTool};
 use crate::mcp::compose_tool_server_for_role_with_embedding;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
@@ -525,6 +526,14 @@ impl Tool for DispatchRoleTool {
         let run_app = app.clone();
         let run = async move {
             let sub_tools = ToolServer::new()
+                .tool(CreateTextFileTool {
+                    workspace: tool.workspace.clone(),
+                    config: tool.config.clone(),
+                })
+                .tool(EditTextFileTool {
+                    workspace: tool.workspace.clone(),
+                    config: tool.config.clone(),
+                })
                 .tool(ApplyPatchTool {
                     workspace: tool.workspace.clone(),
                     config: tool.config.clone(),

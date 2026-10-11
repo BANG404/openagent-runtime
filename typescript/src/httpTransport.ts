@@ -192,14 +192,6 @@ export class HttpTransport implements OpenAgentTransport {
         });
         return undefined as OpenAgentOperationMap[Operation]["response"];
       }
-      case "file_change.revert_remote": {
-        const { convId, changeId } = request as OpenAgentOperationMap["file_change.revert_remote"]["request"];
-        await this.write(
-          `/api/conversations/${encodeURIComponent(convId)}/file-changes/${encodeURIComponent(changeId)}/revert`,
-          {},
-        );
-        return undefined as OpenAgentOperationMap[Operation]["response"];
-      }
       case "workspace.open_path": {
         const input = request as OpenAgentOperationMap["workspace.open_path"]["request"];
         const convId = this.requireConversationId(input.convId, operation);

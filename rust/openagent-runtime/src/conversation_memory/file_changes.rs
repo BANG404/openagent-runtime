@@ -1,168 +1,137 @@
 use super::*;
 
 impl ConversationMemory {
-    pub async fn file_change_path(
-        &self,
-        conv_id: String,
-        tip: String,
-    ) -> Result<Option<Vec<String>>> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(db_path)?;
-            Ok(crate::file_change_projection::checkpoint_path(
-                &tip,
-                &file_change_checkpoint_parents(&conn, &conv_id)?,
-            ))
-        })
-        .await?
-    }
-    /// Persist a reversal as a new child, never mutate shared recovery history.
-    pub async fn persist_file_projection_revert(
-        &self,
-        change: FileChange,
-        parent_id: String,
-    ) -> Result<CheckpointData> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = Connection::open(db_path)?;
-            let tx = conn.transaction()?;
-            let (metadata, payload): (String, String) = tx.query_row(
-                "SELECT metadata, checkpoint FROM checkpoints WHERE thread_id = ?1 AND checkpoint_id = ?2",
-                params![change.conv_id, parent_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let mut payload: CheckpointData = serde_json::from_str(&payload)?;
-            payload.file_change_ids = vec![change.id.clone()];
-            tx.execute(
-                "INSERT INTO file_changes (id, conv_id, checkpoint_id, path, operation, old_patch, old_content_z, new_content_z, new_hash, seq, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![change.id, change.conv_id, change.checkpoint_id, change.path,
-                    change.operation, change.old_patch, change.old_content_z, change.new_content_z,
-                    change.new_hash, change.seq, change.created_at],
-            )?;
-            tx.execute(
-                "INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![change.conv_id, change.checkpoint_id, parent_id, metadata, serde_json::to_string(&payload)?, change.created_at],
-            )?;
-            let branch_id: Option<String> = tx.query_row(
-                "SELECT id FROM branches WHERE conv_id = ?1 AND head_checkpoint_id = ?2 ORDER BY created_at DESC LIMIT 1",
-                params![change.conv_id, parent_id], |row| row.get(0),
-            ).optional()?;
-            if let Some(branch_id) = branch_id {
-                tx.execute("UPDATE branches SET head_checkpoint_id = ?1, updated_at = ?2 WHERE id = ?3", params![change.checkpoint_id, change.created_at, branch_id])?;
-            } else {
-                tx.execute("INSERT INTO branches (id, conv_id, forked_from_checkpoint_id, head_checkpoint_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)", params![uuid::Uuid::new_v4().to_string(), change.conv_id, parent_id, change.checkpoint_id, change.created_at])?;
-            }
-            let updated = tx.execute(
-                "UPDATE conversations SET active_tip_checkpoint_id = ?1 WHERE id = ?2 AND active_tip_checkpoint_id = ?3",
-                params![change.checkpoint_id, change.conv_id, parent_id],
-            )?;
-            if updated != 1 { bail!("Selected branch changed during file reversal"); }
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(payload)
-        }).await?
-    }
-    // ─── File changes ──────────────────────────────────────────────────────────
-
-    pub async fn insert_file_change(&self, change: FileChange) -> Result<()> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&db_path)?;
-            conn.execute(
-                "INSERT INTO file_changes
-                 (id, conv_id, checkpoint_id, path, operation, old_patch, old_content_z, new_content_z, new_hash, seq, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    change.id, change.conv_id, change.checkpoint_id,
-                    change.path, change.operation,
-                    change.old_patch, change.old_content_z, change.new_content_z, change.new_hash,
-                    change.seq, change.created_at,
-                ],
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        Ok(())
-    }
-
+    /// Estimates are derived solely from checkpoint tools; legacy snapshot rows are inert.
     pub async fn get_file_changes(&self, conv_id: String) -> Result<Vec<FileChange>> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&db_path)?;
-            let mut stmt = conn.prepare(
-                "SELECT id, conv_id, checkpoint_id, path, operation, old_patch, old_content_z, new_content_z, new_hash, seq, created_at
-                 FROM file_changes WHERE conv_id = ?1
-                 ORDER BY created_at ASC, seq ASC",
-            )?;
-            let mut rows = stmt
-                .query_map(params![conv_id], row_to_file_change)?
-                .filter_map(|r| r.ok())
-                .collect::<Vec<_>>();
-            let parents = file_change_checkpoint_parents(&conn, &conv_id)?;
-            crate::file_change_projection::decorate_file_changes(&mut rows, &parents);
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await?
-    }
-
-    /// Extend the durable selected path with the current run's actual snapshots.
-    /// This is a projection of the existing pending list, never a second writer.
-    pub async fn project_live_file_changes(
-        &self,
-        conv_id: String,
-        tracking_id: String,
-        pending: Vec<FileChange>,
-    ) -> Result<Vec<FileChange>> {
-        let mut changes = self.get_file_changes(conv_id.clone()).await?;
-        let pending_ids: std::collections::HashSet<_> =
-            pending.iter().map(|change| change.id.clone()).collect();
-        changes.retain(|change| !pending_ids.contains(&change.id));
-        changes.extend(pending);
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
             let conn = Connection::open(db_path)?;
-            let mut parents = file_change_checkpoint_parents(&conn, &conv_id)?;
-            if !parents.contains_key(&tracking_id) {
-                let tip: Option<String> = conn.query_row(
-                    "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
+            let workspace: Option<String> = conn
+                .query_row(
+                    "SELECT workspace FROM conversations WHERE id=?1",
                     params![conv_id],
                     |row| row.get(0),
-                )?;
-                parents.insert(tracking_id, tip);
+                )
+                .optional()?;
+            let rows = super::checkpoints::checkpoint_rows_for_conversation(&conn, &conv_id)?;
+            let parents = rows
+                .iter()
+                .map(|(meta, _)| {
+                    (
+                        meta.checkpoint_id.clone(),
+                        meta.parent_checkpoint_id.clone(),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            let by_id = rows
+                .iter()
+                .map(|(meta, data)| (meta.checkpoint_id.as_str(), data))
+                .collect::<HashMap<_, _>>();
+            let visible =
+                super::checkpoints::renderable_checkpoints_from_rows(rows.clone(), &HashMap::new());
+            let mut changes = Vec::new();
+            for checkpoint in visible {
+                let tip = &checkpoint.meta.checkpoint_id;
+                let Some(ancestry) = crate::file_change_projection::checkpoint_path(tip, &parents)
+                else {
+                    continue;
+                };
+                let mut messages: Vec<crate::checkpoint::CheckpointMessage> = Vec::new();
+                let mut positions = HashMap::new();
+                for id in &ancestry {
+                    if let Some(data) = by_id.get(id.as_str()) {
+                        for message in &data.messages {
+                            if let Some(index) = positions.get(&message.id).copied() {
+                                messages[index] = message.clone();
+                            } else {
+                                positions.insert(message.id.clone(), messages.len());
+                                messages.push(message.clone());
+                            }
+                        }
+                    }
+                }
+                changes.extend(crate::checkpoint_file_projection::project_messages(
+                    &messages,
+                    &conv_id,
+                    tip,
+                    &ancestry,
+                    checkpoint.meta.created_at,
+                    workspace.as_deref(),
+                ));
             }
-            crate::file_change_projection::decorate_file_changes(&mut changes, &parents);
-            changes.retain(|change| pending_ids.contains(&change.id));
             Ok::<_, anyhow::Error>(changes)
         })
         .await?
     }
 }
 
-fn file_change_checkpoint_parents(
-    conn: &Connection,
-    conv_id: &str,
-) -> Result<HashMap<String, Option<String>>> {
-    let mut stmt = conn.prepare(
-        "SELECT checkpoint_id, parent_checkpoint_id FROM checkpoints WHERE thread_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![conv_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(rows)
-}
-pub(super) fn row_to_file_change(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileChange> {
-    Ok(FileChange {
-        projection: None,
-        id: row.get(0)?,
-        conv_id: row.get(1)?,
-        checkpoint_id: row.get(2)?,
-        path: row.get(3)?,
-        operation: row.get(4)?,
-        old_patch: row.get(5)?,
-        old_content_z: row.get(6)?,
-        new_content_z: row.get(7)?,
-        new_hash: row.get(8)?,
-        seq: row.get(9)?,
-        created_at: row.get(10)?,
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint_file_projection::tests::operation;
+    #[tokio::test]
+    async fn checkpoint_inference_preserves_compacted_ancestry_and_separates_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let memory = ConversationMemory::try_new(root.path().to_path_buf()).unwrap();
+        let base = operation(
+            "create",
+            "create_file",
+            serde_json::json!({"path":"absent.txt","content":"base"}),
+            r#"{"status":"applied"}"#,
+        );
+        let data = |messages| CheckpointData {
+            messages,
+            file_change_ids: vec![],
+            phase: Some(CheckpointPhase::FinalCompleted),
+            flow: None,
+        };
+        memory
+            .create_checkpoint(
+                "conv".into(),
+                "root".into(),
+                None,
+                "{}".into(),
+                &data(base.clone()),
+            )
+            .await
+            .unwrap();
+        for (id, text) in [("left", "left"), ("right", "right")] {
+            let mut messages = operation(
+                id,
+                "edit_file",
+                serde_json::json!({"path":"absent.txt","edits":[{"old_text":"base","new_text":text}]}),
+                r#"{"status":"applied"}"#,
+            );
+            if id == "left" {
+                messages.splice(0..0, base.clone());
+            } // full snapshot vs compacted child
+            memory
+                .create_checkpoint(
+                    "conv".into(),
+                    id.into(),
+                    Some("root".into()),
+                    "{}".into(),
+                    &data(messages),
+                )
+                .await
+                .unwrap();
+        }
+        let changes = memory.get_file_changes("conv".into()).await.unwrap();
+        assert_eq!(changes.len(), 3);
+        for (id, text) in [("left", "left"), ("right", "right")] {
+            let change = changes
+                .iter()
+                .find(|change| change.checkpoint_id == id)
+                .unwrap();
+            assert_eq!(
+                change.projection.as_ref().unwrap().content.as_deref(),
+                Some(text)
+            );
+            assert_eq!(
+                change.projection.as_ref().unwrap().change_ids,
+                vec!["root:absent.txt", &format!("{id}:absent.txt")]
+            );
+        }
+        assert!(!root.path().join("absent.txt").exists());
+    }
 }

@@ -1594,24 +1594,15 @@ pub fn checkpoint_has_tag(messages: &[CheckpointMessage], tag: AgentMessageTag) 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileChange {
-    /// Derived presentation only; SQLite retains per-operation snapshots.
+    /// Read-only estimate derived from checkpoint tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection: Option<crate::file_change_projection::FileChangeProjection>,
     pub id: String,
     pub conv_id: String,
     pub checkpoint_id: String,
     pub path: String,
-    /// "write" | "edit" | "apply_patch" | "delete" | "revert"
+    /// "inferred"
     pub operation: String,
-    /// Reverse unified diff (new → old). None = new file (rollback = delete)
-    pub old_patch: Option<String>,
-    /// zstd-compressed old content; fallback when patch fails
-    pub old_content_z: Option<Vec<u8>>,
-    /// zstd-compressed new content; used to replay this change when switching branches forward
-    pub new_content_z: Option<Vec<u8>>,
-    /// SHA-256 of new_content, used to detect file drift before applying patch
-    pub new_hash: Option<String>,
-    /// Write order within this checkpoint (for deterministic rollback ordering)
     pub seq: i64,
     pub created_at: i64,
 }

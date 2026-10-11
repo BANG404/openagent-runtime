@@ -283,6 +283,8 @@ fn has_missing_required_arguments(tool_name: &str, args: &str) -> bool {
     let required = match tool_name {
         "exec_command" => &["cmd"][..],
         "apply_patch" => &["patch"][..],
+        "create_file" => &["path", "content"][..],
+        "edit_file" => &["path", "edits"][..],
         "view_image" => &["path"][..],
         "terminal_exec" | "terminal_start" => &["command"][..],
         "terminal_read" | "terminal_kill" | "write_stdin" => &["session_id"][..],

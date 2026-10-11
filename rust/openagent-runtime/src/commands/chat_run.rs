@@ -598,7 +598,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     // for normal extension it's the tip of the currently-active path; for the first turn
     // in a fresh conversation it's None.
 
-    // Generate the checkpoint_id upfront so it can be embedded in FileChange records
+    // Allocate the request checkpoint tracking identity.
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
 
     let mut search_scopes = vec!["global".to_string()];
@@ -904,12 +904,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         active_role.as_ref().map(|role| role.id.clone()),
     )
     .with_mcp_app_context_store(state.mcp_app_model_context.clone());
-    // ── Per-turn file-tracking state ──────────────────────────────────────────
-
-    // Queue: positional match between tool-call and tool-result events.
-    // Element = None (non-file tool) | all path snapshots for one file-changing tool call.
-    let mut snapshot_q: VecDeque<Option<Vec<(String, Option<String>, String)>>> = VecDeque::new();
-    let mut pending_fc: Vec<FileChange> = Vec::new();
+    // Tool usage remains turn metadata; file display is derived from checkpoints.
     let mut tools_used: Vec<String> = Vec::new();
     let mut full_response = String::new();
     let mut was_cancelled = compaction_was_cancelled;
@@ -960,9 +955,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let restoring_checkpoint = retry_request.is_some();
         let request_restored_from_compaction =
             !restoring_checkpoint && initial_compacted_prompt.is_some();
-        snapshot_q.clear();
         if !restoring_checkpoint {
-            pending_fc.clear();
             tools_used.clear();
         }
         let mut attempt_number = model_index * attempts_per_model + retry_index + 1;
@@ -1150,10 +1143,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                             text.as_str(),
                                             attempt_history.iter().cloned(),
                                             cancel_flag.clone(),
-                                            snapshot_q,
-                                            pending_fc,
                                             tools_used,
-                                            &checkpoint_id,
                                             max_turns,
                                             &config,
                                             attempt_agent,
@@ -1332,9 +1322,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                     )
                     .await?;
             }
-            if retry_request.is_none() {
-                revert_uncommitted_file_changes(&pending_fc).await;
-            }
             state
                 .events
                 .emit(
@@ -1389,7 +1376,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         span.record("gen_ai.completion", persisted_response.as_str());
     }
 
-    let file_change_ids: Vec<String> = pending_fc.iter().map(|c| c.id.clone()).collect();
+    let file_change_ids: Vec<String> = Vec::new();
 
     // ── Build the new history ────────────────────────────────────────────────
 
@@ -1463,8 +1450,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         phase,
         now_millis(),
     );
-
-    persist_terminal_file_changes(state, &mut pending_fc, &emitted_checkpoint_id).await;
 
     let checkpoint_agent_snapshot = checkpoint_agent_messages(&checkpoint_data.messages);
 

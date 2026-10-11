@@ -237,24 +237,6 @@ pub(super) async fn desktop_product_operation(
                     crate::commands::get_file_changes(runtime_state, conv_id).await?,
                 )
             }
-            "revert_file_change" => {
-                let change_id = desktop_operation_arg(&request.args, "changeId")?;
-                desktop_operation_value(
-                    crate::commands::revert_file_change(runtime_state, change_id).await?,
-                )
-            }
-            "revert_file_change_keep" => {
-                let change_id = desktop_operation_arg(&request.args, "changeId")?;
-                desktop_operation_value(
-                    crate::commands::revert_file_change_keep(runtime_state, change_id).await?,
-                )
-            }
-            "apply_file_change_forward" => {
-                let change_id = desktop_operation_arg(&request.args, "changeId")?;
-                desktop_operation_value(
-                    crate::commands::apply_file_change_forward(runtime_state, change_id).await?,
-                )
-            }
             "cancel_chat_message" => {
                 let conv_id = desktop_operation_arg(&request.args, "convId")?;
                 desktop_operation_value(

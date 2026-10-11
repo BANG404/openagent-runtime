@@ -225,9 +225,9 @@ impl Tool for SearchConversationMessagesTool {
     }
 }
 
-async fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ToolCallError> {
+pub(crate) async fn atomic_write(path: &Path, content: &[u8]) -> Result<(), ToolCallError> {
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let tmp = PathBuf::from(tmp_os);
     {
         let mut f = fs::File::create(&tmp)
@@ -779,7 +779,7 @@ pub struct ApplyPatchArgs {
 }
 
 #[derive(Debug)]
-enum PatchOperation {
+pub(crate) enum PatchOperation {
     Add {
         path: String,
         lines: Vec<String>,
@@ -795,8 +795,8 @@ enum PatchOperation {
 }
 
 #[derive(Debug)]
-struct PatchHunk {
-    lines: Vec<String>,
+pub(crate) struct PatchHunk {
+    pub(crate) lines: Vec<String>,
     context: Option<String>,
     old_start: Option<usize>,
     old_count: Option<usize>,
@@ -848,6 +848,44 @@ impl Tool for ApplyPatchTool {
         let operations = parse_apply_patch(&args.patch)?;
         if operations.is_empty() {
             return Err(ToolCallError("Patch contains no file operations".into()));
+        }
+
+        // Acquire canonical paths in one order before reading source text. Patch and
+        // JSON edits share these locks; sorted acquisition avoids multi-file deadlocks.
+        let mut lock_paths = Vec::new();
+        for operation in &operations {
+            let paths: Vec<&str> = match operation {
+                PatchOperation::Add { path, .. } | PatchOperation::Delete { path } => vec![path],
+                PatchOperation::Update {
+                    path, move_path, ..
+                } => {
+                    let mut paths = vec![path.as_str()];
+                    if let Some(target) = move_path {
+                        paths.push(target);
+                    }
+                    paths
+                }
+            };
+            for path in paths {
+                let resolved = crate::workspace_fs::authorize_workspace_path(
+                    path,
+                    FileSystemAccess::Write,
+                    &self.workspace,
+                    &self.config,
+                )
+                .await?;
+                lock_paths.push(
+                    crate::process_sandbox::canonicalize_with_missing_suffix(&resolved)
+                        .await
+                        .map_err(|e| ToolCallError(e.to_string()))?,
+                );
+            }
+        }
+        lock_paths.sort();
+        lock_paths.dedup();
+        let mut guards = Vec::new();
+        for path in lock_paths {
+            guards.push(crate::file_tools::lock_file(&path).await?);
         }
 
         let mut changes = Vec::with_capacity(operations.len());
@@ -991,7 +1029,7 @@ impl Tool for ApplyPatchTool {
     }
 }
 
-fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> {
+pub(crate) fn parse_apply_patch(input: &str) -> Result<Vec<PatchOperation>, ToolCallError> {
     let lines = input.trim().lines().collect::<Vec<_>>();
     if lines.first().map(|line| line.trim()) != Some("*** Begin Patch")
         || lines.last().map(|line| line.trim()) != Some("*** End Patch")
@@ -1273,7 +1311,7 @@ fn validate_patch_hunk(hunk: &PatchHunk, path: &str) -> Result<(), ToolCallError
     Ok(())
 }
 
-fn apply_update_contents(
+pub(crate) fn apply_update_contents(
     original: &str,
     hunks: &[PatchHunk],
     path: &str,

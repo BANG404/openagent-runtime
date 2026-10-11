@@ -16,6 +16,14 @@ pub fn build_base_tool_server(
     _cancel_flags: Arc<Mutex<HashMap<String, Arc<ChatCancellation>>>>,
 ) -> ToolServerHandle {
     let server = ToolServer::new()
+        .tool(CreateTextFileTool {
+            workspace: workspace.clone(),
+            config: config.clone(),
+        })
+        .tool(EditTextFileTool {
+            workspace: workspace.clone(),
+            config: config.clone(),
+        })
         .tool(ApplyPatchTool {
             workspace: workspace.clone(),
             config: config.clone(),

@@ -170,17 +170,6 @@ pub(crate) async fn handle_workspace_action(
                 .await
                 .map(|_| None)
         }
-        RemoteWorkspaceAction::RevertFileChange { conv_id, change_id } => {
-            validate_local_conversation_workspace(&state, &conv_id).await?;
-            if is_remote_conversation_active(&conv_id).await {
-                return Err("Cannot revert files while a run is active".to_string());
-            }
-            let change = load_file_change(&state, &change_id).await?;
-            if change.conv_id != conv_id {
-                return Err("File change does not belong to this conversation".to_string());
-            }
-            revert_file_change(state, change_id).await.map(|_| None)
-        }
         RemoteWorkspaceAction::ForkSubmit {
             conv_id,
             text,

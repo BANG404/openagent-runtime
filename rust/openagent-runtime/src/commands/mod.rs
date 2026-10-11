@@ -53,7 +53,6 @@ use rig::tool::Tool;
 use rig::OneOrMany;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};

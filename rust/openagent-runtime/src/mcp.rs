@@ -2,6 +2,7 @@
 
 use crate::config::{Config, McpServerConfig, McpToolMode, McpTransport};
 use crate::conversation_memory::ConversationMemory;
+use crate::file_tools::{CreateTextFileTool, EditTextFileTool};
 use crate::mcp_oauth::McpOAuthCapability;
 use crate::multi_agent_v2::{
     FollowupTaskTool, InterruptAgentTool, ListAgentsTool, MultiAgentV2ToolContext, SendMessageTool,

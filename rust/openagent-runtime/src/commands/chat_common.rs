@@ -668,123 +668,6 @@ pub(super) fn flash_model_attempt_queue(
     queue
 }
 
-pub(super) async fn revert_uncommitted_file_changes(changes: &[FileChange]) {
-    for change in changes.iter().rev() {
-        if let Some(ref old_content_z) = change.old_content_z {
-            if let Ok(old_content) = zstd::decode_all(old_content_z.as_slice()) {
-                let _ = tokio::fs::write(&change.path, old_content).await;
-            }
-        } else {
-            let _ = tokio::fs::remove_file(&change.path).await;
-        }
-    }
-}
-
-/// Materialize file changes after a tool has already run.
-///
-/// Normal streamed tool calls capture their pre-write snapshots in
-/// `providers.rs` and consume them when the matching result arrives. An
-/// approval resume executes the approved call before starting that stream, so
-/// it must use the same post-write materialization path explicitly.
-pub(super) async fn file_changes_from_snapshots(
-    snapshots: Vec<(String, Option<String>, String)>,
-    conv_id: &str,
-    checkpoint_id: &str,
-    seq_start: usize,
-) -> Vec<FileChange> {
-    let mut changes = Vec::new();
-    for (path, old_content, operation) in snapshots {
-        let new_content = tokio::fs::read_to_string(&path).await.ok();
-        let new_text = new_content.clone().unwrap_or_default();
-        if old_content.as_deref() == new_content.as_deref() {
-            continue;
-        }
-
-        let new_hash = format!("{:x}", sha2::Sha256::digest(new_text.as_bytes()));
-        let (old_patch, old_content_z) = if let Some(ref old) = old_content {
-            let patch = diffy::create_patch(&new_text, old).to_string();
-            let compressed = zstd::encode_all(old.as_bytes(), 3).ok();
-            (Some(patch), compressed)
-        } else {
-            (None, None)
-        };
-        let new_content_z = zstd::encode_all(new_text.as_bytes(), 3).ok();
-        changes.push(FileChange {
-            projection: None,
-            id: uuid::Uuid::new_v4().to_string(),
-            conv_id: conv_id.to_string(),
-            checkpoint_id: checkpoint_id.to_string(),
-            path,
-            operation,
-            old_patch,
-            old_content_z,
-            new_content_z,
-            new_hash: Some(new_hash),
-            seq: (seq_start + changes.len()) as i64,
-            created_at: now_secs(),
-        });
-    }
-    changes
-}
-
-fn bind_file_changes_to_checkpoint(changes: &mut [FileChange], checkpoint_id: &str) {
-    // Tool execution starts before the terminal checkpoint exists, so its
-    // tracking ID must be replaced before branch-scoped records become durable.
-    for change in changes.iter_mut() {
-        change.checkpoint_id = checkpoint_id.to_string();
-    }
-}
-
-pub(super) async fn project_live_file_change(
-    state: &AppState,
-    conv_id: &str,
-    tracking_id: &str,
-    pending: &[FileChange],
-    mut change: FileChange,
-) -> FileChange {
-    let memory = state.conversation_memory.lock().await;
-    if let Some(memory) = memory.as_ref() {
-        match memory
-            .project_live_file_changes(conv_id.into(), tracking_id.into(), pending.to_vec())
-            .await
-        {
-            Ok(projected) => {
-                if let Some(projected) = projected.into_iter().find(|item| item.id == change.id) {
-                    return projected;
-                }
-            }
-            Err(error) => tracing::warn!(%error, "file-change projection unavailable"),
-        }
-    }
-    let mut projection = crate::file_change_projection::project_file_chain(&[&change]);
-    projection.available = false;
-    projection.diff = None;
-    change.projection = Some(projection);
-    change
-}
-
-pub(super) async fn persist_terminal_file_changes(
-    state: &AppState,
-    changes: &mut [FileChange],
-    checkpoint_id: &str,
-) {
-    bind_file_changes_to_checkpoint(changes, checkpoint_id);
-
-    let memory = state.conversation_memory.lock().await;
-    if let Some(memory) = memory.as_ref() {
-        for change in changes {
-            if let Err(error) = memory.insert_file_change(change.clone()).await {
-                tracing::warn!(
-                    change_id = %change.id,
-                    checkpoint_id,
-                    error = %error,
-                    "failed to persist terminal file change"
-                );
-            }
-        }
-    }
-}
-
 pub(super) struct BuiltUserPrompt {
     pub provider_message: Message,
     pub durable_message: SerializableMessage,
@@ -1200,11 +1083,10 @@ pub(super) async fn load_mentioned_drafts_context(
 #[cfg(test)]
 mod draft_mention_tests {
     use super::{
-        await_compaction_request, bind_file_changes_to_checkpoint, chat_model_attempt_plan,
-        chat_model_attempt_queue, file_changes_from_snapshots, pending_interrupt_call,
-        unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
+        await_compaction_request, chat_model_attempt_plan, chat_model_attempt_queue,
+        pending_interrupt_call, unresolved_tool_calls, CompactionRequestOutcome, PendingToolCall,
     };
-    use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable, FileChange};
+    use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable};
     use rig::completion::Message;
     use rig::message::{AssistantContent, Text, UserContent};
     use rig::OneOrMany;
@@ -1310,70 +1192,6 @@ mod draft_mention_tests {
 
         assert!(matches!(result, CompactionRequestOutcome::Cancelled));
         assert!(!cancellation.is_model_request_active());
-    }
-
-    #[tokio::test]
-    async fn file_changes_from_approval_snapshots_records_updates_and_deletes() {
-        let root = tempfile::tempdir().expect("temporary workspace");
-        let updated = root.path().join("updated.txt");
-        let deleted = root.path().join("deleted.txt");
-        tokio::fs::write(&updated, "before\n")
-            .await
-            .expect("write updated fixture");
-        tokio::fs::write(&deleted, "gone\n")
-            .await
-            .expect("write deleted fixture");
-
-        let snapshots = vec![
-            (
-                updated.to_string_lossy().to_string(),
-                Some("before\n".to_string()),
-                "apply_patch".to_string(),
-            ),
-            (
-                deleted.to_string_lossy().to_string(),
-                Some("gone\n".to_string()),
-                "delete".to_string(),
-            ),
-        ];
-        tokio::fs::write(&updated, "after\n")
-            .await
-            .expect("apply updated fixture");
-        tokio::fs::remove_file(&deleted)
-            .await
-            .expect("apply deleted fixture");
-
-        let changes = file_changes_from_snapshots(snapshots, "conv", "checkpoint", 4).await;
-
-        assert_eq!(changes.len(), 2);
-        assert_eq!(changes[0].operation, "apply_patch");
-        assert_eq!(changes[0].seq, 4);
-        assert_eq!(changes[1].operation, "delete");
-        assert_eq!(changes[1].seq, 5);
-        assert!(changes.iter().all(|change| change.old_content_z.is_some()));
-        assert!(changes.iter().all(|change| change.new_content_z.is_some()));
-    }
-
-    #[test]
-    fn terminal_file_changes_replace_temporary_tracking_checkpoint() {
-        let mut changes = vec![FileChange {
-            projection: None,
-            id: "change-1".into(),
-            conv_id: "conversation-1".into(),
-            checkpoint_id: "request-tracking-id".into(),
-            path: "/workspace/example.md".into(),
-            operation: "write_file".into(),
-            old_patch: None,
-            old_content_z: None,
-            new_content_z: None,
-            new_hash: None,
-            seq: 0,
-            created_at: 1,
-        }];
-
-        bind_file_changes_to_checkpoint(&mut changes, "terminal-checkpoint");
-
-        assert_eq!(changes[0].checkpoint_id, "terminal-checkpoint");
     }
 
     #[test]

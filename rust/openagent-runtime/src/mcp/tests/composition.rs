@@ -578,7 +578,6 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
     for name in [
         "read_file",
         "write_file",
-        "edit_file",
         "ls",
         "glob",
         "grep",
@@ -592,6 +591,8 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         assert!(!names.contains(name), "legacy tool remains exposed: {name}");
     }
     for name in [
+        "create_file",
+        "edit_file",
         "exec_command",
         "write_stdin",
         "apply_patch",

@@ -360,9 +360,6 @@ export interface DesktopProductCommandMap {
     response: void;
   };
   get_file_changes: { request: { convId: string }; response: FileChange[] };
-  revert_file_change: { request: { changeId: string }; response: string };
-  revert_file_change_keep: { request: { changeId: string }; response: string };
-  apply_file_change_forward: { request: { changeId: string }; response: string };
   cancel_chat_message: { request: { convId: string }; response: void };
   set_chat_queue_pending: {
     request: { convId: string; pending: boolean };
@@ -648,9 +645,6 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "rollback_to_checkpoint",
   "restore_agent_history",
   "get_file_changes",
-  "revert_file_change",
-  "revert_file_change_keep",
-  "apply_file_change_forward",
   "cancel_chat_message",
   "set_chat_queue_pending",
   "save_workspace_prefs",
@@ -856,10 +850,6 @@ export interface OpenAgentOperationMap {
   };
   "attachment.repair_blob": {
     request: RepairAttachmentBlobRequest;
-    response: void;
-  };
-  "file_change.revert_remote": {
-    request: { convId: string; changeId: string };
     response: void;
   };
   "workspace.open_path": {

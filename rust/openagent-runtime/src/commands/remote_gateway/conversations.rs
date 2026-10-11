@@ -163,15 +163,10 @@ pub(super) async fn conversation_history(
         .get_active_branch_tip(conv_id.clone())
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    let mut file_changes = memory
+    let file_changes = memory
         .get_file_changes(conv_id)
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    for change in &mut file_changes {
-        change.old_content_z = None;
-        change.new_content_z = None;
-        change.new_hash = None;
-    }
     Ok(Json(RemoteConversationHistory {
         checkpoints,
         branches,
@@ -194,22 +189,6 @@ pub(super) async fn switch_conversation_branch(
             conv_id,
             checkpoint_id: request.checkpoint_id,
         },
-    )
-    .await
-    .map_err(GatewayError::bad_request)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn revert_remote_file_change(
-    AxumState(state): AxumState<GatewayState>,
-    headers: HeaderMap,
-    AxumPath((conv_id, change_id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, GatewayError> {
-    authorize_write(&state, &headers).await?;
-    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
-    send_remote_workspace_action(
-        &workspace,
-        RemoteWorkspaceAction::RevertFileChange { conv_id, change_id },
     )
     .await
     .map_err(GatewayError::bad_request)?;

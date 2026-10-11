@@ -153,7 +153,6 @@ describe("HttpTransport", () => {
       checkpoints: [], branches: [], active_branch_tip: null, file_changes: [],
     });
     await client.switchRemoteConversationBranch("conversation-1", "checkpoint-1");
-    await client.revertRemoteFileChange("conversation-1", "change-1");
     await client.openWorkspacePath("src/main.ts", "conversation-1");
     await expect(client.readWorkspaceTextSnippet("src/main.ts", 4, 8, "conversation-1"))
       .resolves.toEqual({ startLine: 4, lines: ["line 4"] });

@@ -109,10 +109,6 @@ pub(crate) enum RemoteWorkspaceAction {
         conv_id: String,
         checkpoint_id: String,
     },
-    RevertFileChange {
-        conv_id: String,
-        change_id: String,
-    },
     ForkSubmit {
         conv_id: String,
         text: String,

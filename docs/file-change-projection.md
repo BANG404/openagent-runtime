@@ -1,51 +1,37 @@
-# File change projections and rollback
+# Checkpoint-derived file display
 
-Runtime owns file history. SQLite retains immutable per-operation compressed
-before/after snapshots and reverse patches. `FileChange.projection` is derived,
-not a schema column: ancestry and checkpoint-local sequence determine each
-prefix, including internal recovery checkpoints. Each read decodes snapshots
-once and enriches only the latest operation per path/checkpoint; earlier raw
-records remain available for tool history without redundant cumulative payloads. Timestamps cannot order
-branches. The cumulative forward diff compares the earliest baseline with the
-latest recorded content; create then edit stays created. Delete/recreate and
-return-to-baseline have explicit net kinds. Corrupt snapshots, missing/cyclic
-ancestry, and discontinuous before/after chains disable cumulative diff and
-rollback while retaining independently decodable latest content.
+File display is an estimate from successful, paired `create_file`, `edit_file`
+and `apply_patch` calls in checkpoint messages. Historical `write_file` and
+legacy replacement arguments can still be interpreted. Terminal writes and
+failed or unpaired calls cannot establish file effects.
 
-Durable reads and live `chat-file-change` events share this projection. Pending
-snapshots extend the active run's durable recovery path. Render historical
-content from snapshots, never from the current filesystem. Tool cards use the
-raw operation reverse patch; file surfaces use the cumulative forward patch.
+For each visible checkpoint, walk only its own parent ancestry. Merge repeated
+logical messages by stable ID, retaining earlier tools omitted by compaction.
+Produce one path projection at that checkpoint. Sibling messages never enter
+that ancestry. `change_ids` identify ancestral checkpoint/path estimates so the
+client selects the latest projection even when checkpoint sequences reset.
 
-Whole-file revert requires the latest operation on the selected path, an idle
-conversation run lock, a continuous chain, and exact current filesystem text
-matching the recorded latest snapshot. External drift is an actionable error.
-A reversal restores the baseline, then transactionally adds a child checkpoint,
-its operation, branch head, and selected tip. Original checkpoints and siblings
-remain immutable. The child carries the complete recovery payload and the new
-file ID as its checkpoint-local operation list; branch switching can replay/revert
-the reversal in ancestry order even when timestamps tie and sequences reset. Persistence failure
-compensates the filesystem only when it still matches our written baseline.
-The caller refreshes both the checkpoint tree and file list after success.
+A successful `create_file` establishes an empty baseline and complete content;
+subsequent exact replacements and patches can derive cumulative content and diff.
+`apply_patch` Add can overwrite a file, so it establishes content without claiming
+an empty baseline. When source content is unknown, show ordered replacement/hunk
+fragments with `complete=false`; their actual file offsets are unknown. Do not
+show invented full content or use snippet-relative line numbers as file numbers.
+Delete and move inputs establish paths but cannot supply missing deleted content.
 
-`apply_patch` prefers contextual `@@` hunks. Explicit numeric ranges stay strict
-and report expected versus observed content rather than silently moving the
-edit. Empty hunks explain how to retry. Logical lines preserve untouched bytes
-and mixed LF/CRLF/CR terminators, and inserted lines use the first observed
-terminator. Matching tolerates trailing/context whitespace without replacing
-unchanged context with the model's spelling. An absent EOF blank context line
-must never consume a nonexistent line or panic.
+No projection reads workspace files or asserts current disk state. There is no
+file undo, branch file history, reverse patch application, or file replay. Branch
+switches restore conversation context only. Model retries preserve executed file
+effects; they cannot roll them back. Checkpoint payloads remain conversation
+snapshots, not filesystem snapshots.
 
-Coverage: `file_change_projection::tests`, cumulative revert tests in
-`commands::conversation_store::tests`, and patch regressions in
-`tools::agent_tool_surface_tests` and `patch_text::tests`. Use the host's
-`verify-runtime.mjs` focused command before workspace qualification. Desktop
-and remote full-file rendering are verified by their shared frontend projection
-tests and the native Files black-box scenario.
+Legacy `file_changes` SQL rows and old checkpoint `file_change_ids` remain inert
+for non-destructive database compatibility. New runs never capture, compress,
+insert, or read those rows. The transport exposes estimates without snapshot
+bytes, hashes, or reverse patches. Completed/recovered checkpoint refresh is the
+source of Files display; tool cards can show submitted edit fragments during a run.
 
-The host persistent Files black-box runner uses
-`scripts/file-projection-blackbox-fixture.py` on fresh temporary application
-data. It seeds raw SQLite operations only, with identical timestamps and
-checkpoint-local sequence resets; Runtime must derive the projected transport
-content. The fixture also verifies external drift is retained and rollback
-creates a child without deleting history. No model or user state is involved.
+Verify exact-target failures and publication in `file_tools::tests`, inference
+limits in `checkpoint_file_projection::tests`, sibling isolation and compaction
+in `conversation_memory::file_changes::tests`, and conversation branch switching
+without filesystem writes in the native Files black-box scenario.

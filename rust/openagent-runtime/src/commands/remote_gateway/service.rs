@@ -191,10 +191,6 @@ pub(super) fn gateway_router(state: GatewayState) -> Router {
             post(resolve_remote_workspace_media),
         )
         .route(
-            "/api/conversations/{conv_id}/file-changes/{change_id}/revert",
-            post(revert_remote_file_change),
-        )
-        .route(
             "/api/conversations/{conv_id}/interrupts/{interrupt_id}",
             post(resume_interrupt),
         )

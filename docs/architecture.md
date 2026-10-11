@@ -253,7 +253,7 @@ The shared cross-transport surface currently covers:
   `/compact` routing;
 - durable interrupt and approval recovery;
 - conversation creation, listing, metadata updates, deletion, cancellation,
-  history, branch selection, edit-and-fork, and file-change rollback;
+  history, branch selection, edit-and-fork, and checkpoint-derived file estimates;
 - conversation-scoped chat task usage for transcript cache-utilization footers;
   the complete prompt, completion, tool, and system-prompt trace remains an
   Inspector-only diagnostic surface;
