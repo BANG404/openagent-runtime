@@ -9,6 +9,10 @@ const DEFAULT_FIND_SKILLS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../static/skills/find-skills/SKILL.md"
 ));
+const DEFAULT_TERMINAL_FILE_TOOLS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../static/skills/terminal-file-tools/SKILL.md"
+));
 
 /// Scope of user-installed Skills under `~/.agents/skills`. Workspace Skills
 /// use [`LOCAL_SKILL_SCOPE`]; both are part of a Skill's composite id.
@@ -49,13 +53,19 @@ pub fn ensure_default_skills() -> std::io::Result<()> {
 }
 
 fn ensure_default_skills_in(root: &Path) -> std::io::Result<()> {
-    let skill_dir = root.join("find-skills");
-    let skill_path = skill_dir.join("SKILL.md");
-    if skill_path.exists() {
-        return Ok(());
+    for (name, content) in [
+        ("find-skills", DEFAULT_FIND_SKILLS),
+        ("terminal-file-tools", DEFAULT_TERMINAL_FILE_TOOLS),
+    ] {
+        let skill_dir = root.join(name);
+        let skill_path = skill_dir.join("SKILL.md");
+        if skill_path.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(&skill_dir)?;
+        std::fs::write(skill_path, content)?;
     }
-    std::fs::create_dir_all(&skill_dir)?;
-    std::fs::write(skill_path, DEFAULT_FIND_SKILLS)
+    Ok(())
 }
 
 pub fn local_skills_dir(workspace: &str) -> PathBuf {
@@ -323,7 +333,7 @@ mod tests {
     use super::{
         ensure_default_skills_in, format_skills_for_prompt, global_skills_dir_from,
         parse_frontmatter, prompt_directory, retain_role_skills, SkillMetadata,
-        DEFAULT_FIND_SKILLS,
+        DEFAULT_FIND_SKILLS, DEFAULT_TERMINAL_FILE_TOOLS,
     };
     use std::path::Path;
 
@@ -393,26 +403,51 @@ mod tests {
     }
 
     #[test]
-    fn default_find_skills_is_installed_without_overwriting_user_content() {
-        let root =
-            std::env::temp_dir().join(format!("openagent-default-skills-{}", uuid::Uuid::new_v4()));
-        let skill_path = root.join("find-skills").join("SKILL.md");
+    fn defaults_fill_missing_skills_without_overwriting_user_content() {
+        let root = tempfile::tempdir().unwrap();
+        let find_path = root.path().join("find-skills").join("SKILL.md");
+        let terminal_path = root.path().join("terminal-file-tools").join("SKILL.md");
+        std::fs::create_dir_all(find_path.parent().unwrap()).unwrap();
+        std::fs::write(&find_path, "user customized find skill").unwrap();
 
-        ensure_default_skills_in(&root).expect("default skill should be installed");
+        ensure_default_skills_in(root.path()).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&skill_path).expect("installed skill should be readable"),
+            std::fs::read_to_string(&find_path).unwrap(),
+            "user customized find skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&terminal_path).unwrap(),
+            DEFAULT_TERMINAL_FILE_TOOLS
+        );
+
+        std::fs::write(&terminal_path, "user customized terminal skill").unwrap();
+        ensure_default_skills_in(root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&find_path).unwrap(),
+            "user customized find skill"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&terminal_path).unwrap(),
+            "user customized terminal skill"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_defaults_are_discoverable_as_global_skills() {
+        let root = tempfile::tempdir().unwrap();
+        ensure_default_skills_in(root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("find-skills/SKILL.md")).unwrap(),
             DEFAULT_FIND_SKILLS
         );
-
-        std::fs::write(&skill_path, "user customized skill")
-            .expect("test customization should be written");
-        ensure_default_skills_in(&root).expect("existing skill should be preserved");
-        assert_eq!(
-            std::fs::read_to_string(&skill_path).expect("custom skill should be readable"),
-            "user customized skill"
-        );
-
-        std::fs::remove_dir_all(&root).expect("test directory should be removable");
+        let skills = super::discover_skills(root.path(), super::GLOBAL_SKILL_SCOPE).await;
+        assert_eq!(skills.len(), 2);
+        for name in ["find-skills", "terminal-file-tools"] {
+            let skill = skills.iter().find(|skill| skill.name == name).unwrap();
+            assert_eq!(skill.dir_name, name);
+            assert_eq!(skill.scope, super::GLOBAL_SKILL_SCOPE);
+            assert!(!skill.description.is_empty());
+        }
     }
 
     #[test]
