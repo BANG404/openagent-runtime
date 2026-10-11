@@ -462,6 +462,12 @@ desktop access.
   complex, or deep work, prefer project installation for repository-specific
   skills, reserve global installation for cross-workspace capabilities, and
   review third-party content before requesting or relying on an installation.
+- Product bootstrap fills missing `find-skills` and `terminal-file-tools`
+  entrypoints under `~/.agents/skills/` without replacing existing user content.
+  The bundled [terminal file tools skill](../rust/static/skills/terminal-file-tools/SKILL.md)
+  owns task-driven availability checks and installation guidance for `rg`, `fd`,
+  and `bat`; bootstrap installs instructions, not command binaries. Both defaults
+  use ordinary global discovery and remain subject to role skill associations.
 - Tool approval and runtime permissions are independent. Approval is `manual`,
   flash-model `auto`, or `off`; it never selects a confinement boundary. Auto
   classifies each accepted model turn's tool-call batch with one structured
