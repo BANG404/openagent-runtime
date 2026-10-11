@@ -91,12 +91,18 @@ fn merge_config(base: &Config, current: &Config, incoming: &Config) -> Result<Co
 }
 
 fn presentation_only_change(previous: &Config, next: &Config) -> bool {
-    if previous.language == next.language && previous.theme == next.theme {
+    if previous.language == next.language
+        && previous.theme == next.theme
+        && previous.theme_plugin == next.theme_plugin
+        && previous.theme_overrides == next.theme_overrides
+    {
         return false;
     }
     let mut comparable = previous.clone();
     comparable.language.clone_from(&next.language);
     comparable.theme.clone_from(&next.theme);
+    comparable.theme_plugin.clone_from(&next.theme_plugin);
+    comparable.theme_overrides.clone_from(&next.theme_overrides);
     matches!((serde_json::to_value(&comparable), serde_json::to_value(next)), (Ok(previous), Ok(next)) if previous == next)
 }
 
@@ -408,6 +414,9 @@ mod tests {
         .into();
         assert!(presentation_only_change(&previous, &next));
         next.theme = "dark".into();
+        assert!(presentation_only_change(&previous, &next));
+        next.theme_plugin = "sample-theme".into();
+        next.theme_overrides.light.accent = Some("#AABBCC".into());
         assert!(presentation_only_change(&previous, &next));
         next.agent_plugins_enabled.insert("example".into(), false);
         assert!(!presentation_only_change(&previous, &next));

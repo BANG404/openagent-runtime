@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::permissions::PermissionProfile;
 
+mod appearance;
+pub use appearance::{ThemeColors, ThemeOverrides};
+
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -701,6 +704,11 @@ pub struct Config {
     pub agent_plugins_mcp_tool_modes: BTreeMap<String, McpToolMode>,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Selected installed theme package. Empty retains the built-in design.
+    #[serde(default)]
+    pub theme_plugin: String,
+    #[serde(default)]
+    pub theme_overrides: ThemeOverrides,
     #[serde(default = "default_language")]
     pub language: String,
     /// Read-and-discard tombstone for configurations written before the web
@@ -973,6 +981,12 @@ fn default_context_compaction_recent_message_count() -> usize {
 }
 
 pub fn normalize_config(config: &mut Config) {
+    if !config.theme_plugin.is_empty()
+        && !crate::agent_plugins::is_plugin_name(&config.theme_plugin)
+    {
+        config.theme_plugin.clear();
+    }
+    config.theme_overrides.normalize();
     config.config_version = CURRENT_CONFIG_VERSION;
     if !valid_quick_chat_shortcut(&config.quick_chat_shortcut) {
         config.quick_chat_shortcut = default_quick_chat_shortcut();
@@ -1255,6 +1269,8 @@ impl Default for Config {
             agent_plugins_host_access: BTreeMap::new(),
             agent_plugins_mcp_tool_modes: BTreeMap::new(),
             theme: "system".to_string(),
+            theme_plugin: String::new(),
+            theme_overrides: ThemeOverrides::default(),
             language: "zh".to_string(),
             removed_web_search: None,
             removed_html_preview: None,

@@ -25,3 +25,16 @@ Qualification covers manifest bounds and unsafe values in the presentation
 unit test and actual installed-summary projection in the loader test. Client
 types carry the same fields. Host acceptance owns appearance switching,
 restoration, channel navigation and configuration interaction.
+
+The version 1 `Config` additively stores `theme_plugin` and `theme_overrides`.
+Empty selection and default overrides preserve existing installations. Selection
+uses the stable plugin-name validator; unavailable packages do not delete the
+preference. Overrides have independent light/dark hex-color palettes, portable
+font presets, and optional 10–24 px interface/code sizes. Normalization drops
+unsafe colors and unsupported fonts and bounds sizes; malformed typed TOML
+fails reload without replacing the last valid configuration. Appearance-only
+mutations share the language/theme path that preserves live services. Persistence,
+atomic writes and concurrent-setting merges remain in the ordinary config owner;
+the client selects and renders one enabled theme before applying overrides.
+`config::appearance` covers additive defaults, normalization, round-trip and
+malformed input; settings tests cover the service-preserving classification.
