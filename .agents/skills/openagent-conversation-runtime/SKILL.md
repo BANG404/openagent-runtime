@@ -5,6 +5,8 @@ description: Preserve OpenAgent conversation-runtime invariants. Use for changes
 
 # OpenAgent conversation runtime
 
+Plugin session identity follows [content-free context sessions](../../../docs/plugin-context-sessions.md).
+
 Conversation components follow [conversation-ui.md](../../../docs/conversation-ui.md):
 format-2 UI records, provider omission, authenticated upserts and active-writer
 lifetime are one durable boundary. Do not encode display-only UI as user input.

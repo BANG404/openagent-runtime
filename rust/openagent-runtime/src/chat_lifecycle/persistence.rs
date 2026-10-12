@@ -106,6 +106,7 @@ impl PromptCheckpointWriter {
         .await
         .map_err(|e| e.to_string())?;
         let mut state = self.state.lock().await;
+        state.unpersisted_compaction_message_id = None;
         state.parent_checkpoint_id = Some(checkpoint_id);
         state.last_fingerprint = Some(checkpoint_fingerprint);
         Ok(())
@@ -249,6 +250,7 @@ impl PromptCheckpointWriter {
             )
             .await
             .map_err(|error| error.to_string())?;
+            self.state.lock().await.unpersisted_compaction_message_id = None;
         }
         let mut state = self.state.lock().await;
         state.parent_checkpoint_id = Some(checkpoint_id.clone());

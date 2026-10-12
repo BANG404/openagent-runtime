@@ -171,6 +171,8 @@ struct PromptCheckpointState {
     /// snapshot rather than reconstructing a second copy of the prompt.
     request_initialized: bool,
     pending_compaction: Option<(Vec<rig::completion::Message>, rig::completion::Message)>,
+    /// A staged summary is not a new context session until its checkpoint write succeeds.
+    unpersisted_compaction_message_id: Option<String>,
 }
 
 /// The assistant output one turn's durable checkpoint messages already render.
@@ -189,6 +191,7 @@ struct DurableTurnOutput {
 }
 
 mod compaction;
+pub(crate) mod context_session;
 mod hook;
 mod observations;
 mod persistence;

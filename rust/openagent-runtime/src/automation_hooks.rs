@@ -33,6 +33,8 @@ pub(crate) struct AutomationHookInvocation<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_session: Option<crate::chat_lifecycle::context_session::ContextSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_conv_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_id: Option<&'a str>,
@@ -424,6 +426,7 @@ mod tests {
         let payload = serde_json::to_value(AutomationHookInvocation {
             conversation_id: "conversation",
             branch_id: Some("branch"),
+            context_session: None,
             parent_conv_id: Some("parent"),
             role_id: Some("role"),
             run_id: "run",

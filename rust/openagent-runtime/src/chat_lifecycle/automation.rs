@@ -26,6 +26,7 @@ impl ChatLifecycleHook {
                 conversation_id: &self.conv_id,
                 execution_id: &self.execution_id,
                 branch_id: self.branch_id(),
+                context_session: None,
                 parent_conv_id: self.parent_conv_id.as_deref(),
                 role_id: self.role_id.as_deref(),
                 run_id,
@@ -44,8 +45,11 @@ impl ChatLifecycleHook {
     pub(super) async fn run_automation_invocation<'a>(
         &self,
         event: AutomationHookEvent,
-        invocation: crate::automation_hooks::AutomationHookInvocation<'a>,
+        mut invocation: crate::automation_hooks::AutomationHookInvocation<'a>,
     ) -> AutomationHookContext {
+        if let Some(writer) = self.checkpoint_writer.as_ref() {
+            invocation.context_session = Some(writer.context_session().await);
+        }
         let messages = crate::automation_hooks::run_automation_hook_messages(
             self.config.clone(),
             self.workspace.clone(),

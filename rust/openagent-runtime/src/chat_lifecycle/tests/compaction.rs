@@ -35,6 +35,9 @@ async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
     let prompt = rig::completion::Message::user("continue");
     writer.begin_request(&[], &prompt).await;
     writer.persist(&prompt, &[]).await.expect("persist prompt");
+    let original_session = writer.context_session().await;
+    writer.stage_compaction(&prompt, &[]).await;
+    assert_eq!(writer.context_session().await, original_session);
 
     let summary = messages_from_serializable(&[SerializableMessage::User {
         content: vec![SerializableContent::Text {
@@ -48,6 +51,12 @@ async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
         .persist_compacted(&prompt, std::slice::from_ref(&summary))
         .await
         .expect("persist compacted request");
+    let compacted_session = writer.context_session().await;
+    assert_ne!(compacted_session.id, original_session.id);
+    assert_eq!(
+        compacted_session.previous_id.as_deref(),
+        Some(original_session.id.as_str())
+    );
     let compacted_checkpoint_id = writer
         .latest_checkpoint_id()
         .await
@@ -61,6 +70,7 @@ async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
         Some(compacted_checkpoint_id.as_str()),
         "the provider hook must not persist the same compacted snapshot twice"
     );
+    assert_eq!(writer.context_session().await, compacted_session);
 
     let snapshots = snapshots.lock().await;
     let messages = &snapshots

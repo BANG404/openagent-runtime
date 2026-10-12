@@ -41,6 +41,7 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
                 | "theme-v1"
                 | "integration-v1"
                 | "conversation-observations-v1"
+                | "context-sessions-v1"
         ) {
             return Err(format!(
                 "Plugin requires unsupported Runtime feature '{feature}'"
@@ -92,6 +93,22 @@ mod tests {
                 "compatibility":{"plugin_protocol":range}
             }}}))
             .is_err());
+        }
+    }
+
+    #[test]
+    fn context_session_feature_requires_the_supported_version() {
+        for (feature, accepted) in [
+            ("context-sessions-v1", true),
+            ("context-sessions-v2", false),
+        ] {
+            assert_eq!(
+                declared_range(&json!({"extensions":{"openagent":{
+                    "compatibility":{"plugin_protocol":{"min":1,"max":1},"features":[feature]}
+                }}}))
+                .is_ok(),
+                accepted
+            );
         }
     }
 }

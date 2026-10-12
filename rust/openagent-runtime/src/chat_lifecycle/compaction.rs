@@ -67,6 +67,8 @@ impl PromptCheckpointWriter {
             append_serializable_message(&mut snapshot.messages, boundary);
             snapshot.clone()
         };
+        self.state.lock().await.unpersisted_compaction_message_id =
+            snapshot.messages.last().map(|message| message.id.clone());
         self.conversation_histories.lock().await.insert(
             self.conv_id.clone(),
             checkpoint_agent_messages(&snapshot.messages),
