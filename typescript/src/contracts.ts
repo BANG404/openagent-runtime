@@ -436,6 +436,14 @@ export interface DesktopProductCommandMap {
     request: Record<string, never>;
     response: AgentPluginSummary[];
   };
+  refresh_local_agent_plugins: {
+    request: { id?: string };
+    response: import("./types").LocalPluginRefreshReport;
+  };
+  complete_local_plugin_refresh_preparation: {
+    request: { token: string; error?: string };
+    response: void;
+  };
   get_agent_plugin_configuration: {
     request: { plugin_id: string };
     response: PluginConfigurationStatus;
@@ -679,6 +687,8 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "list_agent_roles_for_workspace",
   "list_skills",
   "list_agent_plugins",
+  "refresh_local_agent_plugins",
+  "complete_local_plugin_refresh_preparation",
   "get_agent_plugin_configuration",
   "save_agent_plugin_configuration",
   "test_agent_plugin_connector",

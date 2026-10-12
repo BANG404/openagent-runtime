@@ -484,6 +484,8 @@ pub struct AgentPluginAsset {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_source: Option<String>,
     #[serde(default)]
     pub plugin_type: AgentPluginType,
     #[serde(default)]
@@ -735,6 +737,16 @@ pub(crate) use process::{plugin_child_environment, plugin_hook_identity};
 mod mcp;
 use mcp::*;
 mod installation;
+mod local_sources;
+pub use local_sources::{
+    activate_local_plugin, forget_local_plugin_source, local_plugin_digest, local_plugin_sources,
+    prepare_local_plugin, save_local_plugin_source, LocalPluginRefreshReport, LocalPluginSource,
+    PreparedLocalPlugin,
+};
+
+pub fn inspect_plugin_source(source: &Path, data: &Path) -> AgentPluginSummary {
+    loader::load_one(source, data).summary
+}
 use installation::*;
 pub use installation::{install_plugin, install_plugin_with_progress, uninstall_plugin};
 mod marketplaces;

@@ -6,6 +6,9 @@ description: Preserve OpenAgent conversation-runtime invariants. Use for changes
 # OpenAgent conversation runtime
 
 Plugin session identity follows [content-free context sessions](../../../docs/plugin-context-sessions.md).
+Conversation run guards also hold the shared package-activity lease described in
+[local plugin refresh](../../../docs/local-plugin-refresh.md); terminal events
+must follow release of both leases.
 
 Conversation components follow [conversation-ui.md](../../../docs/conversation-ui.md):
 format-2 UI records, provider omission, authenticated upserts and active-writer

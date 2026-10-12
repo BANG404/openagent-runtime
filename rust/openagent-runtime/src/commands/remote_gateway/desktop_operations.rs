@@ -444,6 +444,23 @@ pub(super) async fn desktop_product_operation(
             "list_agent_plugins" => {
                 desktop_operation_value(crate::commands::list_agent_plugins(runtime_state).await?)
             }
+            "refresh_local_agent_plugins" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(
+                    crate::commands::refresh_local_agent_plugins(runtime_state, id).await?,
+                )
+            }
+            "complete_local_plugin_refresh_preparation" => {
+                let token = desktop_operation_arg(&request.args, "token")?;
+                let error = desktop_operation_arg(&request.args, "error")?;
+                crate::commands::complete_local_plugin_refresh_preparation(
+                    runtime_state,
+                    token,
+                    error,
+                )
+                .await?;
+                desktop_operation_value(())
+            }
             "get_agent_plugin_configuration" => {
                 let plugin_id = desktop_operation_arg(&request.args, "plugin_id")?;
                 desktop_operation_value(

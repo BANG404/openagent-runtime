@@ -174,6 +174,10 @@ export class OpenAgentClient {
     return this.invokeProduct("list_agent_plugins", {});
   }
 
+  refreshLocalAgentPlugins(id?: string): Promise<import("./types").LocalPluginRefreshReport> {
+    return this.invokeProduct("refresh_local_agent_plugins", id ? { id } : {});
+  }
+
   listAgentPluginMarketplaces(): Promise<import("./types").AgentPluginMarketplaceSummary[]> {
     return this.invokeProduct("list_agent_plugin_marketplaces", {});
   }

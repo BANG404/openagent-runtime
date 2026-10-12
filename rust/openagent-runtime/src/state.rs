@@ -266,9 +266,42 @@ pub struct PendingFlashAgentRun {
 #[derive(Clone, Default)]
 pub struct ConversationRunLocks {
     inner: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    package_gate: Arc<RwLock<()>>,
+    package_root: Option<std::path::PathBuf>,
+}
+
+pub struct ConversationRunGuard {
+    _conversation: OwnedMutexGuard<()>,
+    _packages: tokio::sync::OwnedRwLockReadGuard<()>,
+    _process: Option<std::fs::File>,
+}
+
+pub struct PackageUpdateGuard {
+    _packages: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _process: Option<std::fs::File>,
 }
 
 impl ConversationRunLocks {
+    fn with_packages(root: Option<std::path::PathBuf>) -> Self {
+        Self {
+            package_root: root,
+            ..Self::default()
+        }
+    }
+
+    fn package_file(&self) -> Result<Option<std::fs::File>, std::io::Error> {
+        let Some(root) = &self.package_root else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(root)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".package-activity.lock"))
+            .map(Some)
+    }
     async fn lock_for(&self, conv_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.inner.lock().await;
         locks
@@ -277,15 +310,43 @@ impl ConversationRunLocks {
             .clone()
     }
 
-    pub async fn try_acquire(&self, conv_id: &str) -> Result<OwnedMutexGuard<()>, ()> {
-        self.lock_for(conv_id)
+    pub async fn try_acquire(&self, conv_id: &str) -> Result<ConversationRunGuard, ()> {
+        let packages = self.package_gate.clone().try_read_owned().map_err(|_| ())?;
+        let process = self.package_file().map_err(|_| ())?;
+        if let Some(file) = &process {
+            fs2::FileExt::try_lock_shared(file).map_err(|_| ())?;
+        }
+        let conversation = self
+            .lock_for(conv_id)
             .await
             .try_lock_owned()
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        Ok(ConversationRunGuard {
+            _conversation: conversation,
+            _packages: packages,
+            _process: process,
+        })
     }
 
-    pub async fn acquire(&self, conv_id: &str) -> OwnedMutexGuard<()> {
-        self.lock_for(conv_id).await.lock_owned().await
+    pub async fn acquire(&self, conv_id: &str) -> ConversationRunGuard {
+        loop {
+            if let Ok(guard) = self.try_acquire(conv_id).await {
+                return guard;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    pub fn try_package_update(&self) -> Option<PackageUpdateGuard> {
+        let packages = self.package_gate.clone().try_write_owned().ok()?;
+        let process = self.package_file().ok()?;
+        if let Some(file) = &process {
+            fs2::FileExt::try_lock_exclusive(file).ok()?;
+        }
+        Some(PackageUpdateGuard {
+            _packages: packages,
+            _process: process,
+        })
     }
 
     pub async fn active_conversations(&self) -> Vec<String> {
@@ -374,6 +435,8 @@ pub struct AppState {
     /// Product-selected roots for installed portable Agent Plugins and their
     /// persistent writable data. Embedders opt in explicitly through the builder.
     pub agent_plugin_roots: Option<AgentPluginRoots>,
+    pub plugin_refresh_ready: Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>,
+    pub local_plugin_refresh_lock: Arc<Mutex<()>>,
     /// Lazily started loopback bridge for enabled installed Agent Plugins.
     pub plugin_bridge: Arc<crate::plugin_bridge::PluginBridge>,
     pub(crate) plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts,
@@ -422,7 +485,11 @@ impl AppState {
             conversation_snapshots: Arc::new(Mutex::new(HashMap::new())),
             active_run_branches: Arc::new(Mutex::new(HashMap::new())),
             active_ui_writers: Default::default(),
-            conversation_run_locks: ConversationRunLocks::default(),
+            conversation_run_locks: ConversationRunLocks::with_packages(
+                agent_plugin_roots
+                    .as_ref()
+                    .map(|roots| roots.packages.clone()),
+            ),
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             current_workspace,
             memory_lock: Arc::new(RwLock::new(())),
@@ -441,6 +508,8 @@ impl AppState {
             mcp_app_states: Arc::new(Mutex::new(HashMap::new())),
             mcp_app_model_context: Arc::new(Mutex::new(HashMap::new())),
             agent_plugin_roots,
+            plugin_refresh_ready: Default::default(),
+            local_plugin_refresh_lock: Default::default(),
             plugin_bridge: Arc::new(crate::plugin_bridge::PluginBridge::default()),
             plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts::default(),
             interrupt_channels,

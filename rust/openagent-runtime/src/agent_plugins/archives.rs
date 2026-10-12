@@ -7,7 +7,11 @@ pub(super) fn copy_package(source: &Path, destination: &Path) -> Result<(), Stri
         .map_err(|error| format!("failed to resolve plugin source: {error}"))?;
     std::fs::create_dir_all(destination)
         .map_err(|error| format!("failed to create plugin staging directory: {error}"))?;
-    for entry in WalkDir::new(&source).follow_links(true) {
+    for entry in WalkDir::new(&source)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+    {
         let entry = entry.map_err(|error| format!("failed to inspect plugin package: {error}"))?;
         if entry.depth() == 0 {
             continue;

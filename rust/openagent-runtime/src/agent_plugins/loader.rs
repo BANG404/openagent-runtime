@@ -29,6 +29,7 @@ pub(super) fn invalid_summary(root: &Path, error: impl Into<String>) -> LoadedAg
         .to_string();
     LoadedAgentPlugin {
         summary: AgentPluginSummary {
+            local_source: None,
             plugin_type: Default::default(),
             theme: None,
             configuration: None,
@@ -202,6 +203,7 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         }
     });
     let summary = AgentPluginSummary {
+        local_source: None,
         plugin_type: manifest.plugin_type,
         theme: manifest.theme,
         configuration: manifest.configuration,

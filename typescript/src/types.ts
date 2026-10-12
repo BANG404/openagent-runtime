@@ -103,6 +103,7 @@ export interface AgentPluginTheme {
 }
 
 export interface AgentPluginSummary {
+  local_source?: string | null;
   plugin_type?: "agent" | "theme" | "integration";
   theme?: AgentPluginTheme | null;
   configuration?: PluginConfiguration | null;
@@ -142,6 +143,12 @@ export interface AgentPluginSummary {
   openai?: AgentPluginOpenAiSummary | null;
   warnings: string[];
   error: string | null;
+}
+
+export interface LocalPluginRefreshReport {
+  updated: string[];
+  deferred: string[];
+  errors: Record<string, string>;
 }
 
 export interface PluginConfigurationField {

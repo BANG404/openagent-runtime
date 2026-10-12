@@ -486,7 +486,22 @@ pub async fn install_marketplace_plugin_with_progress(
             validated.summary.name
         ));
     }
-    let result = install_plugin_with_progress(source, packages_root, data_root, progress).await;
+    let local_source =
+        (entry.source.kind == "local").then(|| source.to_string_lossy().into_owned());
+    let result =
+        install_plugin_with_progress(source, packages_root.clone(), data_root.clone(), progress)
+            .await;
+    if let (Ok(summary), Some(source)) = (&result, local_source) {
+        save_local_plugin_source(
+            &data_root,
+            &summary.id,
+            &LocalPluginSource {
+                version: 1,
+                source,
+                digest: local_plugin_digest(&packages_root.join(&summary.id))?,
+            },
+        )?;
+    }
     drop(staging_guard);
     result
 }

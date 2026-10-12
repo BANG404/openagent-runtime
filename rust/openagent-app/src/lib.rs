@@ -257,7 +257,9 @@ fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstra
     if let Some(workspace) = initial_workspace {
         builder = builder.workspace(workspace);
     }
-    builder.build().map_err(Into::into)
+    let bootstrap = builder.build()?;
+    openagent_runtime::commands::start_local_plugin_source_watcher(&bootstrap.runtime);
+    Ok(bootstrap)
 }
 
 #[cfg(test)]

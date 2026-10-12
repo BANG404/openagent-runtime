@@ -158,9 +158,11 @@ pub(super) async fn check_plugin_updates_with_index_at(
     // window processes of one session do not each spend the same quota.
     let _fetch_guard = plugin_update_fetch_lock().lock().await;
     let installed = load_installed_plugins(&packages_root, &data_root).await;
+    let local_sources = local_plugin_sources(&data_root).unwrap_or_default();
     let mut plugins = builtin_agent_plugin_catalog();
     for plugin in installed {
-        if plugin.summary.id == MULTI_AGENT_V2_ID {
+        if plugin.summary.id == MULTI_AGENT_V2_ID || local_sources.contains_key(&plugin.summary.id)
+        {
             continue;
         }
         plugins.push(plugin.summary);

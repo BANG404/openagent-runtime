@@ -166,10 +166,15 @@ pub async fn list_agent_plugins(state: &AppState) -> Result<Vec<AgentPluginSumma
     // Product behavior is supplied only by installed packages. The Runtime
     // does not synthesize Goal, Graph, Group, or other domain cards.
     let builtins = Vec::new();
+    let sources = agent_plugins::local_plugin_sources(&roots.data)?;
     let installed = agent_plugins::load_installed_plugins(&roots.packages, &roots.data)
         .await
         .into_iter()
-        .map(|plugin| plugin.summary)
+        .map(|plugin| {
+            let mut summary = plugin.summary;
+            summary.local_source = sources.get(&summary.id).map(|source| source.source.clone());
+            summary
+        })
         .filter(|plugin| plugin.id != agent_plugins::MULTI_AGENT_V2_ID)
         .collect::<Vec<_>>();
     Ok(merge_builtin_and_installed_plugins(
@@ -385,6 +390,9 @@ pub async fn update_agent_plugin(
     id: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
+    if agent_plugins::local_plugin_sources(&roots.data)?.contains_key(&id) {
+        return Err("This plugin follows a local source; use Refresh to update it".into());
+    }
     let prepared = agent_plugins::prepare_plugin_update(
         id.clone(),
         roots.packages,
@@ -405,14 +413,53 @@ pub async fn install_agent_plugin(
     source: String,
 ) -> Result<AgentPluginSummary, String> {
     let roots = roots(state)?;
+    let source_path = std::fs::canonicalize(&source).map_err(|error| error.to_string())?;
+    let candidate = agent_plugins::inspect_plugin_source(&source_path, &roots.data);
+    if let Some(error) = candidate.error {
+        return Err(error);
+    }
+    if roots.packages.join(&candidate.id).exists() {
+        let _serial = state.local_plugin_refresh_lock.lock().await;
+        let prepared =
+            agent_plugins::prepare_local_plugin(roots.clone(), candidate.id.clone(), source)
+                .await?;
+        let record = prepared.record.clone();
+        let Some(_maintenance) = state.conversation_run_locks.try_package_update() else {
+            return Err("Local plugin refresh is waiting for active conversations to finish; retry when idle".into());
+        };
+        let mut summary =
+            super::local_plugin_refresh::activate_prepared_local_plugin(state, prepared).await?;
+        summary.local_source = Some(record.source);
+        super::skills_files_mcp::refresh_mcp_servers(state).await?;
+        refresh_plugin_automation_hooks(state).await?;
+        state
+            .events
+            .emit(
+                "agent-plugins-changed",
+                serde_json::json!({"id": summary.id}),
+            )
+            .map_err(|error| error.to_string())?;
+        return Ok(summary);
+    }
     let progress = install_reporter(state);
-    let summary = agent_plugins::install_plugin_with_progress(
-        source.into(),
-        roots.packages,
-        roots.data,
+    let mut summary = agent_plugins::install_plugin_with_progress(
+        source_path.clone(),
+        roots.packages.clone(),
+        roots.data.clone(),
         progress.clone(),
     )
     .await?;
+    let digest = agent_plugins::local_plugin_digest(&roots.packages.join(&summary.id))?;
+    agent_plugins::save_local_plugin_source(
+        &roots.data,
+        &summary.id,
+        &agent_plugins::LocalPluginSource {
+            version: 1,
+            source: source_path.to_string_lossy().into(),
+            digest,
+        },
+    )?;
+    summary.local_source = Some(source_path.to_string_lossy().into());
     let plugin_id = summary.id.clone();
     progress(&plugin_id, agent_plugins::PluginInstallStage::Connecting);
     super::settings::update_config(state, move |config| {
@@ -429,7 +476,7 @@ pub async fn install_agent_plugin(
     Ok(summary)
 }
 
-async fn mutate_plugin_package<T>(
+pub(super) async fn mutate_plugin_package<T>(
     state: &AppState,
     id: &str,
     mutation: impl std::future::Future<Output = Result<T, String>>,
@@ -478,9 +525,10 @@ pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), 
     mutate_plugin_package(
         state,
         &id,
-        agent_plugins::uninstall_plugin(id.clone(), roots.packages),
+        agent_plugins::uninstall_plugin(id.clone(), roots.packages.clone()),
     )
     .await?;
+    agent_plugins::forget_local_plugin_source(&roots.data, &id)?;
     super::settings::update_config(state, move |config| {
         config.agent_plugins_enabled.remove(&removed_id);
         Ok(())
@@ -904,6 +952,7 @@ mod tests {
 
     fn installed_plugin(id: &str) -> AgentPluginSummary {
         AgentPluginSummary {
+            local_source: None,
             plugin_type: Default::default(),
             theme: None,
             configuration: None,

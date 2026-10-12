@@ -81,7 +81,12 @@ pub use chat_entry::*;
 mod agent_facade;
 pub use agent_facade::*;
 mod agent_plugins;
+mod local_plugin_refresh;
 pub use agent_plugins::*;
+pub use local_plugin_refresh::{
+    complete_local_plugin_refresh_preparation, refresh_local_agent_plugins,
+    start_local_plugin_source_watcher,
+};
 mod chat_run;
 pub use chat_run::*;
 mod scheduled_chat;

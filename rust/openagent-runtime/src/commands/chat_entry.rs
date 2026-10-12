@@ -215,7 +215,7 @@ pub(crate) struct PluginAgentOptions {
     /// The original slash input for a portable command. The package's stdout
     /// is the model prompt, while this value remains the user-visible record.
     pub(crate) display_text: Option<String>,
-    pub(crate) run_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) run_guard: Option<crate::state::ConversationRunGuard>,
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
 }
 
@@ -599,7 +599,7 @@ pub(crate) async fn run_chat_hook_wake(
     branch_id: Option<String>,
     parent_checkpoint_id: Option<String>,
     text: String,
-    guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: crate::state::ConversationRunGuard,
     cancellation: Arc<crate::state::ChatCancellation>,
 ) -> Result<(), String> {
     let user_id = uuid::Uuid::new_v4().to_string();

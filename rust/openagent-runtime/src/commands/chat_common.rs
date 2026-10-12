@@ -1283,7 +1283,7 @@ mod draft_mention_tests {
 }
 
 pub(crate) fn emit_after_run_guard_released(
-    guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: crate::state::ConversationRunGuard,
     emit: impl FnOnce(),
 ) {
     drop(guard);
@@ -1293,16 +1293,15 @@ pub(crate) fn emit_after_run_guard_released(
 #[cfg(test)]
 mod run_guard_tests {
     use super::emit_after_run_guard_released;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn terminal_handoff_runs_after_conversation_guard_release() {
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let guard = lock.clone().lock_owned().await;
+        let locks = crate::state::ConversationRunLocks::default();
+        let guard = locks.try_acquire("terminal").await.unwrap();
 
         emit_after_run_guard_released(guard, || {
             assert!(
-                lock.clone().try_lock_owned().is_ok(),
+                locks.try_package_update().is_some(),
                 "terminal handoff must observe an available conversation lock"
             );
         });
@@ -1322,7 +1321,7 @@ pub(crate) struct ChatRunProfile {
     pub(crate) cancellation: Option<Arc<crate::state::ChatCancellation>>,
     pub(crate) parent_conv_id: Option<String>,
     pub(crate) reasoning_effort_override: Option<crate::config::ReasoningEffort>,
-    pub(crate) run_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    pub(crate) run_guard: Option<crate::state::ConversationRunGuard>,
     /// Optional package-owned control-message metadata. The package decides
     /// when a continuation is needed; the Runtime only records its message
     /// with the declared audience projection and runs the ordinary Agent turn.

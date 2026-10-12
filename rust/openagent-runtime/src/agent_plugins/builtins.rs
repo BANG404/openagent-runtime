@@ -170,6 +170,7 @@ pub fn builtin_agent_plugins() -> Vec<AgentPluginSummary> {
     builtin_plugin_registry()
         .iter()
         .map(|plugin| AgentPluginSummary {
+            local_source: None,
             plugin_type: Default::default(),
             theme: None,
             configuration: None,
