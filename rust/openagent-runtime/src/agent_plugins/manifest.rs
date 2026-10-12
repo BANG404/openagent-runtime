@@ -171,12 +171,19 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     let (plugin_type, theme) = presentation::parse_presentation(&value)?;
     let configuration = configuration::parse(&value)?;
     let conversation_observations = observations::parse(&value, configuration.as_ref())?;
+    let model_observations = observations::parse_kind(
+        &value,
+        configuration.as_ref(),
+        "model_observations",
+        "model-observations-v1",
+    )?;
     Ok(Manifest {
         plugin_type,
         theme,
         category: parse_category(&value)?,
         configuration,
         conversation_observations,
+        model_observations,
         ui_components,
         plugin_protocol,
         mcp_tool_mode: value

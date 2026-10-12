@@ -109,6 +109,7 @@ impl AgentHook for ChatLifecycleHook {
         }
 
         let run_id = ctx.run_id().to_string();
+        let (model_request_id, model_observation) = self.finish_model_observation(&event).await;
         let context = self
             .run_automation_invocation(
                 AutomationHookEvent::AfterModel,
@@ -126,6 +127,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_use_id: None,
                     tool_input: None,
                     tool_response: None,
+                    model_observation: Some(model_observation),
+                    model_request_id,
                 },
             )
             .await;
@@ -208,6 +211,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
                     tool_response: None,
+                    model_observation: None,
+                    model_request_id: None,
                 },
             )
             .await;
@@ -235,6 +240,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
                     tool_response: None,
+                    model_observation: None,
+                    model_request_id: None,
                 },
             )
             .await;
@@ -367,6 +374,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
                     tool_input: serde_json::from_str(event.args).ok(),
                     tool_response: Some(event.presentation.render()),
+                    model_observation: None,
+                    model_request_id: None,
                 },
             )
             .await;
@@ -547,6 +556,7 @@ impl AgentHook for ChatLifecycleHook {
             }
         }
         automation_context.extend(lifecycle_context);
+        let (model_request_id, model_observation) = self.begin_model_observation(&messages).await;
         automation_context.extend(
             self.run_automation_invocation(
                 AutomationHookEvent::BeforeModel,
@@ -564,6 +574,8 @@ impl AgentHook for ChatLifecycleHook {
                     tool_use_id: None,
                     tool_input: None,
                     tool_response: None,
+                    model_observation: Some(model_observation),
+                    model_request_id: Some(model_request_id),
                 },
             )
             .await

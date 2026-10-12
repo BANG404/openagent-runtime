@@ -41,6 +41,7 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
                 | "theme-v1"
                 | "integration-v1"
                 | "conversation-observations-v1"
+                | "model-observations-v1"
                 | "context-sessions-v1"
         ) {
             return Err(format!(

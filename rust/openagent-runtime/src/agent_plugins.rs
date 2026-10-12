@@ -536,6 +536,7 @@ struct Manifest {
     theme: Option<AgentPluginTheme>,
     configuration: Option<configuration::PluginConfiguration>,
     conversation_observations: Option<observations::ConversationObservations>,
+    model_observations: Option<observations::ConversationObservations>,
     ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,

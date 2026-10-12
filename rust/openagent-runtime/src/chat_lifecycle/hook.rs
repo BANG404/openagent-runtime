@@ -23,6 +23,8 @@ impl ChatLifecycleHook {
     ) -> Self {
         Self {
             execution_id: uuid::Uuid::new_v4().to_string(),
+            model_identity: None,
+            model_request_id: Arc::new(Mutex::new(None)),
             config,
             runtime_handle,
             events,
@@ -96,6 +98,7 @@ impl ChatLifecycleHook {
     }
 
     pub(crate) fn with_tool_call_protocol(mut self, agent: &crate::config::AgentConfig) -> Self {
+        self.model_identity = Some((agent.provider.clone(), agent.model.clone()));
         self.requires_provider_call_id = matches!(agent.provider.as_str(), "chatgpt" | "xai")
             || (agent.provider == "openai"
                 && agent.openai_api_mode == crate::config::OpenAiApiMode::Responses);

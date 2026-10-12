@@ -52,6 +52,10 @@ pub(crate) struct AutomationHookInvocation<'a> {
     pub tool_input: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_response: Option<String>,
+    #[serde(skip)]
+    pub model_observation: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_request_id: Option<String>,
 }
 
 fn event_name(event: AutomationHookEvent) -> &'static str {
@@ -106,6 +110,7 @@ async fn execute_hook(
     hook: AutomationHookConfig,
     payload: Arc<Vec<u8>>,
     observation: Option<Arc<serde_json::Value>>,
+    model_observation: Option<Arc<serde_json::Value>>,
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
@@ -140,6 +145,20 @@ async fn execute_hook(
                     return None;
                 };
                 // Serialize private content only for its independently consenting owner.
+                if let Some(model_observation) = model_observation.as_ref() {
+                    let owner = identity.clone();
+                    let permitted = tokio::task::spawn_blocking(move || {
+                        crate::agent_plugins::observations::permitted_kind(&owner, true)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if permitted {
+                        let mut envelope: serde_json::Value =
+                            serde_json::from_slice(&payload).ok()?;
+                        envelope["model_observation"] = model_observation.as_ref().clone();
+                        payload = Arc::new(serde_json::to_vec(&envelope).ok()?);
+                    }
+                }
                 if let Some(observation) = observation.as_ref() {
                     let owner = identity.clone();
                     let permitted = tokio::task::spawn_blocking(move || {
@@ -326,6 +345,7 @@ pub(crate) async fn run_automation_hook_messages(
         None
     };
 
+    let model_observation = invocation.model_observation.clone().map(Arc::new);
     let payload = match serde_json::to_vec(&serde_json::json!({
         "hook_event_name": event_name(event),
         "cwd": workspace.lock().await.clone(),
@@ -343,6 +363,7 @@ pub(crate) async fn run_automation_hook_messages(
             hook,
             payload.clone(),
             observation.clone(),
+            model_observation.clone(),
             config.clone(),
             workspace.clone(),
             process_sandbox.clone(),
@@ -437,6 +458,10 @@ mod tests {
             tool_use_id: None,
             tool_input: None,
             tool_response: None,
+            model_observation: Some(
+                serde_json::json!({"messages":[{"content":"private-model-body"}]}),
+            ),
+            model_request_id: Some("request-id".into()),
         })
         .expect("hook payload serializes");
         assert_eq!(payload["conversation_id"], "conversation");
@@ -446,5 +471,8 @@ mod tests {
         assert_eq!(payload["phase"], "interrupted");
         assert_eq!(payload["execution_id"], "execution");
         assert!(payload.get("prompt").is_none());
+        assert_eq!(payload["model_request_id"], "request-id");
+        assert!(payload.get("model_observation").is_none());
+        assert!(!payload.to_string().contains("private-model-body"));
     }
 }

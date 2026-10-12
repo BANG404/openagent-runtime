@@ -36,6 +36,8 @@ impl ChatLifecycleHook {
                 tool_use_id: None,
                 tool_input: None,
                 tool_response: None,
+                model_observation: None,
+                model_request_id: None,
             },
         )
         .await

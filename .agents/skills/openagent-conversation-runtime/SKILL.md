@@ -926,6 +926,7 @@ summary + tagged user replay` boundaries without emitting that shape again.
 
 Explicit public message projection follows
 [plugin-conversation-observations.md](../../../docs/plugin-conversation-observations.md).
+Per-call opt-in projection follows [model observations](../../../docs/plugin-model-observations.md).
 Ordinary hooks remain metadata-only; never copy provider or Inspector context
 into package events.
 

@@ -28,6 +28,8 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+mod model_observations;
+
 const TERMINAL_POLL_TOOL_CHOICE: ToolChoice = ToolChoice::Auto;
 
 /// Consecutive turns one run may recover after the model emitted a tool call
@@ -67,6 +69,8 @@ pub(crate) struct UnavailableToolCall {
 /// `crate::tool_approval`.
 pub(crate) struct ChatLifecycleHook {
     execution_id: String,
+    model_identity: Option<(String, String)>,
+    model_request_id: Arc<Mutex<Option<String>>>,
     config: Arc<Mutex<Config>>,
     runtime_handle: SharedRuntimeHandle,
     events: RuntimeEventEmitter,
