@@ -1,13 +1,13 @@
 ---
 name: terminal-file-tools
-description: Use rg (ripgrep), fd, bat, and sd for terminal text search, file and directory discovery, file reading, and text replacement. Check the actual execution environment and install only missing tools needed by the task, or repair PATH and platform naming issues.
+description: Use rg (ripgrep), fd, and bat for terminal text search, file and directory discovery, and file reading. Check the actual execution environment and install only missing tools needed by the task, or repair PATH and platform naming issues.
 ---
 
 # Terminal file tools
 
-Use `rg` to search text, `fd` to find files and directories, `bat` to read
-files, and `sd` for terminal text replacement when those operations are needed.
-Keep using the available file creation and editing tools for structured changes.
+Use `rg` to search text, `fd` to find files and directories, and `bat` to read
+files when those operations are needed. Keep using the available file creation
+and editing tools for writes. These commands do not replace them.
 
 ## Check the task's execution environment
 
@@ -16,9 +16,9 @@ the work. Windows, WSL distributions, containers, and SSH hosts have separate
 binaries and PATHs. Availability on the host does not establish availability
 inside a container or remote shell.
 
-- PowerShell: resolve executable paths with `Get-Command rg, fd, bat, sd
+- PowerShell: resolve executable paths with `Get-Command rg, fd, bat
   -CommandType Application -ErrorAction SilentlyContinue`.
-- POSIX shells: use `command -v` for each needed tool: `rg`, `fd`, `bat`, or `sd`.
+- POSIX shells: use `command -v rg`, `command -v fd`, and `command -v bat`.
 - Run the needed executable with `--version` to verify it works. Inspect
   `--help` when the task requires an option that may depend on its version.
 - On Debian/Ubuntu, also check `fdfind` and `batcat`. Verify them and use those
@@ -27,7 +27,7 @@ inside a container or remote shell.
 
 Check only what the task needs. A conversational answer needs no installation;
 a text search may need only `rg`. Reuse working installations without upgrading
-them or installing all four automatically.
+them or installing all three automatically.
 
 ## Install missing tools when needed
 
@@ -48,9 +48,6 @@ These are package identifiers, not a requirement to install everything:
 | Fedora dnf | `ripgrep` | `fd-find` | `bat` |
 | Arch pacman | `ripgrep` | `fd` | `bat` |
 
-For `sd`, verify the selected manager's current package listing or use its
-upstream release assets; do not guess a package identifier.
-
 For WinGet, use an exact match such as
 `winget install --id sharkdp.fd --exact --source winget`; select user scope when
 supported. With Homebrew, install only the missing package, for example
@@ -62,7 +59,6 @@ If no suitable package manager exists, use upstream release assets:
 - [ripgrep](https://github.com/BurntSushi/ripgrep/releases)
 - [fd](https://github.com/sharkdp/fd/releases)
 - [bat](https://github.com/sharkdp/bat/releases)
-- [sd](https://github.com/chmln/sd/releases)
 
 Choose an explicit release and matching OS/architecture; on Linux also check
 libc compatibility. Verify a published checksum when available. Extract the
@@ -95,9 +91,6 @@ resolve its cause before trying again.
   `--type d` as needed. Hidden and ignored entries require explicit flags too.
 - `bat --style=plain --paging=never --color=never -- <path>` reads files without
   paging or decoration. Bound large reads with `--line-range <start>:<end>`.
-- `sd --fixed-strings -- 'old text' 'new text' <path>` replaces literal text.
-  Inspect matches and the resulting diff; omit `--fixed-strings` only when a
-  regular expression is intended.
 
 Quote paths and patterns for the active shell. Briefly report installed tools,
 the execution environment, verified versions, and any PATH repair, then resume

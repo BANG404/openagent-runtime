@@ -812,15 +812,17 @@ async fn cancellation_during_retry_delay_preserves_the_failed_attempt() {
                 .await
         }
     });
-    loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
-            .await
-            .expect("runtime event timeout")
-            .expect("runtime event");
-        if event.name == "chat-retry" {
-            break;
+    // Prompt preparation can include a bounded three-second terminal probe.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("runtime event");
+            if event.name == "chat-retry" {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("retry start timeout");
     facade
         .cancel_conversation("cancel-retry-delay".to_string())
         .await
@@ -1515,7 +1517,8 @@ async fn cancellation_interrupts_an_active_model_stream() {
                 .await
         }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(1), streaming.notified())
+    // Budget prompt preparation separately from the one-second cancellation deadline.
+    tokio::time::timeout(std::time::Duration::from_secs(5), streaming.notified())
         .await
         .expect("model stream start");
     facade

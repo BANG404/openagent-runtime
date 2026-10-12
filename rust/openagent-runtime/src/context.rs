@@ -54,9 +54,9 @@ fn runtime_system_context(language: &str) -> String {
 
 fn terminal_tool_policy(is_en: bool) -> &'static str {
     if is_en {
-        "## Terminal Command Conventions\n\nYou must use the installed command-line tools for these operations:\n- `rg`: search text content\n- `fd`: find files and directories\n- `bat`: read file content\n- `sd`: replace text content\n\nQuote paths and patterns for the current shell. Verify availability in the execution environment when needed; do not assume host tools are available in WSL or a remote environment. Use file creation and editing tools for structured changes."
+        "## Terminal Command Conventions\n\nYou must use the installed command-line tools for these operations:\n- `rg`: search text content\n- `fd`: find files and directories\n- `bat`: read file content\n\nQuote paths and patterns for the current shell. Verify availability in the execution environment when needed; do not assume host tools are available in WSL or a remote environment. Use file creation and editing tools for structured changes."
     } else {
-        "## 终端命令约定\n\n强制使用已安装的命令行工具：\n- `rg`：搜索文本内容\n- `fd`：查找文件和目录\n- `bat`：查看文件内容\n- `sd`：替换文本内容\n\n按当前终端语法为路径和模式加引号。需要时确认工具在实际执行环境中可用，不要假设宿主机工具在 WSL 或远程环境中也可用。结构化修改使用文件创建和编辑工具。"
+        "## 终端命令约定\n\n强制使用已安装的命令行工具：\n- `rg`：搜索文本内容\n- `fd`：查找文件和目录\n- `bat`：查看文件内容\n\n按当前终端语法为路径和模式加引号。需要时确认工具在实际执行环境中可用，不要假设宿主机工具在 WSL 或远程环境中也可用。结构化修改使用文件创建和编辑工具。"
     }
 }
 
@@ -781,9 +781,10 @@ mod title_tests {
             );
             assert!(prompt.contains(&terminal_environment_context(&terminal, is_en)));
             assert!(policy_at < workspace_at);
-            for tool in ["rg", "fd", "bat", "sd"] {
+            for tool in ["rg", "fd", "bat"] {
                 assert!(prompt.contains(&format!("- `{tool}`")));
             }
+            assert!(!terminal_tool_policy(is_en).contains("`sd`"));
             assert!(!prompt.contains("Get-Content"));
         }
     }
