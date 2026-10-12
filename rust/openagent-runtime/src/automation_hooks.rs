@@ -103,6 +103,7 @@ fn truncate_context(mut context: String) -> String {
 async fn execute_hook(
     hook: AutomationHookConfig,
     payload: Arc<Vec<u8>>,
+    observation: Option<Arc<serde_json::Value>>,
     config: Arc<Mutex<Config>>,
     workspace: WorkspaceArc,
     process_sandbox: Option<SharedProcessSandbox>,
@@ -114,6 +115,7 @@ async fn execute_hook(
         AutomationHookAction::AgentMessage { message } => message.clone(),
         AutomationHookAction::Command { command } => {
             let started = std::time::Instant::now();
+            let mut payload = payload;
             let (plugin_policy, plugin_env) = if let Some(plugin_id) = hook.plugin_id.as_deref() {
                 let Some(roots) = plugin_roots else {
                     tracing::warn!(
@@ -135,6 +137,21 @@ async fn execute_hook(
                     );
                     return None;
                 };
+                // Serialize private content only for its independently consenting owner.
+                if let Some(observation) = observation.as_ref() {
+                    let owner = identity.clone();
+                    let permitted = tokio::task::spawn_blocking(move || {
+                        crate::agent_plugins::observations::permitted(&owner)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if permitted {
+                        let mut envelope: serde_json::Value =
+                            serde_json::from_slice(&payload).ok()?;
+                        envelope["observation"] = observation.as_ref().clone();
+                        payload = Arc::new(serde_json::to_vec(&envelope).ok()?);
+                    }
+                }
                 (
                     Some(launch.resolve(&identity)),
                     crate::agent_plugins::plugin_child_environment(
@@ -279,6 +296,7 @@ pub(crate) async fn run_automation_hook_messages(
     process_sandbox: Option<SharedProcessSandbox>,
     event: AutomationHookEvent,
     invocation: AutomationHookInvocation<'_>,
+    observation: Option<serde_json::Value>,
     plugin_roots: Option<&AgentPluginRoots>,
     runtime_handle: Option<&crate::state::SharedRuntimeHandle>,
 ) -> Vec<AutomationHookMessage> {
@@ -317,10 +335,12 @@ pub(crate) async fn run_automation_hook_messages(
             return Vec::new();
         }
     };
+    let observation = observation.map(Arc::new);
     join_all(hooks.into_iter().map(|hook| {
         execute_hook(
             hook,
             payload.clone(),
+            observation.clone(),
             config.clone(),
             workspace.clone(),
             process_sandbox.clone(),
@@ -349,6 +369,7 @@ pub(crate) async fn run_automation_hooks(
         process_sandbox,
         event,
         invocation,
+        None,
         None,
         None,
     )

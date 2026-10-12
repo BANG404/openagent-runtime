@@ -533,6 +533,7 @@ struct Manifest {
     plugin_type: AgentPluginType,
     theme: Option<AgentPluginTheme>,
     configuration: Option<configuration::PluginConfiguration>,
+    conversation_observations: Option<observations::ConversationObservations>,
     ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
     plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
     mcp_tool_mode: McpToolMode,
@@ -709,6 +710,7 @@ pub use builtins::{
 };
 pub mod configuration;
 mod loader;
+pub(crate) mod observations;
 use loader::*;
 pub use loader::{
     automation_hooks_from_installed_plugins, installed_plugin_message_policy,

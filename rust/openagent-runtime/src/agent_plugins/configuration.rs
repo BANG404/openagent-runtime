@@ -258,6 +258,14 @@ fn load(data_root: &Path, plugin_id: &str) -> Result<StoredConfiguration, String
     }
     Ok(stored)
 }
+pub(super) fn explicit_boolean(
+    data_root: &Path,
+    plugin_id: &str,
+    key: &str,
+) -> Result<bool, String> {
+    Ok(load(data_root, plugin_id)?.values.get(key) == Some(&Value::Bool(true)))
+}
+
 fn effective(
     schema: &PluginConfiguration,
     stored: &StoredConfiguration,

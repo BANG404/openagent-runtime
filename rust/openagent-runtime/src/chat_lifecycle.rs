@@ -190,6 +190,7 @@ struct DurableTurnOutput {
 
 mod compaction;
 mod hook;
+mod observations;
 mod persistence;
 mod requests;
 mod retry;

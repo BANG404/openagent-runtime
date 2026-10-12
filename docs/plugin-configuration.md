@@ -2,7 +2,8 @@
 
 The Runtime validates `extensions.openagent.configuration` (version 1) and
 requires `configuration-v1` in `compatibility.features`. Recognized features
-are `configuration-v1` and `plugin-oauth-v1`; unknown features fail admission.
+include `configuration-v1` and `plugin-oauth-v1`; unknown features fail admission.
+Explicit message consent follows [conversation observations](plugin-conversation-observations.md).
 Existing protocol-1 packages without features keep their previous behavior.
 Older Runtimes reject new feature declarations instead of silently omitting setup.
 

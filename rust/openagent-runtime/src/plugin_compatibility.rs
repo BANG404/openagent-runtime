@@ -36,7 +36,11 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
     for feature in &parsed.features {
         if !matches!(
             feature.as_str(),
-            "configuration-v1" | "plugin-oauth-v1" | "theme-v1" | "integration-v1"
+            "configuration-v1"
+                | "plugin-oauth-v1"
+                | "theme-v1"
+                | "integration-v1"
+                | "conversation-observations-v1"
         ) {
             return Err(format!(
                 "Plugin requires unsupported Runtime feature '{feature}'"

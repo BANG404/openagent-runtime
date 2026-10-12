@@ -919,6 +919,11 @@ summary + tagged user replay` boundaries without emitting that shape again.
 
 ## Lifecycle automation
 
+Explicit public message projection follows
+[plugin-conversation-observations.md](../../../docs/plugin-conversation-observations.md).
+Ordinary hooks remain metadata-only; never copy provider or Inspector context
+into package events.
+
 For the generic wake tool and process/child conditions, read
 [conversation-hooks.md](references/conversation-hooks.md).
 

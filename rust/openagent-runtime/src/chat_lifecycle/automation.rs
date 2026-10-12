@@ -52,6 +52,14 @@ impl ChatLifecycleHook {
             self.process_sandbox.clone(),
             event,
             invocation,
+            if event == AutomationHookEvent::Stop {
+                match self.checkpoint_writer.as_ref() {
+                    Some(writer) => Some(writer.conversation_observation().await),
+                    None => None,
+                }
+            } else {
+                None
+            },
             self.plugin_roots.as_ref(),
             Some(&self.runtime_handle),
         )
