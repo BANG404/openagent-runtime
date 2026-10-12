@@ -383,6 +383,17 @@ state transition over reconciliation or reconstruction heuristics.
   polling tool's instruction rather than in a narrowed tool set.
 - Keep the original system prompt as provider preamble/debug data, not a
   checkpoint message. Ignore provider-echoed system preambles on finalization.
+- The fixed system prefix requires `rg` for text search, `fd` for path discovery,
+  `bat` for file reading, and `sd` for terminal text replacement, in both locales
+  and independently of skill visibility. Skill discovery must use the same
+  reading convention. Structured file changes retain the file editing tools.
+  Contextual terminal metadata uses the same default shell selection and command
+  builder as `exec_command`: PowerShell (`pwsh` before `powershell`) on local
+  Windows, Bash inside WSL and on other platforms. Measure the version in that
+  execution environment with a hidden, noninteractive, three-second probe;
+  missing executables, failed commands, malformed output or timeouts produce
+  an explicit unknown version without preventing prompt assembly. Never report
+  the OS version as the shell version or inject arbitrary startup output.
 - Capture the submitting user's local date and UTC offset in provider-only
   metadata on every user message. Persist it as `CheckpointMessage.metadata`
   so retries and interrupt resumes reuse the send-time environment; restore it

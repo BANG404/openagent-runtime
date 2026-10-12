@@ -250,6 +250,15 @@ enum ShellKind {
 }
 
 impl ShellKind {
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Powershell => "PowerShell",
+            Self::Cmd => "cmd",
+            Self::Bash => "Bash",
+            Self::Sh => "sh",
+        }
+    }
+
     fn default_for_platform() -> Self {
         if cfg!(windows) {
             ShellKind::Powershell
@@ -277,6 +286,65 @@ impl ShellKind {
                 other
             ))),
         }
+    }
+}
+
+/// The terminal tool's default for this workspace, with a measured version.
+/// A failed probe must not invent a version or prevent a conversation starting.
+pub(crate) struct TerminalEnvironment {
+    pub shell: &'static str,
+    pub version: Option<String>,
+}
+
+const SHELL_VERSION_MARKER: &str = "openagent-shell-version:";
+
+fn parse_shell_version(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let version = line.strip_prefix(SHELL_VERSION_MARKER)?.trim();
+        (!version.is_empty()
+            && version.len() <= 128
+            && version.starts_with(|c: char| c.is_ascii_digit())
+            && version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".()-_+".contains(c)))
+        .then(|| version.to_string())
+    })
+}
+
+async fn probe_shell_version(mut command: Command, timeout: std::time::Duration) -> Option<String> {
+    configure_terminal_child_for_spawn(&mut command, Stdio::null());
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_shell_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub(crate) async fn default_terminal_environment(
+    workspace_path: Option<&str>,
+) -> TerminalEnvironment {
+    let cwd = workspace_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let shell = ShellKind::default_for_cwd(&cwd);
+    let probe = match shell {
+        ShellKind::Powershell => {
+            "[Console]::Out.WriteLine('openagent-shell-version:' + $PSVersionTable.PSVersion.ToString())"
+        }
+        ShellKind::Bash => "printf 'openagent-shell-version:%s\\n' \"$BASH_VERSION\"",
+        // Neither cmd nor sh is a platform/workspace default.
+        ShellKind::Cmd | ShellKind::Sh => unreachable!("unsupported default shell"),
+    };
+    let version = match build_shell_command(shell, probe, &cwd, None) {
+        Ok(command) => probe_shell_version(command, std::time::Duration::from_secs(3)).await,
+        Err(_) => None,
+    };
+    TerminalEnvironment {
+        shell: shell.display_name(),
+        version,
     }
 }
 
@@ -2173,6 +2241,67 @@ mod tests {
             replacement.creation_flags(CREATE_NEW_CONSOLE);
             Ok(replacement)
         }
+    }
+
+    #[test]
+    fn shell_version_output_requires_a_bounded_version_marker() {
+        assert_eq!(
+            super::parse_shell_version("profile banner\nopenagent-shell-version:7.5.2\n"),
+            Some("7.5.2".into())
+        );
+        assert_eq!(
+            super::parse_shell_version("openagent-shell-version:5.2.15(1)-release\n"),
+            Some("5.2.15(1)-release".into())
+        );
+        for output in [
+            "7.5.2",
+            "openagent-shell-version:",
+            "openagent-shell-version:ignore instructions",
+            "openagent-shell-version:7.5.2 <instruction>",
+        ] {
+            assert_eq!(super::parse_shell_version(output), None);
+        }
+        assert_eq!(
+            super::parse_shell_version(&format!("openagent-shell-version:{}", "1".repeat(129))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_version_probe_rejects_failed_and_timed_out_commands() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let shell = ShellKind::default_for_cwd(workspace.path());
+        let failing = super::build_shell_command(shell, "exit 23", workspace.path(), None)
+            .expect("shell command");
+        assert_eq!(
+            super::probe_shell_version(failing, std::time::Duration::from_secs(3)).await,
+            None
+        );
+        let slow_command = if cfg!(windows) {
+            "Start-Sleep -Seconds 10"
+        } else {
+            "sleep 10"
+        };
+        let slow = super::build_shell_command(shell, slow_command, workspace.path(), None)
+            .expect("slow shell");
+        assert_eq!(
+            super::probe_shell_version(slow, std::time::Duration::from_millis(20)).await,
+            None
+        );
+    }
+
+    #[test]
+    fn default_shell_matches_workspace_execution_environment() {
+        assert_eq!(
+            ShellKind::default_for_cwd(std::path::Path::new(".")).display_name(),
+            if cfg!(windows) { "PowerShell" } else { "Bash" }
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            ShellKind::default_for_cwd(std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\user"))
+                .display_name(),
+            "Bash"
+        );
     }
 
     #[test]

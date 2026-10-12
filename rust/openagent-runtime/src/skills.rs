@@ -305,9 +305,9 @@ pub fn format_skills_for_prompt(
         "\n\n专业、复杂或深入任务存在实质性的能力或工作流缺口时，查看 `find-skills` 并主动寻找合适技能。仓库专用技能优先安装到项目作用域，可复用能力可安装到全局作用域；审查第三方内容，用户尚未授权时征得安装同意。"
     };
     let instructions = if is_en {
-        "## Available Skills\n\nThe directories below list the names and counts of skills available to this conversation. Discover them progressively: choose candidates by name, use `exec_command` to inspect only their SKILL.md frontmatter for descriptions, then read the complete instructions of relevant skills and only the referenced resources needed for the task. Each skill is at <directory>/<skill subdirectory>/SKILL.md; the subdirectory equals its name unless indicated. Use only listed skills; counts reflect the active role's visibility. Quote paths and use `Get-Content -LiteralPath` in PowerShell."
+        "## Available Skills\n\nThe directories below list the names and counts of skills available to this conversation. Discover them progressively: choose candidates by name, use `exec_command` to inspect only their SKILL.md frontmatter for descriptions, then read the complete instructions of relevant skills and only the referenced resources needed for the task. Each skill is at <directory>/<skill subdirectory>/SKILL.md; the subdirectory equals its name unless indicated. Use only listed skills; counts reflect the active role's visibility. Quote paths for the current shell and read files with `bat --paging=never`."
     } else {
-        "## 可用 Skills\n\n以下目录列出本对话可用技能的名称和数量。请渐进式了解：先根据名称选择候选，用 `exec_command` 只查看候选 SKILL.md 的 YAML 头部以了解描述，再读取相关技能的完整指令，仅按任务需要查看引用资源。技能文件位于 <目录>/<技能子目录>/SKILL.md，未特别注明时子目录与名称相同。仅使用列出的技能，数量已按当前角色的可见范围计算。路径需加引号，PowerShell 使用 `Get-Content -LiteralPath`。"
+        "## 可用 Skills\n\n以下目录列出本对话可用技能的名称和数量。请渐进式了解：先根据名称选择候选，用 `exec_command` 只查看候选 SKILL.md 的 YAML 头部以了解描述，再读取相关技能的完整指令，仅按任务需要查看引用资源。技能文件位于 <目录>/<技能子目录>/SKILL.md，未特别注明时子目录与名称相同。仅使用列出的技能，数量已按当前角色的可见范围计算。按当前终端语法为路径加引号，使用 `bat --paging=never` 查看文件。"
     };
     format!("{instructions}{discovery}\n\n{}", sections.join("\n\n"))
 }
@@ -495,7 +495,8 @@ mod tests {
             }));
             assert!(!prompt.contains("documents description"));
             assert!(!prompt.contains("get_skill_descriptions"));
-            assert!(prompt.contains("-LiteralPath"));
+            assert!(prompt.contains("bat --paging=never"));
+            assert!(!prompt.contains("Get-Content"));
         }
     }
 

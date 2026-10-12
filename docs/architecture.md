@@ -466,7 +466,7 @@ desktop access.
   entrypoints under `~/.agents/skills/` without replacing existing user content.
   The bundled [terminal file tools skill](../rust/static/skills/terminal-file-tools/SKILL.md)
   owns task-driven availability checks and installation guidance for `rg`, `fd`,
-  and `bat`; bootstrap installs instructions, not command binaries. Both defaults
+  `bat`, and `sd`; bootstrap installs instructions, not command binaries. Both defaults
   use ordinary global discovery and remain subject to role skill associations.
 - Tool approval and runtime permissions are independent. Approval is `manual`,
   flash-model `auto`, or `off`; it never selects a confinement boundary. Auto
