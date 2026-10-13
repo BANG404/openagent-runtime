@@ -15,5 +15,7 @@ does not load provider configuration or credentials, attachment bytes, unrelated
 conversations or child conversations. Attachment locators remain in checkpoints.
 An active run yields the durable snapshot as of the read transaction; future
 output requires another export. This is a diagnostic artifact, not a restore backup.
-Keep its content out of ordinary application logs and remote telemetry. The host
+Keep its content out of ordinary application logs and remote telemetry. Explicit
+Help problem reports may attach this snapshot only when the user enables the
+trace option and confirms upload; see [support reports](support-reports.md). The host
 owns saving the returned UTF-8 text locally through its native download capability.

@@ -31,6 +31,14 @@ pub(super) async fn desktop_product_operation(
                 crate::commands::report_frontend_diagnostic(&event_name, &component, &error_kind);
                 Ok(Value::Null)
             }
+            "submit_problem_report" => {
+                let description = desktop_operation_arg(&request.args, "description")?;
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(
+                    crate::commands::submit_problem_report(runtime_state, description, conv_id)
+                        .await?,
+                )
+            }
             "resolve_agent_input" => {
                 let text = desktop_operation_arg(&request.args, "text")?;
                 let resolved =

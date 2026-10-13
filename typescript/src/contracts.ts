@@ -324,6 +324,10 @@ export interface DesktopProductCommandMap {
   get_active_branch_tip: { request: { convId: string }; response: string | null };
   delete_conversation: { request: { convId: string }; response: void };
   export_conversation_trace: { request: { convId: string }; response: string };
+  submit_problem_report: {
+    request: { description: string; convId: string | null };
+    response: { reportId: string };
+  };
   get_task_traces: { request: Record<string, never>; response: unknown };
   debug_disconnect_model_requests: {
     request: Record<string, never>;
@@ -647,6 +651,7 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "get_active_branch_tip",
   "delete_conversation",
   "export_conversation_trace",
+  "submit_problem_report",
   "get_task_traces",
   "debug_disconnect_model_requests",
   "debug_create_context_compaction_diagnostic",

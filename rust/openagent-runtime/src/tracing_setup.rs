@@ -16,7 +16,7 @@ use tracing::{Event, Subscriber};
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::{
-    filter::{filter_fn, LevelFilter, Targets},
+    filter::{dynamic_filter_fn, LevelFilter, Targets},
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
     layer::SubscriberExt,
     registry::LookupSpan,
@@ -120,11 +120,13 @@ pub fn init_tracing_with_service_version(service_version: &str) {
             )
     });
     let remote_logs_layer = logger_provider.as_ref().map(|provider| {
-        OpenTelemetryTracingBridge::new(provider).with_filter(filter_fn(|metadata| {
-            metadata.is_event()
-                && metadata.target() == DIAGNOSTIC_TARGET
-                && DIAGNOSTIC_LOG_COLLECTION_ENABLED.load(Ordering::Relaxed)
-        }))
+        OpenTelemetryTracingBridge::new(provider).with_filter(dynamic_filter_fn(
+            |metadata, _context| {
+                metadata.is_event()
+                    && metadata.target() == DIAGNOSTIC_TARGET
+                    && DIAGNOSTIC_LOG_COLLECTION_ENABLED.load(Ordering::Relaxed)
+            },
+        ))
     });
     let local_layer = local_writer.map(|writer| {
         tracing_subscriber::fmt::layer()
@@ -248,15 +250,22 @@ fn build_log_exporter(
 ) -> Result<LogExporter, Box<dyn std::error::Error>> {
     let mut headers = HashMap::new();
     headers.insert("authorization".to_string(), format!("Bearer {token}"));
-    Ok(LogExporter::builder()
-        .with_http()
-        .with_http_client(reqwest::blocking::Client::new())
-        .with_endpoint(endpoint)
-        .with_headers(headers)
-        .build()?)
+    // Reqwest's blocking client also creates a runtime during construction.
+    // Desktop startup runs inside Tokio; construct it outside that context.
+    let exporter = std::thread::spawn(move || {
+        LogExporter::builder()
+            .with_http()
+            .with_http_client(reqwest::blocking::Client::new())
+            .with_endpoint(endpoint)
+            .with_headers(headers)
+            .build()
+    })
+    .join()
+    .map_err(|_| "diagnostic HTTP client initialization failed")??;
+    Ok(exporter)
 }
 
-fn log_ingest_token() -> Option<String> {
+pub(crate) fn log_ingest_token() -> Option<String> {
     std::env::var("OPENAGENT_LOGS_INGEST_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty())
@@ -397,6 +406,19 @@ mod tests {
         assert!(diagnostic_log_collection_enabled());
     }
 
+    #[tokio::test]
+    async fn diagnostic_log_exporter_initializes_inside_async_runtime() {
+        let exporter = build_log_exporter(
+            "http://127.0.0.1:9/v1/logs".to_string(),
+            "test-ingest-token",
+        )
+        .expect("initialize diagnostic exporter during asynchronous startup");
+        let provider = SdkLoggerProvider::builder()
+            .with_batch_exporter(exporter)
+            .build();
+        provider.shutdown().expect("stop empty diagnostic exporter");
+    }
+
     #[test]
     fn diagnostic_log_exporter_runs_on_the_batch_processor_thread() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test log collector");
@@ -440,10 +462,16 @@ mod tests {
         let provider = SdkLoggerProvider::builder()
             .with_batch_exporter(exporter)
             .build();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let event_enabled = enabled.clone();
         let subscriber = tracing_subscriber::registry().with(
-            OpenTelemetryTracingBridge::new(&provider).with_filter(filter_fn(|metadata| {
-                metadata.is_event() && metadata.target() == DIAGNOSTIC_TARGET
-            })),
+            OpenTelemetryTracingBridge::new(&provider).with_filter(dynamic_filter_fn(
+                move |metadata, _context| {
+                    metadata.is_event()
+                        && metadata.target() == DIAGNOSTIC_TARGET
+                        && event_enabled.load(Ordering::Relaxed)
+                },
+            )),
         );
         tracing::subscriber::with_default(subscriber, || {
             let span = tracing::info_span!("agent_run", prompt = "SECRET_PROMPT");
@@ -457,6 +485,18 @@ mod tests {
                 "SECRET_EVENT",
                 "SECRET_WORKSPACE",
                 "SECRET_ERROR",
+            );
+            enabled.store(false, Ordering::Relaxed);
+            crate::commands::report_frontend_diagnostic(
+                "frontend_uncaught_error",
+                "window",
+                "RangeError",
+            );
+            enabled.store(true, Ordering::Relaxed);
+            crate::commands::report_frontend_diagnostic(
+                "frontend_uncaught_error",
+                "window",
+                "SyntaxError",
             );
             tracing::error!(target: "rig", "SECRET_MODEL_OUTPUT");
         });
@@ -480,5 +520,7 @@ mod tests {
             );
         }
         assert!(!output.contains("SECRET_"));
+        assert!(!output.contains("RangeError"));
+        assert!(output.contains("SyntaxError"));
     }
 }

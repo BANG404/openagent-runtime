@@ -110,9 +110,11 @@ exporter with other Runtime diagnostics. Desktop adapters must forward the event
 instead of recording it only through host-local tracing. The endpoint
 defaults to `https://openagentlogs.ibat.ac.cn/v1/logs` and can be overridden with
 `OPENAGENT_LOGS_ENDPOINT` for controlled deployments. The diagnostics exporter
-must receive an explicit blocking HTTP client on its dedicated batch thread: Langfuse and diagnostics can
-activate async and blocking reqwest features in the same Cargo graph, in which
-case `opentelemetry-otlp` cannot auto-select a client.
+must receive an explicit blocking HTTP client on its dedicated batch thread.
+Construct that client on a plain worker thread too: initialization inside the
+server's Tokio startup context can panic before any export. Langfuse and
+diagnostics activate async and blocking reqwest features in the same Cargo
+graph, so `opentelemetry-otlp` cannot auto-select the client.
 
 Run standalone SDK checks from the repository root:
 
@@ -125,3 +127,12 @@ bun scripts/test-agent-runtime-model.mjs --base origin/main
 The real-model command runs only when `rust/openagent-runtime/` changed and
 requires `OPENAGENT_TEST_MODEL` plus local provider credentials. It otherwise
 prints an explicit skip without making a provider request.
+
+
+Explicit Help problem reports use the separate `submit_problem_report` operation
+and write-only support receiver. They require an intentional upload and a
+separate opt-in for the complete current-conversation trace; they do not pass
+through or depend on automatic diagnostic logging. See
+[Support reports](../../docs/support-reports.md). The diagnostic collection
+preference uses a dynamic per-event tracing filter so disabling or re-enabling
+it applies immediately even to previously registered event callsites.

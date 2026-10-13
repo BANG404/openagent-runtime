@@ -23,3 +23,22 @@ test("frontend diagnostics enter the Runtime product transport", async () => {
     } },
   }]);
 });
+
+test("explicit support reports carry only the selected conversation ID to Runtime", async () => {
+  const bodies: unknown[] = [];
+  const client = new OpenAgentClient(new HttpTransport({
+    baseUrl: "https://openagent.runtime",
+    fetch: (async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ reportId: "fixture-receipt" });
+    }) as typeof fetch,
+  }));
+  expect(isDesktopProductCommand("submit_problem_report")).toBe(true);
+  for (const convId of [null, "selected-conversation"]) {
+    expect(await client.invokeProduct("submit_problem_report", { description: "fixture", convId }))
+      .toEqual({ reportId: "fixture-receipt" });
+  }
+  expect(bodies).toEqual([null, "selected-conversation"].map((convId) => ({
+    operation: "submit_problem_report", args: { description: "fixture", convId },
+  })));
+});
