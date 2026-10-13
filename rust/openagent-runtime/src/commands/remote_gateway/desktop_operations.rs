@@ -154,6 +154,12 @@ pub(super) async fn desktop_product_operation(
                     crate::commands::delete_conversation(runtime_state, conv_id).await?,
                 )
             }
+            "export_conversation_trace" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                desktop_operation_value(
+                    crate::commands::export_conversation_trace(runtime_state, conv_id).await?,
+                )
+            }
             "get_task_traces" => {
                 desktop_operation_value(crate::commands::get_task_traces(runtime_state).await?)
             }

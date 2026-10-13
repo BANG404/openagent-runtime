@@ -118,6 +118,7 @@ mod roles;
 mod schema;
 mod search;
 mod suggestions;
+mod trace_export;
 mod usage;
 
 use attachments::*;

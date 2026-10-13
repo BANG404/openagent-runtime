@@ -5,6 +5,8 @@ description: Preserve OpenAgent conversation-runtime invariants. Use for changes
 
 # OpenAgent conversation runtime
 
+Explicit local diagnostics follow [conversation trace export](../../../docs/conversation-trace-export.md).
+
 Plugin session identity follows [content-free context sessions](../../../docs/plugin-context-sessions.md).
 Conversation run guards also hold the shared package-activity lease described in
 [local plugin refresh](../../../docs/local-plugin-refresh.md); terminal events
@@ -135,8 +137,8 @@ Terminal startup, environment refresh, overrides and approval identity follow
 - Product transcript surfaces load only the conversation-scoped chat usage
   projection needed for cache-utilization footers. Keep full task traces,
   prompts, completions, tools, and system prompts confined to Inspector
-  diagnostics; their unbounded payload must not cross the ordinary desktop
-  product-operation path.
+  diagnostics and explicit local Debug-mode trace exports; never load their
+  unbounded payload during ordinary transcript rendering.
 - Emit a bounded `chat-model-usage` runtime event from every Rig
   `ModelTurnFinished` hook when the provider reports usage. Include only the
   conversation ID, turn ordinal, and token counters so live product surfaces can

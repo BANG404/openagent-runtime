@@ -220,6 +220,22 @@ pub async fn delete_conversation(state: &AppState, conv_id: String) -> Result<()
     }
 }
 
+pub async fn export_conversation_trace(
+    state: &AppState,
+    conv_id: String,
+) -> Result<String, String> {
+    let memory = state
+        .conversation_memory
+        .lock()
+        .await
+        .clone()
+        .ok_or("Conversation storage unavailable")?;
+    memory
+        .export_conversation_trace(conv_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 pub async fn get_task_traces(state: &AppState) -> Result<Vec<TaskTrace>, String> {
     let mem = state.conversation_memory.lock().await;
     if let Some(ref cm) = *mem {
