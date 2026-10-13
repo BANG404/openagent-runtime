@@ -280,6 +280,11 @@ Terminal startup, environment refresh, overrides and approval identity follow
   host, API root, or complete endpoint back to one API root before Rig appends
   `/responses` or `/chat/completions`; keep reasoning parameters and supported
   document inputs aligned with the selected dialect.
+- OpenAI connection probes and model discovery use the same normalized API root
+  as inference, then append `/models`. A host gains `/v1`; a complete
+  `/responses`, `/chat/completions`, or `/models` URL loses its endpoint suffix
+  before the catalog suffix is appended. The selected API mode does not change
+  the catalog route. Keep other providers' native catalog paths unchanged.
 - Normalize OpenAI-compatible Responses _frames_ in the runtime's compatibility
   HTTP client before Rig decodes them, leaving every other byte of the event
   stream untouched. Rig silently skips a frame it cannot decode, and the

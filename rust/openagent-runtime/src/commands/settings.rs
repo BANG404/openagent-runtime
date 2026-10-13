@@ -562,6 +562,34 @@ mod tests {
     }
 
     #[test]
+    fn openai_model_catalog_uses_the_same_api_root_as_inference() {
+        for base_url in [
+            "https://example.com",
+            " https://example.com/v1/ ",
+            "https://example.com/v1/responses/",
+            "https://example.com/v1/chat/completions",
+            "https://example.com/v1/models",
+        ] {
+            let mut provider = provider_config("openai", base_url);
+            for mode in [
+                crate::config::OpenAiApiMode::Responses,
+                crate::config::OpenAiApiMode::ChatCompletions,
+            ] {
+                provider.openai_api_mode = mode;
+                assert_eq!(
+                    build_provider_models_url(&provider),
+                    "https://example.com/v1/models",
+                    "catalog URL for {base_url} in {mode:?}"
+                );
+            }
+        }
+        assert_eq!(
+            build_provider_models_url(&provider_config("openai", "")),
+            "https://api.openai.com/v1/models"
+        );
+    }
+
+    #[test]
     fn provider_model_urls_follow_native_dialects() {
         assert_eq!(
             build_provider_models_url(&provider_config("gemini", "")),
@@ -575,6 +603,53 @@ mod tests {
             build_provider_models_url(&provider_config("openrouter", "")),
             "https://openrouter.ai/api/v1/models"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_detection_and_fetch_request_the_normalized_catalog_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-key");
+                axum::Json(serde_json::json!({"data": [{"id": "catalog-model"}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let storage = tempfile::tempdir().unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .sqlite_store(storage.path())
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        for suffix in [
+            "",
+            "/v1/",
+            "/v1/responses",
+            "/v1/chat/completions/",
+            "/v1/models",
+        ] {
+            let provider = provider_config("openai", &format!("{base}{suffix}"));
+            let result = test_provider_connection(
+                &runtime,
+                ProviderProbeRequest {
+                    provider: provider.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(result.ok);
+            assert_eq!(result.models, ["catalog-model"]);
+            assert_eq!(
+                fetch_provider_models(&runtime, ProviderProbeRequest { provider })
+                    .await
+                    .unwrap(),
+                ["catalog-model"]
+            );
+        }
+        server.abort();
     }
 
     #[test]
@@ -606,6 +681,10 @@ fn provider_base_url(provider: &ProviderConfig) -> String {
 pub(super) fn build_provider_models_url(provider: &ProviderConfig) -> String {
     let base = provider_base_url(provider);
     match provider.provider.as_str() {
+        "openai" => format!(
+            "{}/models",
+            crate::config::normalize_openai_base_url(&provider.base_url)
+        ),
         "anthropic" if base.ends_with("/v1") => format!("{base}/models"),
         "anthropic" => format!("{base}/v1/models"),
         "gemini" if base.ends_with("/v1beta") => format!("{base}/models"),
