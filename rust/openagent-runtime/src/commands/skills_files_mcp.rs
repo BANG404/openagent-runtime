@@ -321,12 +321,38 @@ pub async fn get_mcp_servers(state: &AppState) -> Result<Vec<McpServerConfig>, S
     Ok(state.config.lock().await.mcp.servers.clone())
 }
 
-async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
+async fn reload_mcp_tool_servers(
+    state: &AppState,
+    config: &Config,
+    source: &'static str,
+    changed_fields: &[String],
+) {
+    let refresh_id = uuid::Uuid::new_v4().to_string();
+    let started = std::time::Instant::now();
+    let active_conversations = state.conversation_run_locks.active_conversations().await;
+    tracing::info!(
+        %refresh_id, source, ?changed_fields, ?active_conversations,
+        active_run_count = active_conversations.len(),
+        "MCP refresh requested"
+    );
     let mut connection_handles = state.mcp_join_handles.lock().await;
+    let registry_wait_ms = started.elapsed().as_millis() as u64;
     let old_handles: Vec<_> = connection_handles.drain(..).collect();
+    if !active_conversations.is_empty() {
+        tracing::warn!(
+            %refresh_id, source, ?active_conversations,
+            old_connection_count = old_handles.len(),
+            "MCP refresh is replacing connections while conversations are active"
+        );
+    }
     for handle in old_handles {
+        tracing::info!(
+            %refresh_id, source, server_id = handle.server_id(),
+            connection_id = handle.connection_id(),
+            "MCP refresh retiring connection"
+        );
         if let Err(error) = handle.shutdown().await {
-            tracing::error!(%error, "MCP process shutdown failed");
+            tracing::error!(%refresh_id, source, %error, "MCP process shutdown failed");
         }
     }
 
@@ -369,6 +395,19 @@ async fn reload_mcp_tool_servers(state: &AppState, config: &Config) {
                 .with_mount_registry(&state.plugin_mcp_mounts)
         })
         .collect();
+    for handle in connection_handles.iter() {
+        tracing::info!(
+            %refresh_id, source, server_id = handle.server_id(),
+            connection_id = handle.connection_id(),
+            "MCP refresh starting connection"
+        );
+    }
+    tracing::info!(
+        %refresh_id, source, registry_wait_ms,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        new_connection_count = connection_handles.len(),
+        "MCP refresh connections scheduled"
+    );
 }
 
 /// Point a reserved product capability entry at the executable its installed
@@ -524,7 +563,7 @@ pub async fn save_mcp_servers(
         Ok(())
     })
     .await?;
-    reload_mcp_tool_servers(&state, &config).await;
+    reload_mcp_tool_servers(state, &config, "mcp_settings_save", &["mcp".into()]).await;
     super::memory_drafts_agents::spawn_mcp_catalog_refresh(
         state.runtime_handle.clone(),
         state.model_backends.clone(),
@@ -760,9 +799,17 @@ pub async fn update_mcp_app_model_context(
     Ok(())
 }
 
-pub async fn refresh_mcp_servers(state: &AppState) -> Result<(), String> {
+pub async fn refresh_mcp_servers(state: &AppState, source: &'static str) -> Result<(), String> {
+    refresh_mcp_servers_with_context(state, source, &[]).await
+}
+
+pub(super) async fn refresh_mcp_servers_with_context(
+    state: &AppState,
+    source: &'static str,
+    changed_fields: &[String],
+) -> Result<(), String> {
     let config = state.config.lock().await.clone();
-    reload_mcp_tool_servers(&state, &config).await;
+    reload_mcp_tool_servers(state, &config, source, changed_fields).await;
     super::memory_drafts_agents::spawn_mcp_catalog_refresh(
         state.runtime_handle.clone(),
         state.model_backends.clone(),

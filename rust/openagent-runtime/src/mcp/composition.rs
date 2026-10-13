@@ -145,6 +145,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                 None,
                 false,
                 ToolProxyContext::Mcp {
+                    connection_id: connection.connection_id.clone(),
                     locale_config: connection.tool_source.locale_config.clone(),
                     mount_gate: connection.tool_source.mount_gate.clone(),
                     server_id: connection.server_id.clone(),

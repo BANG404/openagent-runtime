@@ -75,7 +75,7 @@ pub async fn save_agent_plugin_configuration(
         crate::mcp_oauth::revoke_authorization(&crate::config::config_dir(), &connector).await?;
     }
     refresh_plugin_automation_hooks(state).await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_configuration_save").await?;
     Ok(status)
 }
 
@@ -137,7 +137,7 @@ pub async fn revoke_agent_plugin_oauth(
 ) -> Result<(), String> {
     let server = installed_http_server(state, &plugin_id, &server_name, false).await?;
     crate::mcp_oauth::revoke_authorization(&crate::config::config_dir(), &server.id).await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_oauth_revoke").await
 }
 
 pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
@@ -263,7 +263,7 @@ pub async fn install_marketplace_agent_plugin(
         Ok(())
     })
     .await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_marketplace_install").await?;
     refresh_plugin_automation_hooks(state).await?;
     progress(&summary.id, agent_plugins::PluginInstallStage::Complete);
     Ok(summary)
@@ -403,7 +403,7 @@ pub async fn update_agent_plugin(
     .await?;
     let summary =
         mutate_plugin_package(state, &id, agent_plugins::activate_plugin_update(prepared)).await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_update").await?;
     refresh_plugin_automation_hooks(state).await?;
     Ok(summary)
 }
@@ -430,7 +430,7 @@ pub async fn install_agent_plugin(
         let mut summary =
             super::local_plugin_refresh::activate_prepared_local_plugin(state, prepared).await?;
         summary.local_source = Some(record.source);
-        super::skills_files_mcp::refresh_mcp_servers(state).await?;
+        super::skills_files_mcp::refresh_mcp_servers(state, "plugin_local_reinstall").await?;
         refresh_plugin_automation_hooks(state).await?;
         state
             .events
@@ -470,7 +470,7 @@ pub async fn install_agent_plugin(
         Ok(())
     })
     .await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_local_install").await?;
     refresh_plugin_automation_hooks(state).await?;
     progress(&summary.id, agent_plugins::PluginInstallStage::Complete);
     Ok(summary)
@@ -509,7 +509,10 @@ pub(super) async fn mutate_plugin_package<T>(
         Err(error) => {
             // Shutdown, download, validation or activation can fail; reconnect
             // the package that remains installed without losing the cause.
-            if let Err(recovery) = super::skills_files_mcp::refresh_mcp_servers(state).await {
+            if let Err(recovery) =
+                super::skills_files_mcp::refresh_mcp_servers(state, "plugin_mutation_recovery")
+                    .await
+            {
                 return Err(format!(
                     "{error}; failed to restore plugin connections: {recovery}"
                 ));
@@ -534,7 +537,7 @@ pub async fn uninstall_agent_plugin(state: &AppState, id: String) -> Result<(), 
         Ok(())
     })
     .await?;
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_uninstall").await?;
     refresh_plugin_automation_hooks(state).await
 }
 

@@ -77,6 +77,7 @@ async fn plugin_tool_can_reenter_the_connection_registry() {
     });
     let client = ().serve(client_io).await.unwrap();
     registry.lock().await.push(McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "plugin:fixture:fixture".into(),
         plugin_owned: true,
         tool_mode: None,
@@ -140,6 +141,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         ))
         .run();
     let connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "test-server".into(),
         plugin_owned: false,
         tool_mode: None,
@@ -272,6 +274,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         ))
         .run();
     let plugin_connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "plugin:example:tools".into(),
         plugin_owned: false,
         tool_mode: None,
@@ -330,6 +333,7 @@ async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
         ))
         .run();
     let plugin_connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "plugin:goal:goal".into(),
         plugin_owned: false,
         tool_mode: None,
@@ -380,6 +384,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         ))
         .run();
     let connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "plugin:lease:separate-server".into(),
         plugin_owned: true,
         tool_mode: Some(crate::config::McpToolMode::Direct),
@@ -481,6 +486,7 @@ async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
             ))
             .run();
         McpConnectionHandle {
+            connection_id: uuid::Uuid::new_v4().to_string(),
             server_id: server_id.into(),
             plugin_owned,
             tool_mode: None,

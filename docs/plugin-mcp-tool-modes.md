@@ -50,6 +50,31 @@ checkpoint identities. Public kit validation and templates mirror this contract.
 
 ## Runtime-session tool leases
 
+### Connection refresh diagnostics
+
+MCP refresh remains a full connection replacement. Local application JSONL logs
+record a `refresh_id`, a static `source` for each caller, changed top-level config
+field names for settings saves/file reloads, active conversation IDs, registry
+wait time and old/new connection IDs. The scheduled event means connection tasks
+were started, not that their asynchronous handshake succeeded. Per-connection
+records carry `server_id` and `connection_id`, initialization timing, tool count,
+initialization/catalog failures, shutdown timing and `disconnect_reason`:
+`shutdown_requested`, `shutdown_during_initialize`, or `transport_ended`.
+
+Settings saves (including a save with no effective change) and external config
+changes refresh unless they change presentation fields only. Other sources are
+MCP saves, explicit desktop refresh, plugin configuration/OAuth/package changes
+and local/peer plugin refresh. A refresh during active conversations logs a
+warning: existing turn proxies can retain the retired tool source even after a
+new connection succeeds. A successful handshake alone does not repair those
+proxies. Correlate the retiring connection, subsequent tool-dispatch failure and
+conversation run before diagnosing a daemon crash.
+
+These records stay in local logs, outside the remote diagnostics target. Never
+log config values, nested user map keys, command/endpoint/environment values,
+tool arguments/results, prompts or opaque reasoning. Tool-dispatch failures
+record identities and error categories only.
+
 The generic authenticated plugin bridge exposes `mcp.mount`, `mcp.unmount`,
 and `mcp.status`. A mount supplies a raw `mcp.json` server key, `mode` and integer
 `ttl_secs` in 1..86400. The Runtime validates installed ownership and live

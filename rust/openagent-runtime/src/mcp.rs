@@ -154,6 +154,7 @@ struct ReapedStdioTransport {
 }
 
 pub struct McpConnectionHandle {
+    connection_id: String,
     server_id: String,
     plugin_owned: bool,
     tool_mode: Option<McpToolMode>,
@@ -211,6 +212,10 @@ impl McpConnectionHandle {
         &self.server_id
     }
 
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+
     pub fn is_plugin_owned(&self) -> bool {
         self.plugin_owned || self.server_id.starts_with("plugin:")
     }
@@ -245,6 +250,11 @@ impl McpConnectionHandle {
     }
 
     pub async fn shutdown(mut self) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        tracing::info!(
+            server_id = %self.server_id, connection_id = %self.connection_id,
+            "MCP connection shutdown requested"
+        );
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
@@ -254,10 +264,21 @@ impl McpConnectionHandle {
             .await
             .is_err()
         {
+            tracing::warn!(
+                server_id = %self.server_id, connection_id = %self.connection_id,
+                "MCP connection shutdown timed out; aborting connection task"
+            );
             task.abort();
             let _ = task.await;
         }
-        self.process_cleanup.wait().await
+        let result = self.process_cleanup.wait().await;
+        tracing::info!(
+            server_id = %self.server_id, connection_id = %self.connection_id,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            cleanup_succeeded = result.is_ok(),
+            "MCP connection shutdown completed"
+        );
+        result
     }
 }
 
@@ -265,6 +286,7 @@ impl McpConnectionHandle {
 enum ToolProxyContext {
     BuiltIn,
     Mcp {
+        connection_id: String,
         locale_config: Option<Arc<Mutex<Config>>>,
         mount_gate: crate::plugin_mcp_lifecycle::MountGate,
         server_id: String,
@@ -273,6 +295,7 @@ enum ToolProxyContext {
 
 #[derive(Clone)]
 struct DeferredTool {
+    connection_id: String,
     mount_gate: crate::plugin_mcp_lifecycle::MountGate,
     locale_config: Option<Arc<Mutex<Config>>>,
     definition: rig::completion::ToolDefinition,

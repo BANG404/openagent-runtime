@@ -110,6 +110,7 @@ pub(super) async fn mount_deferred_tools(
                     Some(source_name.clone()),
                     true,
                     ToolProxyContext::Mcp {
+                        connection_id: tool.connection_id.clone(),
                         locale_config: tool.locale_config.clone(),
                         mount_gate: tool.mount_gate.clone(),
                         server_id: tool.server_id.clone(),
@@ -266,6 +267,7 @@ pub(super) async fn build_deferred_catalog(
             let search_text = search_text(&definition, &connection.server_id);
             let embedding = embed_text(embedding_model, &search_text).await;
             tools.push(DeferredTool {
+                connection_id: connection.connection_id.clone(),
                 mount_gate: connection.tool_source.mount_gate.clone(),
                 locale_config: connection.tool_source.locale_config.clone(),
                 definition,

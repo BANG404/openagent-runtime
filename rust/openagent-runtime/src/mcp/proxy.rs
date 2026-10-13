@@ -100,6 +100,7 @@ pub(super) fn proxy_tool_with_source_name(
                     locale_config,
                     mount_gate,
                     server_id,
+                    ..
                 } = &proxy_context
                 {
                     if !mount_gate.active() {
@@ -128,7 +129,7 @@ pub(super) fn proxy_tool_with_source_name(
                 // validation so a standard plugin can scope its own state
                 // without learning any Runtime-internal task locals.
                 if let (ToolProxyContext::Mcp { locale_config, .. }, Some(object)) =
-                    (proxy_context, arguments.as_object_mut())
+                    (&proxy_context, arguments.as_object_mut())
                 {
                     let conversation_id = crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok();
                     let branch_id = crate::tools::ACTIVE_BRANCH_ID
@@ -182,6 +183,19 @@ pub(super) fn proxy_tool_with_source_name(
                     execute.await
                 };
                 if let Some(error) = result.error().or_else(|| result.refusal()) {
+                    if let ToolProxyContext::Mcp {
+                        server_id,
+                        connection_id,
+                        ..
+                    } = &proxy_context
+                    {
+                        tracing::warn!(
+                            %server_id, %connection_id, tool_name = %exposed_name,
+                            conversation_id = ?crate::tools::ACTIVE_CONV_ID.try_with(Clone::clone).ok(),
+                            failure_kind = ?error.kind(),
+                            "MCP tool dispatch failed"
+                        );
+                    }
                     Err(error.clone())
                 } else {
                     Ok(result.output().clone())

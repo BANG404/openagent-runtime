@@ -85,6 +85,7 @@ async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
         },
     )])));
     let connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "ui-server".into(),
         plugin_owned: false,
         tool_mode: None,
@@ -129,6 +130,7 @@ async fn model_only_mcp_ui_tools_are_not_app_callable() {
             },
         )])));
         McpConnectionHandle {
+            connection_id: uuid::Uuid::new_v4().to_string(),
             server_id: "ui-server".into(),
             plugin_owned: false,
             tool_mode: None,

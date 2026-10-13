@@ -167,7 +167,7 @@ pub async fn refresh_local_agent_plugins(
         };
         match activate_prepared_local_plugin(state, prepared).await {
             Ok(_) => {
-                super::skills_files_mcp::refresh_mcp_servers(state).await?;
+                super::skills_files_mcp::refresh_mcp_servers(state, "local_plugin_refresh").await?;
                 super::agent_plugins::refresh_plugin_automation_hooks(state).await?;
                 report.updated.push(plugin_id);
             }
@@ -223,7 +223,7 @@ pub fn start_local_plugin_source_watcher(runtime: &std::sync::Arc<crate::state::
                     if changed.is_empty() {
                         observed = current;
                     } else if let Some(_maintenance) = runtime.state().conversation_run_locks.try_package_update() {
-                        if super::skills_files_mcp::refresh_mcp_servers(runtime.state()).await.is_ok() && super::agent_plugins::refresh_plugin_automation_hooks(runtime.state()).await.is_ok() {
+                        if super::skills_files_mcp::refresh_mcp_servers(runtime.state(), "local_plugin_peer_update").await.is_ok() && super::agent_plugins::refresh_plugin_automation_hooks(runtime.state()).await.is_ok() {
                             observed = current;
                             let _ = runtime.state().events.emit("agent-plugins-changed", serde_json::json!({"ids": changed}));
                         }

@@ -15,6 +15,8 @@ pub fn connect_mcp_servers(
         .iter()
         .filter(|s| s.enabled)
         .map(|cfg| {
+            let connection_id = uuid::Uuid::new_v4().to_string();
+            let task_connection_id = connection_id.clone();
             let cfg = cfg.clone();
             let launch = launch.clone();
             let server_id = cfg.id.clone();
@@ -36,6 +38,13 @@ pub fn connect_mcp_servers(
             let task_cleanup = process_cleanup.clone();
 
             let task = tokio::spawn(async move {
+                let connection_id = task_connection_id;
+                let server_id = &cfg.id;
+                let started = std::time::Instant::now();
+                tracing::info!(
+                    %connection_id, %server_id, plugin_owned = cfg.plugin_owned,
+                    transport = ?cfg.transport, "MCP connection initializing"
+                );
                 let name = cfg.name.clone();
                 // A confined plugin server that cannot start has to be as loud as
                 // the missing tools are: the agent silently loses them otherwise.
@@ -69,14 +78,37 @@ pub fn connect_mcp_servers(
                 tokio::pin!(connect);
                 let result = tokio::select! {
                     result = &mut connect => result,
-                    _ = &mut shutdown_rx => return,
+                    _ = &mut shutdown_rx => {
+                        tracing::info!(
+                            %connection_id, %server_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            disconnect_reason = "shutdown_during_initialize",
+                            "MCP connection initialization cancelled"
+                        );
+                        return;
+                    },
                 };
 
                 match result {
                     Ok(service) => {
-                        tracing::info!("[MCP] '{}' connected", name);
+                        tracing::info!(
+                            %connection_id, %server_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "[MCP] '{}' connected", name
+                        );
                         *task_peer.lock().await = Some(service.peer().clone());
-                        if let Ok(tools) = service.list_all_tools().await {
+                        let tools_result = service.list_all_tools().await;
+                        if tools_result.is_err() {
+                            tracing::warn!(
+                                %connection_id, %server_id, failure_stage = "list_tools",
+                                "MCP connection tool catalog failed"
+                            );
+                        }
+                        if let Ok(tools) = tools_result {
+                            tracing::info!(
+                                %connection_id, %server_id, tool_count = tools.len(),
+                                "MCP connection tool catalog received"
+                            );
                             let mut descriptors = task_ui_tools.lock().await;
                             for tool in tools {
                                 if let Some(resource_uri) =
@@ -119,29 +151,43 @@ pub fn connect_mcp_servers(
                         }
                         let cancellation = service.cancellation_token();
                         let mut waiting = Box::pin(service.waiting());
-                        tokio::select! {
-                            _ = &mut waiting => {}
+                        let disconnect_reason = tokio::select! {
+                            _ = &mut waiting => "transport_ended",
                             _ = &mut shutdown_rx => {
                                 cancellation.cancel();
                                 let _ = waiting.await;
+                                "shutdown_requested"
                             }
-                        }
-                        tracing::info!("[MCP] '{}' disconnected", name);
+                        };
+                        tracing::info!(
+                            %connection_id, %server_id, disconnect_reason,
+                            lifetime_ms = started.elapsed().as_millis() as u64,
+                            "[MCP] '{}' disconnected", name
+                        );
                     }
                     Err(e) if plugin_server => {
                         tracing::error!(
+                            %connection_id, %server_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            failure_stage = "initialize",
                             "[MCP] '{}' plugin server did not start, its tools are unavailable: {}",
                             name,
                             e
                         );
                     }
                     Err(e) => {
-                        tracing::warn!("[MCP] '{}' connection failed: {}", name, e);
+                        tracing::warn!(
+                            %connection_id, %server_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            failure_stage = "initialize",
+                            "[MCP] '{}' connection failed: {}", name, e
+                        );
                     }
                 }
             });
 
             McpConnectionHandle {
+                connection_id,
                 server_id,
                 plugin_owned,
                 tool_mode,

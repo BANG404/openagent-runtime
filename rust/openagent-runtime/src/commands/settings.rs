@@ -106,12 +106,25 @@ fn presentation_only_change(previous: &Config, next: &Config) -> bool {
     matches!((serde_json::to_value(&comparable), serde_json::to_value(next)), (Ok(previous), Ok(next)) if previous == next)
 }
 
+/// Report only schema-owned top-level field names, never values or user map keys.
+fn changed_config_fields(previous: &Config, next: &Config) -> Vec<String> {
+    let (Ok(serde_json::Value::Object(previous)), Ok(serde_json::Value::Object(next))) =
+        (serde_json::to_value(previous), serde_json::to_value(next))
+    else {
+        return Vec::new();
+    };
+    next.keys()
+        .filter(|key| previous.get(*key) != next.get(*key))
+        .cloned()
+        .collect()
+}
+
 pub async fn save_settings(
     state: &AppState,
     config: Config,
     base_config: Option<Config>,
 ) -> Result<Config, String> {
-    let (saved, presentation_only) = update_config(state, move |current| {
+    let (saved, (presentation_only, changed_fields)) = update_config(state, move |current| {
         let previous = current.clone();
         let mut incoming = config;
         normalize_config(&mut incoming);
@@ -122,20 +135,33 @@ pub async fn save_settings(
             }
             None => incoming,
         };
-        Ok(presentation_only_change(&previous, current))
+        Ok((
+            presentation_only_change(&previous, current),
+            changed_config_fields(&previous, current),
+        ))
     })
     .await?;
     crate::tracing_setup::set_diagnostic_log_collection_enabled(
         saved.diagnostic_log_collection_enabled,
     );
     if presentation_only {
+        tracing::info!(
+            source = "settings_save",
+            ?changed_fields,
+            "MCP refresh skipped for presentation-only configuration change"
+        );
         return Ok(saved);
     }
     super::memory_drafts_agents::spawn_mcp_catalog_refresh(
         state.runtime_handle.clone(),
         state.model_backends.clone(),
     );
-    super::skills_files_mcp::refresh_mcp_servers(state).await?;
+    super::skills_files_mcp::refresh_mcp_servers_with_context(
+        state,
+        "settings_save",
+        &changed_fields,
+    )
+    .await?;
     super::agent_plugins::refresh_plugin_automation_hooks(state).await?;
     Ok(saved)
 }
@@ -224,6 +250,10 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
         drop(_persistence);
 
         if presentation_only_change(&current, &reloaded) {
+            tracing::info!(
+                source = "config_watch", changed_fields = ?changed_config_fields(&current, &reloaded),
+                "MCP refresh skipped for presentation-only configuration change"
+            );
             let _ = runtime.state().events.emit("settings-changed", ());
             continue;
         }
@@ -232,7 +262,13 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
             runtime.state().runtime_handle.clone(),
             runtime.state().model_backends.clone(),
         );
-        if let Err(error) = super::skills_files_mcp::refresh_mcp_servers(runtime.state()).await {
+        if let Err(error) = super::skills_files_mcp::refresh_mcp_servers_with_context(
+            runtime.state(),
+            "config_watch",
+            &changed_config_fields(&current, &reloaded),
+        )
+        .await
+        {
             tracing::warn!(%error, "failed to refresh MCP servers after configuration reload");
         }
         if let Err(error) =
@@ -402,6 +438,26 @@ pub async fn get_active_conv_id(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_diagnostics_report_field_names_without_configuration_values() {
+        let previous = Config::default();
+        let mut next = previous.clone();
+        next.agent_plugins_enabled
+            .insert("private-plugin-name".into(), false);
+        next.agent_plugins_host_access
+            .insert("private-plugin-name".into(), true);
+        let fields = changed_config_fields(&previous, &next);
+        assert_eq!(
+            fields,
+            vec!["agent_plugins_enabled", "agent_plugins_host_access"]
+        );
+        let diagnostics = serde_json::to_string(&fields).unwrap();
+        assert!(!diagnostics.contains("private-plugin-name"));
+        assert!(!diagnostics.contains("false"));
+        assert!(!diagnostics.contains("true"));
+        assert!(changed_config_fields(&next, &next).is_empty());
+    }
+
     #[test]
     fn presentation_changes_preserve_connections_but_process_changes_refresh() {
         let previous = Config::default();

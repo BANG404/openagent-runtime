@@ -167,6 +167,7 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
         .lock()
         .await
         .push(McpConnectionHandle {
+            connection_id: uuid::Uuid::new_v4().to_string(),
             server_id: "fixture".into(),
             plugin_owned: false,
             tool_mode: None,

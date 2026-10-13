@@ -752,7 +752,11 @@ pub(super) async fn desktop_product_operation(
                 desktop_operation_value(crate::commands::get_mcp_oauth_status(server_id).await?)
             }
             "refresh_mcp_servers" => {
-                crate::commands::skills_files_mcp::refresh_mcp_servers(runtime_state).await?;
+                crate::commands::skills_files_mcp::refresh_mcp_servers(
+                    runtime_state,
+                    "desktop_explicit_refresh",
+                )
+                .await?;
                 desktop_operation_value(())
             }
             "call_mcp_tool" => {

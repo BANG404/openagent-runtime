@@ -69,6 +69,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         ))
         .run();
     let mut connection = McpConnectionHandle {
+        connection_id: uuid::Uuid::new_v4().to_string(),
         server_id: "plugin:relay:tools".into(),
         plugin_owned: true,
         tool_mode: Some(McpToolMode::Relay),
@@ -173,6 +174,7 @@ async fn mcp_proxy_preserves_active_context_and_live_locale_for_direct_and_defer
         (false, None),
     ] {
         let connection = McpConnectionHandle {
+            connection_id: uuid::Uuid::new_v4().to_string(),
             server_id: "context-fixture".into(),
             plugin_owned,
             tool_mode: None,
