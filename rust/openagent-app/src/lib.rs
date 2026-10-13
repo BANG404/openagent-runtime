@@ -214,6 +214,9 @@ fn ensure_development_data_root() -> anyhow::Result<()> {
 }
 
 fn bootstrap_runtime_inner(agent_server: bool) -> anyhow::Result<RuntimeBootstrap> {
+    openagent_runtime::terminal::initialize_terminal_environment()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("Failed to capture terminal launch environment")?;
     config::ensure_config_dir().context("Failed to prepare application data directory")?;
     if let Some(plan) = pending_persistence_transition()? {
         anyhow::bail!(

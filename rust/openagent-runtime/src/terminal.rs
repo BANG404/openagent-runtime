@@ -33,6 +33,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 
+mod environment;
+#[cfg(test)]
+mod environment_tests;
+pub use environment::initialize as initialize_terminal_environment;
+
+#[derive(Clone, Copy)]
+struct ShellOptions {
+    login: bool,
+    refresh_environment: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 pub type TerminalSessions = Arc<Mutex<HashMap<String, Arc<TerminalSession>>>>;
 /// Single-use approvals are scoped to the conversation and exact tool arguments.
 /// They intentionally live only in memory: restarting the app never preserves an
@@ -358,6 +373,25 @@ fn build_shell_command(
     cwd: &std::path::Path,
     env: Option<&HashMap<String, String>>,
 ) -> Result<Command, ToolCallError> {
+    build_shell_command_with_options(
+        shell,
+        command,
+        cwd,
+        env,
+        ShellOptions {
+            login: crate::wsl::parse_windows_path(cwd).is_some(),
+            refresh_environment: true,
+        },
+    )
+}
+
+fn build_shell_command_with_options(
+    shell: ShellKind,
+    command: &str,
+    cwd: &Path,
+    env: Option<&HashMap<String, String>>,
+    options: ShellOptions,
+) -> Result<Command, ToolCallError> {
     #[cfg(windows)]
     if let Some(wsl) = crate::wsl::parse_windows_path(cwd) {
         let mut cmd = Command::new("wsl.exe");
@@ -381,14 +415,11 @@ fn build_shell_command(
         }
         match shell {
             ShellKind::Powershell => {
-                cmd.args([
-                    "pwsh",
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    command,
-                ]);
+                cmd.args(["pwsh", "-NoLogo", "-NonInteractive"]);
+                if !options.login {
+                    cmd.arg("-NoProfile");
+                }
+                cmd.args(["-Command", command]);
             }
             ShellKind::Cmd => {
                 return Err(ToolCallError(
@@ -397,53 +428,115 @@ fn build_shell_command(
                 ));
             }
             ShellKind::Bash => {
-                cmd.args(["bash", "-lc", command]);
+                cmd.args(["bash", if options.login { "-lc" } else { "-c" }, command]);
             }
             ShellKind::Sh => {
-                cmd.args(["sh", "-c", command]);
+                cmd.args(["sh", if options.login { "-lc" } else { "-c" }, command]);
             }
         }
         cmd.kill_on_drop(true);
         return Ok(cmd);
     }
 
+    let refreshed = options
+        .refresh_environment
+        .then(environment::refreshed)
+        .transpose()?;
+    let path = env
+        .and_then(|env| {
+            env.iter().find(|(name, _)| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case("PATH")
+                } else {
+                    *name == "PATH"
+                }
+            })
+        })
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| {
+            refreshed
+                .as_ref()
+                .and_then(|env| {
+                    env.iter().find(|(name, _)| {
+                        if cfg!(windows) {
+                            name.to_string_lossy().eq_ignore_ascii_case("PATH")
+                        } else {
+                            *name == std::ffi::OsStr::new("PATH")
+                        }
+                    })
+                })
+                .map(|(_, value)| value.clone())
+        })
+        .or_else(|| std::env::var_os("PATH"));
+    let locate = |name: &str| which::which_in(name, path.as_deref(), cwd);
     let mut cmd = match shell {
         ShellKind::Powershell => {
-            let exe = which::which("pwsh")
-                .or_else(|_| which::which("powershell"))
+            let exe = locate("pwsh")
+                .or_else(|_| locate("powershell"))
                 .map_err(|e| ToolCallError(format!("Cannot locate PowerShell: {e}")))?;
             let mut c = Command::new(exe);
-            c.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                command,
-            ]);
+            c.args(["-NoLogo", "-NonInteractive"]);
+            if !options.login {
+                c.arg("-NoProfile");
+            }
+            c.args(["-Command", command]);
             c
         }
         ShellKind::Cmd => {
-            let mut c = Command::new("cmd");
+            let mut c = Command::new(
+                locate("cmd").map_err(|e| ToolCallError(format!("Cannot locate cmd: {e}")))?,
+            );
             c.args(["/C", command]);
             c
         }
         ShellKind::Bash => {
-            let exe = which::which("bash")
-                .map_err(|e| ToolCallError(format!("Cannot locate bash: {e}")))?;
+            let exe =
+                locate("bash").map_err(|e| ToolCallError(format!("Cannot locate bash: {e}")))?;
             let mut c = Command::new(exe);
-            c.args(["-c", command]);
+            c.args([if options.login { "-lc" } else { "-c" }, command]);
             c
         }
         ShellKind::Sh => {
-            let mut c = Command::new("sh");
-            c.args(["-c", command]);
+            let mut c = Command::new(
+                locate("sh").map_err(|e| ToolCallError(format!("Cannot locate sh: {e}")))?,
+            );
+            c.args([if options.login { "-lc" } else { "-c" }, command]);
             c
         }
     };
     cmd.current_dir(cwd);
+    if let Some(refreshed) = refreshed {
+        // Per-key removal also survives backends that serialize the ambient
+        // environment. Apply everything before sandbox preparation.
+        for (name, _) in std::env::vars_os() {
+            if !refreshed.keys().any(|candidate| {
+                candidate == &name
+                    || (cfg!(windows)
+                        && candidate
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&name.to_string_lossy()))
+            }) {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.envs(refreshed);
+    }
     if let Some(env) = env {
         for (key, value) in env {
-            cmd.env(key, value);
+            let name = cmd
+                .as_std()
+                .get_envs()
+                .map(|(name, _)| name)
+                .find(|name| {
+                    if cfg!(windows) {
+                        name.to_string_lossy().eq_ignore_ascii_case(key)
+                    } else {
+                        *name == std::ffi::OsStr::new(key)
+                    }
+                })
+                .map(std::ffi::OsStr::to_os_string)
+                .unwrap_or_else(|| key.into());
+            cmd.env(name, value);
         }
     }
     cmd.kill_on_drop(true);
@@ -531,30 +624,30 @@ async fn apply_process_sandbox(
     .map_err(|error| ToolCallError(format!("Process sandbox preparation failed: {error}")))
 }
 
-pub(crate) fn approval_key(
-    tool: &str,
-    command: &str,
-    cwd: Option<&str>,
-    shell: Option<&str>,
-) -> Option<String> {
-    let conv_id = ACTIVE_CONV_ID.try_with(|id| id.clone()).ok()?;
-    Some(approval_key_for_conversation(
-        &conv_id, tool, command, cwd, shell,
-    ))
-}
-
 pub(crate) fn approval_key_for_conversation(
     conv_id: &str,
     tool: &str,
-    command: &str,
-    cwd: Option<&str>,
-    shell: Option<&str>,
-) -> String {
-    format!(
-        "{conv_id}\u{1f}{tool}\u{1f}{command}\u{1f}{}\u{1f}{}",
-        cwd.unwrap_or("."),
-        shell.unwrap_or("")
-    )
+    arguments: &serde_json::Value,
+) -> Result<String, ToolCallError> {
+    // Normalize omitted defaults identically on initial execution and resume.
+    let mut normalized = match tool {
+        "exec_command" => serde_json::to_value(
+            serde_json::from_value::<ExecCommandArgs>(arguments.clone())
+                .map_err(|error| ToolCallError(error.to_string()))?,
+        ),
+        "terminal_exec" => serde_json::to_value(
+            serde_json::from_value::<TerminalExecArgs>(arguments.clone())
+                .map_err(|error| ToolCallError(error.to_string()))?,
+        ),
+        "terminal_start" => serde_json::to_value(
+            serde_json::from_value::<TerminalStartArgs>(arguments.clone())
+                .map_err(|error| ToolCallError(error.to_string()))?,
+        ),
+        _ => return Err(ToolCallError(format!("Unsupported terminal tool: {tool}"))),
+    }
+    .map_err(|error| ToolCallError(error.to_string()))?;
+    normalized.sort_all_objects();
+    Ok(format!("{conv_id}\u{1f}{tool}\u{1f}{normalized}"))
 }
 
 /// Return a reason when a command cannot be proven to be a workspace-local,
@@ -645,13 +738,13 @@ async fn require_terminal_approval(
     grants: &TerminalApprovalGrants,
     tool: &str,
     command: &str,
-    cwd: Option<&str>,
-    shell: Option<&str>,
+    arguments: &serde_json::Value,
     reason: &'static str,
 ) -> Result<Option<String>, ToolCallError> {
-    let Some(key) = approval_key(tool, command, cwd, shell) else {
+    let Ok(conv_id) = ACTIVE_CONV_ID.try_with(|id| id.clone()) else {
         return Err(ToolCallError(format!("Terminal command requires approval: {reason}. It cannot run outside an interactive chat.")));
     };
+    let key = approval_key_for_conversation(&conv_id, tool, arguments)?;
     if grants.lock().await.remove(&key) {
         return Ok(None);
     }
@@ -663,12 +756,7 @@ async fn require_terminal_approval(
     match approval_mode {
         ApprovalMode::Off => return Ok(None),
         ApprovalMode::Auto => {
-            let args = if tool == "exec_command" {
-                serde_json::json!({ "cmd": command, "workdir": cwd, "shell": shell })
-            } else {
-                serde_json::json!({ "command": command, "cwd": cwd, "shell": shell })
-            }
-            .to_string();
+            let args = arguments.to_string();
             match crate::tool_approval::classify_with_flash(&classifier_config, tool, &args).await {
                 crate::tool_approval::ApprovalDecision::Allow => return Ok(None),
                 crate::tool_approval::ApprovalDecision::Deny(reason) => {
@@ -892,7 +980,7 @@ pub(crate) async fn run_automation_command(
 
 // ─── terminal_exec (foreground) ──────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct TerminalExecArgs {
     pub command: String,
     #[serde(default)]
@@ -905,6 +993,10 @@ pub struct TerminalExecArgs {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default = "default_true")]
+    pub login: bool,
+    #[serde(default = "default_true")]
+    pub refresh_environment: bool,
 }
 
 #[derive(Serialize)]
@@ -945,7 +1037,9 @@ impl Tool for TerminalExecTool {
                 "cwd": { "type": "string", "description": "Working directory (relative to workspace, default: workspace root)." },
                 "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"], "description": "Shell to execute under. Defaults: bash in WSL, powershell in local Windows workspaces, bash on other platforms." },
                 "timeout_secs": { "type": "integer", "description": "Foreground only: kill the process after this many seconds (default 30, max 300)." },
-                "env": { "type": "object", "description": "Extra environment variables (string keys/values).", "additionalProperties": { "type": "string" } }
+                "env": { "type": "object", "description": "Extra environment variables for this command only; override refreshed values.", "additionalProperties": { "type": "string" } },
+                "login": { "type": "boolean", "description": "Load shell startup configuration (default true). False skips PowerShell profiles and POSIX login startup." },
+                "refresh_environment": { "type": "boolean", "description": "Read current Windows system/user environment before launch (default true). False uses the Runtime launch environment. In WSL/POSIX, login startup reads shell configuration." }
             },
             "required": ["command"]
         })
@@ -968,8 +1062,7 @@ impl Tool for TerminalExecTool {
                 &self.approval_grants,
                 Self::NAME,
                 &args.command,
-                args.cwd.as_deref(),
-                args.shell.as_deref(),
+                &serde_json::to_value(&args).map_err(|error| ToolCallError(error.to_string()))?,
                 reason,
             )
             .await?
@@ -993,6 +1086,10 @@ impl Tool for TerminalExecTool {
                 cwd,
                 shell,
                 args.env,
+                ShellOptions {
+                    login: args.login,
+                    refresh_environment: args.refresh_environment,
+                },
                 &self.sessions,
                 &self.config,
                 &self.workspace,
@@ -1000,7 +1097,16 @@ impl Tool for TerminalExecTool {
             )
             .await;
         }
-        let mut cmd = build_shell_command(shell, &args.command, &cwd, args.env.as_ref())?;
+        let mut cmd = build_shell_command_with_options(
+            shell,
+            &args.command,
+            &cwd,
+            args.env.as_ref(),
+            ShellOptions {
+                login: args.login,
+                refresh_environment: args.refresh_environment,
+            },
+        )?;
         cmd = apply_process_sandbox(
             cmd,
             &cwd,
@@ -1098,7 +1204,7 @@ async fn read_limited_output<R: AsyncRead + Unpin>(
 
 // ─── terminal_start (background) ─────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct TerminalStartArgs {
     pub command: String,
     #[serde(default)]
@@ -1107,6 +1213,10 @@ pub struct TerminalStartArgs {
     pub shell: Option<String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default = "default_true")]
+    pub login: bool,
+    #[serde(default = "default_true")]
+    pub refresh_environment: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1142,7 +1252,9 @@ impl Tool for TerminalStartTool {
                 "command": { "type": "string", "description": "Command line to execute through the chosen shell." },
                 "cwd": { "type": "string", "description": "Working directory (relative to workspace, default: workspace root)." },
                 "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"], "description": "Shell to execute under. Defaults: bash in WSL, powershell in local Windows workspaces, bash on other platforms." },
-                "env": { "type": "object", "description": "Extra environment variables (string keys/values).", "additionalProperties": { "type": "string" } }
+                "env": { "type": "object", "description": "Per-command overrides, applied after environment refresh.", "additionalProperties": { "type": "string" } },
+                "login": { "type": "boolean", "description": "Load PowerShell profiles or POSIX login startup (default true); false skips them." },
+                "refresh_environment": { "type": "boolean", "description": "Read current Windows system/user environment before launch (default true). False uses the Runtime launch environment. WSL uses distribution login startup." }
             },
             "required": ["command"]
         })
@@ -1165,8 +1277,7 @@ impl Tool for TerminalStartTool {
                 &self.approval_grants,
                 Self::NAME,
                 &args.command,
-                args.cwd.as_deref(),
-                args.shell.as_deref(),
+                &serde_json::to_value(&args).map_err(|error| ToolCallError(error.to_string()))?,
                 reason,
             )
             .await?
@@ -1184,6 +1295,10 @@ impl Tool for TerminalStartTool {
             cwd,
             shell,
             args.env,
+            ShellOptions {
+                login: args.login,
+                refresh_environment: args.refresh_environment,
+            },
             &self.sessions,
             &self.config,
             &self.workspace,
@@ -1198,6 +1313,7 @@ async fn start_background_session(
     cwd: PathBuf,
     shell: ShellKind,
     env: Option<HashMap<String, String>>,
+    options: ShellOptions,
     sessions: &TerminalSessions,
     config: &Arc<Mutex<Config>>,
     workspace: &WorkspaceArc,
@@ -1220,7 +1336,7 @@ async fn start_background_session(
         }
     }
 
-    let mut cmd = build_shell_command(shell, &command, &cwd, env.as_ref())?;
+    let mut cmd = build_shell_command_with_options(shell, &command, &cwd, env.as_ref(), options)?;
     // A background agent shell command is not an Agent Plugin process, so it
     // inherits the session profile.
     cmd = apply_process_sandbox(cmd, &cwd, config, workspace, process_sandbox, None).await?;
@@ -1832,7 +1948,7 @@ impl Tool for TerminalListTool {
 
 // ─── exec_command / write_stdin ──────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecCommandArgs {
     pub cmd: String,
@@ -1846,6 +1962,10 @@ pub struct ExecCommandArgs {
     pub shell: Option<String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default = "default_true")]
+    pub login: bool,
+    #[serde(default = "default_true")]
+    pub refresh_environment: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1877,7 +1997,7 @@ impl Tool for ExecCommandTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Run a shell command in the workspace. Wait up to yield_time_ms (default 10000) and return output; a still-running command returns a session_id. Poll with write_stdin, or register schedule_chat_hook with a terminal condition and that session_id to resume this conversation on exit or matching output. Output is capped by max_output_tokens.".to_string()
+        "Run a shell command in the workspace. New commands refresh Windows system/user environment and load shell startup configuration by default. env overrides apply only to this command; environment changes inside a shell do not propagate to other commands or conversations. Existing background processes retain their environment. Wait up to yield_time_ms (default 10000) and return output; a still-running command returns a session_id. Poll with write_stdin, or register schedule_chat_hook with a terminal condition and that session_id to resume this conversation on exit or matching output. Output is capped by max_output_tokens.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -1890,7 +2010,9 @@ impl Tool for ExecCommandTool {
                 "yield_time_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "How long to wait before returning a running session (default 10000ms)." },
                 "max_output_tokens": { "type": "integer", "minimum": 1, "description": "Approximate output token limit (four bytes per token)." },
                 "shell": { "type": "string", "enum": ["powershell", "cmd", "bash", "sh"] },
-                "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                "env": { "type": "object", "description": "Per-command overrides, applied after environment refresh.", "additionalProperties": { "type": "string" } },
+                "login": { "type": "boolean", "description": "Load PowerShell profiles or POSIX login startup (default true); false skips them." },
+                "refresh_environment": { "type": "boolean", "description": "Explicitly refresh current Windows system/user environment (default true). False uses the Runtime launch environment. WSL uses its distribution environment and login startup." }
             },
             "required": ["cmd"]
         })
@@ -1914,8 +2036,7 @@ impl Tool for ExecCommandTool {
                 &self.approval_grants,
                 Self::NAME,
                 &args.cmd,
-                args.workdir.as_deref(),
-                args.shell.as_deref(),
+                &serde_json::to_value(&args).map_err(|error| ToolCallError(error.to_string()))?,
                 reason,
             )
             .await?
@@ -1934,6 +2055,10 @@ impl Tool for ExecCommandTool {
             cwd,
             shell,
             args.env,
+            ShellOptions {
+                login: args.login,
+                refresh_environment: args.refresh_environment,
+            },
             &self.sessions,
             &self.config,
             &self.workspace,
@@ -2183,9 +2308,10 @@ mod tests {
     use super::build_shell_command;
     use super::{
         annotate_wsl_access_failure, cache_stable_terminal_poll_history, command_requires_approval,
-        now_secs, start_background_session, ShellKind, TerminalBuffer, TerminalExecArgs,
-        TerminalKillArgs, TerminalKillTool, TerminalListArgs, TerminalListTool, TerminalReadArgs,
-        TerminalReadTool, TerminalSession, TerminalSessions, TerminalStatus, MAX_OUTPUT_BYTES,
+        now_secs, start_background_session, ShellKind, ShellOptions, TerminalBuffer,
+        TerminalExecArgs, TerminalKillArgs, TerminalKillTool, TerminalListArgs, TerminalListTool,
+        TerminalReadArgs, TerminalReadTool, TerminalSession, TerminalSessions, TerminalStatus,
+        MAX_OUTPUT_BYTES,
     };
     use crate::config::Config;
     #[cfg(windows)]
@@ -2722,6 +2848,10 @@ mod tests {
             current_dir,
             ShellKind::default_for_platform(),
             None,
+            ShellOptions {
+                login: false,
+                refresh_environment: true,
+            },
             &sessions,
             &config,
             &workspace,
@@ -2766,6 +2896,10 @@ mod tests {
             current_dir,
             ShellKind::default_for_platform(),
             None,
+            ShellOptions {
+                login: false,
+                refresh_environment: true,
+            },
             &sessions,
             &config,
             &workspace,
@@ -2819,6 +2953,10 @@ mod tests {
                 cwd.to_path_buf(),
                 ShellKind::default_for_platform(),
                 None,
+                ShellOptions {
+                    login: false,
+                    refresh_environment: true,
+                },
                 sessions,
                 config,
                 workspace,

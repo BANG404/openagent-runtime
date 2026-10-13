@@ -242,23 +242,9 @@ pub(super) async fn resume_interrupted_chat_impl(
             .unwrap_or(false);
         resolved_tool_output = if approved {
             let args = &tool_call.arguments;
-            let command = args
-                .get("cmd")
-                .or_else(|| args.get("command"))
-                .and_then(|v| v.as_str());
-            let cwd = args
-                .get("workdir")
-                .or_else(|| args.get("cwd"))
-                .and_then(|v| v.as_str());
-            let shell = args.get("shell").and_then(|v| v.as_str());
-            if let Some(command) = command {
-                let key = crate::terminal::approval_key_for_conversation(
-                    &conv_id,
-                    &tool_call.name,
-                    command,
-                    cwd,
-                    shell,
-                );
+            if let Ok(key) =
+                crate::terminal::approval_key_for_conversation(&conv_id, &tool_call.name, args)
+            {
                 state.terminal_approval_grants.lock().await.insert(key);
             }
             match crate::tools::ACTIVE_CONV_ID

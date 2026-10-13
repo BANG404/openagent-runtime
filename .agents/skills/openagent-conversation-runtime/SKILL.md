@@ -20,6 +20,9 @@ Read-only checkpoint tool estimates follow
 Apply these rules before editing runtime conversation code. Prefer one canonical
 state transition over reconciliation or reconstruction heuristics.
 
+Terminal startup, environment refresh, overrides and approval identity follow
+[terminal launch environment](references/terminal-environment.md).
+
 ## Crate boundary
 
 - Durable conversation behavior and live event production belong in
