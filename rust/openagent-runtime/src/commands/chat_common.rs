@@ -283,24 +283,24 @@ pub(super) async fn compact_history_middleware(
     }
     let task = format!(
         "{}\n\nMaximum summary size: {summary_budget} estimated tokens.",
-        crate::context_compaction::build_summary_task(
-            &plan.transcript,
+        crate::context_compaction::build_summary_instruction(
             &config.language,
             &config.context_compaction_prompt,
         )
     );
     let preamble = crate::context_compaction::build_summary_preamble(&config.language);
-    let request = crate::commands::request_flash_structured_output::<
+    let request = crate::commands::request_flash_structured_output_with_input::<
         crate::context_compaction::CompactionSummaryResponse,
     >(
         config,
         &summary_agent,
         &preamble,
-        &task,
+        |agent| plan.summary_request(&task, agent),
         "context_compaction",
         |response| {
             crate::context_compaction::validate_compaction_summary_budget(response, summary_budget)
         },
+        true,
     );
     let request = async move {
         match conv_id {
