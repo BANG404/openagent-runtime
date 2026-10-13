@@ -1,6 +1,22 @@
 use super::*;
 
 impl ConversationMemory {
+    pub(crate) async fn get_context_calibrations(
+        &self,
+        conv_id: String,
+    ) -> Result<Vec<crate::context_compaction::usage::ContextCalibration>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(db_path)?;
+            let mut stmt = conn.prepare("SELECT usage FROM task_traces WHERE conv_id = ?1 AND task_kind = 'chat_request' AND usage IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 64")?;
+            let mut measurements = stmt.query_map(params![conv_id], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok().and_then(|json| serde_json::from_str::<crate::checkpoint::TaskTokenUsage>(&json).ok()).and_then(|usage| usage.context_calibration))
+                .collect::<Vec<_>>();
+            measurements.reverse();
+            Ok::<_, anyhow::Error>(measurements)
+        }).await?
+    }
+
     pub async fn get_task_traces(&self) -> Result<Vec<TaskTrace>> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -38,13 +54,16 @@ impl ConversationMemory {
                     let usage: String = row.get(1)?;
                     let checkpoint_id = row.get(0)?;
                     let created_at = row.get(2)?;
-                    Ok(serde_json::from_str(&usage)
-                        .ok()
-                        .map(|usage| ChatTaskUsage {
-                            checkpoint_id,
-                            usage,
-                            created_at,
-                        }))
+                    Ok(serde_json::from_str(&usage).ok().map(
+                        |mut usage: crate::checkpoint::TaskTokenUsage| {
+                            usage.context_calibration = None;
+                            ChatTaskUsage {
+                                checkpoint_id,
+                                usage,
+                                created_at,
+                            }
+                        },
+                    ))
                 })?
                 .filter_map(|row| row.ok().flatten())
                 .collect();

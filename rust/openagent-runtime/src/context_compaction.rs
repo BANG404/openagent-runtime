@@ -5,6 +5,8 @@ use crate::checkpoint::{
 use rig::message::{DocumentSourceKind, Image, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod usage;
+
 const MAX_RECENT_TIMELINE_ENTRY_CHARS: usize = 2_000;
 const RECENT_TIMELINE_TRUNCATION_MARKER: &str = "\n[truncated]";
 // Reserve image context without coupling the estimate to transport encoding size.

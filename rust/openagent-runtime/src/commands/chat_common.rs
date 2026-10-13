@@ -195,12 +195,13 @@ pub(super) async fn compact_history_middleware(
     events: Option<&crate::RuntimeEventEmitter>,
     conv_id: Option<&str>,
     config: &Config,
-    fallback_agent: &AgentConfig,
+    _fallback_agent: &AgentConfig,
     history: Vec<Message>,
     system_prompt: &str,
     pending_text: &str,
     force: bool,
     context_compaction_threshold: usize,
+    reserved_request_tokens: usize,
     cancellation: Option<Arc<crate::state::ChatCancellation>>,
 ) -> (Vec<Message>, bool, bool, Option<String>) {
     let runtime_messages = history.iter().map(to_serializable).collect::<Vec<_>>();
@@ -232,7 +233,7 @@ pub(super) async fn compact_history_middleware(
     } else {
         plan_compaction(&provider_messages, pending_text, threshold)
     };
-    let Some(_plan) = plan else {
+    let Some(plan) = plan else {
         if force {
             emit_compaction_progress(events, conv_id, "skipped", None);
         }
@@ -242,7 +243,13 @@ pub(super) async fn compact_history_middleware(
         emit_compaction_progress(events, conv_id, "checking", None);
     }
 
-    let summary_agent = fallback_agent.clone();
+    let summary_agent = match crate::commands::effective_flash_agent_config(config) {
+        Ok(agent) => agent,
+        Err(error) => {
+            emit_compaction_progress(events, conv_id, "failed", Some(&error));
+            return (provider_history, false, false, Some(error));
+        }
+    };
     if !crate::model::model_credentials_available(&summary_agent) {
         emit_compaction_progress(
             events,
@@ -264,7 +271,10 @@ pub(super) async fn compact_history_middleware(
         pending_text,
         &recent_timeline,
         context_compaction_threshold,
-    );
+    )
+    .saturating_sub(reserved_request_tokens)
+    .min(context_compaction_threshold / 4)
+    .min(16_000);
     if summary_budget == 0 {
         let error = "Context compaction has no room after the system prompt";
         tracing::warn!("{error}");
@@ -272,45 +282,37 @@ pub(super) async fn compact_history_middleware(
         return (provider_history, false, false, Some(error.to_string()));
     }
     let task = format!(
-        "{}\n\nMaximum summary size: {summary_budget} estimated tokens.\nReturn the summary directly as Markdown; do not call tools or add commentary.",
-        crate::context_compaction::build_summary_instruction(
+        "{}\n\nMaximum summary size: {summary_budget} estimated tokens.",
+        crate::context_compaction::build_summary_task(
+            &plan.transcript,
             &config.language,
             &config.context_compaction_prompt,
         )
     );
-    let attempts = config.model_retry.retry_count.saturating_add(1).max(1);
-    let mut result = CompactionRequestOutcome::Completed(Err(String::new()));
-    for attempt in 0..attempts {
-        let request = crate::commands::request_chat_compaction_summary(
-            &summary_agent,
-            system_prompt,
-            &provider_history,
-            &task,
-        );
-        let request = async move {
-            match conv_id {
-                Some(conv_id) => {
-                    crate::tools::ACTIVE_CONV_ID
-                        .scope(conv_id.to_string(), request)
-                        .await
-                }
-                None => request.await,
+    let preamble = crate::context_compaction::build_summary_preamble(&config.language);
+    let request = crate::commands::request_flash_structured_output::<
+        crate::context_compaction::CompactionSummaryResponse,
+    >(
+        config,
+        &summary_agent,
+        &preamble,
+        &task,
+        "context_compaction",
+        |response| {
+            crate::context_compaction::validate_compaction_summary_budget(response, summary_budget)
+        },
+    );
+    let request = async move {
+        match conv_id {
+            Some(conv_id) => {
+                crate::tools::ACTIVE_CONV_ID
+                    .scope(conv_id.to_string(), request)
+                    .await
             }
-        };
-        result = await_compaction_request(request, cancellation.as_ref()).await;
-        if matches!(result, CompactionRequestOutcome::Cancelled) {
-            break;
+            None => request.await,
         }
-        if matches!(&result, CompactionRequestOutcome::Completed(Ok(_))) {
-            break;
-        }
-        if attempt + 1 < attempts && config.model_retry.retry_delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                config.model_retry.retry_delay_ms,
-            ))
-            .await;
-        }
-    }
+    };
+    let result = await_compaction_request(request, cancellation.as_ref()).await;
 
     match result {
         CompactionRequestOutcome::Cancelled => {
@@ -318,7 +320,7 @@ pub(super) async fn compact_history_middleware(
             (provider_history, false, true, None)
         }
         CompactionRequestOutcome::Completed(Ok(response)) => {
-            match parse_summary_response(&response) {
+            match parse_summary_response(&response.summary) {
                 Some(summary) => (
                     messages_from_serializable(&build_compacted_history(summary, recent_timeline)),
                     true,
@@ -451,6 +453,13 @@ pub(super) async fn compact_conversation(
         active_role.as_ref(),
     )
     .await;
+    let tool_definitions = state
+        .tool_server
+        .lock()
+        .await
+        .get_tool_defs(None)
+        .await
+        .unwrap_or_default();
     let (history, was_compacted, was_cancelled, compaction_error) = compact_history_middleware(
         Some(&state.events),
         Some(&conv_id),
@@ -461,6 +470,7 @@ pub(super) async fn compact_conversation(
         "",
         true,
         context_compaction_threshold,
+        crate::context_compaction::usage::request_overhead_tokens("", &tool_definitions),
         Some(cancel_flag),
     )
     .await;
@@ -1151,6 +1161,7 @@ mod draft_mention_tests {
             enabled: true,
             models: vec!["primary".into(), "fallback".into()],
             model_context_compaction_thresholds: HashMap::from([("fallback".into(), 48_000)]),
+            model_context_windows: Default::default(),
             model_reasoning_efforts: HashMap::new(),
             model_reasoning_effort_enabled: HashMap::new(),
             model_vision_enabled: HashMap::new(),

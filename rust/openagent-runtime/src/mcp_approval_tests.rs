@@ -126,6 +126,7 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
         enabled: true,
         models: vec!["fixture".into()],
         model_context_compaction_thresholds: Default::default(),
+        model_context_windows: Default::default(),
         model_reasoning_efforts: Default::default(),
         model_reasoning_effort_enabled: Default::default(),
         model_vision_enabled: Default::default(),

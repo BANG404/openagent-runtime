@@ -57,6 +57,7 @@ fn config() -> Config {
         enabled: true,
         models: vec!["host-model".to_string()],
         model_context_compaction_thresholds: Default::default(),
+        model_context_windows: Default::default(),
         model_reasoning_efforts: Default::default(),
         model_reasoning_effort_enabled: Default::default(),
         model_vision_enabled: Default::default(),

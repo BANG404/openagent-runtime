@@ -103,6 +103,12 @@ pub struct TaskTokenUsage {
     /// The aggregate fields above are retained for cache and cost summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// Latest input plus generated output; the active context, not cumulative cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_tokens: Option<u64>,
+    /// Private calibration data. Omitted from ordinary product projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_calibration: Option<crate::context_compaction::usage::ContextCalibration>,
     pub cached_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub tool_use_prompt_tokens: u64,
@@ -126,6 +132,10 @@ impl From<rig::completion::Usage> for TaskTokenUsage {
             output_tokens: usage.output_tokens,
             total_tokens: usage.total_tokens,
             context_tokens: Some(input_context_tokens(usage)),
+            active_context_tokens: Some(
+                input_context_tokens(usage).saturating_add(usage.output_tokens),
+            ),
+            context_calibration: None,
             cached_input_tokens: usage.cached_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
@@ -138,6 +148,8 @@ impl TaskTokenUsage {
     /// Attach the last provider request's input size to an aggregate usage row.
     pub fn with_context_usage(mut aggregate: Self, context_usage: rig::completion::Usage) -> Self {
         aggregate.context_tokens = Some(input_context_tokens(context_usage));
+        aggregate.active_context_tokens =
+            Some(input_context_tokens(context_usage).saturating_add(context_usage.output_tokens));
         aggregate
     }
 }
@@ -145,16 +157,16 @@ impl TaskTokenUsage {
 /// Normalize provider input counters into the full context size. Providers may
 /// include cached tokens in `input_tokens`, in `total_tokens`, or in separate
 /// cache fields, so use the largest non-duplicating representation.
-fn input_context_tokens(usage: rig::completion::Usage) -> u64 {
+pub(crate) fn input_context_tokens(usage: rig::completion::Usage) -> u64 {
     let reported_input = usage.total_tokens.saturating_sub(usage.output_tokens);
+    if reported_input > 0 {
+        return usage.input_tokens.max(reported_input);
+    }
     let separately_reported_input = usage
         .input_tokens
         .saturating_add(usage.cached_input_tokens)
         .saturating_add(usage.cache_creation_input_tokens);
-    usage
-        .input_tokens
-        .max(reported_input)
-        .max(separately_reported_input)
+    separately_reported_input
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2182,6 +2194,27 @@ fn normalize_builtin_plugin_messages(messages: &mut [CheckpointMessage]) {
 #[cfg(test)]
 mod checkpoint_message_tests {
     use super::*;
+
+    #[test]
+    fn context_usage_does_not_double_count_cached_input() {
+        let mut usage = rig::completion::Usage::new();
+        usage.input_tokens = 100;
+        usage.cached_input_tokens = 80;
+        usage.output_tokens = 5;
+        usage.total_tokens = 105;
+        assert_eq!(input_context_tokens(usage), 100);
+        assert_eq!(TaskTokenUsage::from(usage).active_context_tokens, Some(105));
+        usage.input_tokens = 20;
+        assert_eq!(input_context_tokens(usage), 100);
+        usage.total_tokens = 0;
+        assert_eq!(input_context_tokens(usage), 100);
+        let legacy = serde_json::json!({"input_tokens":100,"output_tokens":5,"total_tokens":105,
+            "cached_input_tokens":80,"cache_creation_input_tokens":0,
+            "tool_use_prompt_tokens":0,"reasoning_tokens":0});
+        let restored: TaskTokenUsage = serde_json::from_value(legacy).unwrap();
+        assert!(restored.active_context_tokens.is_none());
+        assert!(restored.context_calibration.is_none());
+    }
 
     #[test]
     fn tag_visibility_keeps_model_prompts_and_hides_internal_replays() {

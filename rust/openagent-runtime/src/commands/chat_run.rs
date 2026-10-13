@@ -128,6 +128,7 @@ pub(super) async fn persist_chat_request_result(
     error: &Option<String>,
     usage: rig::completion::Usage,
     context_usage: rig::completion::Usage,
+    calibration: Option<crate::context_compaction::usage::ContextCalibration>,
 ) {
     let status = if was_cancelled {
         "cancelled"
@@ -139,10 +140,12 @@ pub(super) async fn persist_chat_request_result(
         "completed"
     };
     let usage = usage.has_values().then(|| {
-        crate::checkpoint::TaskTokenUsage::with_context_usage(
+        let mut measured = crate::checkpoint::TaskTokenUsage::with_context_usage(
             crate::checkpoint::TaskTokenUsage::from(usage),
             context_usage,
-        )
+        );
+        measured.context_calibration = calibration;
+        measured
     });
     let trace_store = state
         .conversation_memory
@@ -480,7 +483,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .get(&conv_id)
         .map(|snapshot| checkpoint_agent_messages(&snapshot.messages))
         .unwrap_or_default();
-    let mut stored_history = messages_from_serializable(&stored_messages);
+    // Keep the serialized checkpoint as the canonical history.
     if run_profile.schedule_flash_agents && backend_persistence.user_msg.is_some() {
         if let Some(assistant_message_id) = backend_persistence.assistant_msg_id.clone() {
             let mut user_messages = state
@@ -535,7 +538,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             snapshot.clone()
         };
         stored_messages = checkpoint_agent_messages(&snapshot.messages);
-        stored_history = messages_from_serializable(&stored_messages);
+        // The provider projection is built after prompt preparation.
         state
             .conversation_histories
             .lock()
@@ -747,87 +750,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         conv_id.clone(),
         prompt_checkpoint_writer.clone(),
     );
-    let preflight_compaction_needed = if config.context_compaction_enabled {
-        let runtime_messages = stored_history
-            .iter()
-            .map(to_serializable)
-            .collect::<Vec<_>>();
-        let provider_history = messages_for_provider_from_serializable(&runtime_messages);
-        let provider_messages = provider_history
-            .iter()
-            .map(to_serializable)
-            .collect::<Vec<_>>();
-        plan_compaction(&provider_messages, &text, context_compaction_threshold).is_some()
-    } else {
-        false
-    };
-    let initial_user_prompt = if preflight_compaction_needed {
-        let prompt = build_user_prompt(
-            runtime.as_ref(),
-            &text,
-            &memory_entries,
-            &contexts,
-            &attachment_paths,
-            &chat_agent.provider,
-            chat_agent.openai_api_mode,
-            &chat_agent.model,
-            chat_agent.supports_vision,
-            workspace.as_deref(),
-            attachment_store.as_ref(),
-        )
-        .await?;
-        // The user command is durable before the potentially long-running
-        // pre-flight compaction task starts. Compaction still summarizes only
-        // the preceding history; `text` remains a separate pending prompt for
-        // token budgeting and is replayed after the new boundary.
-        prompt_checkpoint_writer
-            .seed_initial_prompt(prompt.durable_message)
-            .await;
-        if let Some(tag) = run_profile.control_tag {
-            prompt_checkpoint_writer.tag_latest_text_user(tag).await;
-        }
-        if let Some(plugin_message) = run_profile.plugin_message.clone() {
-            prompt_checkpoint_writer
-                .tag_latest_text_user_with_plugin(
-                    plugin_message.tag,
-                    plugin_message.user_visible,
-                    plugin_message.model_visible,
-                )
-                .await;
-        }
-        prompt_checkpoint_writer
-            .persist(&prompt.provider_message, &stored_history)
-            .await
-            .map_err(|error| format!("Failed to persist user prompt checkpoint: {error}"))?;
-        Some(prompt.provider_message)
-    } else {
-        None
-    };
-    // Keep the complete application history available until a pre-flight
-    // compaction has written its recovery checkpoint. The compacted return
-    // value below is only the provider projection.
-    let history_before_compaction = stored_history.clone();
-    let (mut history, was_compacted, compaction_was_cancelled, _compaction_error) =
-        compact_history_middleware(
-            Some(&state.events),
-            Some(&conv_id),
-            &config,
-            &chat_agent,
-            stored_history,
-            &system_prompt,
-            &text,
-            false,
-            context_compaction_threshold,
-            Some(cancel_flag.clone()),
-        )
-        .await;
-
-    {
-        let span = tracing::Span::current();
-        span.record("gen_ai.request.model", chat_agent.model.as_str());
-        span.record("gen_ai.system", system_prompt.as_str());
-    }
-
+    let history = messages_for_provider_from_serializable(&stored_messages);
     let tool_server_handle = if let Some(tool_server) = run_profile.tool_server.clone() {
         tool_server
     } else {
@@ -850,38 +773,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         )
         .await
     };
-    // A compaction before this turn's first provider request has no tool hook
-    // through which to persist itself. Write the complete recovery snapshot
-    // now, before making that request, then restore its provider projection.
-    // This makes the tagged user boundary containing the summary and replayed
-    // prompt durable even if the request is cancelled or fails before FinalResponse.
-    let mut initial_compacted_prompt = None;
-    if was_compacted {
-        let replayed_prompt = initial_user_prompt
-            .clone()
-            .ok_or_else(|| "Pre-flight compaction did not preserve its user prompt".to_string())?;
-        let summary = history
-            .iter()
-            .rev()
-            .find(|message| matches!(message, Message::User { .. }))
-            .cloned()
-            .ok_or_else(|| "Compacted history did not contain a user boundary".to_string())?;
-        let mut durable_history = history_before_compaction;
-        durable_history.push(summary);
-        prompt_checkpoint_writer
-            .persist_compacted(&replayed_prompt, &durable_history)
-            .await
-            .map_err(|error| format!("Failed to persist compacted checkpoint: {error}"))?;
-        prompt_checkpoint_writer.adopt_existing_snapshot().await;
-        let Some((projected_history, projected_prompt)) =
-            prompt_checkpoint_writer.latest_request().await?
-        else {
-            return Err("Compacted checkpoint did not produce a provider projection".to_string());
-        };
-        history = projected_history;
-        initial_compacted_prompt = Some(projected_prompt);
-        emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
-    }
     let tool_defs = tool_server_handle
         .get_tool_defs(None)
         .await
@@ -903,19 +794,17 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         run_profile.parent_conv_id.clone(),
         active_role.as_ref().map(|role| role.id.clone()),
     )
-    .with_mcp_app_context_store(state.mcp_app_model_context.clone());
+    .with_mcp_app_context_store(state.mcp_app_model_context.clone())
+    .with_context_usage(&system_prompt, attachment_store.as_ref())
+    .await;
     // Tool usage remains turn metadata; file display is derived from checkpoints.
     let mut tools_used: Vec<String> = Vec::new();
     let mut full_response = String::new();
-    let mut was_cancelled = compaction_was_cancelled;
+    let mut was_cancelled = false;
     let mut stream_error: Option<String> = None;
     let mut interrupt: Option<ChatInterrupt> = None;
     let mut runtime_compacted_history: Option<Vec<Message>> = None;
-    let mut final_prompt_message: Option<Message> = if compaction_was_cancelled {
-        initial_user_prompt.clone()
-    } else {
-        None
-    };
+    let mut final_prompt_message: Option<Message> = None;
     let max_turns = config::configured_agent_max_turns(&config);
     let total_attempts = attempt_agents.len().saturating_mul(attempts_per_model);
     let mut retry_request: Option<(Vec<Message>, Message)> = None;
@@ -953,8 +842,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .with_tool_call_protocol(attempt_agent)
             .with_tool_server_handle(tool_server_handle.clone());
         let restoring_checkpoint = retry_request.is_some();
-        let request_restored_from_compaction =
-            !restoring_checkpoint && initial_compacted_prompt.is_some();
+        // Compaction is checked with the actual provider request in the lifecycle hook.
         if !restoring_checkpoint {
             tools_used.clear();
         }
@@ -962,9 +850,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let (attempt_history, prompt_message) = if let Some(request) = retry_request.take() {
             request
         } else {
-            let prompt = if let Some(prompt) = initial_compacted_prompt.take() {
-                prompt
-            } else {
+            let prompt = {
                 match build_user_prompt(
                     runtime.as_ref(),
                     &text,
@@ -1030,7 +916,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .chain(std::iter::once(&prompt_message))
             .map(to_serializable)
             .collect::<Vec<_>>();
-        if !restoring_checkpoint && !request_restored_from_compaction {
+        if !restoring_checkpoint {
             if let Some(prompt) = request_messages.last().cloned() {
                 prompt_checkpoint_writer.seed_initial_prompt(prompt).await;
                 if let Some(tag) = run_profile.control_tag {
@@ -1186,6 +1072,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             &stream_error,
             attempt_result.7,
             attempt_result.8,
+            chat_lifecycle_hook.context_calibration().await,
         )
         .await;
         final_prompt_message = Some(prompt_message);
@@ -1238,6 +1125,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                         "",
                         true,
                         attempt.context_compaction_threshold,
+                        chat_lifecycle_hook.compaction_reserved_tokens().await,
                         Some(cancel_flag.clone()),
                     )
                     .await;
@@ -1453,7 +1341,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
 
     let checkpoint_agent_snapshot = checkpoint_agent_messages(&checkpoint_data.messages);
 
-    if was_compacted || runtime_compacted_history.is_some() {
+    if runtime_compacted_history.is_some() {
         emit_compaction_progress(Some(&state.events), Some(&conv_id), "done", None);
     }
 

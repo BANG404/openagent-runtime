@@ -3,11 +3,10 @@
 Run `bun scripts/test-agent-runtime-model.mjs --base origin/main` before pushing
 Runtime changes. The diff classifier skips model calls when no
 `rust/openagent-runtime/` path changed. The ignored Rust tests exercise the
-production structured Flash tasks, approval output and tool-free Chat compaction
-with a real provider. The selected test binding exercises the production Chat
-summary helper, its four ordered sections, exact identifiers and size budget;
-Chat compaction stays tool-free; structured Flash and approval tasks use Rig's
-typed extractor and `submit` output function.
+production structured Flash tasks, approval output and Flash compaction
+with a real provider. Compaction verifies four ordered sections, exact
+identifiers and the size budget. Flash and approval tasks use Rig's typed
+extractor and `submit` output function.
 Only the library's `local_test_model` tests are selected; unrelated integration
 executables do not need to be compiled for this gate.
 

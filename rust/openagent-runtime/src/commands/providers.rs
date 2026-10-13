@@ -470,39 +470,6 @@ macro_rules! with_active_completion_model {
     }};
 }
 
-/// Run compaction as an internal Chat-model turn. The complete provider
-/// history stays in the request prefix so providers can reuse their prompt
-/// cache; the compaction instruction is the final user message and no tools
-/// are exposed.
-pub(crate) async fn request_chat_compaction_summary(
-    agent_config: &AgentConfig,
-    system_prompt: &str,
-    history: &[Message],
-    instruction: &str,
-) -> Result<String, String> {
-    let prompt = Message::User {
-        content: OneOrMany::one(UserContent::Text(Text::new(instruction.to_string()))),
-    };
-    let history = history.to_vec();
-    with_active_completion_model!(agent_config, None::<crate::RuntimeEventEmitter>, |model| {
-        let agent = rig::agent::AgentBuilder::new(model)
-            .preamble(system_prompt)
-            .build();
-        let mut stream = agent.stream_chat(prompt, history).max_turns(1).await;
-        let mut output = None;
-        while let Some(item) = futures::StreamExt::next(&mut stream).await {
-            match item {
-                Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    output = Some(response.output);
-                }
-                Ok(_) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-        output.ok_or_else(|| "compaction Chat model returned no text".to_string())
-    })
-}
-
 pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> String {
     reasoning
         .content
@@ -772,6 +739,7 @@ macro_rules! stream_chat_agent_tracked {
                                 "",
                                 true,
                                 $context_compaction_threshold,
+                                $lifecycle_hook.compaction_reserved_tokens().await,
                                 Some($cancel.clone()),
                             ).await;
                             if compaction_was_cancelled {

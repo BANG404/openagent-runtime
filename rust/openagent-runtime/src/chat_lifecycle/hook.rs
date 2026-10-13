@@ -79,6 +79,9 @@ impl ChatLifecycleHook {
             process_sandbox,
             plugin_roots: None,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
+            context_usage: Arc::new(Mutex::new(Default::default())),
+            context_system_prompt: String::new(),
+            context_model_key: String::new(),
             active_tools: None,
             tool_server_handle: None,
             requires_provider_call_id: false,
@@ -141,6 +144,10 @@ impl ChatLifecycleHook {
 
     pub(crate) fn with_tool_call_protocol(mut self, agent: &crate::config::AgentConfig) -> Self {
         self.model_identity = Some((agent.provider.clone(), agent.model.clone()));
+        self.context_model_key = format!(
+            "{}:{}:{}:{}:{:?}",
+            agent.provider_id, agent.provider, agent.model, agent.base_url, agent.openai_api_mode
+        );
         self.requires_provider_call_id = matches!(agent.provider.as_str(), "chatgpt" | "xai")
             || (agent.provider == "openai"
                 && agent.openai_api_mode == crate::config::OpenAiApiMode::Responses);
@@ -170,6 +177,45 @@ impl ChatLifecycleHook {
     pub(crate) fn set_context_compaction_threshold(&self, threshold: usize) {
         self.context_compaction_threshold
             .store(threshold, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn with_context_usage(
+        mut self,
+        system_prompt: &str,
+        memory: Option<&ConversationMemory>,
+    ) -> Self {
+        self.context_system_prompt = system_prompt.to_string();
+        if let Some(memory) = memory {
+            match memory.get_context_calibrations(self.conv_id.clone()).await {
+                Ok(measurements) => self.context_usage.lock().await.measurements = measurements,
+                Err(error) => {
+                    tracing::warn!(%error, "context calibration unavailable; using request estimate")
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) async fn context_calibration(
+        &self,
+    ) -> Option<crate::context_compaction::usage::ContextCalibration> {
+        self.context_usage.lock().await.measurements.last().cloned()
+    }
+
+    pub(crate) async fn compaction_reserved_tokens(&self) -> usize {
+        let definitions = match self.tool_server_handle.as_ref() {
+            Some(server) => server.get_tool_defs(None).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let replay = match self.checkpoint_writer.as_ref() {
+            Some(writer) => writer.latest_text_user_prompt().await,
+            None => None,
+        };
+        crate::context_compaction::usage::request_overhead_tokens("", &definitions).saturating_add(
+            replay.map_or(0, |message| {
+                crate::context_compaction::estimate_tokens(&[to_serializable(&message)], "")
+            }),
+        )
     }
 
     pub(crate) async fn record_streamed_tool_call(

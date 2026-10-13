@@ -121,6 +121,9 @@ pub struct ProviderConfig {
     /// the global `context_compaction_threshold`.
     #[serde(default)]
     pub model_context_compaction_thresholds: std::collections::HashMap<String, usize>,
+    /// Optional actual model windows; compaction reserves ten percent headroom.
+    #[serde(default)]
+    pub model_context_windows: std::collections::HashMap<String, usize>,
     /// Optional reasoning effort per configured model. Missing entries leave
     /// the provider default unchanged.
     #[serde(default)]
@@ -1106,6 +1109,9 @@ pub fn normalize_config(config: &mut Config) {
         for threshold in provider.model_context_compaction_thresholds.values_mut() {
             *threshold = (*threshold).clamp(1_000, 1_000_000);
         }
+        provider.model_context_windows.retain(|model, window| {
+            provider.models.contains(model) && (1_000..=10_000_000).contains(window)
+        });
         provider
             .model_reasoning_efforts
             .retain(|model, _| provider.models.iter().any(|configured| configured == model));
@@ -1228,7 +1234,7 @@ pub fn context_compaction_threshold_for_binding(
     config: &Config,
     binding: &DefaultModelBinding,
 ) -> usize {
-    config
+    let threshold = config
         .providers
         .iter()
         .find(|provider| provider.id == binding.provider_id)
@@ -1238,7 +1244,16 @@ pub fn context_compaction_threshold_for_binding(
                 .get(&binding.model)
         })
         .copied()
-        .unwrap_or(config.context_compaction_threshold)
+        .unwrap_or(config.context_compaction_threshold);
+    config
+        .providers
+        .iter()
+        .find(|provider| provider.id == binding.provider_id)
+        .and_then(|provider| provider.model_context_windows.get(&binding.model))
+        .filter(|window| **window >= 1_000)
+        .map_or(threshold, |window| {
+            threshold.min(window.saturating_mul(9) / 10)
+        })
 }
 
 impl Default for Config {
@@ -2183,6 +2198,7 @@ network = "restricted"
                 enabled: true,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
+                model_context_windows: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
                 model_vision_enabled: HashMap::new(),
@@ -2197,6 +2213,7 @@ network = "restricted"
                 enabled: true,
                 models: vec!["model-b".into(), "model-a".into(), "model-a".into()],
                 model_context_compaction_thresholds: HashMap::new(),
+                model_context_windows: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
                 model_vision_enabled: HashMap::new(),
@@ -2258,6 +2275,7 @@ network = "restricted"
                 enabled: false,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
+                model_context_windows: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
                 model_vision_enabled: HashMap::new(),
@@ -2272,6 +2290,7 @@ network = "restricted"
                 enabled: false,
                 models: vec![],
                 model_context_compaction_thresholds: HashMap::new(),
+                model_context_windows: HashMap::new(),
                 model_reasoning_efforts: HashMap::new(),
                 model_reasoning_effort_enabled: HashMap::new(),
                 model_vision_enabled: HashMap::new(),
@@ -2351,6 +2370,7 @@ models = []
                 ("custom".into(), 48_000),
                 ("removed".into(), 96_000),
             ]),
+            model_context_windows: HashMap::new(),
             model_reasoning_efforts: HashMap::new(),
             model_reasoning_effort_enabled: HashMap::new(),
             model_vision_enabled: HashMap::new(),
@@ -2381,5 +2401,22 @@ models = []
         assert!(!config.providers[0]
             .model_context_compaction_thresholds
             .contains_key("removed"));
+        config.providers[0]
+            .model_context_windows
+            .insert("custom".into(), 32_000);
+        assert_eq!(
+            context_compaction_threshold_for_binding(
+                &config,
+                &DefaultModelBinding {
+                    provider_id: "provider".into(),
+                    model: "custom".into()
+                }
+            ),
+            28_800
+        );
+        assert_eq!(
+            config.providers[0].model_context_compaction_thresholds["custom"],
+            48_000
+        );
     }
 }

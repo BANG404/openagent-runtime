@@ -405,16 +405,41 @@ impl ModelBackend for PerRequestRetryModel {
 struct ContextRecoveryModel {
     stream_requests: Arc<AtomicUsize>,
     compaction_requests: Arc<AtomicUsize>,
+    fail_first: bool,
+    large_first_usage: bool,
+    reject_first_summary: bool,
 }
 
 #[model_backend]
 impl ModelBackend for ContextRecoveryModel {
     async fn completion(
         &self,
-        _model: &str,
-        _request: ModelRequest,
+        model: &str,
+        request: ModelRequest,
     ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        unreachable!("chat and structured Flash requests use streaming")
+        assert_eq!(model, "host-flash");
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "submit");
+        let attempt = self.compaction_requests.fetch_add(1, Ordering::SeqCst);
+        let summary = if self.reject_first_summary && attempt == 0 {
+            "oversized summary ".repeat(20_000)
+        } else {
+            "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish.".to_string()
+        };
+        Ok(ModelCompletionResponse {
+            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+                "context-recovery-summary".to_string(),
+                ToolFunction::new(
+                    "submit".to_string(),
+                    serde_json::json!({
+                        "summary": summary
+                    }),
+                ),
+            ))),
+            usage: openagent_runtime::model::ModelUsage::new(),
+            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            message_id: None,
+        })
     }
 
     async fn stream(
@@ -422,34 +447,20 @@ impl ModelBackend for ContextRecoveryModel {
         _model: &str,
         request: ModelRequest,
     ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
-        if request
-            .tools
-            .iter()
-            .any(|tool| tool.name == "submit_compaction_summary")
-        {
-            self.compaction_requests.fetch_add(1, Ordering::SeqCst);
-            return Ok(ModelStreamResponse::stream(Box::pin(
-                futures::stream::iter(vec![
-                    Ok(ModelStreamChoice::ToolCall(ModelToolCall::new(
-                        "context-recovery-summary".to_string(),
-                        "submit_compaction_summary".to_string(),
-                        serde_json::json!({
-                            "summary": "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish."
-                        }),
-                    ))),
-                    Ok(ModelStreamChoice::FinalResponse(
-                        ModelResponse::without_usage(serde_json::json!({"host": true})),
-                    )),
-                ]),
-            )));
-        }
+        assert!(request.tools.iter().all(|tool| tool.name != "submit"));
         let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
-        if request_number == 0 {
+        if self.fail_first && request_number == 0 {
             return Err(ModelError::ProviderError(
                 "Context size has been exceeded.".to_string(),
             ));
         }
-        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let mut usage = openagent_runtime::model::ModelUsage::new();
+        if self.large_first_usage && request_number == 0 {
+            usage.input_tokens = 120_000;
+            usage.output_tokens = 100;
+            usage.total_tokens = 120_100;
+        }
+        let response = ModelResponse::new(serde_json::json!({"host": true}), usage);
         Ok(ModelStreamResponse::stream(Box::pin(
             futures::stream::iter(vec![
                 Ok(ModelStreamChoice::Message(
@@ -473,6 +484,7 @@ fn embedded_config() -> Config {
         enabled: true,
         models: vec!["host-model".to_string()],
         model_context_compaction_thresholds: Default::default(),
+        model_context_windows: Default::default(),
         model_reasoning_efforts: Default::default(),
         model_reasoning_effort_enabled: Default::default(),
         model_vision_enabled: Default::default(),
@@ -505,6 +517,7 @@ fn built_in_provider_config(base_url: String) -> Config {
         enabled: true,
         models: vec!["test-model".to_string()],
         model_context_compaction_thresholds: Default::default(),
+        model_context_windows: Default::default(),
         model_reasoning_efforts: Default::default(),
         model_reasoning_effort_enabled: Default::default(),
         model_vision_enabled: Default::default(),
@@ -879,12 +892,17 @@ async fn cancellation_during_retry_delay_preserves_the_failed_attempt() {
 
 #[tokio::test]
 async fn context_limit_failure_compacts_and_replays_without_delayed_retry() {
-    let backend = ContextRecoveryModel::default();
+    let backend = ContextRecoveryModel {
+        fail_first: true,
+        ..Default::default()
+    };
     let stream_requests = backend.stream_requests.clone();
     let compaction_requests = backend.compaction_requests.clone();
     let storage_root = tempfile::tempdir().expect("storage root");
     let mut config = embedded_config();
     config.context_compaction_enabled = true;
+    config.providers[0].models.push("host-flash".to_string());
+    config.defaults.flash_model.model = "host-flash".to_string();
     config.context_compaction_threshold = 100_000;
     config.model_retry.retry_count = 0;
     config.model_retry.retry_delay_ms = 60_000;
@@ -931,12 +949,8 @@ async fn context_limit_failure_compacts_and_replays_without_delayed_retry() {
         .expect("model turn");
 
     assert_eq!(outcome, SubmissionOutcome::RunCompleted);
-    // Chat-model compaction is itself a streamed request between the failed
-    // turn and its replay.
-    assert_eq!(stream_requests.load(Ordering::SeqCst), 3);
-    // The compaction path now uses the chat model directly instead of the
-    // legacy submit_compaction_summary tool.
-    assert_eq!(compaction_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(stream_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(compaction_requests.load(Ordering::SeqCst), 1);
 
     let conversation = facade
         .renderable_checkpoints("context-limit-recovery".to_string())
@@ -949,6 +963,125 @@ async fn context_limit_failure_compacts_and_replays_without_delayed_retry() {
                 .contains(&openagent_runtime::checkpoint::AgentMessageTag::ContextCompaction)
         })
     }));
+}
+
+#[tokio::test]
+async fn provider_usage_triggers_flash_compaction_and_retries_oversized_summary() {
+    let backend = ContextRecoveryModel {
+        large_first_usage: true,
+        reject_first_summary: true,
+        ..Default::default()
+    };
+    let streams = backend.stream_requests.clone();
+    let summaries = backend.compaction_requests.clone();
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = embedded_config();
+    config.context_compaction_enabled = true;
+    config.context_compaction_threshold = 100_000;
+    config.providers[0].models.push("host-flash".into());
+    config.defaults.flash_model.model = "host-flash".into();
+    config.model_retry.retry_count = 1;
+    config.model_retry.retry_delay_ms = 0;
+    let runtime = OpenAgentRuntime::builder(config)
+        .model_backend("host-provider", backend)
+        .tool_servers(
+            RuntimeToolRegistry::new().run(),
+            RuntimeToolRegistry::new().run(),
+        )
+        .workspace(std::env::current_dir().unwrap().to_string_lossy())
+        .sqlite_store(storage.path())
+        .unwrap()
+        .build()
+        .unwrap()
+        .runtime;
+    let facade = runtime.facade();
+    facade
+        .create_conversation(CreateConversationRequest {
+            id: "usage-compaction".into(),
+            title: "Usage compaction".into(),
+            workspace: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            parent_conv_id: None,
+            role_id: None,
+        })
+        .await
+        .unwrap();
+    let mut parent_checkpoint_id = None;
+    for text in [
+        "seed a short conversation",
+        "continue the short conversation",
+    ] {
+        assert_eq!(
+            facade
+                .submit_agent_input(AgentInputRequest {
+                    conv_id: "usage-compaction".into(),
+                    text: text.into(),
+                    parent_checkpoint_id: parent_checkpoint_id.clone(),
+                    branch_id: None,
+                    attachments: vec![],
+                    contexts: vec![],
+                    model_binding: None,
+                    user_message_id: None,
+                    assistant_message_id: None,
+                })
+                .await
+                .unwrap(),
+            SubmissionOutcome::RunCompleted
+        );
+        if text.starts_with("seed") {
+            let memory = runtime
+                .state()
+                .conversation_memory
+                .lock()
+                .await
+                .clone()
+                .unwrap();
+            let traces = memory.get_task_traces().await.unwrap();
+            let usage = traces
+                .iter()
+                .find(|trace| trace.task_kind == "chat_request")
+                .unwrap()
+                .usage
+                .unwrap();
+            assert_eq!(usage.context_tokens, Some(120_000));
+            assert!(
+                usage.context_calibration.is_some(),
+                "a successful provider request must persist calibration"
+            );
+        }
+        parent_checkpoint_id = facade
+            .renderable_checkpoints("usage-compaction".into())
+            .await
+            .unwrap()
+            .last()
+            .map(|checkpoint| checkpoint.meta.checkpoint_id.clone());
+    }
+    assert_eq!(streams.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        summaries.load(Ordering::SeqCst),
+        2,
+        "measured usage must trigger Flash, and an oversized output must retry before persistence"
+    );
+    let checkpoints = facade
+        .renderable_checkpoints("usage-compaction".into())
+        .await
+        .unwrap();
+    assert!(checkpoints
+        .iter()
+        .any(
+            |checkpoint| checkpoint.data.messages.iter().any(|message| message
+                .tags
+                .contains(&openagent_runtime::checkpoint::AgentMessageTag::ContextCompaction))
+        ));
+    let durable = serde_json::to_string(&checkpoints).unwrap();
+    assert!(!durable.contains("oversized summary"));
+    assert!(durable.contains("seed a short conversation"));
+    println!(
+        "Compaction checkpoint fixture: {}",
+        storage.keep().display()
+    );
 }
 
 #[derive(Clone, Default)]

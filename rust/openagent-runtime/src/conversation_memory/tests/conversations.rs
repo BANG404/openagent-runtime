@@ -32,11 +32,15 @@ async fn chat_task_usages_are_bounded_and_scoped_to_one_conversation() {
         uuid::Uuid::new_v4()
     ));
     let memory = ConversationMemory::try_new(dir.clone()).unwrap();
+    let mut calibration =
+        crate::context_compaction::usage::ContextCalibration::request("model".into(), &[], 0);
+    calibration.input_tokens = 100;
     let usage = crate::checkpoint::TaskTokenUsage {
         input_tokens: 100,
         output_tokens: 10,
         total_tokens: 110,
         cached_input_tokens: 80,
+        context_calibration: Some(calibration),
         ..crate::checkpoint::TaskTokenUsage::default()
     };
 
@@ -88,10 +92,26 @@ async fn chat_task_usages_are_bounded_and_scoped_to_one_conversation() {
             .unwrap(),
         vec![ChatTaskUsage {
             checkpoint_id: Some("checkpoint-selected".into()),
-            usage,
+            usage: crate::checkpoint::TaskTokenUsage {
+                context_calibration: None,
+                ..usage
+            },
             created_at: 2,
         }]
     );
+
+    assert_eq!(
+        memory
+            .get_context_calibrations("conversation-a".into())
+            .await
+            .unwrap(),
+        vec![calibration]
+    );
+    assert!(memory
+        .get_context_calibrations("missing".into())
+        .await
+        .unwrap()
+        .is_empty());
 
     drop(memory);
     std::fs::remove_dir_all(dir).unwrap();

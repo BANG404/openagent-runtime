@@ -3131,7 +3131,8 @@ pub(super) async fn run_hook_flash_agent(
 mod local_test_model_tests {
     use super::*;
     use crate::context_compaction::{
-        build_summary_instruction, estimate_text_tokens, parse_summary_response,
+        build_summary_preamble, build_summary_task, estimate_text_tokens,
+        validate_compaction_summary_budget, CompactionSummaryResponse,
     };
     use serde::de::DeserializeOwned;
     use std::path::Path;
@@ -3326,25 +3327,29 @@ mod local_test_model_tests {
 
     #[tokio::test]
     #[ignore = "requires OPENAGENT_TEST_MODEL and provider credentials"]
-    async fn local_test_model_supports_tool_free_chat_compaction() -> Result<(), String> {
+    async fn local_test_model_supports_flash_compaction_structured_output() -> Result<(), String> {
         let config = local_test_model_config()?;
         let history = vec![
             user("Add structured-output tests in scripts/runtime-model.test.mjs. Preserve case-id TEST-734C."),
             assistant("Implemented an env-driven integration test; real-provider verification remains pending."),
         ];
+        let transcript = crate::context_compaction::plan_forced_compaction(
+            &history.iter().map(to_serializable).collect::<Vec<_>>(),
+        )
+        .ok_or("compaction history is empty")?
+        .transcript;
         let instruction = format!(
-            "{}\n\nMaximum summary size: 1000 estimated tokens.\nReturn the summary directly as Markdown; do not call tools or add commentary.",
-            build_summary_instruction("en", "")
+            "{}\n\nMaximum summary size: 1000 estimated tokens.",
+            build_summary_task(&transcript, "en", "")
         );
-        let output = crate::commands::request_chat_compaction_summary(
-            &config.agent_config(),
-            "You are a helpful coding assistant.",
-            &history,
+        let output: CompactionSummaryResponse = request_structured_output(
+            &config,
+            &build_summary_preamble("en"),
             &instruction,
+            |response| validate_compaction_summary_budget(response, 1000),
         )
         .await?;
-        let summary =
-            parse_summary_response(&output).ok_or("compaction task returned no summary")?;
+        let summary = output.summary;
         let headings = summary
             .lines()
             .filter(|line| line.starts_with("## "))
@@ -3360,7 +3365,7 @@ mod local_test_model_tests {
             || !summary.contains("scripts/runtime-model.test.mjs")
             || estimate_text_tokens(&summary) > 1000
         {
-            return Err("Chat compaction did not preserve the required sections, identifiers or size budget".into());
+            return Err("Flash compaction did not preserve the required sections, identifiers or size budget".into());
         }
         Ok(())
     }

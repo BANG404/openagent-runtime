@@ -49,6 +49,10 @@ impl AgentHook for ChatLifecycleHook {
         // follow-up model round. The desktop composer uses this event for its
         // live context indicator; the full trace remains Inspector-only.
         if event.usage.has_values() {
+            self.context_usage.lock().await.observe(
+                usize::try_from(crate::checkpoint::input_context_tokens(event.usage))
+                    .unwrap_or(usize::MAX),
+            );
             self.events
                 .emit(
                     "chat-model-usage",
@@ -437,16 +441,58 @@ impl AgentHook for ChatLifecycleHook {
             .iter()
             .map(crate::checkpoint::to_serializable)
             .collect::<Vec<_>>();
+        let tool_defs = match self.tool_server_handle.as_ref() {
+            Some(server) => server
+                .get_tool_defs(None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tool| {
+                    self.active_tools
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&tool.name))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let overhead = crate::context_compaction::usage::request_overhead_tokens(
+            &self.context_system_prompt,
+            &tool_defs,
+        );
+        let model_key = self.context_model_key.clone();
+        let context_tokens = {
+            let mut tracker = self.context_usage.lock().await;
+            let tokens = tracker.estimate(&model_key, &runtime_messages, overhead);
+            tracker.pending = Some(
+                crate::context_compaction::usage::ContextCalibration::request(
+                    model_key,
+                    &runtime_messages,
+                    overhead,
+                ),
+            );
+            tokens
+        };
+        self.events
+            .emit(
+                "chat-model-usage",
+                serde_json::json!({
+                    "conv_id": self.conv_id,
+                    "turn": event.turn,
+                    "usage": crate::checkpoint::TaskTokenUsage {
+                        context_tokens: Some(context_tokens as u64),
+                        active_context_tokens: Some(context_tokens as u64),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .ok();
         let latest_compaction_boundary = latest_context_compaction_boundary(&runtime_messages);
-        let has_tool_result_after_boundary = latest_compaction_boundary.is_some_and(|index| {
+        let has_new_input_after_boundary = latest_compaction_boundary.is_some_and(|index| {
             runtime_messages.iter().skip(index + 1).any(|message| {
                 matches!(
                     message,
                     crate::checkpoint::SerializableMessage::User { content, .. }
-                        if content.iter().any(|item| matches!(
-                            item,
-                            crate::checkpoint::SerializableContent::ToolResult { .. }
-                        ))
+                        if !content.is_empty()
                 )
             })
         });
@@ -472,10 +518,9 @@ impl AgentHook for ChatLifecycleHook {
                 .store(false, Ordering::SeqCst);
             true
         } else if config.context_compaction_enabled
-            && (latest_compaction_boundary.is_none() || has_tool_result_after_boundary)
-            && runtime_messages.len() >= 3
-            && crate::context_compaction::estimate_tokens(&runtime_messages, "")
-                >= self.context_compaction_threshold.load(Ordering::SeqCst)
+            && (latest_compaction_boundary.is_none() || has_new_input_after_boundary)
+            && runtime_messages.len() >= 2
+            && context_tokens >= self.context_compaction_threshold.load(Ordering::SeqCst)
         {
             true
         } else {

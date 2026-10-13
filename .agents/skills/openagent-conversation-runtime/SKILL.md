@@ -146,8 +146,9 @@ Terminal startup, environment refresh, overrides and approval identity follow
   `output_tokens`, `total_tokens`, and cache counters sum every provider request
   in one logical Agent turn for cache and cost summaries. `context_tokens` is the
   input size of the latest provider request, including its cached input, and is
-  the value used by the context-window indicator. This matches Codex's
-  `last_token_usage` contract: tool-follow-up requests replace the displayed
+  input-only compatibility field. The context-window indicator prefers
+  `active_context_tokens`, including the latest generated output. Tool-follow-up
+  requests replace the displayed
   context size instead of being added to the prior request's context size. Older
   persisted usage without `context_tokens` remains readable through the frontend
   fallback calculation.
@@ -475,6 +476,9 @@ Terminal startup, environment refresh, overrides and approval identity follow
 
 ## Compaction
 
+Request accounting, provider calibration, window headroom and validated summary
+budgets follow [context budgets](references/context-budget.md).
+
 - The global context-compaction trigger defaults to 200,000 approximate tokens.
   Preserve an explicit user-configured global threshold, and let a per-model
   threshold override it for that model.
@@ -509,14 +513,13 @@ summary + tagged user replay` boundaries without emitting that shape again.
 - Treat the newest compacted recovery snapshot as an immutable prefix. Append
   only response messages after its exact request boundary.
 - Do not immediately recompact a fresh boundary merely because its summary is
-  large; require new post-boundary tool-result context.
-- Generate automatic and forced summaries with the selected Chat model as an
-  internal, non-rendered turn. Send the complete provider history as the stable
-  cached prefix and put only the compaction instruction in the final user
-  message. Register no tools, persist neither internal turn message, and keep
-  the existing tagged boundary as the sole durable compaction result. A failed
-  or cancelled internal turn must leave the original checkpoint projection
-  unchanged.
+  large; require new post-boundary user input or tool-result context.
+- Generate automatic, forced and context-limit recovery summaries with the configured
+  Flash model through Rig typed extraction and its `submit` output function. Use
+  the shared Flash retry/fallback queue and validate the summary budget inside
+  each attempt. Persist only the tagged compaction boundary in the transcript;
+  structured-task traces stay in Inspector. Failed or cancelled extraction leaves
+  the original checkpoint projection unchanged.
 - Fail projection when a legacy system boundary is not immediately followed by
   its textual replay. A new inline user boundary is itself the replay; never
   select a protocol ToolResult as a compaction prompt.

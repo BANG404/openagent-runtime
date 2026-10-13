@@ -694,7 +694,13 @@ pub(super) async fn resume_interrupted_chat_impl(
         state.process_sandbox.clone(),
     )
     .with_plugin_roots(state.agent_plugin_roots.clone())
-    .with_tool_call_protocol(&chat_agent);
+    .with_tool_call_protocol(&chat_agent)
+    .with_context_usage(
+        &system_prompt,
+        state.conversation_memory.lock().await.as_ref(),
+    )
+    .await
+    .with_tool_server_handle(tool_server_handle.clone());
     let tool_defs = tool_server_handle
         .get_tool_defs(None)
         .await
@@ -811,6 +817,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         &stream_error,
         _usage,
         context_usage,
+        chat_lifecycle_hook.context_calibration().await,
     )
     .await;
 
