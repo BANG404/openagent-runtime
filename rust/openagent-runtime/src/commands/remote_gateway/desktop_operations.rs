@@ -24,6 +24,13 @@ pub(super) async fn desktop_product_operation(
     let runtime_state = state.runtime.state();
     let result: Result<Value, String> = async {
         match request.operation.as_str() {
+            "report_frontend_diagnostic" => {
+                let event_name: String = desktop_operation_arg(&request.args, "eventName")?;
+                let component: String = desktop_operation_arg(&request.args, "component")?;
+                let error_kind: String = desktop_operation_arg(&request.args, "errorKind")?;
+                crate::commands::report_frontend_diagnostic(&event_name, &component, &error_kind);
+                Ok(Value::Null)
+            }
             "resolve_agent_input" => {
                 let text = desktop_operation_arg(&request.args, "text")?;
                 let resolved =

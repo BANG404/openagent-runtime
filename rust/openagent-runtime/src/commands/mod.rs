@@ -66,6 +66,8 @@ mod providers;
 pub use providers::*;
 mod settings;
 pub use settings::*;
+mod diagnostics;
+pub use diagnostics::*;
 mod workspace;
 pub use workspace::*;
 mod remote_gateway;
