@@ -1167,7 +1167,7 @@ fn validate_hook_flash_response(response: &HookFlashResponse) -> Result<(), Stri
 pub(crate) async fn request_structured_output<T>(
     agent_config: &AgentConfig,
     preamble: &str,
-    prompt: &str,
+    prompt: impl Into<Message> + Send,
     validate: impl Fn(&T) -> Result<(), String> + Send + Sync,
 ) -> Result<T, String>
 where
@@ -1178,11 +1178,12 @@ where
         + Sync
         + 'static,
 {
+    let prompt = prompt.into();
     with_active_completion_model!(agent_config, None::<crate::RuntimeEventEmitter>, |model| {
         crate::structured_output::extract_validated::<_, T>(
             model,
             preamble,
-            prompt,
+            prompt.clone(),
             agent_config.reasoning_additional_params(),
             &validate,
         )
@@ -1452,6 +1453,36 @@ where
         + Sync
         + 'static,
 {
+    request_flash_structured_output_with_input(
+        config,
+        initial_agent,
+        preamble,
+        |_| Message::from(prompt),
+        task_kind,
+        validate,
+        persist_trace,
+    )
+    .await
+}
+
+/// Build input for each actual Flash binding, including retries and fallbacks.
+pub(crate) async fn request_flash_structured_output_with_input<T>(
+    config: &Config,
+    initial_agent: &AgentConfig,
+    preamble: &str,
+    prompt_for_agent: impl Fn(&AgentConfig) -> Message + Send + Sync,
+    task_kind: &'static str,
+    validate: impl Fn(&T) -> Result<(), String> + Send + Sync,
+    persist_trace: bool,
+) -> Result<T, String>
+where
+    T: serde::de::DeserializeOwned
+        + serde::Serialize
+        + schemars::JsonSchema
+        + Send
+        + Sync
+        + 'static,
+{
     let tools = serde_json::to_string_pretty(&vec![rig::completion::ToolDefinition {
         name: "submit".to_string(),
         description: "Submit the structured data you extracted from the provided text.".to_string(),
@@ -1465,10 +1496,15 @@ where
     let total_attempts = attempt_agents.len().saturating_mul(attempts_per_model);
     let mut attempt_number = 0;
     let mut last_error = None;
+    let mut last_prompt = String::new();
+    let mut last_model = initial_agent.model.clone();
 
     for agent in attempt_agents {
         for _ in 0..attempts_per_model {
             attempt_number += 1;
+            let prompt = prompt_for_agent(&agent);
+            last_prompt = crate::structured_output::trace_prompt(&prompt);
+            last_model = agent.model.clone();
             match request_structured_output(&agent, preamble, prompt, &validate).await {
                 Ok(response) => {
                     let completion = serde_json::to_string(&response).unwrap_or_default();
@@ -1477,7 +1513,7 @@ where
                             task_kind,
                             agent.model.as_str(),
                             preamble,
-                            prompt,
+                            &last_prompt,
                             tools.clone(),
                             Ok(completion),
                         )
@@ -1516,9 +1552,9 @@ where
     if persist_trace {
         persist_structured_task_trace(
             task_kind,
-            initial_agent.model.as_str(),
+            &last_model,
             preamble,
-            prompt,
+            &last_prompt,
             tools,
             Err(error.clone()),
         )
@@ -3131,7 +3167,7 @@ pub(super) async fn run_hook_flash_agent(
 mod local_test_model_tests {
     use super::*;
     use crate::context_compaction::{
-        build_summary_preamble, build_summary_task, estimate_text_tokens,
+        build_summary_instruction, build_summary_preamble, estimate_text_tokens,
         validate_compaction_summary_budget, CompactionSummaryResponse,
     };
     use serde::de::DeserializeOwned;
@@ -3215,7 +3251,7 @@ mod local_test_model_tests {
     async fn request_structured_output<T>(
         config: &LocalTestModelConfig,
         preamble: &str,
-        prompt: &str,
+        prompt: impl Into<Message> + Send,
         validate: impl Fn(&T) -> Result<(), String> + Send + Sync,
     ) -> Result<T, String>
     where
@@ -3333,19 +3369,18 @@ mod local_test_model_tests {
             user("Add structured-output tests in scripts/runtime-model.test.mjs. Preserve case-id TEST-734C."),
             assistant("Implemented an env-driven integration test; real-provider verification remains pending."),
         ];
-        let transcript = crate::context_compaction::plan_forced_compaction(
+        let plan = crate::context_compaction::plan_forced_compaction(
             &history.iter().map(to_serializable).collect::<Vec<_>>(),
         )
-        .ok_or("compaction history is empty")?
-        .transcript;
+        .ok_or("compaction history is empty")?;
         let instruction = format!(
             "{}\n\nMaximum summary size: 1000 estimated tokens.",
-            build_summary_task(&transcript, "en", "")
+            build_summary_instruction("en", "")
         );
         let output: CompactionSummaryResponse = request_structured_output(
             &config,
             &build_summary_preamble("en"),
-            &instruction,
+            plan.summary_request(&instruction, &config.agent_config()),
             |response| validate_compaction_summary_budget(response, 1000),
         )
         .await?;

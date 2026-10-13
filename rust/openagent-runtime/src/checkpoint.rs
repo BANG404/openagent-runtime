@@ -1195,7 +1195,11 @@ pub enum AttachmentKind {
     Document,
 }
 
-fn attachment_user_content(mime_type: &str, kind: AttachmentKind, data: &[u8]) -> UserContent {
+pub(crate) fn attachment_user_content(
+    mime_type: &str,
+    kind: AttachmentKind,
+    data: &[u8],
+) -> UserContent {
     match kind {
         AttachmentKind::Image => {
             let media_type = match mime_type {

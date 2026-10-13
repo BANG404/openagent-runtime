@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[path = "embedded_backend/compaction_multimodal.rs"]
+mod compaction_multimodal;
 #[path = "embedded_backend/conversation_conditions.rs"]
 mod conversation_conditions;
 #[path = "embedded_backend/scheduled_hooks.rs"]
