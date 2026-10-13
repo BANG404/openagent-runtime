@@ -488,12 +488,12 @@ impl AgentHook for ChatLifecycleHook {
             let _ = self
                 .run_automation_event(AutomationHookEvent::PreCompact, &run_id, event.turn)
                 .await;
+            if let Err(error) = self.persist_request_checkpoint(prompt, history).await {
+                return CompletionCallAction::stop(format!(
+                    "openagent:checkpoint-persistence-failed: {error}"
+                ));
+            }
             if let Some(writer) = &self.checkpoint_writer {
-                if let Err(error) = writer.persist(prompt, history).await {
-                    return CompletionCallAction::stop(format!(
-                        "openagent:checkpoint-persistence-failed: {error}"
-                    ));
-                }
                 writer.stage_compaction(prompt, history).await;
             }
             let _ = self
@@ -501,12 +501,10 @@ impl AgentHook for ChatLifecycleHook {
                 .await;
             return CompletionCallAction::stop(CONTEXT_COMPACTION_INTERRUPT_REASON);
         }
-        if let Some(writer) = &self.checkpoint_writer {
-            if let Err(error) = writer.persist(prompt, history).await {
-                return CompletionCallAction::stop(format!(
-                    "openagent:checkpoint-persistence-failed: {error}"
-                ));
-            }
+        if let Err(error) = self.persist_request_checkpoint(prompt, history).await {
+            return CompletionCallAction::stop(format!(
+                "openagent:checkpoint-persistence-failed: {error}"
+            ));
         }
         let mut request_patch = RequestPatch::new();
         let mut has_request_patch = false;

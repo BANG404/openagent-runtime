@@ -3,6 +3,48 @@
 use super::*;
 
 impl ChatLifecycleHook {
+    pub(super) async fn persist_request_checkpoint(
+        &self,
+        prompt: &rig::completion::Message,
+        history: &[rig::completion::Message],
+    ) -> Result<(), String> {
+        let Some(writer) = &self.checkpoint_writer else {
+            return Ok(());
+        };
+        let previous = writer.latest_checkpoint_id().await;
+        writer.persist(prompt, history).await?;
+        if let Some(checkpoint_id) = writer.latest_checkpoint_id().await {
+            if previous.as_ref() != Some(&checkpoint_id) {
+                let memory = writer.conversation_memory.lock().await;
+                if let Some(memory) = memory.as_ref() {
+                    match memory
+                        .get_live_file_changes(self.conv_id.clone(), checkpoint_id)
+                        .await
+                    {
+                        Ok(changes) => {
+                            for change in changes {
+                                self.events
+                                    .emit(
+                                        "chat-file-change",
+                                        serde_json::json!({
+                                            "conv_id": self.conv_id,
+                                            "branch_id": writer.branch_id,
+                                            "change": change,
+                                        }),
+                                    )
+                                    .ok();
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(conv_id = %self.conv_id, %error, "Failed to project live file changes")
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn branch_id(&self) -> Option<&str> {
         self.checkpoint_writer
             .as_ref()

@@ -348,8 +348,8 @@ export class OpenAgentClient {
       this.transport.subscribe("chat.tool_result", ({ conv_id, result, tool_use_id, mcp_ui }) =>
         handlers.onToolResult(conv_id, result, tool_use_id, mcp_ui),
       ),
-      this.transport.subscribe("chat.file_change", ({ conv_id, change }) =>
-        handlers.onFileChange(conv_id, change),
+      this.transport.subscribe("chat.file_change", ({ conv_id, change, branch_id }) =>
+        handlers.onFileChange(conv_id, change, branch_id),
       ),
       this.transport.subscribe("chat.checkpoint", ({ conv_id, checkpoint_id, branch_id }) =>
         handlers.onCheckpoint(conv_id, checkpoint_id, branch_id),

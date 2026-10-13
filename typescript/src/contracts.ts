@@ -903,7 +903,7 @@ export interface OpenAgentEventMap {
     tool_use_id?: string;
     mcp_ui?: McpUiInvocation;
   };
-  "chat.file_change": { conv_id: string; change: FileChange };
+  "chat.file_change": { conv_id: string; change: FileChange; branch_id?: string | null };
   "chat.checkpoint": {
     conv_id: string;
     checkpoint_id: string;
@@ -1026,7 +1026,7 @@ export interface ChatEventHandlers {
     toolUseId?: string,
     mcpUi?: McpUiInvocation,
   ) => void;
-  onFileChange: (convId: string, change: FileChange) => void;
+  onFileChange: (convId: string, change: FileChange, branchId?: string | null) => void;
   onCheckpoint: (convId: string, checkpointId: string, branchId?: string | null) => void;
   onRetry: (
     convId: string,

@@ -3,6 +3,23 @@ use super::*;
 impl ConversationMemory {
     /// Estimates are derived solely from checkpoint tools; legacy snapshot rows are inert.
     pub async fn get_file_changes(&self, conv_id: String) -> Result<Vec<FileChange>> {
+        self.project_file_changes(conv_id, None).await
+    }
+
+    pub(crate) async fn get_live_file_changes(
+        &self,
+        conv_id: String,
+        checkpoint_id: String,
+    ) -> Result<Vec<FileChange>> {
+        self.project_file_changes(conv_id, Some(checkpoint_id))
+            .await
+    }
+
+    async fn project_file_changes(
+        &self,
+        conv_id: String,
+        live_checkpoint_id: Option<String>,
+    ) -> Result<Vec<FileChange>> {
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(db_path)?;
@@ -27,11 +44,22 @@ impl ConversationMemory {
                 .iter()
                 .map(|(meta, data)| (meta.checkpoint_id.as_str(), data))
                 .collect::<HashMap<_, _>>();
-            let visible =
-                super::checkpoints::renderable_checkpoints_from_rows(rows.clone(), &HashMap::new());
+            // Live recovery checkpoints remain hidden from the conversation
+            // tree, but their successful tool pairs can already update Files.
+            let tips = if let Some(id) = live_checkpoint_id {
+                rows.iter()
+                    .filter(|(meta, _)| meta.checkpoint_id == id)
+                    .map(|(meta, _)| meta.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                super::checkpoints::renderable_checkpoints_from_rows(rows.clone(), &HashMap::new())
+                    .into_iter()
+                    .map(|checkpoint| checkpoint.meta)
+                    .collect()
+            };
             let mut changes = Vec::new();
-            for checkpoint in visible {
-                let tip = &checkpoint.meta.checkpoint_id;
+            for checkpoint in tips {
+                let tip = &checkpoint.checkpoint_id;
                 let Some(ancestry) = crate::file_change_projection::checkpoint_path(tip, &parents)
                 else {
                     continue;
@@ -55,7 +83,7 @@ impl ConversationMemory {
                     &conv_id,
                     tip,
                     &ancestry,
-                    checkpoint.meta.created_at,
+                    checkpoint.created_at,
                     workspace.as_deref(),
                 ));
             }

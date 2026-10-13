@@ -219,6 +219,7 @@ describe("OpenAgentClient", () => {
     const newConversationSuggestions = [];
     const terminalEvents = [];
     const checkpoints = [];
+    const files = [];
 
     const unsubscribe = await client.subscribeToChatEvents(chatHandlers({
       onRunStarted: (event) => starts.push(event),
@@ -230,6 +231,7 @@ describe("OpenAgentClient", () => {
       onFollowUpSuggestions: (...args) => followUps.push(args),
       onNewConversationSuggestions: (...args) => newConversationSuggestions.push(args),
       onCheckpoint: (...args) => checkpoints.push(args),
+      onFileChange: (...args) => files.push(args),
       onInterrupted: (...args) => terminalEvents.push(["interrupted", ...args]),
       onCancelled: (...args) => terminalEvents.push(["cancelled", ...args]),
     }));
@@ -279,6 +281,8 @@ describe("OpenAgentClient", () => {
       checkpoint_id: "checkpoint-1",
       branch_id: "branch-1",
     });
+    const change = { id: "live:path", conv_id: "conversation-1", checkpoint_id: "live", path: "live.txt", operation: "inferred", seq: 0, created_at: 1 };
+    transport.emit("chat.file_change", { conv_id: "conversation-1", change, branch_id: "branch-1" });
     transport.emit("chat.follow_up_suggestions", {
       conv_id: "conversation-1",
       asst_msg_id: "assistant-1",
@@ -329,6 +333,7 @@ describe("OpenAgentClient", () => {
       ["conversation-1", 2, 3, "model-a", "retrying", true],
     ]);
     expect(checkpoints).toEqual([["conversation-1", "checkpoint-1", "branch-1"]]);
+    expect(files).toEqual([["conversation-1", change, "branch-1"]]);
     expect(followUps).toEqual([
       ["conversation-1", "assistant-1", ["one", "two", "three"]],
     ]);

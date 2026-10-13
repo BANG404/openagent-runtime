@@ -29,7 +29,13 @@ Legacy `file_changes` SQL rows and old checkpoint `file_change_ids` remain inert
 for non-destructive database compatibility. New runs never capture, compress,
 insert, or read those rows. The transport exposes estimates without snapshot
 bytes, hashes, or reverse patches. Completed/recovered checkpoint refresh is the
-source of Files display; tool cards can show submitted edit fragments during a run.
+source of durable Files display. Each distinct pre-completion snapshot publishes
+branch-scoped `chat-file-change` estimates after persistence, including tool-follow-up
+and pre-compaction requests. Use the same ancestry estimator for the live recovery
+tip without exposing internal checkpoints in the conversation tree. Duplicate
+requests and failed writes publish no new estimates. These events do not
+complete a turn, release its run guard, or change the persisted selected branch.
+Tool cards can show submitted edit fragments before a successful pair is saved.
 
 Verify exact-target failures and publication in `file_tools::tests`, inference
 limits in `checkpoint_file_projection::tests`, sibling isolation and compaction
