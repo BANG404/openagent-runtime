@@ -323,7 +323,6 @@ fn install_panic_hook() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opentelemetry::logs::{Logger as _, LoggerProvider as _};
     use std::io::{self, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -433,6 +432,7 @@ mod tests {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .expect("respond to diagnostic export");
+            request
         });
 
         let exporter =
@@ -440,11 +440,45 @@ mod tests {
         let provider = SdkLoggerProvider::builder()
             .with_batch_exporter(exporter)
             .build();
-        let logger = provider.logger("diagnostic-export-test");
-        logger.emit(logger.create_log_record());
+        let subscriber = tracing_subscriber::registry().with(
+            OpenTelemetryTracingBridge::new(&provider).with_filter(filter_fn(|metadata| {
+                metadata.is_event() && metadata.target() == DIAGNOSTIC_TARGET
+            })),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("agent_run", prompt = "SECRET_PROMPT");
+            let _guard = span.enter();
+            crate::commands::report_frontend_diagnostic(
+                "frontend_uncaught_error",
+                "window",
+                "TypeError",
+            );
+            crate::commands::report_frontend_diagnostic(
+                "SECRET_EVENT",
+                "SECRET_WORKSPACE",
+                "SECRET_ERROR",
+            );
+            tracing::error!(target: "rig", "SECRET_MODEL_OUTPUT");
+        });
 
         provider.force_flush().expect("export diagnostic log");
         provider.shutdown().expect("shut down log provider");
-        collector.join().expect("join test log collector");
+        let request = collector.join().expect("join test log collector");
+        let output = String::from_utf8_lossy(&request);
+        assert!(output.contains("authorization: Bearer test-ingest-token"));
+        for expected in [
+            "frontend_uncaught_error",
+            "window",
+            "TypeError",
+            "unknown_event",
+            "unknown_component",
+            "unknown_error_type",
+        ] {
+            assert!(
+                output.contains(expected),
+                "missing diagnostic field: {expected}"
+            );
+        }
+        assert!(!output.contains("SECRET_"));
     }
 }

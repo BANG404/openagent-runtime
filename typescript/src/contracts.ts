@@ -268,6 +268,7 @@ export interface EmbeddingResourceProgress {
 }
 
 export interface DesktopProductCommandMap {
+  report_frontend_diagnostic: { request: FrontendDiagnosticRequest; response: void };
   get_embedding_resource_status: {
     request: Record<string, never>;
     response: EmbeddingResourceStatus;
@@ -630,6 +631,7 @@ export interface DesktopProductCommandMap {
 export type DesktopProductCommand = keyof DesktopProductCommandMap;
 
 export const DESKTOP_PRODUCT_COMMANDS = [
+  "report_frontend_diagnostic",
   "get_embedding_resource_status",
   "prepare_embedding_resource",
   "resolve_agent_input",
