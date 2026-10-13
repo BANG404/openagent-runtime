@@ -13,7 +13,19 @@ opens, explains the sensitive content, and captures the current conversation ID
 when opened. Failed uploads preserve the description for retry. Explicit reports
 are independent of the automatic diagnostic collection preference.
 
-Runtime uploads version-1 JSON to
+Every explicit report also reads the two latest dated files in each of the
+Runtime (`openagent.<date>.jsonl`) and desktop-host
+(`openagent-host.jsonl.<date>`) log families beneath the selected application
+home's `logs/` directory. Other files, directories and symlinks are excluded.
+Each attachment contains its basename, a UTF-8 tail of at most 1 MiB aligned to
+complete JSONL records, and a truncation flag. Reads use an initial file size so
+an active writer cannot grow the upload without bound. Missing logs produce an
+empty list; an unreadable selected log aborts with `report_logs_unavailable`.
+Original files are never modified. Logs are included independently of the
+automatic diagnostic preference and the conversation-trace option, only after
+the Help confirmation explains that error details and local paths are uploaded.
+
+Runtime uploads version-2 JSON, including the `logs` array, to
 `https://openagentlogs.ibat.ac.cn/v1/support/reports` using the same compiled
 ingestion credential as diagnostic logs. `OPENAGENT_SUPPORT_ENDPOINT` overrides
 the URL for isolated verification. Maximum request size is 64 MiB; large traces
