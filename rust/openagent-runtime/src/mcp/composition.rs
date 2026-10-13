@@ -53,9 +53,14 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
     embedding_model: EmbeddingModel,
     restored_mounts: &[crate::checkpoint::ToolLoadServerMetadata],
 ) -> ToolServerHandle {
+    futures::future::join_all(
+        connections
+            .iter()
+            .map(|connection| connection.lease.ready()),
+    )
+    .await;
     let catalog = build_deferred_catalog(connections, allowed_server_ids, &embedding_model).await;
     let load_state = ToolLoadState {
-        server: Arc::new(Mutex::new(None)),
         mounted: Arc::new(Mutex::new(HashSet::new())),
     };
     // A published product package is the owner of its declared MCP names. A
@@ -101,7 +106,6 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
         }
     }
     let composed = composed.run();
-    *load_state.server.lock().await = Some(composed.clone());
     let mut exposed = composed
         .get_tool_defs(None)
         .await
@@ -145,6 +149,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                 None,
                 false,
                 ToolProxyContext::Mcp {
+                    lease: connection.lease.clone(),
                     connection_id: connection.connection_id.clone(),
                     locale_config: connection.tool_source.locale_config.clone(),
                     mount_gate: connection.tool_source.mount_gate.clone(),

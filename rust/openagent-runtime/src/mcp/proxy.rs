@@ -97,12 +97,18 @@ pub(super) fn proxy_tool_with_source_name(
             let proxy_context = proxy_context.clone();
             Box::pin(async move {
                 if let ToolProxyContext::Mcp {
+                    lease,
                     locale_config,
                     mount_gate,
                     server_id,
                     ..
                 } = &proxy_context
                 {
+                    if !lease.active() {
+                        return Err(ToolExecutionError::invalid_args(
+                            "MCP connection was revoked",
+                        ));
+                    }
                     if !mount_gate.active() {
                         return Err(ToolExecutionError::invalid_args(
                             "MCP tools are unmounted or expired",
@@ -119,6 +125,10 @@ pub(super) fn proxy_tool_with_source_name(
                             ));
                         }
                     }
+                    lease
+                        .ready()
+                        .await
+                        .map_err(ToolExecutionError::invalid_args)?;
                 }
                 if validate_arguments {
                     validate_tool_arguments(&parameters, &arguments)?;

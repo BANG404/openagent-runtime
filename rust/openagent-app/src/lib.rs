@@ -23,7 +23,8 @@ pub use embedding_resource::{
     EmbeddingResourceStatus,
 };
 pub use persistence::{
-    apply_persistence_transition, pending_persistence_transition, PersistenceTransitionPlan,
+    apply_persistence_transition, conversation_upgrade_requires_restart,
+    pending_persistence_transition, PersistenceTransitionPlan,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

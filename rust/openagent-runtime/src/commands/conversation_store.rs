@@ -236,12 +236,29 @@ pub async fn export_conversation_trace(
         .map_err(|error| error.to_string())
 }
 
-pub async fn get_task_traces(state: &AppState) -> Result<Vec<TaskTrace>, String> {
-    let mem = state.conversation_memory.lock().await;
-    if let Some(ref cm) = *mem {
-        cm.get_task_traces().await.map_err(|e| e.to_string())
+pub async fn get_task_traces(
+    state: &AppState,
+    cursor: Option<crate::checkpoint::TaskTraceCursor>,
+    limit: Option<usize>,
+) -> Result<crate::checkpoint::TaskTracePage, String> {
+    let memory = state.conversation_memory.lock().await.clone();
+    if let Some(cm) = memory {
+        cm.get_task_traces(cursor, limit.unwrap_or(100))
+            .await
+            .map_err(|e| e.to_string())
     } else {
-        Ok(Vec::new())
+        Ok(crate::checkpoint::TaskTracePage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+pub async fn get_task_trace(state: &AppState, id: String) -> Result<Option<TaskTrace>, String> {
+    let memory = state.conversation_memory.lock().await.clone();
+    match memory {
+        Some(cm) => cm.get_task_trace(id).await.map_err(|e| e.to_string()),
+        None => Ok(None),
     }
 }
 
@@ -304,6 +321,21 @@ pub async fn get_renderable_checkpoints(
     cm.get_renderable_checkpoints(conv_id)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn get_checkpoint_view(
+    state: &AppState,
+    conv_id: String,
+    checkpoint_id: Option<String>,
+) -> Result<Vec<crate::checkpoint::RenderableCheckpoint>, String> {
+    let memory = state.conversation_memory.lock().await.clone();
+    match memory {
+        Some(memory) => memory
+            .get_checkpoint_view(conv_id, checkpoint_id)
+            .await
+            .map_err(|error| error.to_string()),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub async fn rollback_to_checkpoint(

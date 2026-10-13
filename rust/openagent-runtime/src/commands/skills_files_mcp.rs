@@ -323,10 +323,11 @@ pub async fn get_mcp_servers(state: &AppState) -> Result<Vec<McpServerConfig>, S
 
 async fn reload_mcp_tool_servers(
     state: &AppState,
-    config: &Config,
+    _config: &Config,
     source: &'static str,
     changed_fields: &[String],
-) {
+    forced_revocations: &[String],
+) -> bool {
     let refresh_id = uuid::Uuid::new_v4().to_string();
     let started = std::time::Instant::now();
     let active_conversations = state.conversation_run_locks.active_conversations().await;
@@ -335,26 +336,16 @@ async fn reload_mcp_tool_servers(
         active_run_count = active_conversations.len(),
         "MCP refresh requested"
     );
-    let mut connection_handles = state.mcp_join_handles.lock().await;
+    let _refresh = state.mcp_refresh_lock.lock().await;
     let registry_wait_ms = started.elapsed().as_millis() as u64;
-    let old_handles: Vec<_> = connection_handles.drain(..).collect();
-    if !active_conversations.is_empty() {
-        tracing::warn!(
-            %refresh_id, source, ?active_conversations,
-            old_connection_count = old_handles.len(),
-            "MCP refresh is replacing connections while conversations are active"
-        );
-    }
-    for handle in old_handles {
-        tracing::info!(
-            %refresh_id, source, server_id = handle.server_id(),
-            connection_id = handle.connection_id(),
-            "MCP refresh retiring connection"
-        );
-        if let Err(error) = handle.shutdown().await {
-            tracing::error!(%refresh_id, source, %error, "MCP process shutdown failed");
-        }
-    }
+    // A queued save may carry an older snapshot. Resolve against the canonical
+    // configuration after acquiring the refresh serializer.
+    let config = state.config.lock().await.clone();
+    let old_handles = state.mcp_join_handles.lock().await.clone();
+    let old_ids = old_handles
+        .iter()
+        .map(|handle| handle.connection_id().to_string())
+        .collect::<Vec<_>>();
 
     let new_server = mcp::build_base_tool_server(
         state.config.clone(),
@@ -385,29 +376,59 @@ async fn reload_mcp_tool_servers(
 
     *state.tool_server.lock().await = new_server.clone();
     *state.recall_tool_server.lock().await = new_recall_server.clone();
-    let servers = effective_mcp_servers(state, config).await;
+    let servers = effective_mcp_servers(state, &config).await;
     let launch = state.plugin_process_launch().await;
-    *connection_handles = mcp::connect_mcp_servers(&servers, Some(&launch))
-        .into_iter()
-        .map(|connection| {
-            connection
-                .with_application_config(state.config.clone())
-                .with_mount_registry(&state.plugin_mcp_mounts)
-        })
-        .collect();
-    for handle in connection_handles.iter() {
+    let mut retired = state.retired_mcp_connections.lock().await;
+    // Permission changes revoke all retained generations even when a current
+    // generation already uses the new policy.
+    if changed_fields.iter().any(|field| {
+        matches!(
+            field.as_str(),
+            "permission_profile" | "agent_plugins_host_access"
+        )
+    }) {
+        let ids = retired
+            .iter()
+            .map(|connection| connection.server_id.clone())
+            .collect::<Vec<_>>();
+        if let Err(error) = mcp::revoke_retired_connections(&mut retired, &ids).await {
+            tracing::error!(%refresh_id, source, %error, "MCP retired permission revocation failed");
+        }
+    }
+    let next = mcp::reconcile_connections(
+        old_handles,
+        &servers,
+        Some(&launch),
+        source == "desktop_explicit_refresh",
+        forced_revocations,
+        &mut retired,
+    )
+    .await
+    .into_iter()
+    .map(|connection| connection.with_runtime_registry(state))
+    .collect::<Vec<_>>();
+    let new_ids = next
+        .iter()
+        .map(|handle| handle.connection_id().to_string())
+        .collect::<Vec<_>>();
+    let changed = old_ids != new_ids;
+    for handle in &next {
         tracing::info!(
             %refresh_id, source, server_id = handle.server_id(),
             connection_id = handle.connection_id(),
-            "MCP refresh starting connection"
+            reused = old_ids.contains(&handle.connection_id().to_string()),
+            "MCP refresh publishing connection"
         );
     }
+    let new_connection_count = next.len();
+    *state.mcp_join_handles.lock().await = next;
     tracing::info!(
         %refresh_id, source, registry_wait_ms,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        new_connection_count = connection_handles.len(),
-        "MCP refresh connections scheduled"
+        new_connection_count, changed,
+        "MCP refresh connections published"
     );
+    changed
 }
 
 /// Point a reserved product capability entry at the executable its installed
@@ -563,11 +584,12 @@ pub async fn save_mcp_servers(
         Ok(())
     })
     .await?;
-    reload_mcp_tool_servers(state, &config, "mcp_settings_save", &["mcp".into()]).await;
-    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
-        state.runtime_handle.clone(),
-        state.model_backends.clone(),
-    );
+    if reload_mcp_tool_servers(state, &config, "mcp_settings_save", &["mcp".into()], &[]).await {
+        super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+            state.runtime_handle.clone(),
+            state.model_backends.clone(),
+        );
+    }
     Ok(())
 }
 
@@ -631,7 +653,7 @@ pub async fn call_mcp_ui_tool(
     tool_name: String,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::call_ui_tool(&connections, &server_id, &tool_name, arguments).await
 }
 
@@ -670,7 +692,7 @@ pub async fn read_mcp_ui_resource(
     server_id: String,
     uri: String,
 ) -> Result<mcp::McpUiResource, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::read_ui_resource_for_server(&connections, &server_id, &uri).await
 }
 
@@ -678,7 +700,7 @@ pub async fn list_mcp_prompts(
     state: &AppState,
     server_id: String,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::list_prompts_for_server(&connections, &server_id).await
 }
 
@@ -688,7 +710,7 @@ pub async fn get_mcp_prompt(
     name: String,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::get_prompt_for_server(&connections, &server_id, &name, arguments).await
 }
 
@@ -696,7 +718,7 @@ pub async fn list_mcp_resources(
     state: &AppState,
     server_id: String,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::list_resources_for_server(&connections, &server_id).await
 }
 
@@ -704,7 +726,7 @@ pub async fn list_mcp_resource_templates(
     state: &AppState,
     server_id: String,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::list_resource_templates_for_server(&connections, &server_id).await
 }
 
@@ -713,7 +735,7 @@ pub async fn read_mcp_resource(
     server_id: String,
     uri: String,
 ) -> Result<serde_json::Value, String> {
-    let connections = state.mcp_join_handles.lock().await;
+    let connections = mcp::connection_snapshot(&state.mcp_join_handles).await;
     mcp::read_resource_for_server(&connections, &server_id, &uri).await
 }
 
@@ -809,11 +831,25 @@ pub(super) async fn refresh_mcp_servers_with_context(
     changed_fields: &[String],
 ) -> Result<(), String> {
     let config = state.config.lock().await.clone();
-    reload_mcp_tool_servers(state, &config, source, changed_fields).await;
-    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
-        state.runtime_handle.clone(),
-        state.model_backends.clone(),
-    );
+    if reload_mcp_tool_servers(state, &config, source, changed_fields, &[]).await {
+        super::memory_drafts_agents::spawn_mcp_catalog_refresh(
+            state.runtime_handle.clone(),
+            state.model_backends.clone(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn revoke_mcp_server(state: &AppState, server_id: &str) -> Result<(), String> {
+    let config = state.config.lock().await.clone();
+    reload_mcp_tool_servers(
+        state,
+        &config,
+        "plugin_oauth_revoke",
+        &[],
+        &[server_id.to_string()],
+    )
+    .await;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 use anyhow::{bail, Context};
 use openagent_runtime::config::{self, Config, ConfigCompatibility};
 use openagent_runtime::conversation_memory::{
-    backup_conversation_database, inspect_conversation_schema, ConversationSchemaCompatibility,
+    backup_conversation_database, inspect_conversation_schema,
+    supports_conversation_schema_upgrade, ConversationSchemaCompatibility,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,15 @@ pub struct PersistenceTransitionPlan {
     pub backup_dir: PathBuf,
     pub reset_config: bool,
     pub reset_conversations: bool,
+}
+
+/// Supported non-destructive migrations run at desktop startup. They cannot
+/// cross an online replacement's automatic old-binary rollback boundary.
+pub fn conversation_upgrade_requires_restart(data_dir: &Path) -> bool {
+    matches!(
+        inspect_conversation_schema(data_dir),
+        ConversationSchemaCompatibility::Legacy(_)
+    )
 }
 
 impl PersistenceTransitionPlan {
@@ -62,10 +72,11 @@ pub fn pending_persistence_transition() -> anyhow::Result<Option<PersistenceTran
     let reset_conversations = match inspect_conversation_schema(&data_dir) {
         ConversationSchemaCompatibility::MissingOrEmpty
         | ConversationSchemaCompatibility::Current => false,
-        // Versions 1 through 6 are all covered by the atomic migrations in
-        // ConversationMemory::try_new. They must not be treated as a request
-        // to back up and rebuild the conversation store.
-        ConversationSchemaCompatibility::Legacy(version) => !(1..=6).contains(&version),
+        // Use the Runtime's support window so supported migrations never enter
+        // the destructive backup-and-reset transition.
+        ConversationSchemaCompatibility::Legacy(version) => {
+            !supports_conversation_schema_upgrade(version)
+        }
         ConversationSchemaCompatibility::Future(_) | ConversationSchemaCompatibility::Invalid => {
             true
         }
@@ -228,11 +239,12 @@ mod tests {
     }
 
     #[test]
-    fn valid_schema_versions_three_through_six_are_left_for_automatic_migration() {
-        for version in 3..=6 {
+    fn valid_supported_schema_versions_are_left_for_automatic_migration() {
+        for version in 3..=10 {
             with_data_root(|root| {
                 config::save_config(&Config::default()).unwrap();
                 let memory = ConversationMemory::try_new(root.to_path_buf()).unwrap();
+                assert!(!conversation_upgrade_requires_restart(root));
                 let conn = Connection::open(&memory.db_path).unwrap();
                 conn.execute_batch(
                     "DROP TABLE IF EXISTS chat_group_messages;
@@ -247,6 +259,7 @@ mod tests {
                 drop(memory);
 
                 assert!(pending_persistence_transition().unwrap().is_none());
+                assert!(conversation_upgrade_requires_restart(root));
             });
         }
     }

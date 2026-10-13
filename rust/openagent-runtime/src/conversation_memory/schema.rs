@@ -283,6 +283,24 @@ pub(super) fn validate_current_schema(conn: &Connection) -> Result<()> {
     validate_schema(conn, true, true)?;
     require_columns(
         conn,
+        "checkpoint_content",
+        &["content_id", "encoding", "byte_length", "payload"],
+    )?;
+    require_columns(
+        conn,
+        "checkpoint_message_versions",
+        &["version_id", "message_id", "descriptor"],
+    )?;
+    require_columns(
+        conn,
+        "checkpoint_messages",
+        &["checkpoint_id", "ordinal", "version_id"],
+    )?;
+    require_schema_object(conn, "index", "idx_checkpoint_messages_version")?;
+    require_columns(conn, "task_trace_payloads", &["trace_id", "content_id"])?;
+    require_schema_object(conn, "index", "idx_task_trace_payloads_content")?;
+    require_columns(
+        conn,
         "subagent_configs",
         &["conv_id", "task_name", "model_binding", "reasoning_effort"],
     )?;
@@ -342,21 +360,63 @@ pub(super) fn backup_before_migration(
     }
     let backup_path = migration_backup_path(db_path, target_version);
     if backup_path.exists() {
+        validate_migration_backup(&backup_path, target_version)?;
         return Ok(Some(backup_path));
     }
-    let backup_path_text = backup_path.to_string_lossy().into_owned();
-    if let Err(error) = conn.execute("VACUUM main INTO ?1", params![backup_path_text]) {
+    let temporary_path = backup_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        conn.execute(
+            "VACUUM main INTO ?1",
+            [temporary_path.to_string_lossy().as_ref()],
+        )?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary_path)?
+            .sync_all()?;
         if backup_path.exists() {
-            return Ok(Some(backup_path));
+            validate_migration_backup(&backup_path, target_version)?;
+            return Ok(());
         }
-        return Err(error).with_context(|| {
-            format!(
-                "Failed to create pre-migration database backup at {}",
-                backup_path.display()
-            )
-        });
-    }
+        validate_migration_backup(&temporary_path, target_version)?;
+        // Linking publishes immutable backup bytes atomically without replacing
+        // a concurrent opener's backup or accepting its partial VACUUM output.
+        if let Err(error) = std::fs::hard_link(&temporary_path, &backup_path) {
+            if backup_path.exists() {
+                validate_migration_backup(&backup_path, target_version)?;
+            } else {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&temporary_path);
+    result.with_context(|| {
+        format!(
+            "Failed to create pre-migration database backup at {}",
+            backup_path.display()
+        )
+    })?;
     Ok(Some(backup_path))
+}
+
+fn validate_migration_backup(path: &Path, target_version: i64) -> Result<()> {
+    let backup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = backup.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if check != "ok"
+        || schema_version(&backup)? >= target_version
+        || !contains_application_tables(&backup)?
+    {
+        bail!("Existing pre-migration backup is invalid; preserve it and repair the backup before upgrading");
+    }
+    Ok(())
+}
+
+fn reclaim_migrated_space(conn: &Connection) {
+    // The consistent pre-upgrade backup remains intact. Shrinking the active
+    // database cannot erase historical snapshots: they now share content.
+    if let Err(error) = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+        tracing::warn!(%error, "Checkpoint migration committed; database space reclamation deferred");
+    }
 }
 
 pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompatibility {
@@ -459,7 +519,7 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if (1..=9).contains(&version) {
+        if (1..=10).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
             } else {
@@ -524,6 +584,8 @@ impl ConversationMemory {
                 )
                 .context("Failed to migrate MCP app state")?;
             add_column_if_missing(&transaction, "subagent_configs", "task_name", "TEXT")?;
+            migrate_checkpoint_content(&transaction)?;
+            migrate_trace_payloads(&transaction)?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
@@ -533,6 +595,7 @@ impl ConversationMemory {
                 )
             })?;
             validate_current_schema(&conn)?;
+            reclaim_migrated_space(&conn);
             return Ok(Self { db_path });
         }
         if version != 0 {
@@ -862,19 +925,24 @@ impl ConversationMemory {
         if flow_kind_added || flow_status_added {
             let active_checkpoints = {
                 let mut stmt = transaction.prepare(
-                    "SELECT c.id, cp.checkpoint
+                    "SELECT c.id, cp.checkpoint_id, cp.checkpoint
                      FROM conversations c
                      JOIN checkpoints cp ON cp.checkpoint_id = c.active_tip_checkpoint_id",
                 )?;
                 let rows = stmt
                     .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 rows
             };
-            for (conv_id, checkpoint_json) in active_checkpoints {
-                let Ok(checkpoint) = serde_json::from_str::<CheckpointData>(&checkpoint_json)
+            for (conv_id, checkpoint_id, checkpoint_json) in active_checkpoints {
+                let Ok(checkpoint) =
+                    decode_checkpoint(&transaction, &checkpoint_id, &checkpoint_json)
                 else {
                     continue;
                 };
@@ -923,6 +991,8 @@ impl ConversationMemory {
             "CREATE INDEX IF NOT EXISTS idx_file_changes_conv ON file_changes(conv_id)",
             [],
         )?;
+        migrate_checkpoint_content(&transaction)?;
+        migrate_trace_payloads(&transaction)?;
         transaction
             .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .context("Failed to record SQLite schema version")?;
@@ -934,6 +1004,9 @@ impl ConversationMemory {
                 )
             })?;
         validate_current_schema(&conn)?;
+        if version != 0 {
+            reclaim_migrated_space(&conn);
+        }
         Ok(Self { db_path })
     }
 }

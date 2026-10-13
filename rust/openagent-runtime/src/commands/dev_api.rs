@@ -433,7 +433,8 @@ async fn mcp_app_conversation_diagnostic(
     .map_err(|error| ApiError::bad_request(error.to_string()))?;
     // The diagnostic fixture is a developer-authored server, not a plugin
     // process, so it spawns exactly as it always has and carries no policy.
-    let handles = crate::mcp::connect_mcp_servers(std::slice::from_ref(&cfg), None);
+    let handles =
+        crate::mcp::connect_mcp_servers_for_runtime(state, std::slice::from_ref(&cfg), None);
     let mut arguments = serde_json::json!({ "label": "blackbox" });
     if close {
         arguments["close"] = serde_json::Value::Bool(true);
@@ -1344,12 +1345,9 @@ async fn traces_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> Vec<TaskT
         return Vec::new();
     };
     memory
-        .get_task_traces()
+        .get_conversation_task_traces(conv_id.to_owned(), 200)
         .await
         .unwrap_or_default()
-        .into_iter()
-        .filter(|trace| trace.conv_id.as_deref() == Some(conv_id))
-        .collect()
 }
 
 #[cfg(test)]

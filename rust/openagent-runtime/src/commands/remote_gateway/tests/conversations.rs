@@ -47,6 +47,7 @@ fn fork_request_requires_the_selected_source_checkpoint() {
 #[test]
 fn fork_validation_uses_the_renderable_parent_after_recovery_nodes_are_collapsed() {
     let checkpoints = vec![crate::checkpoint::RenderableCheckpoint {
+        data_loaded: None,
         meta: crate::checkpoint::CheckpointMeta {
             thread_id: "conversation".into(),
             checkpoint_id: "visible-final".into(),

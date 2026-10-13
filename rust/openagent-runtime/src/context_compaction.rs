@@ -119,12 +119,17 @@ fn message_image_payload(message: &SerializableMessage) -> (usize, usize) {
     };
     content.iter().fold((0, 0), |totals, item| {
         let item_totals = match item {
-            SerializableContent::ToolResult { content, .. } => tool_result_image_payload(content),
+            SerializableContent::ToolResult { content, meta, .. } => tool_result_image_payload(
+                &crate::checkpoint::tool_result_provider_content(content, meta.as_ref()),
+            ),
             SerializableContent::Multimodal { content } => match content {
                 UserContent::Image(image) => image_payload(image),
                 UserContent::ToolResult(result) => tool_result_image_payload(result.content.iter()),
                 _ => (0, 0),
             },
+            SerializableContent::ImageAttachment { image } => {
+                image_payload(&crate::checkpoint::attachment_provider_image(image))
+            }
             _ => (0, 0),
         };
         (

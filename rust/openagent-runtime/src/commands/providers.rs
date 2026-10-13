@@ -644,6 +644,7 @@ macro_rules! stream_chat_agent_tracked {
                     .await;
                 let mut stream = $agent
                     .stream_chat(prompt_message.clone(), history_vec.clone())
+                    .tool_context($lifecycle_hook.tool_context())
                     .max_turns($max_turns)
                     .await;
             loop {
@@ -1088,9 +1089,9 @@ macro_rules! stream_chat_agent_tracked {
                     }) => {
                         let tool_use_id = tool_result.id.clone();
                         let call_id = tool_result.call_id.clone();
-                        let result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
+                        let mut result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
                         let content = crate::checkpoint::tool_result_text(&result_content);
-                        let meta = load_tool_calls
+                        let mut meta = load_tool_calls
                             .remove(&internal_call_id)
                             .then(|| crate::mcp::load_tool_metadata_from_result(&content))
                             .flatten();
@@ -1125,6 +1126,14 @@ macro_rules! stream_chat_agent_tracked {
                         }
                         let is_temporary_terminal_poll =
                             crate::terminal::is_temporary_terminal_result(&result_content);
+                        $checkpoint_writer.prepare_tool_result_images(&mut result_content, &mut meta).await?;
+                        let image_attachments = meta.as_ref().map(|meta| meta.image_attachments.clone()).unwrap_or_default();
+                        if let Some(ui) = mcp_ui.as_mut() {
+                            ui.content = crate::checkpoint::tool_result_ui_content(&result_content, meta.as_ref());
+                            if let Some(result) = ui.tool_result.as_mut().and_then(serde_json::Value::as_object_mut) {
+                                result.insert("content".into(), serde_json::Value::Array(ui.content.clone()));
+                            }
+                        }
                         // A call the turn could not dispatch never reached the
                         // tool-call item above, so record its assistant ToolUse
                         // here: the synthetic result must keep its durable pair
@@ -1196,6 +1205,7 @@ macro_rules! stream_chat_agent_tracked {
                             "conv_id": $cid,
                             "tool_use_id": tool_use_id,
                             "result": content,
+                            "image_attachments": image_attachments,
                         });
                         if let Some(mcp_ui) = mcp_ui {
                             result_event["mcp_ui"] = serde_json::to_value(mcp_ui).unwrap_or_default();

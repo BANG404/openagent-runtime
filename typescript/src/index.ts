@@ -61,6 +61,7 @@ export type {
   AskUserField,
   BranchMeta,
   ChatAttachment,
+  ToolImageAttachment,
   ChatTaskUsage,
   CheckpointMetadataFields,
   CheckpointMessage,

@@ -89,9 +89,9 @@ async fn plugin_tool_can_reenter_the_connection_registry() {
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(Some(client.peer().clone()))),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     });
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -153,9 +153,9 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
 
     let filtered = compose_tool_server_for_role(
@@ -191,7 +191,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         .execute(
             TOOL_LOAD_NAME,
             r#"{"query":"allowed"}"#,
-            &mut ToolContext::new(),
+            &mut tool_context(&composed),
         )
         .await;
     assert!(loaded.is_success());
@@ -286,9 +286,9 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
     let role_tools = compose_tool_server_for_role(
         ToolServer::new().run(),
@@ -345,9 +345,9 @@ async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
 
     let composed = compose_tool_server(base, &[plugin_connection]).await;
@@ -396,9 +396,9 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
     let connections = vec![connection];
     let base = ToolServer::new().run();
@@ -431,7 +431,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .execute(
             "load_tool",
             r#"{"server_id":"plugin:lease:separate-server"}"#,
-            &mut ToolContext::new()
+            &mut tool_context(&relay)
         )
         .await
         .is_success());
@@ -498,9 +498,9 @@ async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
             },
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
-            shutdown_tx: None,
-            process_cleanup: StdioCleanup::default(),
-            task: tokio::spawn(async {}),
+            lease: ConnectionLease::fixture(),
+            specification: None,
+            registry_context: None,
         }
     }
 

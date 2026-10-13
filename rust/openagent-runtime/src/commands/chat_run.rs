@@ -759,7 +759,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         } else {
             state.tool_server.lock().await.clone()
         };
-        let connections = state.mcp_join_handles.lock().await;
+        let connections = crate::mcp::connection_snapshot(&state.mcp_join_handles).await;
         let allowed_mcp = active_role
             .as_ref()
             .map(|role| role.mcp_server_ids.as_slice());

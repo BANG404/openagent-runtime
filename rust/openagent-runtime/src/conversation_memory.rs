@@ -80,9 +80,14 @@ pub struct SubAgentPersistedConfig {
     pub model_binding: Option<String>,
     pub reasoning_effort: Option<String>,
 }
-const CURRENT_SCHEMA_VERSION: i64 = 10;
+const CURRENT_SCHEMA_VERSION: i64 = 11;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Shared startup/migration support window; hosts must not duplicate its range.
+pub fn supports_conversation_schema_upgrade(version: i64) -> bool {
+    (1..CURRENT_SCHEMA_VERSION).contains(&version)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversationSchemaCompatibility {
@@ -109,6 +114,7 @@ pub struct ConversationPage {
 mod attachments;
 mod branches;
 mod checkpoints;
+mod content_store;
 mod conversations;
 mod file_changes;
 mod mcp_apps;
@@ -119,14 +125,17 @@ mod schema;
 mod search;
 mod suggestions;
 mod trace_export;
+mod trace_storage;
 mod usage;
 
 use attachments::*;
 use checkpoints::*;
+use content_store::*;
 #[cfg(test)]
 use schema::*;
 use search::*;
 use suggestions::*;
+use trace_storage::*;
 
 pub(crate) use memories::normalize_agent_memory_content;
 pub use schema::{backup_conversation_database, inspect_conversation_schema};

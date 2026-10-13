@@ -3,7 +3,7 @@ use super::{
     build_base_tool_server, compose_tool_server, compose_tool_server_for_role,
     compose_tool_server_for_role_with_embedding_and_mounts, discovery_fingerprint,
     load_tool_metadata_from_result, resolve_stdio_confinement, resolve_stdio_cwd,
-    McpConnectionHandle, McpProbeOutcome, McpProbeResult, McpToolSource, StdioCleanup,
+    McpConnectionHandle, McpProbeOutcome, McpProbeResult, McpToolSource,
     EXECUTION_TIMEOUT_PARAMETER, TOOL_LOAD_NAME,
 };
 use crate::config::{Config, McpServerConfig, McpToolMode};
@@ -142,6 +142,7 @@ impl crate::process_sandbox::ProcessSandbox for RecordingSandbox {
 mod apps;
 mod composition;
 mod context;
+mod lifecycle;
 mod probe;
 mod stdio;
 mod timeouts;

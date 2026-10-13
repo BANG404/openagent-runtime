@@ -30,7 +30,7 @@ impl ConversationMemory {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let rows = super::checkpoints::checkpoint_rows_for_conversation(&conn, &conv_id)?;
+            let rows = checkpoint_headers_for_conversation(&conn, &conv_id)?;
             let parents = rows
                 .iter()
                 .map(|(meta, _)| {
@@ -39,10 +39,6 @@ impl ConversationMemory {
                         meta.parent_checkpoint_id.clone(),
                     )
                 })
-                .collect::<HashMap<_, _>>();
-            let by_id = rows
-                .iter()
-                .map(|(meta, data)| (meta.checkpoint_id.as_str(), data))
                 .collect::<HashMap<_, _>>();
             // Live recovery checkpoints remain hidden from the conversation
             // tree, but their successful tool pairs can already update Files.
@@ -67,13 +63,25 @@ impl ConversationMemory {
                 let mut messages: Vec<crate::checkpoint::CheckpointMessage> = Vec::new();
                 let mut positions = HashMap::new();
                 for id in &ancestry {
-                    if let Some(data) = by_id.get(id.as_str()) {
-                        for message in &data.messages {
+                    if parents.contains_key(id) {
+                        let data = checkpoint_body(&conn, id)?;
+                        for mut message in data.messages {
+                            message.content.retain(|part| {
+                                matches!(
+                                    part,
+                                    crate::checkpoint::SerializableContent::ToolUse { .. }
+                                        | crate::checkpoint::SerializableContent::ToolResult { .. }
+                                )
+                            });
+                            if message.content.is_empty() {
+                                continue;
+                            }
+                            message.items = None;
                             if let Some(index) = positions.get(&message.id).copied() {
-                                messages[index] = message.clone();
+                                messages[index] = message;
                             } else {
                                 positions.insert(message.id.clone(), messages.len());
-                                messages.push(message.clone());
+                                messages.push(message);
                             }
                         }
                     }

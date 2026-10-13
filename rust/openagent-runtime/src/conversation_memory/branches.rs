@@ -17,7 +17,7 @@ impl ConversationMemory {
             if thread_id != conv_id {
                 bail!("checkpoint does not belong to conversation");
             }
-            let checkpoint: CheckpointData = serde_json::from_str(&checkpoint_json)?;
+            let checkpoint = decode_checkpoint(&conn, &checkpoint_id, &checkpoint_json)?;
             let (flow_kind, flow_status) = checkpoint_flow_fields(&checkpoint);
             let changed = conn.execute(
                 "UPDATE conversations

@@ -580,7 +580,7 @@ impl Tool for DispatchRoleTool {
             // must retain access to the same live plugin-owned connections as a
             // normal conversation. The role's MCP server list is an allowlist;
             // an empty one means the role has no MCP servers of its own.
-            let connections = state.mcp_join_handles.lock().await;
+            let connections = crate::mcp::connection_snapshot(&state.mcp_join_handles).await;
             let mut allowed_mcp_ids = role.mcp_server_ids.clone();
             // Every enabled plugin-owned MCP server is available through the
             // same generic child-agent composition path. Keep product package

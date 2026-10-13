@@ -81,9 +81,9 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         },
         ui_tools: Arc::new(Mutex::new(HashMap::new())),
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
     let allowed = Vec::<String>::new();
     let composed = compose_tool_server_for_role(
@@ -97,7 +97,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         .execute(
             "load_tool",
             r#"{"server_id":"plugin:relay:tools"}"#,
-            &mut ToolContext::new(),
+            &mut tool_context(&composed),
         )
         .await;
     assert!(loaded.is_success(), "{loaded:?}");
@@ -186,9 +186,9 @@ async fn mcp_proxy_preserves_active_context_and_live_locale_for_direct_and_defer
             },
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
-            shutdown_tx: None,
-            process_cleanup: StdioCleanup::default(),
-            task: tokio::spawn(async {}),
+            lease: ConnectionLease::fixture(),
+            specification: None,
+            registry_context: None,
         };
         let server = compose_tool_server_for_role_with_embedding_and_mounts(
             ToolServer::new().run(),

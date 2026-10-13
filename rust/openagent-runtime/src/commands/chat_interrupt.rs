@@ -287,7 +287,7 @@ pub(super) async fn resume_interrupted_chat_impl(
             let restored_tool_mounts =
                 persisted_tool_loads(&checkpoint_agent_messages(&checkpoint_data.messages));
             let tool_server = {
-                let connections = state.mcp_join_handles.lock().await;
+                let connections = crate::mcp::connection_snapshot(&state.mcp_join_handles).await;
                 crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
                     base,
                     &connections,
@@ -306,7 +306,11 @@ pub(super) async fn resume_interrupted_chat_impl(
                         branch_id.clone(),
                         crate::tools::ACTIVE_WORKSPACE.scope(workspace.clone(), async {
                             let result = tool_server
-                                .execute(&tool_call.name, &args, &mut rig::tool::ToolContext::new())
+                                .execute(
+                                    &tool_call.name,
+                                    &args,
+                                    &mut crate::mcp::tool_context(&tool_server),
+                                )
                                 .await;
                             match result.error() {
                                 Some(error) => Err(error.clone()),
@@ -651,7 +655,7 @@ pub(super) async fn resume_interrupted_chat_impl(
         &approval_checkpoint_payload.messages,
     ));
     let tool_server_handle = {
-        let connections = state.mcp_join_handles.lock().await;
+        let connections = crate::mcp::connection_snapshot(&state.mcp_join_handles).await;
         crate::mcp::compose_tool_server_for_role_with_embedding_and_mounts(
             base_tool_server,
             &connections,

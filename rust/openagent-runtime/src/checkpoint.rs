@@ -194,6 +194,31 @@ pub struct TaskTrace {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceSummary {
+    pub id: String,
+    pub conv_id: Option<String>,
+    pub session_id: Option<String>,
+    pub checkpoint_id: Option<String>,
+    pub task_kind: String,
+    pub model: String,
+    pub status: String,
+    pub usage: Option<TaskTokenUsage>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTraceCursor {
+    pub created_at: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTracePage {
+    pub items: Vec<TaskTraceSummary>,
+    pub next_cursor: Option<TaskTraceCursor>,
+}
+
 // ─── Checkpoint (agent state snapshot) ───────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +235,9 @@ pub struct CheckpointMeta {
 pub struct RenderableCheckpoint {
     pub meta: CheckpointMeta,
     pub data: CheckpointData,
+    /// False identifies a metadata-only branch node, never an empty snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_loaded: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_up_suggestions: Vec<String>,
 }
@@ -442,6 +470,17 @@ impl<'de> Deserialize<'de> for CheckpointData {
             .into_iter()
             .map(|value| serde_json::from_value(value).map_err(serde::de::Error::custom))
             .collect::<Result<Vec<CheckpointMessage>, _>>()?;
+        for part in messages.iter().flat_map(|message| &message.content) {
+            if let SerializableContent::ToolResult {
+                content,
+                meta: Some(meta),
+                ..
+            } = part
+            {
+                validate_tool_image_positions(content.len(), &meta.image_attachments)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
         // Keep restoration and rendering on the same one-replay-per-boundary
         // invariant as newly persisted snapshots.
         normalize_context_compaction_boundaries(&mut messages);
@@ -1079,15 +1118,131 @@ pub enum SerializableContent {
     },
     #[serde(rename = "multimodal")]
     Multimodal { content: UserContent },
+    /// A user image with exact provider metadata. Only hydrated bytes are
+    /// projected to Rig; persistence and IPC carry the shared blob reference.
+    #[serde(rename = "image_attachment")]
+    ImageAttachment { image: ToolImageAttachment },
 }
 
 /// Runtime metadata persisted beside a tool result. The provider-facing
 /// message contains only the result content; this field survives checkpoint
 /// restore so the runtime can rebuild its per-turn tool registry safely.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToolResultMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_tool: Option<ToolLoadMetadata>,
+    /// Image positions refer to the original ordered tool result. Bytes are
+    /// hydrated only for execution; persistence and product IPC contain refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_attachments: Vec<ToolImageAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolImageAttachment {
+    pub position: usize,
+    pub blob_id: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    pub source_kind: ToolImageSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<ImageMediaType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<rig::message::ImageDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_params: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolImageSourceKind {
+    Base64,
+    Raw,
+}
+
+/// Restore original image ordering and provider metadata from hydrated refs.
+pub fn tool_result_provider_content(
+    content: &[ToolResultContent],
+    meta: Option<&ToolResultMeta>,
+) -> Vec<ToolResultContent> {
+    let mut content = content.to_vec();
+    for attachment in meta.into_iter().flat_map(|meta| &meta.image_attachments) {
+        content.insert(
+            attachment.position,
+            ToolResultContent::Image(attachment_provider_image(attachment)),
+        );
+    }
+    content
+}
+
+pub fn attachment_provider_image(attachment: &ToolImageAttachment) -> Image {
+    Image {
+        data: match attachment.source_kind {
+            ToolImageSourceKind::Base64 => DocumentSourceKind::Base64(
+                base64::engine::general_purpose::STANDARD.encode(&attachment.data),
+            ),
+            ToolImageSourceKind::Raw => DocumentSourceKind::Raw(attachment.data.clone()),
+        },
+        media_type: attachment.media_type.clone(),
+        detail: attachment.detail.clone(),
+        additional_params: attachment.additional_params.clone(),
+    }
+}
+
+pub(crate) fn validate_tool_image_positions(
+    ordinary_count: usize,
+    attachments: &[ToolImageAttachment],
+) -> anyhow::Result<()> {
+    let mut previous = None;
+    for (index, attachment) in attachments.iter().enumerate() {
+        if attachment.position > ordinary_count + index
+            || previous.is_some_and(|previous| attachment.position <= previous)
+        {
+            anyhow::bail!("Invalid tool image attachment positions");
+        }
+        previous = Some(attachment.position);
+    }
+    Ok(())
+}
+
+/// Compact image references for product/MCP-App IPC. The iframe host may
+/// hydrate this projection only when its app view is mounted.
+pub fn tool_result_ui_content(
+    content: &[ToolResultContent],
+    meta: Option<&ToolResultMeta>,
+) -> Vec<serde_json::Value> {
+    let mut content = content
+        .iter()
+        .map(|content| serde_json::to_value(content).expect("serializable tool result"))
+        .collect::<Vec<_>>();
+    for attachment in meta.into_iter().flat_map(|meta| &meta.image_attachments) {
+        let mut image = serde_json::Map::new();
+        if let Some(parameters) = attachment
+            .additional_params
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        {
+            image.extend(parameters.clone());
+        }
+        image.insert("type".into(), "image".into());
+        image.insert("data".into(), serde_json::json!({"type":"attachment", "blob_id": attachment.blob_id,
+            "mime_type":attachment.mime_type,"byte_length":attachment.byte_length,"source_kind":attachment.source_kind}));
+        if let Some(media) = &attachment.media_type {
+            image.insert(
+                "media_type".into(),
+                serde_json::to_value(media).expect("image media type"),
+            );
+        }
+        if let Some(detail) = &attachment.detail {
+            image.insert(
+                "detail".into(),
+                serde_json::to_value(detail).expect("image detail"),
+            );
+        }
+        content.insert(attachment.position, serde_json::Value::Object(image));
+    }
+    content
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1581,6 +1736,7 @@ pub fn persisted_tool_loads(messages: &[SerializableMessage]) -> Vec<ToolLoadSer
                 meta:
                     Some(ToolResultMeta {
                         load_tool: Some(ToolLoadMetadata { servers }),
+                        ..
                     }),
                 ..
             } = content
@@ -2044,11 +2200,15 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             tool_use_id,
                             call_id,
                             content,
-                            ..
+                            meta,
                         } => Some(UserContent::ToolResult(ToolResult {
                             id: tool_use_id.clone(),
                             call_id: call_id.clone(),
-                            content: OneOrMany::many(content.clone()).unwrap_or_else(|_| {
+                            content: OneOrMany::many(tool_result_provider_content(
+                                content,
+                                meta.as_ref(),
+                            ))
+                            .unwrap_or_else(|_| {
                                 OneOrMany::one(ToolResultContent::text(String::new()))
                             }),
                         })),
@@ -2066,6 +2226,9 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             ..
                         } => Some(attachment_user_content(mime_type, *kind, data)),
                         SerializableContent::Multimodal { content } => Some(content.clone()),
+                        SerializableContent::ImageAttachment { image } => {
+                            Some(UserContent::Image(attachment_provider_image(image)))
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -2330,6 +2493,7 @@ mod checkpoint_message_tests {
                     r#"{"servers":[{"server_id":"web","tools":["search"]}]}"#,
                 )],
                 meta: Some(ToolResultMeta {
+                    image_attachments: Vec::new(),
                     load_tool: Some(ToolLoadMetadata {
                         servers: vec![ToolLoadServerMetadata {
                             server_id: "web".into(),

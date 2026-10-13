@@ -7,6 +7,9 @@ description: Preserve OpenAgent conversation-runtime invariants. Use for changes
 
 Explicit local diagnostics follow [conversation trace export](../../../docs/conversation-trace-export.md).
 
+Physical checkpoint storage, shared immutable versions and migrations follow
+[checkpoint storage](../../../docs/checkpoint-storage.md).
+
 Plugin session identity follows [content-free context sessions](../../../docs/plugin-context-sessions.md).
 Conversation run guards also hold the shared package-activity lease described in
 [local plugin refresh](../../../docs/local-plugin-refresh.md); terminal events
@@ -370,6 +373,13 @@ Terminal startup, environment refresh, overrides and approval identity follow
 - Keep the multi-provider streaming future boxed at the provider-dispatch
   boundary. The concrete Rig provider branches make its debug representation
   large enough to overflow a default Tokio worker stack when polled inline.
+- Keep facade submission, plugin wake, and approval-resume futures boxed and
+  lazy at their execution boundary. Their concrete debug state is about 50 KiB;
+  embedding it through scoped model dispatch, timeout wrappers, and caller
+  futures can exhaust the default worker stack. The exposed future stays below
+  1 KiB, with submission and approval continuation exercised on default stacks.
+  Registry reentry tests time the lock acquisition itself, excluding SQLite
+  fixture setup and provider work from the deadlock deadline.
 - Before every distinct provider completion, persist the complete recovery
   snapshot and evaluate compaction.
 - Start projection at the newest compaction boundary. Combine consecutive
@@ -908,10 +918,12 @@ summary + tagged user replay` boundaries without emitting that shape again.
 - The unversioned configuration shape (`config_version = 0`) is inside the
   supported window: normalize it atomically while retaining the original bytes
   as `config.toml.pre-v1.bak`. The current conversation store migrates schema
-  versions 1 through 9 to version 10. Version 9 stops creating new
+  versions 1 through 10 to version 11. Version 9 stops creating new
   `chat_group_*` tables because Chat Groups owns that state in its plugin data;
   old tables are retained as inert legacy data and are never dropped.
-  Version 10 adds subagent configuration storage. The migration backup remains the recovery point
+  Version 10 adds subagent configuration storage. Version 11 shares immutable
+  checkpoint content and lossless cold trace payloads; see
+  [checkpoint storage](../../../docs/checkpoint-storage.md). The migration backup remains the recovery point
   for every populated upgrade.
 - Treat SQLite `user_version` as the schema authority. Upgrade only through an
   explicit version step, and reject databases newer than the running build.

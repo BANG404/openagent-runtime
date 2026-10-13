@@ -179,9 +179,9 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
             },
             ui_tools: Arc::new(Mutex::new(HashMap::new())),
             peer: Arc::new(Mutex::new(None)),
-            shutdown_tx: None,
-            process_cleanup: StdioCleanup::default(),
-            task: tokio::spawn(async {}),
+            lease: ConnectionLease::fixture(),
+            specification: None,
+            registry_context: None,
         });
     let facade = runtime.facade();
     let conv_id = "approval-load";

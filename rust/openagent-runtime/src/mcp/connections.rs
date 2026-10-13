@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Product startup and diagnostic transports share the same registry ownership
+/// as later refreshes; embedders may still use the standalone connector.
+pub fn connect_mcp_servers_for_runtime(
+    state: &crate::state::AppState,
+    servers: &[McpServerConfig],
+    launch: Option<&PluginProcessLaunch>,
+) -> Vec<McpConnectionHandle> {
+    connect_mcp_servers(servers, launch)
+        .into_iter()
+        .map(|connection| connection.with_runtime_registry(state))
+        .collect()
+}
+
 /// Connect every enabled server, confining plugin-owned stdio processes.
 ///
 /// `launch` carries the launch-time facts a plugin process policy needs; a
@@ -36,8 +49,11 @@ pub fn connect_mcp_servers(
             let task_peer = peer.clone();
             let process_cleanup = StdioCleanup::default();
             let task_cleanup = process_cleanup.clone();
+            let specification = ConnectionSpecification::new(&cfg, launch.as_ref());
+            let (lease, readiness) = ConnectionLease::new(shutdown_tx, process_cleanup);
 
             let task = tokio::spawn(async move {
+                let readiness = ReadinessGuard(readiness);
                 let connection_id = task_connection_id;
                 let server_id = &cfg.id;
                 let started = std::time::Instant::now();
@@ -148,6 +164,11 @@ pub fn connect_mcp_servers(
                                     );
                                 }
                             }
+                            readiness.0.send_replace(Readiness::Ready);
+                        } else {
+                            service.cancellation_token().cancel();
+                            let _ = service.waiting().await;
+                            return;
                         }
                         let cancellation = service.cancellation_token();
                         let mut waiting = Box::pin(service.waiting());
@@ -185,6 +206,7 @@ pub fn connect_mcp_servers(
                     }
                 }
             });
+            lease.attach(task);
 
             McpConnectionHandle {
                 connection_id,
@@ -194,9 +216,9 @@ pub fn connect_mcp_servers(
                 tool_source,
                 ui_tools,
                 peer,
-                shutdown_tx: Some(shutdown_tx),
-                process_cleanup,
-                task,
+                lease,
+                specification: Some(specification),
+                registry_context: None,
             }
         })
         .collect()

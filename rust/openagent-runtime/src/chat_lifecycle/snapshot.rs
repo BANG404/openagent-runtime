@@ -3,6 +3,20 @@
 use super::*;
 
 impl PromptCheckpointWriter {
+    pub(crate) async fn prepare_tool_result_images(
+        &self,
+        content: &mut Vec<rig::message::ToolResultContent>,
+        meta: &mut Option<crate::checkpoint::ToolResultMeta>,
+    ) -> Result<(), String> {
+        let memory = self.conversation_memory.lock().await.clone();
+        if let Some(memory) = memory {
+            memory
+                .externalize_tool_result_images(content, meta)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
     pub(super) async fn snapshot_agent_messages(&self) -> Vec<SerializableMessage> {
         self.conversation_snapshots
             .lock()

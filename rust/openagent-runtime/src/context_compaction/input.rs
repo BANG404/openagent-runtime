@@ -220,9 +220,14 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
                 SerializableContent::ToolResult {
                     tool_use_id,
                     content: items,
+                    meta,
                     ..
                 } => {
-                    tool_result(&mut message_content, tool_use_id, items);
+                    tool_result(
+                        &mut message_content,
+                        tool_use_id,
+                        &crate::checkpoint::tool_result_provider_content(items, meta.as_ref()),
+                    );
                 }
                 SerializableContent::Multimodal {
                     content: UserContent::ToolResult(result),
@@ -235,6 +240,11 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
                 }
                 SerializableContent::Multimodal { content: value } => {
                     message_content.push(value.clone())
+                }
+                SerializableContent::ImageAttachment { image } => {
+                    message_content.push(UserContent::Image(
+                        crate::checkpoint::attachment_provider_image(image),
+                    ));
                 }
                 SerializableContent::Attachment {
                     name,

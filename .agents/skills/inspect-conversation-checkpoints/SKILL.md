@@ -18,6 +18,11 @@ bun .agents/skills/inspect-conversation-checkpoints/scripts/inspect-conversation
 ```
 
 Add `--json` for machine-readable output, `--include-content` only when payload-level inspection is necessary, or `--db <path>` for a nonstandard database. Use the development Inspector (`?dev-inspector`) when an interactive timeline is more useful.
+The default is `OPENAGENT_HOME/messages.db` or `~/.openagent/messages.db`.
+Choose `--db ~/.openagent-dev/messages.db` for routine development. Discovery
+reads headers and message counts; explicit content inspection reconstructs schema
+11 ordered message references and checks compressed content digests. It never
+rewrites the database or loads attachment bytes. Blob references remain locators.
 - For a source-level question, inspect `rust/openagent-runtime/src/conversation_memory.rs` and its domain modules, `checkpoint.rs`, and `commands/conversation_store.rs`. Do not infer storage semantics from frontend rendering alone.
 
 ## Investigation workflow

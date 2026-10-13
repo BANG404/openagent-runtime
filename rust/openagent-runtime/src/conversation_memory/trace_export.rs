@@ -51,16 +51,97 @@ impl ConversationMemory {
                 "SELECT * FROM branches WHERE conv_id = ?1 ORDER BY created_at, rowid",
                 &conv_id,
             )?;
-            let checkpoints = records(
+            let mut checkpoints = records(
                 &transaction,
                 "SELECT * FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at, rowid",
                 &conv_id,
             )?;
-            let task_traces = records(
+            // A trace remains self-contained after shared-storage migration.
+            // Materialize logical snapshots only for this explicit export.
+            for record in &mut checkpoints {
+                let id = record["checkpoint_id"]
+                    .as_str()
+                    .context("Missing checkpoint identity")?;
+                let stored = record["checkpoint"]
+                    .as_str()
+                    .context("Missing checkpoint payload")?;
+                if serde_json::from_str::<Value>(stored)?
+                    .get("storage_version")
+                    .is_some()
+                {
+                    let value = decode_checkpoint_value(&transaction, id, stored)?;
+                    record["checkpoint"] = serde_json::to_string(&value)?.into();
+                }
+            }
+            let mut blob_ids = HashSet::new();
+            for record in &checkpoints {
+                let value: Value = serde_json::from_str(
+                    record["checkpoint"]
+                        .as_str()
+                        .context("Missing checkpoint JSON")?,
+                )?;
+                for message in value["messages"].as_array().into_iter().flatten() {
+                    for part in message["content"].as_array().into_iter().flatten() {
+                        if part["type"] == "attachment" {
+                            if let Some(id) = part["blob_id"].as_str() {
+                                blob_ids.insert(id.to_owned());
+                            }
+                        }
+                        if part["type"] == "image_attachment" {
+                            if let Some(id) = part["image"]["blob_id"].as_str() {
+                                blob_ids.insert(id.to_owned());
+                            }
+                        }
+                        if part["type"] == "tool_result" {
+                            for image in part["meta"]["image_attachments"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                            {
+                                if let Some(id) = image["blob_id"].as_str() {
+                                    blob_ids.insert(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut blob_ids = blob_ids.into_iter().collect::<Vec<_>>();
+            blob_ids.sort();
+            let mut attachment_blobs = Vec::new();
+            for id in blob_ids {
+                use base64::Engine;
+                let mime: String = transaction
+                    .query_row(
+                        "SELECT mime_type FROM attachment_blobs WHERE blob_id = ?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .with_context(|| format!("Missing attachment blob {id} during trace export"))?;
+                let bytes = load_checked_blob(&transaction, &id)?;
+                attachment_blobs.push(
+                    serde_json::json!({"blob_id": id, "mime_type": mime, "byte_length": bytes.len(),
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+                );
+            }
+            let mut task_traces = records(
                 &transaction,
                 "SELECT * FROM task_traces WHERE conv_id = ?1 ORDER BY created_at, rowid",
                 &conv_id,
             )?;
+            for trace in &mut task_traces {
+                if let Some(payload) = trace_payload(
+                    &transaction,
+                    trace["id"].as_str().context("Missing trace identity")?,
+                )? {
+                    for key in ["system_prompt", "tools", "prompt", "completion"] {
+                        trace[key] = payload
+                            .get(key)
+                            .context("Incomplete trace payload")?
+                            .clone();
+                    }
+                }
+            }
             let follow_up_suggestions = records(
                 &transaction,
                 "SELECT * FROM follow_up_suggestions WHERE conv_id = ?1 ORDER BY created_at, rowid",
@@ -68,11 +149,12 @@ impl ConversationMemory {
             )?;
             let snapshot = serde_json::json!({
                 "format": "openagent.conversation-trace",
-                "format_version": 1,
+                "format_version": 2,
                 "exported_at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                 "conversation": conversation,
                 "branches": branches,
                 "checkpoints": checkpoints,
+                "attachment_blobs": attachment_blobs,
                 "task_traces": task_traces,
                 "follow_up_suggestions": follow_up_suggestions,
             });

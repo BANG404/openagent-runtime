@@ -75,33 +75,57 @@ pub(super) async fn validate_fork_point(
     requested_parent: Option<&str>,
 ) -> Result<String, GatewayError> {
     let app_state = state.runtime.state();
-    let memory = app_state.conversation_memory.lock().await;
+    let memory = app_state.conversation_memory.lock().await.clone();
     let memory = memory
         .as_ref()
         .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
     let checkpoints = memory
-        .get_renderable_checkpoints(conv_id.to_string())
+        .get_checkpoint_view(conv_id.to_string(), Some(source_checkpoint_id.to_owned()))
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     let branches = memory
         .get_branches(conv_id.to_string())
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
-    validate_renderable_fork_point(
+    let membership = memory
+        .checkpoint_user_membership(conv_id.to_owned(), message_id.to_owned())
+        .await
+        .map_err(|error| GatewayError::bad_request(error.to_string()))?;
+    validate_fork_membership(
         &checkpoints,
         &branches,
         source_checkpoint_id,
         message_id,
         requested_parent,
+        Some(&membership),
     )
 }
 
+#[cfg(test)]
 pub(super) fn validate_renderable_fork_point(
     checkpoints: &[crate::checkpoint::RenderableCheckpoint],
     branches: &[BranchMeta],
     source_checkpoint_id: &str,
     message_id: &str,
     requested_parent: Option<&str>,
+) -> Result<String, GatewayError> {
+    validate_fork_membership(
+        checkpoints,
+        branches,
+        source_checkpoint_id,
+        message_id,
+        requested_parent,
+        None,
+    )
+}
+
+fn validate_fork_membership(
+    checkpoints: &[crate::checkpoint::RenderableCheckpoint],
+    branches: &[BranchMeta],
+    source_checkpoint_id: &str,
+    message_id: &str,
+    requested_parent: Option<&str>,
+    membership: Option<&HashSet<String>>,
 ) -> Result<String, GatewayError> {
     let parent_branch_id = branches
         .iter()
@@ -118,8 +142,12 @@ pub(super) fn validate_renderable_fork_point(
         })
         .collect::<HashMap<_, _>>();
     let mut path = Vec::new();
+    let mut visited = HashSet::new();
     let mut current = Some(source_checkpoint_id.to_string());
     while let Some(checkpoint_id) = current {
+        if !visited.insert(checkpoint_id.clone()) {
+            return Err(GatewayError::bad_request("Fork ancestry contains a cycle"));
+        }
         path.push(checkpoint_id.clone());
         current = parents.get(&checkpoint_id).cloned().flatten();
     }
@@ -131,11 +159,12 @@ pub(super) fn validate_renderable_fork_point(
         else {
             continue;
         };
-        if checkpoint
-            .data
-            .messages
-            .iter()
-            .any(|message| message.role == "user" && message.id == message_id)
+        if membership.is_some_and(|ids| ids.contains(&checkpoint_id))
+            || checkpoint
+                .data
+                .messages
+                .iter()
+                .any(|message| message.role == "user" && message.id == message_id)
         {
             if checkpoint.meta.parent_checkpoint_id.as_deref() == requested_parent {
                 return Ok(parent_branch_id);

@@ -153,6 +153,7 @@ struct ReapedStdioTransport {
     cleanup: StdioCleanup,
 }
 
+#[derive(Clone)]
 pub struct McpConnectionHandle {
     connection_id: String,
     server_id: String,
@@ -161,9 +162,9 @@ pub struct McpConnectionHandle {
     tool_source: McpToolSource,
     ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,
     peer: Arc<Mutex<Option<Peer<RoleClient>>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    process_cleanup: StdioCleanup,
-    task: tokio::task::JoinHandle<()>,
+    lease: ConnectionLease,
+    specification: Option<ConnectionSpecification>,
+    registry_context: Option<ConnectionRegistryContext>,
 }
 
 #[derive(Clone)]
@@ -186,7 +187,7 @@ impl McpConnectionHandle {
     }
 
     async fn tools_active(&self) -> bool {
-        if !self.tool_source.mount_gate.active() {
+        if !self.lease.available() || !self.tool_source.mount_gate.active() {
             return false;
         }
         if let Some(config) = &self.tool_source.locale_config {
@@ -212,8 +213,21 @@ impl McpConnectionHandle {
         &self.server_id
     }
 
+    pub(crate) fn with_runtime_registry(mut self, state: &crate::state::AppState) -> Self {
+        self.registry_context = Some(ConnectionRegistryContext {
+            refresh: state.mcp_refresh_lock.clone(),
+            retired: state.retired_mcp_connections.clone(),
+        });
+        self.with_application_config(state.config.clone())
+            .with_mount_registry(&state.plugin_mcp_mounts)
+    }
+
     pub fn connection_id(&self) -> &str {
         &self.connection_id
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.lease.revoke();
     }
 
     pub fn is_plugin_owned(&self) -> bool {
@@ -249,29 +263,13 @@ impl McpConnectionHandle {
         self.ui_tools.lock().await.get(exposed_name).cloned()
     }
 
-    pub async fn shutdown(mut self) -> Result<(), String> {
+    pub async fn shutdown(self) -> Result<(), String> {
         let started = std::time::Instant::now();
         tracing::info!(
             server_id = %self.server_id, connection_id = %self.connection_id,
             "MCP connection shutdown requested"
         );
-        if let Some(shutdown_tx) = self.shutdown_tx.take() {
-            let _ = shutdown_tx.send(());
-        }
-
-        let mut task = self.task;
-        if tokio::time::timeout(std::time::Duration::from_secs(10), &mut task)
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                server_id = %self.server_id, connection_id = %self.connection_id,
-                "MCP connection shutdown timed out; aborting connection task"
-            );
-            task.abort();
-            let _ = task.await;
-        }
-        let result = self.process_cleanup.wait().await;
+        let result = self.lease.shutdown().await;
         tracing::info!(
             server_id = %self.server_id, connection_id = %self.connection_id,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -286,6 +284,7 @@ impl McpConnectionHandle {
 enum ToolProxyContext {
     BuiltIn,
     Mcp {
+        lease: ConnectionLease,
         connection_id: String,
         locale_config: Option<Arc<Mutex<Config>>>,
         mount_gate: crate::plugin_mcp_lifecycle::MountGate,
@@ -295,6 +294,7 @@ enum ToolProxyContext {
 
 #[derive(Clone)]
 struct DeferredTool {
+    lease: ConnectionLease,
     connection_id: String,
     mount_gate: crate::plugin_mcp_lifecycle::MountGate,
     locale_config: Option<Arc<Mutex<Config>>>,
@@ -325,8 +325,13 @@ struct ToolLoadArgs {
 
 #[derive(Clone)]
 struct ToolLoadState {
-    server: Arc<Mutex<Option<ToolServerHandle>>>,
     mounted: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(crate) fn tool_context(server: &ToolServerHandle) -> rig::tool::ToolContext {
+    let mut context = rig::tool::ToolContext::new();
+    context.insert(server.clone());
+    context
 }
 
 #[derive(Clone)]
@@ -362,7 +367,15 @@ pub use operations::{
     server_for_plugin_tool,
 };
 mod connections;
-pub use connections::connect_mcp_servers;
+mod lifecycle;
+pub(crate) use lifecycle::RetiredConnection;
+use lifecycle::*;
+mod reconcile;
+pub use connections::{connect_mcp_servers, connect_mcp_servers_for_runtime};
+pub(crate) use reconcile::{
+    connection_snapshot, reconcile_connections, revoke_retired_connections,
+};
+use reconcile::{ConnectionRegistryContext, ConnectionSpecification};
 mod proxy;
 use proxy::*;
 mod arguments;

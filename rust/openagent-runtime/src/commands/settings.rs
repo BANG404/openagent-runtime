@@ -144,18 +144,14 @@ pub async fn save_settings(
     crate::tracing_setup::set_diagnostic_log_collection_enabled(
         saved.diagnostic_log_collection_enabled,
     );
-    if presentation_only {
+    if presentation_only || changed_fields.is_empty() {
         tracing::info!(
             source = "settings_save",
             ?changed_fields,
-            "MCP refresh skipped for presentation-only configuration change"
+            "MCP refresh skipped for unchanged or presentation-only configuration"
         );
         return Ok(saved);
     }
-    super::memory_drafts_agents::spawn_mcp_catalog_refresh(
-        state.runtime_handle.clone(),
-        state.model_backends.clone(),
-    );
     super::skills_files_mcp::refresh_mcp_servers_with_context(
         state,
         "settings_save",

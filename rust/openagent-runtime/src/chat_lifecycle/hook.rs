@@ -142,6 +142,13 @@ impl ChatLifecycleHook {
         self
     }
 
+    pub(crate) fn tool_context(&self) -> rig::tool::ToolContext {
+        self.tool_server_handle
+            .as_ref()
+            .map(crate::mcp::tool_context)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn with_tool_call_protocol(mut self, agent: &crate::config::AgentConfig) -> Self {
         self.model_identity = Some((agent.provider.clone(), agent.model.clone()));
         self.context_model_key = format!(

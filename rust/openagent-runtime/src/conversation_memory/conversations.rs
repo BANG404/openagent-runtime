@@ -413,8 +413,26 @@ impl ConversationMemory {
             let transaction = conn.transaction()?;
             transaction.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
             transaction.execute(
+                "DELETE FROM checkpoint_messages WHERE checkpoint_id IN (SELECT checkpoint_id FROM checkpoints WHERE thread_id = ?1)",
+                params![conv_id],
+            )?;
+            transaction.execute(
                 "DELETE FROM checkpoints WHERE thread_id = ?1",
                 params![conv_id],
+            )?;
+            // Explicit conversation deletion may reclaim unreferenced shared
+            // records, but must retain versions/content used by any sibling.
+            transaction.execute_batch(
+                "DELETE FROM checkpoint_message_versions
+                 WHERE version_id NOT IN (SELECT version_id FROM checkpoint_messages);
+                 DELETE FROM checkpoint_content WHERE content_id NOT IN (
+                    SELECT part.value FROM checkpoint_message_versions mv,
+                        json_each(mv.descriptor, '$.content') part
+                    UNION SELECT json_extract(descriptor, '$.items')
+                        FROM checkpoint_message_versions
+                        WHERE json_extract(descriptor, '$.items') IS NOT NULL
+                    UNION SELECT content_id FROM task_trace_payloads
+                 );",
             )?;
             transaction.execute(
                 "DELETE FROM file_changes WHERE conv_id = ?1",

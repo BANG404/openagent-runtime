@@ -169,7 +169,15 @@ pub(super) async fn desktop_product_operation(
                 )
             }
             "get_task_traces" => {
-                desktop_operation_value(crate::commands::get_task_traces(runtime_state).await?)
+                let cursor = desktop_operation_arg(&request.args, "cursor")?;
+                let limit = desktop_operation_arg(&request.args, "limit")?;
+                desktop_operation_value(
+                    crate::commands::get_task_traces(runtime_state, cursor, limit).await?,
+                )
+            }
+            "get_task_trace" => {
+                let id = desktop_operation_arg(&request.args, "id")?;
+                desktop_operation_value(crate::commands::get_task_trace(runtime_state, id).await?)
             }
             "debug_disconnect_model_requests" => {
                 if !cfg!(debug_assertions) {
@@ -234,6 +242,14 @@ pub(super) async fn desktop_product_operation(
                 let conv_id = desktop_operation_arg(&request.args, "convId")?;
                 desktop_operation_value(
                     crate::commands::get_renderable_checkpoints(runtime_state, conv_id).await?,
+                )
+            }
+            "get_checkpoint_view" => {
+                let conv_id = desktop_operation_arg(&request.args, "convId")?;
+                let checkpoint_id = desktop_operation_arg(&request.args, "checkpointId")?;
+                desktop_operation_value(
+                    crate::commands::get_checkpoint_view(runtime_state, conv_id, checkpoint_id)
+                        .await?,
                 )
             }
             "rollback_to_checkpoint" => {

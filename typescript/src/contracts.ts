@@ -19,9 +19,11 @@ import type {
   FileChange,
   RenderableCheckpoint,
   TaskTokenUsage,
+  TaskTraceSummary,
+  ToolImageAttachment,
 } from "./types";
 
-export const OPENAGENT_PROTOCOL_VERSION = 2;
+export const OPENAGENT_PROTOCOL_VERSION = 3;
 
 export interface ChatModelBinding {
   providerId: string;
@@ -328,7 +330,8 @@ export interface DesktopProductCommandMap {
     request: { description: string; convId: string | null };
     response: { reportId: string };
   };
-  get_task_traces: { request: Record<string, never>; response: unknown };
+  get_task_traces: { request: { cursor?: { created_at: number; id: string } | null; limit?: number | null }; response: { items: TaskTraceSummary[]; next_cursor: { created_at: number; id: string } | null } };
+  get_task_trace: { request: { id: string }; response: unknown | null };
   debug_disconnect_model_requests: {
     request: Record<string, never>;
     response: string[];
@@ -355,6 +358,10 @@ export interface DesktopProductCommandMap {
   get_chat_task_usages: { request: { convId: string }; response: ChatTaskUsage[] };
   get_renderable_checkpoints: {
     request: { convId: string };
+    response: RenderableCheckpoint[];
+  };
+  get_checkpoint_view: {
+    request: { convId: string; checkpointId?: string | null };
     response: RenderableCheckpoint[];
   };
   rollback_to_checkpoint: {
@@ -653,12 +660,14 @@ export const DESKTOP_PRODUCT_COMMANDS = [
   "export_conversation_trace",
   "submit_problem_report",
   "get_task_traces",
+  "get_task_trace",
   "debug_disconnect_model_requests",
   "debug_create_context_compaction_diagnostic",
   "inspector_database_overview",
   "inspector_table_data",
   "get_chat_task_usages",
   "get_renderable_checkpoints",
+  "get_checkpoint_view",
   "rollback_to_checkpoint",
   "restore_agent_history",
   "get_file_changes",
@@ -911,6 +920,7 @@ export interface OpenAgentEventMap {
     result: string;
     tool_use_id?: string;
     mcp_ui?: McpUiInvocation;
+    image_attachments?: ToolImageAttachment[];
   };
   "chat.file_change": { conv_id: string; change: FileChange; branch_id?: string | null };
   "chat.checkpoint": {
@@ -1034,6 +1044,7 @@ export interface ChatEventHandlers {
     result: string,
     toolUseId?: string,
     mcpUi?: McpUiInvocation,
+    imageAttachments?: ToolImageAttachment[],
   ) => void;
   onFileChange: (convId: string, change: FileChange, branchId?: string | null) => void;
   onCheckpoint: (convId: string, checkpointId: string, branchId?: string | null) => void;

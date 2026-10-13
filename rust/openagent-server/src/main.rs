@@ -1,8 +1,8 @@
 use fs2::FileExt;
 use openagent_app::{
-    apply_persistence_transition, bootstrap_runtime, load_embedding_model,
-    load_installed_embedding_model, run_native_process_sandbox_helper_if_requested,
-    EmbeddingResourceManager,
+    apply_persistence_transition, bootstrap_runtime, conversation_upgrade_requires_restart,
+    load_embedding_model, load_installed_embedding_model,
+    run_native_process_sandbox_helper_if_requested, EmbeddingResourceManager,
 };
 #[cfg(debug_assertions)]
 use openagent_app::{
@@ -158,7 +158,7 @@ async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::O
     let servers = effective_mcp_servers(state, &config).await;
     let launch = state.plugin_process_launch().await;
     *state.mcp_join_handles.lock().await =
-        openagent_runtime::mcp::connect_mcp_servers(&servers, Some(&launch));
+        openagent_runtime::mcp::connect_mcp_servers_for_runtime(state, &servers, Some(&launch));
 }
 
 fn main() -> Result<(), String> {
@@ -201,7 +201,7 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
                 .map_err(|error| format!("{error:#}"))?;
             write_json_line(json!({
                 "schema_version": 1,
-                "status": "ready",
+                "status": if conversation_upgrade_requires_restart(&launch.openagent_home) { "restart_required" } else { "ready" },
                 "launch": {
                     "openagent_home": launch.openagent_home,
                     "workspace": launch.workspace,

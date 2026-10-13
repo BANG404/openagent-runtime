@@ -137,7 +137,7 @@ pub async fn revoke_agent_plugin_oauth(
 ) -> Result<(), String> {
     let server = installed_http_server(state, &plugin_id, &server_name, false).await?;
     crate::mcp_oauth::revoke_authorization(&crate::config::config_dir(), &server.id).await?;
-    super::skills_files_mcp::refresh_mcp_servers(state, "plugin_oauth_revoke").await
+    super::skills_files_mcp::revoke_mcp_server(state, &server.id).await
 }
 
 pub(crate) async fn refresh_plugin_automation_hooks(state: &AppState) -> Result<(), String> {
@@ -483,27 +483,39 @@ pub(super) async fn mutate_plugin_package<T>(
 ) -> Result<T, String> {
     // Keep MCP reload excluded until the package mutation finishes. In
     // particular, Windows cannot rename a package while its process holds it.
+    let _refresh = state.mcp_refresh_lock.lock().await;
     let mut connections = state.mcp_join_handles.lock().await;
-    let mut retained = Vec::new();
-    let mut shutdown_result = Ok(());
     let prefix = format!("plugin:{id}:");
-    for connection in connections.drain(..) {
-        if connection.server_id().starts_with(&prefix)
+    let (removed, retained): (Vec<_>, Vec<_>) = connections.drain(..).partition(|connection| {
+        connection.server_id().starts_with(&prefix)
             || (id == agent_plugins::CUA_DRIVER_ID && connection.server_id() == id)
-        {
-            if let Err(error) = connection.shutdown().await {
-                shutdown_result = Err(error);
-            }
-        } else {
-            retained.push(connection);
-        }
+    });
+    for connection in &removed {
+        connection.revoke();
     }
     *connections = retained;
+    drop(connections);
+    let mut shutdown_result = {
+        let mut retired = state.retired_mcp_connections.lock().await;
+        let ids = retired
+            .iter()
+            .filter(|connection| {
+                connection.server_id.starts_with(&prefix) || connection.server_id == id
+            })
+            .map(|connection| connection.server_id.clone())
+            .collect::<Vec<_>>();
+        crate::mcp::revoke_retired_connections(&mut retired, &ids).await
+    };
+    for connection in removed {
+        if let Err(error) = connection.shutdown().await {
+            shutdown_result = Err(error);
+        }
+    }
     let result = match shutdown_result {
         Ok(()) => mutation.await,
         Err(error) => Err(error),
     };
-    drop(connections);
+    drop(_refresh);
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
@@ -759,7 +771,7 @@ mod tests {
             .build()
             .unwrap()
             .runtime;
-        let _reload = runtime.state().mcp_join_handles.lock().await;
+        let _reload = runtime.state().mcp_refresh_lock.lock().await;
         let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(
                 update_agent_plugin(runtime.state(), "first".into()),
@@ -811,7 +823,8 @@ mod tests {
         assert!(std::fs::rename(&package, temp.path().join("before")).is_err());
         let backup = temp.path().join("backup");
         mutate_plugin_package(runtime.state(), "cua-driver", async {
-            assert!(runtime.state().mcp_join_handles.try_lock().is_err());
+            assert!(runtime.state().mcp_refresh_lock.try_lock().is_err());
+            assert!(runtime.state().mcp_join_handles.try_lock().is_ok());
             assert!(std::fs::remove_file(&other_held).is_err());
             std::fs::rename(&package, &backup).map_err(|error| error.to_string())
         })

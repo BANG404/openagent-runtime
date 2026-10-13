@@ -49,8 +49,10 @@ fn test_task_trace(
 
 mod attachments;
 mod checkpoints;
+mod content_store;
 mod conversations;
 mod memories_roles;
 mod recovery;
 mod schema;
 mod suggestions;
+mod traces;

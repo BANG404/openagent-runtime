@@ -152,7 +152,7 @@ pub(super) async fn conversation_history(
         .as_ref()
         .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
     let checkpoints = memory
-        .get_renderable_checkpoints(conv_id.clone())
+        .get_checkpoint_view(conv_id.clone(), None)
         .await
         .map_err(|error| GatewayError::bad_request(error.to_string()))?;
     let branches = memory

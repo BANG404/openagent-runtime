@@ -692,7 +692,7 @@ async fn host_backend_runs_through_the_canonical_agent_loop() {
     );
     let traces = ConversationMemory::try_new(storage_root.path().to_path_buf())
         .expect("isolated trace store")
-        .get_task_traces()
+        .get_conversation_task_traces("embedded-backend".into(), 200)
         .await
         .expect("isolated task traces");
     assert!(traces.iter().any(|trace| {
@@ -1040,7 +1040,10 @@ async fn provider_usage_triggers_flash_compaction_and_retries_oversized_summary(
                 .await
                 .clone()
                 .unwrap();
-            let traces = memory.get_task_traces().await.unwrap();
+            let traces = memory
+                .get_conversation_task_traces("usage-compaction".into(), 200)
+                .await
+                .unwrap();
             let usage = traces
                 .iter()
                 .find(|trace| trace.task_kind == "chat_request")
@@ -1252,7 +1255,10 @@ impl RuntimeTool for RegistryEchoTool {
         context: &mut RuntimeToolContext,
         args: HostEchoArgs,
     ) -> Result<String, Infallible> {
-        let _registry = self.registry.lock().await;
+        let _registry =
+            tokio::time::timeout(std::time::Duration::from_secs(3), self.registry.lock())
+                .await
+                .expect("approved tool callbacks must not deadlock the MCP registry");
         self.echo.call(context, args).await
     }
 }
@@ -1376,12 +1382,7 @@ async fn manual_approval_deny_never_executes_the_tool() {
 
 #[tokio::test]
 async fn manual_approval_tool_can_reenter_the_connection_registry() {
-    let (tool_calls, phases) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        run_manual_approval(true, true),
-    )
-    .await
-    .expect("approved tool callbacks must not deadlock the MCP registry");
+    let (tool_calls, phases) = run_manual_approval(true, true).await;
     assert_eq!(tool_calls, 1);
     assert!(phases.contains(&CheckpointPhase::FinalCompleted));
 }
@@ -1488,10 +1489,12 @@ async fn run_approval_continuation(approved: bool, probe_other_conversation: boo
         user_message_id: None,
         assistant_message_id: None,
     };
-    facade
-        .submit_agent_input(input("approval-continuation"))
-        .await
-        .expect("initial approval turn");
+    let submission = facade.submit_agent_input(input("approval-continuation"));
+    assert!(
+        std::mem::size_of_val(&submission) <= 1024,
+        "public execution futures must stay small on a default worker stack"
+    );
+    submission.await.expect("initial approval turn");
     let resume = |call_number: usize, approved: bool| ResumeInterruptRequest {
         conv_id: "approval-continuation".to_string(),
         interrupt_id: format!("approval-call-{call_number}"),
@@ -1503,7 +1506,14 @@ async fn run_approval_continuation(approved: bool, probe_other_conversation: boo
     let first_resume = tokio::spawn({
         let facade = runtime.facade();
         let request = resume(0, approved);
-        async move { facade.resume_interrupt(request).await }
+        async move {
+            let continuation = facade.resume_interrupt(request);
+            assert!(
+                std::mem::size_of_val(&continuation) <= 1024,
+                "approval futures must stay small on a default worker stack"
+            );
+            continuation.await
+        }
     });
     tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
         .await

@@ -147,7 +147,7 @@ async fn local_test_model_runs_the_canonical_agent_runtime() {
     );
     let traces = ConversationMemory::try_new(storage.path().to_path_buf())
         .expect("runtime model trace store")
-        .get_task_traces()
+        .get_conversation_task_traces(conv_id.clone(), 200)
         .await
         .expect("runtime model traces");
     assert!(traces.iter().any(|trace| {

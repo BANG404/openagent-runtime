@@ -97,9 +97,9 @@ async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
         },
         ui_tools,
         peer: Arc::new(Mutex::new(None)),
-        shutdown_tx: None,
-        process_cleanup: StdioCleanup::default(),
-        task: tokio::spawn(async {}),
+        lease: ConnectionLease::fixture(),
+        specification: None,
+        registry_context: None,
     };
 
     let composed = compose_tool_server(base, &[connection]).await;
@@ -142,9 +142,9 @@ async fn model_only_mcp_ui_tools_are_not_app_callable() {
             },
             ui_tools,
             peer: Arc::new(Mutex::new(None)),
-            shutdown_tx: None,
-            process_cleanup: StdioCleanup::default(),
-            task: tokio::spawn(async {}),
+            lease: ConnectionLease::fixture(),
+            specification: None,
+            registry_context: None,
         }
     }
 

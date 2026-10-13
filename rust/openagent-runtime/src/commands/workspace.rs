@@ -312,7 +312,7 @@ async fn startup_conversation_bundle(
     conv_id: &str,
 ) -> Result<StartupConversationBundle, String> {
     let (checkpoints, active_branch_tip, branches, file_changes) = tokio::try_join!(
-        memory.get_renderable_checkpoints(conv_id.to_string()),
+        memory.get_checkpoint_view(conv_id.to_string(), None),
         memory.get_active_branch_tip(conv_id.to_string()),
         memory.get_branches(conv_id.to_string()),
         memory.get_file_changes(conv_id.to_string()),

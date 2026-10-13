@@ -23,6 +23,7 @@ pub fn load_tool_metadata_from_result(text: &str) -> Option<crate::checkpoint::T
         return None;
     }
     Some(crate::checkpoint::ToolResultMeta {
+        image_attachments: Vec::new(),
         load_tool: Some(crate::checkpoint::ToolLoadMetadata {
             servers: result
                 .servers
@@ -89,6 +90,7 @@ pub(super) async fn mount_deferred_tools(
         let mut server_tools = Vec::new();
         for tool in catalog.tools.iter().filter(|tool| {
             tool.server_id == request.server_id
+                && tool.lease.active()
                 && tool.mount_gate.active()
                 && (requested.is_empty() || requested.contains(&tool.definition.name))
         }) {
@@ -110,6 +112,7 @@ pub(super) async fn mount_deferred_tools(
                     Some(source_name.clone()),
                     true,
                     ToolProxyContext::Mcp {
+                        lease: tool.lease.clone(),
                         connection_id: tool.connection_id.clone(),
                         locale_config: tool.locale_config.clone(),
                         mount_gate: tool.mount_gate.clone(),
@@ -267,6 +270,7 @@ pub(super) async fn build_deferred_catalog(
             let search_text = search_text(&definition, &connection.server_id);
             let embedding = embed_text(embedding_model, &search_text).await;
             tools.push(DeferredTool {
+                lease: connection.lease.clone(),
                 connection_id: connection.connection_id.clone(),
                 mount_gate: connection.tool_source.mount_gate.clone(),
                 locale_config: connection.tool_source.locale_config.clone(),
@@ -293,7 +297,7 @@ pub(super) fn build_tool_load_tool(
         TOOL_LOAD_NAME,
         "MCP capability loader. Describe the web search, webpage content, external data, or other connected MCP capability you need in natural language. Matching MCP server tools are mounted into the active tool set, and the result contains their exact names and schemas for direct use in subsequent requests.",
         load_schema(),
-        move |_context, arguments| {
+        move |context, arguments| {
             let catalog = catalog.clone();
             let embedding_model = embedding_model.clone();
             let state = state.clone();
@@ -366,7 +370,7 @@ pub(super) fn build_tool_load_tool(
                         .then_with(|| left_id.cmp(right_id))
                 });
 
-                let Some(server) = state.server.lock().await.clone() else {
+                let Some(server) = context.get::<ToolServerHandle>().cloned() else {
                     return Err(ToolExecutionError::new(
                         rig::tool::ToolErrorKind::Other,
                         "load tool server is not ready".to_string(),

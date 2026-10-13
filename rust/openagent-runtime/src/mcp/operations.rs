@@ -13,7 +13,7 @@ pub async fn server_for_plugin_tool(
 ) -> Result<String, String> {
     let prefix = format!("plugin:{plugin_id}:");
     let sources = {
-        let connections = connections.lock().await;
+        let connections = connection_snapshot(connections).await;
         connections
             .iter()
             .filter(|connection| {
@@ -25,12 +25,14 @@ pub async fn server_for_plugin_tool(
                 (
                     connection.server_id.clone(),
                     connection.tool_source.tool_server.clone(),
+                    connection.lease.clone(),
                 )
             })
             .collect::<Vec<_>>()
     };
     let mut matching = Vec::new();
-    for (server_id, source) in sources {
+    for (server_id, source, lease) in sources {
+        lease.ready().await?;
         let tools = source
             .get_tool_defs(None)
             .await
@@ -55,12 +57,13 @@ pub async fn call_tool_for_server(
     // Clone the live peer while holding the registry, then release the registry
     // before calling package code. A tool may submit an Agent through the Host
     // Bridge, which needs the same registry to assemble that Agent's tools.
-    let peer = {
-        let connections = connections.lock().await;
+    let (peer, _binding) = {
+        let connections = connection_snapshot(connections).await;
         let connection = connections
             .iter()
             .find(|connection| connection.server_id == server_id)
             .ok_or_else(|| "unknown MCP server".to_string())?;
+        connection.lease.ready().await?;
         if !connection.tools_active().await {
             return Err("MCP tools are unmounted, expired or disabled".into());
         }
@@ -71,7 +74,10 @@ pub async fn call_tool_for_server(
             return Err("application plugin calls require a plugin-owned MCP server".to_string());
         }
         let peer = connection.peer.lock().await.clone();
-        peer.ok_or_else(|| "MCP server is not connected".to_string())?
+        (
+            peer.ok_or_else(|| "MCP server is not connected".to_string())?,
+            connection.lease.clone(),
+        )
     };
     let arguments = arguments
         .as_object()

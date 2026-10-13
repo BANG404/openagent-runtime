@@ -6,6 +6,18 @@ export interface ChatAttachment {
   previewUrl?: string;
 }
 
+/** Content-addressed tool image; bytes are requested through attachment preview. */
+export interface ToolImageAttachment {
+  position: number;
+  blob_id: string;
+  mime_type: string;
+  byte_length: number;
+  source_kind: "base64" | "raw";
+  media_type?: string | null;
+  detail?: string | null;
+  additional_params?: unknown;
+}
+
 export interface AgentPluginSkillSummary {
   name: string;
   description: string;
@@ -400,6 +412,7 @@ export interface ConversationUiComponent {
 export interface RenderableCheckpoint {
   meta: CheckpointMeta;
   data: CheckpointData;
+  data_loaded?: boolean;
   follow_up_suggestions?: string[];
 }
 
@@ -419,6 +432,18 @@ export interface TaskTokenUsage {
 export interface ChatTaskUsage {
   checkpoint_id: string | null;
   usage: TaskTokenUsage;
+  created_at: number;
+}
+
+export interface TaskTraceSummary {
+  id: string;
+  conv_id: string | null;
+  session_id: string | null;
+  checkpoint_id: string | null;
+  task_kind: string;
+  model: string;
+  status: string;
+  usage: TaskTokenUsage | null;
   created_at: number;
 }
 

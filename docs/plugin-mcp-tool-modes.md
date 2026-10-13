@@ -52,23 +52,61 @@ checkpoint identities. Public kit validation and templates mirror this contract.
 
 ### Connection refresh diagnostics
 
-MCP refresh remains a full connection replacement. Local application JSONL logs
+MCP refresh reconciles each effective server against its transport configuration
+and resolved process policy. Names, discovery summaries and mounting modes do not
+restart transports. Unchanged connections retain their identity; an explicit
+desktop refresh replaces connections. Refresh and package mutation share one
+serializer, while the published connection registry is held only for snapshots
+and atomic publication, never handshakes or tool execution. A queued refresh
+uses the latest canonical configuration rather than its caller's stale copy.
+
+New connections wait for initialization and catalog discovery before publication
+(bounded to ten seconds across concurrent servers). A failed ordinary replacement
+retains the healthy published generation; it must not roll back to a revoked
+generation. A failed first connection remains explicitly unavailable and repairs
+on next use. Turn-scoped direct proxies,
+deferred catalogs and native calls hold an explicit connection lease. Ordinary
+replacement retires the registry's ownership and lets old turns finish against
+their original source; the last lease closes and reaps its transport. The loader
+receives the current registry through per-call Rig `ToolContext`, including
+approval resumes, and must never capture a strong reference to its own registry.
+
+Disable/removal, changed credentials, disabled tools, process identity or
+resolved permissions revoke old leases immediately. OAuth disconnection targets
+the affected server even when its persisted config is unchanged. Weak retired
+generation records let package replacement/uninstall revoke and reap every
+process before replacing package files; they never prolong process ownership.
+All proxies check revocation before dispatch. Permission changes also revoke
+retained generations. Failed/closed transports reconnect on the next registry
+snapshot, with concurrent snapshots sharing one connecting generation and
+waiting outside the registry. A dispatched tool call is never replayed after a
+transport failure: a CUA action may already have changed the computer.
+Product/embedded startup and developer MCP fixtures use
+`connect_mcp_servers_for_runtime`, which attaches this same publication serializer,
+retired-generation registry and live plugin policy. Standalone SDK consumers can
+use `connect_mcp_servers` without product state.
+
+Local application JSONL logs
 record a `refresh_id`, a static `source` for each caller, changed top-level config
 field names for settings saves/file reloads, active conversation IDs, registry
-wait time and old/new connection IDs. The scheduled event means connection tasks
-were started, not that their asynchronous handshake succeeded. Per-connection
+wait time and old/new connection IDs, including reuse. Publication records must
+be correlated with readiness failures rather than assumed successful for every
+configured server. Per-connection
 records carry `server_id` and `connection_id`, initialization timing, tool count,
 initialization/catalog failures, shutdown timing and `disconnect_reason`:
 `shutdown_requested`, `shutdown_during_initialize`, or `transport_ended`.
 
-Settings saves (including a save with no effective change) and external config
-changes refresh unless they change presentation fields only. Other sources are
+Settings saves with no effective change and presentation-only changes skip
+service refresh. Other saves and external config changes reconcile effective
+servers; unrelated settings preserve existing connections. Other sources are
 MCP saves, explicit desktop refresh, plugin configuration/OAuth/package changes
-and local/peer plugin refresh. A refresh during active conversations logs a
-warning: existing turn proxies can retain the retired tool source even after a
-new connection succeeds. A successful handshake alone does not repair those
-proxies. Correlate the retiring connection, subsequent tool-dispatch failure and
-conversation run before diagnosing a daemon crash.
+and local/peer plugin refresh. Catalog classification is scheduled only when
+connection identities change. Correlate refresh, publication/reuse, retired
+connection and tool-dispatch failure identities before diagnosing a daemon crash.
+
+The real stdio lifecycle fixtures cover old-turn continuity, last-lease process
+termination, mode/catalog-only reuse, revocation of retired bindings, disabled
+servers, coalesced reconnection and a failed call with an already-applied effect.
 
 These records stay in local logs, outside the remote diagnostics target. Never
 log config values, nested user map keys, command/endpoint/environment values,

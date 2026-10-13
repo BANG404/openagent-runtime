@@ -1,5 +1,51 @@
 use super::*;
 
+/// Read only metadata and phase. Recovery snapshots may be megabytes each;
+/// discovery must not materialize their message bodies.
+pub(super) fn checkpoint_headers_for_conversation(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Vec<(CheckpointMeta, CheckpointData)>> {
+    let mut statement = conn.prepare(
+        "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata,
+                json_extract(checkpoint, '$.phase'), created_at, json_extract(checkpoint, '$.flow')
+         FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let mut rows = statement.query([conv_id])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let phase: Option<String> = row.get(4)?;
+        let flow: Option<String> = row.get(6)?;
+        result.push((
+            CheckpointMeta {
+                thread_id: row.get(0)?,
+                checkpoint_id: row.get(1)?,
+                parent_checkpoint_id: row.get(2)?,
+                metadata: row.get(3)?,
+                created_at: row.get(5)?,
+            },
+            CheckpointData {
+                messages: Vec::new(),
+                file_change_ids: Vec::new(),
+                flow: flow.map(|flow| serde_json::from_str(&flow)).transpose()?,
+                phase: phase
+                    .map(|phase| serde_json::from_value(serde_json::Value::String(phase)))
+                    .transpose()?,
+            },
+        ));
+    }
+    Ok(result)
+}
+
+pub(super) fn checkpoint_body(conn: &Connection, checkpoint_id: &str) -> Result<CheckpointData> {
+    let stored: String = conn.query_row(
+        "SELECT checkpoint FROM checkpoints WHERE checkpoint_id = ?1",
+        [checkpoint_id],
+        |row| row.get(0),
+    )?;
+    decode_checkpoint(conn, checkpoint_id, &stored)
+}
+
 pub(super) fn renderable_checkpoints_from_rows(
     all: Vec<(CheckpointMeta, CheckpointData)>,
     follow_up_suggestions: &HashMap<String, Vec<String>>,
@@ -43,6 +89,7 @@ pub(super) fn renderable_checkpoints_from_rows(
             RenderableCheckpoint {
                 meta,
                 data,
+                data_loaded: None,
                 follow_up_suggestions: suggestions,
             }
         })
@@ -77,39 +124,6 @@ pub(super) fn renderable_checkpoints_from_rows(
     out
 }
 
-pub(super) fn checkpoint_rows_for_conversation(
-    conn: &Connection,
-    conv_id: &str,
-) -> Result<Vec<(CheckpointMeta, CheckpointData)>> {
-    let mut stmt = conn.prepare(
-        "SELECT thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at
-         FROM checkpoints WHERE thread_id = ?1
-         ORDER BY created_at ASC, rowid ASC",
-    )?;
-    let rows = stmt.query_map(params![conv_id], |row| {
-        let checkpoint_json: String = row.get(4)?;
-        let data = serde_json::from_str::<CheckpointData>(&checkpoint_json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                4,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?;
-        Ok((
-            CheckpointMeta {
-                thread_id: row.get(0)?,
-                checkpoint_id: row.get(1)?,
-                parent_checkpoint_id: row.get(2)?,
-                metadata: row.get(3)?,
-                created_at: row.get(5)?,
-            },
-            data,
-        ))
-    })?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
-}
-
 pub(super) fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, Option<String>) {
     match data.flow.as_ref() {
         Some(crate::plugin_flow::FlowState::Plugin(plugin)) => {
@@ -133,6 +147,78 @@ pub(super) fn checkpoint_flow_fields(data: &CheckpointData) -> (Option<String>, 
 }
 
 impl ConversationMemory {
+    /// Fork ownership uses immutable message headers, not every snapshot body.
+    pub async fn checkpoint_user_membership(
+        &self,
+        conv_id: String,
+        message_id: String,
+    ) -> Result<HashSet<String>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut statement = conn.prepare("SELECT DISTINCT cp.checkpoint_id
+                FROM checkpoints cp JOIN checkpoint_messages cm ON cm.checkpoint_id = cp.checkpoint_id
+                JOIN checkpoint_message_versions mv ON mv.version_id = cm.version_id
+                WHERE cp.thread_id = ?1 AND mv.message_id = ?2 AND json_extract(mv.descriptor, '$.header.role') = 'user'")?;
+            let ids = statement.query_map(params![conv_id, message_id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            Ok::<_, anyhow::Error>(ids)
+        }).await?
+    }
+    /// Product restore returns metadata for the tree and only the selected
+    /// complete snapshot. Inspector retains its explicit full-history API.
+    pub async fn get_checkpoint_view(
+        &self,
+        conv_id: String,
+        checkpoint_id: Option<String>,
+    ) -> Result<Vec<RenderableCheckpoint>> {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open(db_path)?;
+            let transaction = conn.transaction()?;
+            let suggestions = follow_up_suggestions_for_conversation(&transaction, &conv_id)?;
+            let mut checkpoints = renderable_checkpoints_from_rows(
+                checkpoint_headers_for_conversation(&transaction, &conv_id)?,
+                &suggestions,
+            );
+            let selected = match checkpoint_id {
+                Some(id) => Some(id),
+                None => transaction
+                    .query_row(
+                        "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
+                        [&conv_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .or_else(|| {
+                        checkpoints
+                            .last()
+                            .map(|checkpoint| checkpoint.meta.checkpoint_id.clone())
+                    }),
+            };
+            if let Some(selected) = selected.as_ref() {
+                if !checkpoints
+                    .iter()
+                    .any(|checkpoint| &checkpoint.meta.checkpoint_id == selected)
+                {
+                    bail!(
+                        "Selected checkpoint is not a renderable checkpoint of this conversation"
+                    );
+                }
+            }
+            for checkpoint in &mut checkpoints {
+                let loaded = Some(&checkpoint.meta.checkpoint_id) == selected.as_ref();
+                checkpoint.data_loaded = Some(loaded);
+                if loaded {
+                    checkpoint.data =
+                        checkpoint_body(&transaction, &checkpoint.meta.checkpoint_id)?;
+                }
+            }
+            transaction.commit()?;
+            Ok(checkpoints)
+        })
+        .await?
+    }
     pub async fn create_checkpoint(
         &self,
         thread_id: String,
@@ -145,8 +231,11 @@ impl ConversationMemory {
         let db_path = self.db_path.clone();
         let created_at = now_secs();
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&db_path)?;
-            conn.execute(
+            let mut conn = Connection::open(&db_path)?;
+            conn.busy_timeout(SQLITE_MIGRATION_LOCK_TIMEOUT)?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let checkpoint_json = encode_checkpoint(&transaction, &checkpoint_id, serde_json::from_str(&checkpoint_json)?)?;
+            transaction.execute(
                 "INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -154,6 +243,7 @@ impl ConversationMemory {
                     metadata_json, checkpoint_json, created_at,
                 ],
             )?;
+            transaction.commit()?;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
@@ -187,8 +277,7 @@ impl ConversationMemory {
             );
             match row {
                 Ok((meta, data_json)) => {
-                    let mut data: CheckpointData = serde_json::from_str(&data_json)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    let mut data = decode_checkpoint(&conn, &meta.checkpoint_id, &data_json)?;
                     hydrate_attachment_blobs(&conn, &mut data)?;
                     Ok(Some((meta, data)))
                 }
@@ -240,7 +329,7 @@ impl ConversationMemory {
             let conn = Connection::open(&db_path)?;
             Ok::<_, anyhow::Error>(
                 renderable_checkpoints_from_rows(
-                    checkpoint_rows_for_conversation(&conn, &conv_id)?,
+                    checkpoint_headers_for_conversation(&conn, &conv_id)?,
                     &HashMap::new(),
                 )
                 .into_iter()
@@ -251,9 +340,8 @@ impl ConversationMemory {
         .await?
     }
 
-    /// Load all user-facing checkpoints for a conversation in one SQLite
-    /// operation. Checkpoint JSON never contains attachment bytes, so this is
-    /// safe to serialize directly for transcript rendering.
+    /// Filter recovery-only checkpoints using small headers before loading
+    /// user-facing snapshots. Attachment bodies are hydrated only for models.
     pub async fn get_renderable_checkpoints(
         &self,
         conv_id: String,
@@ -262,10 +350,14 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let conn = Connection::open(&db_path)?;
             let suggestions = follow_up_suggestions_for_conversation(&conn, &conv_id)?;
-            Ok::<_, anyhow::Error>(renderable_checkpoints_from_rows(
-                checkpoint_rows_for_conversation(&conn, &conv_id)?,
+            let mut checkpoints = renderable_checkpoints_from_rows(
+                checkpoint_headers_for_conversation(&conn, &conv_id)?,
                 &suggestions,
-            ))
+            );
+            for checkpoint in &mut checkpoints {
+                checkpoint.data = checkpoint_body(&conn, &checkpoint.meta.checkpoint_id)?;
+            }
+            Ok::<_, anyhow::Error>(checkpoints)
         })
         .await?
     }
@@ -297,8 +389,7 @@ impl ConversationMemory {
             );
             match row {
                 Ok((meta, data_json)) => {
-                    let mut data: CheckpointData = serde_json::from_str(&data_json)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    let mut data = decode_checkpoint(&conn, &meta.checkpoint_id, &data_json)?;
                     hydrate_attachment_blobs(&conn, &mut data)?;
                     Ok(Some((meta, data)))
                 }
@@ -317,11 +408,27 @@ impl ConversationMemory {
         let checkpoint_json = serde_json::to_string(data)?;
         let db_path = self.db_path.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = Connection::open(&db_path)?;
-            let changed = conn.execute(
+            let mut conn = Connection::open(&db_path)?;
+            conn.busy_timeout(SQLITE_MIGRATION_LOCK_TIMEOUT)?;
+            let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE checkpoint_id = ?1)",
+                [&checkpoint_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(false);
+            }
+            let checkpoint_json = encode_checkpoint(
+                &transaction,
+                &checkpoint_id,
+                serde_json::from_str(&checkpoint_json)?,
+            )?;
+            let changed = transaction.execute(
                 "UPDATE checkpoints SET checkpoint = ?2 WHERE checkpoint_id = ?1",
                 params![checkpoint_id, checkpoint_json],
             )?;
+            transaction.commit()?;
             Ok::<_, anyhow::Error>(changed > 0)
         })
         .await?
@@ -348,7 +455,7 @@ pub(super) fn deserialize_checkpoint_row(
 ) -> Result<Option<(CheckpointMeta, CheckpointData)>> {
     match row {
         Ok((meta, data_json)) => {
-            let mut data = serde_json::from_str(&data_json)?;
+            let mut data = decode_checkpoint(conn, &meta.checkpoint_id, &data_json)?;
             hydrate_attachment_blobs(conn, &mut data)?;
             Ok(Some((meta, data)))
         }

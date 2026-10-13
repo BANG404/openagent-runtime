@@ -91,15 +91,15 @@ impl ConversationMemory {
             }
             let selected_branch_id = matching_branches[0].0.clone();
 
-            let checkpoints = checkpoint_rows_for_conversation(&transaction, &conv_id)?;
+            let checkpoints = checkpoint_headers_for_conversation(&transaction, &conv_id)?;
             if checkpoints.is_empty() {
                 return Ok(None);
             }
-            let (latest_meta, mut terminal_data) = checkpoints
+            let (latest_meta, latest_header) = checkpoints
                 .last()
                 .cloned()
                 .expect("a non-empty checkpoint list");
-            if terminal_data.phase != Some(CheckpointPhase::BeforeCompletion) {
+            if latest_header.phase != Some(CheckpointPhase::BeforeCompletion) {
                 return Ok(None);
             }
             let checkpoints_by_id = checkpoints
@@ -107,7 +107,9 @@ impl ConversationMemory {
                 .map(|(meta, data)| (meta.checkpoint_id.as_str(), (meta, data)))
                 .collect::<HashMap<_, _>>();
             let mut cursor = &latest_meta;
+            let mut visited = HashSet::new();
             loop {
+                if !visited.insert(cursor.checkpoint_id.clone()) { return Ok(None); }
                 let Some(parent_id) = cursor.parent_checkpoint_id.as_deref() else {
                     if active_tip.is_some() {
                         return Ok(None);
@@ -131,6 +133,7 @@ impl ConversationMemory {
                 return Ok(None);
             }
 
+            let mut terminal_data = checkpoint_body(&transaction, &latest_meta.checkpoint_id)?;
             let completed_at = now_secs().saturating_mul(1000);
             finalize_cancelled_checkpoint(&mut terminal_data, completed_at);
             let mut metadata =
@@ -146,6 +149,7 @@ impl ConversationMemory {
                 completed_at,
             );
             let terminal_checkpoint_id = uuid::Uuid::new_v4().to_string();
+            let checkpoint_json = encode_checkpoint(&transaction, &terminal_checkpoint_id, serde_json::to_value(&terminal_data)?)?;
             transaction.execute(
                 "INSERT INTO checkpoints (thread_id, checkpoint_id, parent_checkpoint_id, metadata, checkpoint, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -154,7 +158,7 @@ impl ConversationMemory {
                     terminal_checkpoint_id,
                     latest_meta.checkpoint_id,
                     serde_json::to_string(&metadata)?,
-                    serde_json::to_string(&terminal_data)?,
+                    checkpoint_json,
                     now_secs(),
                 ],
             )?;
