@@ -14,26 +14,7 @@ pub fn start_remote_gateway(runtime: Arc<OpenAgentRuntime>) -> Result<(), String
     GATEWAY
         .set(state.clone())
         .map_err(|_| "Remote gateway is already initialized".to_string())?;
-    tokio::spawn(async move {
-        let listener = match tokio::net::TcpListener::bind(("0.0.0.0", GATEWAY_PORT)).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(%error, "failed to bind remote gateway");
-                return;
-            }
-        };
-        let router = gateway_router(state);
-        tracing::info!(address = %format!("0.0.0.0:{GATEWAY_PORT}"), "OpenAgent remote gateway ready");
-        if let Err(error) = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            tracing::warn!(%error, "OpenAgent remote gateway stopped");
-        }
-    });
-    Ok(())
+    super::listener::initialize()
 }
 
 /// Start the authenticated loopback gateway used by the supervised desktop
@@ -217,7 +198,11 @@ pub async fn get_remote_gateway_status() -> Result<RemoteGatewayStatus, String> 
     Ok(RemoteGatewayStatus {
         enabled: config.enabled,
         url: format!("http://127.0.0.1:{GATEWAY_PORT}/remote"),
-        lan_url: discover_lan_url().await,
+        lan_url: if config.enabled && config.allow_lan_access {
+            discover_lan_url().await
+        } else {
+            None
+        },
         pairing_code: load_or_create_pairing_code().await?,
     })
 }

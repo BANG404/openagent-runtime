@@ -433,6 +433,8 @@ struct DesktopPluginDaemonRequest {
     id: String,
 }
 
+mod listener;
+pub(crate) use listener::refresh_remote_gateway_listener;
 mod service;
 pub use service::get_remote_gateway_status;
 pub use service::start_desktop_gateway;
