@@ -83,6 +83,16 @@ async fn selected_tool_progress_advances_branch_and_active_tips() {
             .as_deref(),
         Some(checkpoint_id.as_str())
     );
+    assert!(stored_memory
+        .get_checkpoint_view("conversation".into(), None)
+        .await
+        .expect("active tool progress must not break product restore")
+        .is_empty());
+    assert!(stored_memory
+        .get_checkpoint_view("conversation".into(), Some(checkpoint_id.clone()))
+        .await
+        .expect("internal UI event must preserve the live projection")
+        .is_empty());
     assert_eq!(
         stored_memory
             .get_branches("conversation".into())

@@ -5,6 +5,14 @@ only the selected complete snapshot, flagged with `data_loaded`. An explicit
 checkpoint selection validates its conversation ownership. Startup and paired
 browser history use the same view. The full renderable-history operation stays
 available to Inspector; a metadata-only node must never clear a live transcript.
+An active long-running tool can select an internal recovery checkpoint. Default
+product views follow its metadata ancestry to the nearest visible checkpoint,
+loading only that complete body. They never select a newer sibling branch or
+decode hidden recovery bodies. With no visible ancestor, all bodies remain
+unloaded so the frontend can preserve its live projection. An explicit internal
+tip from a plugin UI event returns metadata with every body unloaded, allowing
+live refresh to retain the current UI. Every explicit ID must belong to the
+conversation; missing or cyclic active ancestry fails explicitly.
 Remote fork validation queries immutable message headers for user-message
 membership and the visible ancestry, rather than loading every ancestor body.
 It preserves the first visible owner, validates the selected branch head and

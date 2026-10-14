@@ -627,6 +627,102 @@ async fn selected_view_loads_one_snapshot_and_rejects_foreign_checkpoint() {
 }
 
 #[tokio::test]
+async fn default_view_follows_active_recovery_ancestry_without_loading_hidden_or_sibling_bodies() {
+    let root = tempfile::tempdir().unwrap();
+    let memory = ConversationMemory::try_new(root.path().to_path_buf()).unwrap();
+    memory
+        .create_conversation(test_conversation("conversation", "active", 1, false))
+        .await
+        .unwrap();
+    for (id, parent, phase) in [
+        ("ancestor", None, CheckpointPhase::FinalCompleted),
+        (
+            "recovery-1",
+            Some("ancestor"),
+            CheckpointPhase::BeforeCompletion,
+        ),
+        (
+            "recovery-2",
+            Some("recovery-1"),
+            CheckpointPhase::BeforeCompletion,
+        ),
+        ("newer-sibling", None, CheckpointPhase::FinalCompleted),
+        ("initial-recovery", None, CheckpointPhase::BeforeCompletion),
+    ] {
+        let mut data: CheckpointData = serde_json::from_value(snapshot(id, "reasoning")).unwrap();
+        data.phase = Some(phase);
+        memory
+            .create_checkpoint(
+                "conversation".into(),
+                id.into(),
+                parent.map(str::to_owned),
+                "{}".into(),
+                &data,
+            )
+            .await
+            .unwrap();
+    }
+    memory
+        .set_active_branch_tip("conversation".into(), "recovery-2".into())
+        .await
+        .unwrap();
+    let conn = Connection::open(&memory.db_path).unwrap();
+    conn.execute("DELETE FROM checkpoint_messages WHERE checkpoint_id IN ('recovery-1','recovery-2','newer-sibling')", []).unwrap();
+    let view = memory
+        .get_checkpoint_view("conversation".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(view.len(), 2);
+    let loaded = view
+        .iter()
+        .filter(|checkpoint| checkpoint.data_loaded == Some(true))
+        .collect::<Vec<_>>();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].meta.checkpoint_id, "ancestor");
+    assert_eq!(loaded[0].data.messages.len(), 1);
+    assert!(view
+        .iter()
+        .filter(|checkpoint| checkpoint.data_loaded == Some(false))
+        .all(|checkpoint| checkpoint.data.messages.is_empty()));
+    assert!(memory
+        .get_checkpoint_view("conversation".into(), Some("recovery-2".into()))
+        .await
+        .unwrap()
+        .iter()
+        .all(|checkpoint| checkpoint.data_loaded == Some(false)));
+    memory
+        .set_active_branch_tip("conversation".into(), "initial-recovery".into())
+        .await
+        .unwrap();
+    let initial = memory
+        .get_checkpoint_view("conversation".into(), None)
+        .await
+        .unwrap();
+    assert!(initial
+        .iter()
+        .all(|checkpoint| checkpoint.data_loaded == Some(false)
+            && checkpoint.data.messages.is_empty()));
+
+    // Restore the pointer directly: these recovery bodies were intentionally
+    // damaged above, so the normal selection API correctly rejects them.
+    conn.execute("UPDATE conversations SET active_tip_checkpoint_id = 'recovery-2' WHERE id = 'conversation'", []).unwrap();
+    conn.execute("UPDATE checkpoints SET parent_checkpoint_id = 'recovery-2' WHERE checkpoint_id = 'recovery-1'", []).unwrap();
+    assert!(memory
+        .get_checkpoint_view("conversation".into(), None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cycle"));
+    conn.execute("UPDATE checkpoints SET parent_checkpoint_id = 'outside-conversation' WHERE checkpoint_id = 'recovery-1'", []).unwrap();
+    assert!(memory
+        .get_checkpoint_view("conversation".into(), None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("outside this conversation"));
+}
+
+#[tokio::test]
 async fn legacy_user_images_restore_exact_provider_metadata_and_share_tool_blobs() {
     use base64::Engine;
     let root = tempfile::tempdir().unwrap();

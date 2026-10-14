@@ -176,36 +176,69 @@ impl ConversationMemory {
             let mut conn = Connection::open(db_path)?;
             let transaction = conn.transaction()?;
             let suggestions = follow_up_suggestions_for_conversation(&transaction, &conv_id)?;
-            let mut checkpoints = renderable_checkpoints_from_rows(
-                checkpoint_headers_for_conversation(&transaction, &conv_id)?,
-                &suggestions,
-            );
-            let selected = match checkpoint_id {
-                Some(id) => Some(id),
-                None => transaction
-                    .query_row(
-                        "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
-                        [&conv_id],
-                        |row| row.get::<_, Option<String>>(0),
+            let headers = checkpoint_headers_for_conversation(&transaction, &conv_id)?;
+            let parents = headers
+                .iter()
+                .map(|(meta, _)| {
+                    (
+                        meta.checkpoint_id.clone(),
+                        meta.parent_checkpoint_id.clone(),
                     )
-                    .optional()?
-                    .flatten()
-                    .or_else(|| {
+                })
+                .collect::<HashMap<_, _>>();
+            let mut checkpoints = renderable_checkpoints_from_rows(headers, &suggestions);
+            let selected = match checkpoint_id {
+                Some(id) => {
+                    if !parents.contains_key(&id) {
+                        bail!("Selected checkpoint is outside this conversation");
+                    }
+                    // Plugin UI updates can emit an internal recovery tip.
+                    // Its body must stay hidden while the live UI is retained.
+                    checkpoints
+                        .iter()
+                        .any(|checkpoint| checkpoint.meta.checkpoint_id == id)
+                        .then_some(id)
+                }
+                None => {
+                    let active: Option<String> = transaction
+                        .query_row(
+                            "SELECT active_tip_checkpoint_id FROM conversations WHERE id = ?1",
+                            [&conv_id],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if active.is_none() {
                         checkpoints
                             .last()
                             .map(|checkpoint| checkpoint.meta.checkpoint_id.clone())
-                    }),
-            };
-            if let Some(selected) = selected.as_ref() {
-                if !checkpoints
-                    .iter()
-                    .any(|checkpoint| &checkpoint.meta.checkpoint_id == selected)
-                {
-                    bail!(
-                        "Selected checkpoint is not a renderable checkpoint of this conversation"
-                    );
+                    } else {
+                        let visible = checkpoints
+                            .iter()
+                            .map(|checkpoint| &checkpoint.meta.checkpoint_id)
+                            .collect::<HashSet<_>>();
+                        let mut selected = active;
+                        let mut visited = HashSet::new();
+                        while let Some(id) = selected.as_ref() {
+                            if visible.contains(id) {
+                                break;
+                            }
+                            if !visited.insert(id.clone()) {
+                                bail!("Active checkpoint ancestry contains a cycle");
+                            }
+                            selected = parents
+                                .get(id)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Active checkpoint ancestry is outside this conversation"
+                                    )
+                                })?
+                                .clone();
+                        }
+                        selected
+                    }
                 }
-            }
+            };
             for checkpoint in &mut checkpoints {
                 let loaded = Some(&checkpoint.meta.checkpoint_id) == selected.as_ref();
                 checkpoint.data_loaded = Some(loaded);
