@@ -147,6 +147,17 @@ barrier, asset grants, and Runtime; module boundaries do not introduce another
 workspace or execution owner. Domain test modules retain authentication,
 confinement, branch recovery, interrupt projection, and frontend proxy coverage.
 
+The paired gateway owns no listening socket while `remote_gateway.enabled` is
+false. When enabled it binds `127.0.0.1:32123`, widening to `0.0.0.0:32123` only
+with explicit `allow_lan_access`. Settings saves and accepted configuration-file
+reloads reconcile the listener under one mutex, reading the latest in-memory
+configuration so concurrent saves cannot apply a stale policy. Disabling or
+changing the bind scope closes the old listener and revokes browser sessions and
+asset grants; long-lived requests cannot indefinitely delay releasing the port.
+A bind failure is reported and leaves the paired listener stopped; saving again
+retries. Workspace-only/library runtimes do not initialize this listener. The
+paired listener is independent of the authenticated desktop loopback transport.
+
 The supervised desktop process uses a loopback-only server with a process-scoped
 Bearer token. Bearer-authenticated product reads and writes use the typed
 `/api/desktop/*` operation boundary; they do not create a browser session and do

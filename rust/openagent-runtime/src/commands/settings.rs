@@ -141,6 +141,7 @@ pub async fn save_settings(
         ))
     })
     .await?;
+    super::remote_gateway::refresh_remote_gateway_listener().await?;
     crate::tracing_setup::set_diagnostic_log_collection_enabled(
         saved.diagnostic_log_collection_enabled,
     );
@@ -244,6 +245,9 @@ pub async fn watch_config(runtime: Arc<OpenAgentRuntime>) {
         );
         *runtime.state().config.lock().await = reloaded.clone();
         drop(_persistence);
+        if let Err(error) = super::remote_gateway::refresh_remote_gateway_listener().await {
+            tracing::warn!(%error, "failed to reconfigure remote gateway after configuration reload");
+        }
 
         if presentation_only_change(&current, &reloaded) {
             tracing::info!(
