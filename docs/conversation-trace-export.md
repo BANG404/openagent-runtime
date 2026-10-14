@@ -16,7 +16,11 @@ child conversations. Referenced attachment blobs are verified and included once
 as base64 in `attachment_blobs`; no filesystem paths or unreferenced blobs are
 read. Physical checkpoint and cold trace references are materialized into their
 complete logical JSON and provider text. A missing or damaged reference fails
-the export rather than silently omitting content.
+the export rather than silently omitting content. A shared writer traverses rows
+one at a time inside the same transaction, including verification and logical
+materialization. Local export collects that writer's UTF-8 output for native
+saving; support reports write directly through a bounded gzip file writer and
+never materialize a complete trace string. Both paths retain format version 2.
 An active run yields the durable snapshot as of the read transaction; future
 output requires another export. This is a diagnostic artifact, not a restore backup.
 Keep its content out of ordinary application logs and remote telemetry. Explicit

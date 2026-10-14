@@ -1,9 +1,59 @@
 use super::*;
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value};
+use std::io::Write;
 
-// SQL and table names are fixed by this module, never supplied by the caller.
-fn records(conn: &Connection, sql: &str, conv_id: &str) -> Result<Vec<Value>> {
+#[derive(Debug)]
+pub(crate) struct ReportTraceTooLarge;
+impl std::fmt::Display for ReportTraceTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Report trace record exceeds preparation budget")
+    }
+}
+impl std::error::Error for ReportTraceTooLarge {}
+
+/// Inspect lengths before loading/decompressing an oversized record. This is
+/// report policy only; local diagnostic exports retain their complete contract.
+fn validate_report_record_sizes(conn: &Connection, conv_id: &str, limit: usize) -> Result<()> {
+    let oversized: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM checkpoints WHERE thread_id = ?1
+                AND length(CAST(checkpoint AS BLOB)) > ?2
+            UNION ALL
+            SELECT 1 FROM task_traces WHERE conv_id = ?1 AND
+                length(CAST(system_prompt AS BLOB)) + length(CAST(tools AS BLOB)) +
+                length(CAST(prompt AS BLOB)) + coalesce(length(CAST(completion AS BLOB)), 0) > ?2
+            UNION ALL
+            SELECT 1 FROM task_trace_payloads AS p
+                JOIN task_traces AS t ON t.id = p.trace_id
+                JOIN checkpoint_content AS c ON c.content_id = p.content_id
+                WHERE t.conv_id = ?1 AND (c.byte_length > ?2 OR length(c.payload) > ?2)
+            UNION ALL
+            SELECT 1 FROM checkpoint_messages AS m
+                JOIN checkpoints AS k ON k.checkpoint_id = m.checkpoint_id
+                JOIN checkpoint_message_versions AS v ON v.version_id = m.version_id
+                WHERE k.thread_id = ?1 GROUP BY m.checkpoint_id HAVING sum(
+                    length(CAST(v.descriptor AS BLOB)) + coalesce((
+                        SELECT sum(max(c.byte_length, length(c.payload))) FROM checkpoint_content AS c
+                        WHERE c.content_id = json_extract(v.descriptor, '$.items') OR
+                            c.content_id IN (SELECT value FROM json_each(v.descriptor, '$.content'))
+                    ), 0)
+                ) > ?2
+        )", params![conv_id, limit as i64], |row| row.get(0),
+    )?;
+    if oversized {
+        return Err(ReportTraceTooLarge.into());
+    }
+    Ok(())
+}
+
+// Fixed SQL, one materialized row at a time.
+fn each_record(
+    conn: &Connection,
+    sql: &str,
+    conv_id: &str,
+    mut visit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
     let mut statement = conn.prepare(sql)?;
     let names = statement
         .column_names()
@@ -11,7 +61,6 @@ fn records(conn: &Connection, sql: &str, conv_id: &str) -> Result<Vec<Value>> {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let mut rows = statement.query([conv_id])?;
-    let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let mut record = Map::new();
         for (index, name) in names.iter().enumerate() {
@@ -24,62 +73,106 @@ fn records(conn: &Connection, sql: &str, conv_id: &str) -> Result<Vec<Value>> {
             };
             record.insert(name.clone(), value);
         }
-        result.push(Value::Object(record));
+        visit(Value::Object(record))?;
     }
-    Ok(result)
+    Ok(())
+}
+
+fn write_records(
+    writer: &mut impl Write,
+    conn: &Connection,
+    sql: &str,
+    conv_id: &str,
+    mut transform: impl FnMut(&mut Value) -> Result<()>,
+) -> Result<()> {
+    writer.write_all(b"[")?;
+    let mut first = true;
+    each_record(conn, sql, conv_id, |mut record| {
+        transform(&mut record)?;
+        if !first {
+            writer.write_all(b",")?;
+        }
+        first = false;
+        serde_json::to_writer(&mut *writer, &record)?;
+        Ok(())
+    })?;
+    writer.write_all(b"]")?;
+    Ok(())
 }
 
 impl ConversationMemory {
-    /// Explicit local diagnostics only. Preserve raw persisted JSON strings,
-    /// including internal recovery checkpoints, in a single read transaction.
     pub async fn export_conversation_trace(&self, conv_id: String) -> Result<String> {
-        let db_path = self.db_path.clone();
+        let memory = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn =
-                Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let transaction = conn.transaction()?;
-            let conversation = records(
-                &transaction,
-                "SELECT * FROM conversations WHERE id = ?1",
-                &conv_id,
-            )?
-            .into_iter()
-            .next()
-            .context("Conversation not found")?;
-            let branches = records(
-                &transaction,
-                "SELECT * FROM branches WHERE conv_id = ?1 ORDER BY created_at, rowid",
-                &conv_id,
-            )?;
-            let mut checkpoints = records(
-                &transaction,
-                "SELECT * FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at, rowid",
-                &conv_id,
-            )?;
-            // A trace remains self-contained after shared-storage migration.
-            // Materialize logical snapshots only for this explicit export.
-            for record in &mut checkpoints {
+            let mut bytes = Vec::new();
+            memory.write_conversation_trace(&conv_id, &mut bytes, None)?;
+            Ok(String::from_utf8(bytes)?)
+        })
+        .await?
+    }
+
+    /// Blocking worker only. Share one read transaction and logical format with local export.
+    pub(crate) fn write_conversation_trace(
+        &self,
+        conv_id: &str,
+        writer: &mut impl Write,
+        record_limit: Option<usize>,
+    ) -> Result<()> {
+        let mut conn =
+            Connection::open_with_flags(&self.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let transaction = conn.transaction()?;
+        if let Some(limit) = record_limit {
+            validate_report_record_sizes(&transaction, conv_id, limit)?;
+        }
+        let mut found = false;
+        writer.write_all(
+            br#"{"format":"openagent.conversation-trace","format_version":2,"exported_at":"#,
+        )?;
+        serde_json::to_writer(
+            &mut *writer,
+            &SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        )?;
+        writer.write_all(br#","conversation":"#)?;
+        each_record(
+            &transaction,
+            "SELECT * FROM conversations WHERE id = ?1",
+            conv_id,
+            |record| {
+                found = true;
+                serde_json::to_writer(&mut *writer, &record)?;
+                Ok(())
+            },
+        )?;
+        if !found {
+            bail!("Conversation not found");
+        }
+        writer.write_all(br#","branches":"#)?;
+        write_records(
+            writer,
+            &transaction,
+            "SELECT * FROM branches WHERE conv_id = ?1 ORDER BY created_at, rowid",
+            conv_id,
+            |_| Ok(()),
+        )?;
+        writer.write_all(br#","checkpoints":"#)?;
+        let mut blob_ids = HashSet::new();
+        write_records(
+            writer,
+            &transaction,
+            "SELECT * FROM checkpoints WHERE thread_id = ?1 ORDER BY created_at, rowid",
+            conv_id,
+            |record| {
                 let id = record["checkpoint_id"]
                     .as_str()
                     .context("Missing checkpoint identity")?;
                 let stored = record["checkpoint"]
                     .as_str()
                     .context("Missing checkpoint payload")?;
-                if serde_json::from_str::<Value>(stored)?
-                    .get("storage_version")
-                    .is_some()
-                {
-                    let value = decode_checkpoint_value(&transaction, id, stored)?;
+                let mut value: Value = serde_json::from_str(stored)?;
+                if value.get("storage_version").is_some() {
+                    value = decode_checkpoint_value(&transaction, id, stored)?;
                     record["checkpoint"] = serde_json::to_string(&value)?.into();
                 }
-            }
-            let mut blob_ids = HashSet::new();
-            for record in &checkpoints {
-                let value: Value = serde_json::from_str(
-                    record["checkpoint"]
-                        .as_str()
-                        .context("Missing checkpoint JSON")?,
-                )?;
                 for message in value["messages"].as_array().into_iter().flatten() {
                     for part in message["content"].as_array().into_iter().flatten() {
                         if part["type"] == "attachment" {
@@ -105,31 +198,49 @@ impl ConversationMemory {
                         }
                     }
                 }
+                Ok(())
+            },
+        )?;
+        writer.write_all(br#","attachment_blobs":["#)?;
+        let mut blob_ids = blob_ids.into_iter().collect::<Vec<_>>();
+        blob_ids.sort();
+        for (index, id) in blob_ids.into_iter().enumerate() {
+            use base64::Engine;
+            if index > 0 {
+                writer.write_all(b",")?;
             }
-            let mut blob_ids = blob_ids.into_iter().collect::<Vec<_>>();
-            blob_ids.sort();
-            let mut attachment_blobs = Vec::new();
-            for id in blob_ids {
-                use base64::Engine;
-                let mime: String = transaction
-                    .query_row(
-                        "SELECT mime_type FROM attachment_blobs WHERE blob_id = ?1",
-                        [&id],
-                        |row| row.get(0),
-                    )
-                    .with_context(|| format!("Missing attachment blob {id} during trace export"))?;
-                let bytes = load_checked_blob(&transaction, &id)?;
-                attachment_blobs.push(
-                    serde_json::json!({"blob_id": id, "mime_type": mime, "byte_length": bytes.len(),
-                    "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}),
-                );
+            let mime: String = transaction
+                .query_row(
+                    "SELECT mime_type FROM attachment_blobs WHERE blob_id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .with_context(|| format!("Missing attachment blob {id} during trace export"))?;
+            if let Some(limit) = record_limit {
+                let length: i64 = transaction.query_row(
+                    "SELECT max(byte_length, length(data)) FROM attachment_blobs WHERE blob_id = ?1",
+                    [&id], |row| row.get(0),
+                )?;
+                if length > (limit.saturating_sub(2) / 4 * 3) as i64 {
+                    return Err(ReportTraceTooLarge.into());
+                }
             }
-            let mut task_traces = records(
-                &transaction,
-                "SELECT * FROM task_traces WHERE conv_id = ?1 ORDER BY created_at, rowid",
-                &conv_id,
+            let bytes = load_checked_blob(&transaction, &id)?;
+            serde_json::to_writer(
+                &mut *writer,
+                &serde_json::json!({
+                    "blob_id": id, "mime_type": mime, "byte_length": bytes.len(),
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+                }),
             )?;
-            for trace in &mut task_traces {
+        }
+        writer.write_all(br#"],"task_traces":"#)?;
+        write_records(
+            writer,
+            &transaction,
+            "SELECT * FROM task_traces WHERE conv_id = ?1 ORDER BY created_at, rowid",
+            conv_id,
+            |trace| {
                 if let Some(payload) = trace_payload(
                     &transaction,
                     trace["id"].as_str().context("Missing trace identity")?,
@@ -141,27 +252,20 @@ impl ConversationMemory {
                             .clone();
                     }
                 }
-            }
-            let follow_up_suggestions = records(
-                &transaction,
-                "SELECT * FROM follow_up_suggestions WHERE conv_id = ?1 ORDER BY created_at, rowid",
-                &conv_id,
-            )?;
-            let snapshot = serde_json::json!({
-                "format": "openagent.conversation-trace",
-                "format_version": 2,
-                "exported_at": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-                "conversation": conversation,
-                "branches": branches,
-                "checkpoints": checkpoints,
-                "attachment_blobs": attachment_blobs,
-                "task_traces": task_traces,
-                "follow_up_suggestions": follow_up_suggestions,
-            });
-            transaction.commit()?;
-            Ok(serde_json::to_string_pretty(&snapshot)?)
-        })
-        .await?
+                Ok(())
+            },
+        )?;
+        writer.write_all(br#","follow_up_suggestions":"#)?;
+        write_records(
+            writer,
+            &transaction,
+            "SELECT * FROM follow_up_suggestions WHERE conv_id = ?1 ORDER BY created_at, rowid",
+            conv_id,
+            |_| Ok(()),
+        )?;
+        writer.write_all(b"}")?;
+        transaction.commit()?;
+        Ok(())
     }
 }
 

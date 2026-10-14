@@ -125,6 +125,7 @@ mod schema;
 mod search;
 mod suggestions;
 mod trace_export;
+pub(crate) use trace_export::ReportTraceTooLarge;
 mod trace_storage;
 mod usage;
 
