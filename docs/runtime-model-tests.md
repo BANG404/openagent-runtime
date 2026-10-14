@@ -35,3 +35,30 @@ generic diagnostic because detailed parser errors may quote a credential line.
 Logs identify only the selection source, model, provider and pass/fail status.
 These requests use synthetic task inputs without submitting a conversation or
 modifying dev/release configuration, memory, or conversation records.
+
+## Opt-in cache hit-rate measurement
+
+Run `bun scripts/test-agent-runtime-model.mjs --cache-hit-rate` to measure a
+real provider's prompt cache. This explicit mode bypasses the diff skip and
+selects only the ignored `real_model_cache_hit_rate` library test; the ordinary
+authoring gate does not incur these extra requests. Model selection and secret
+handling follow the same rules above.
+
+The probe streams three sequential requests through the production completion
+model factory and compatibility adapter. Each uses an identical synthetic
+512-record context and a 256-token output budget, with no appended history.
+A unique run prefix prevents prior probes from warming this run's context; the
+first request is a baseline, not a guaranteed cold-cache result. Set
+`OPENAGENT_TEST_CACHE_REQUESTS` to an integer from 2 to 10 to change the count.
+Each request has a 180-second timeout and is not retried.
+
+Metadata-only output reports normalized input, cache-read, cache-write and output
+tokens, elapsed milliseconds, and read percentage per request. The repeat
+summary divides the sum of repeated cache reads by their summed input tokens,
+excluding the baseline. It does not average percentages or infer hits from
+latency. Inclusive-input and separately reported cache counters share the
+Runtime input normalization; unreconciled counters and missing usage fail.
+The probe passes only when a repeated request reports positive cache reads.
+Zero reads fail with an explicit ambiguity: the provider may be missing its
+cache or omitting cache statistics, so caching has not been verified. No
+arbitrary minimum hit percentage is imposed across providers.

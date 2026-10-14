@@ -3164,6 +3164,9 @@ pub(super) async fn run_hook_flash_agent(
 }
 
 #[cfg(test)]
+mod cache_hit_rate_tests;
+
+#[cfg(test)]
 mod local_test_model_tests {
     use super::*;
     use crate::context_compaction::{
@@ -3173,7 +3176,7 @@ mod local_test_model_tests {
     use serde::de::DeserializeOwned;
     use std::path::Path;
 
-    struct LocalTestModelConfig {
+    pub(super) struct LocalTestModelConfig {
         provider: String,
         model: String,
         api_key: String,
@@ -3182,7 +3185,7 @@ mod local_test_model_tests {
     }
 
     impl LocalTestModelConfig {
-        fn agent_config(&self) -> AgentConfig {
+        pub(super) fn agent_config(&self) -> AgentConfig {
             AgentConfig {
                 provider_id: self.provider.clone(),
                 provider: self.provider.clone(),
@@ -3211,7 +3214,7 @@ mod local_test_model_tests {
             .filter(|value| !value.is_empty())
     }
 
-    fn local_test_model_config() -> Result<LocalTestModelConfig, String> {
+    pub(super) fn local_test_model_config() -> Result<LocalTestModelConfig, String> {
         load_dotenv_for_tests();
         let provider = env_var(&["OPENAGENT_TEST_PROVIDER"])
             .unwrap_or_else(|| "openai".to_string())

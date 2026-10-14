@@ -3,9 +3,19 @@ import assert from "node:assert/strict";
 import {
   shouldRunAgentRuntimeModel,
   resolveTestModelEnvironment,
+  modelTestArguments,
 } from "./test-agent-runtime-model.mjs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+
+test("cache probe explicitly selects only its ignored real-provider test", () => {
+  const args = modelTestArguments(true);
+  assert.ok(args.includes("real_model_cache_hit_rate"));
+  assert.ok(args.includes("--ignored"));
+  assert.ok(args.includes("--lib"));
+  assert.ok(!args.includes("local_test_model"));
+  assert.ok(modelTestArguments().includes("local_test_model"));
+});
 
 test("real model test runs only for agent runtime changes", () => {
   assert.equal(

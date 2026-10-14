@@ -61,6 +61,20 @@ export function shouldRunAgentRuntimeModel(files) {
   return files.some((file) => file.replaceAll("\\", "/").startsWith("rust/openagent-runtime/"));
 }
 
+export function modelTestArguments(cacheHitRate = false) {
+  return [
+    "test",
+    "-p",
+    "openagent-runtime",
+    "--lib",
+    cacheHitRate ? "real_model_cache_hit_rate" : "local_test_model",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "--nocapture",
+  ];
+}
+
 function gitLines(args) {
   const result = spawnSync("git", args, { encoding: "utf8" });
   if (result.status !== 0) {
@@ -82,13 +96,14 @@ function changedFiles(base) {
 }
 
 export function main(argv = process.argv.slice(2)) {
+  const cacheHitRate = argv.includes("--cache-hit-rate");
   const baseIndex = argv.indexOf("--base");
   const base = baseIndex >= 0 ? argv[baseIndex + 1] : "origin/main";
   if (!base) {
     throw new Error("--base requires a Git revision");
   }
   const files = changedFiles(base);
-  if (!shouldRunAgentRuntimeModel(files)) {
+  if (!cacheHitRate && !shouldRunAgentRuntimeModel(files)) {
     console.log(
       `[agent-runtime-model] skipped: no rust/openagent-runtime changes relative to ${base}`,
     );
@@ -101,26 +116,14 @@ export function main(argv = process.argv.slice(2)) {
   console.log(
     `[agent-runtime-model] source=${source}; model=${env.OPENAGENT_TEST_MODEL}; provider=${env.OPENAGENT_TEST_PROVIDER || "openai"}`,
   );
-  const cargo = spawnSync(
-    "cargo",
-    [
-      "test",
-      "-p",
-      "openagent-runtime",
-      "--lib",
-      "local_test_model",
-      "--",
-      "--ignored",
-      "--test-threads=1",
-      "--nocapture",
-    ],
-    { stdio: "inherit", env },
-  );
+  const cargo = spawnSync("cargo", modelTestArguments(cacheHitRate), { stdio: "inherit", env });
   if (cargo.error) throw cargo.error;
   if (cargo.status !== 0) {
     throw new Error(`agent runtime real-model tests failed with status ${cargo.status}`);
   }
-  console.log("[agent-runtime-model] passed; dev configuration and conversations were not modified");
+  console.log(
+    "[agent-runtime-model] passed; dev configuration and conversations were not modified",
+  );
   return 0;
 }
 
