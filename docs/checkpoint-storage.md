@@ -13,6 +13,9 @@ unloaded so the frontend can preserve its live projection. An explicit internal
 tip from a plugin UI event returns metadata with every body unloaded, allowing
 live refresh to retain the current UI. Every explicit ID must belong to the
 conversation; missing or cyclic active ancestry fails explicitly.
+Development renderability checks validate an internal active tip through this
+same product-view boundary. A hidden recovery tip is valid; corrupt or foreign
+ancestry remains a diagnostic error.
 Remote fork validation queries immutable message headers for user-message
 membership and the visible ancestry, rather than loading every ancestor body.
 It preserves the first visible owner, validates the selected branch head and

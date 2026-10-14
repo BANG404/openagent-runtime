@@ -1171,9 +1171,13 @@ async fn renderability_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> Re
     }
     if let Some(tip) = active_tip_checkpoint_id {
         if !by_id.contains_key(&tip) {
-            report.errors.push(format!(
-                "active tip {tip} is not present in the renderable checkpoint set"
-            ));
+            // Live tool UI can select a hidden recovery tip. Validate through
+            // the same ancestry/ownership boundary as desktop and remote views.
+            if let Err(error) = get_checkpoint_view(state, conv_id.to_string(), None).await {
+                report.errors.push(format!(
+                    "active tip {tip} cannot produce a product checkpoint view: {error}"
+                ));
+            }
         }
         if report.active_tip_matches_a_branch_head == Some(false) {
             report.warnings.push(format!("active tip {tip} does not match any branch head; restoration uses the active tip while branch navigation may show a different head"));
@@ -1354,6 +1358,94 @@ async fn traces_for(runtime: &Arc<OpenAgentRuntime>, conv_id: &str) -> Vec<TaskT
 mod tests {
     use super::*;
     use crate::checkpoint::{CheckpointMessage, CheckpointMessageStatus};
+
+    #[tokio::test]
+    async fn renderability_accepts_hidden_recovery_tips_and_rejects_invalid_ancestry() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .sqlite_store(root.path())
+            .unwrap()
+            .build()
+            .unwrap()
+            .runtime;
+        create_conversation(
+            runtime.state(),
+            "conversation".into(),
+            "Recovery".into(),
+            String::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let guard = runtime.state().conversation_memory.lock().await;
+            let memory = guard.as_ref().unwrap();
+            for (id, parent, phase) in [
+                ("visible", None, CheckpointPhase::FinalCompleted),
+                (
+                    "recovery",
+                    Some("visible"),
+                    CheckpointPhase::BeforeCompletion,
+                ),
+                ("initial", None, CheckpointPhase::BeforeCompletion),
+            ] {
+                memory
+                    .create_checkpoint(
+                        "conversation".into(),
+                        id.into(),
+                        parent.map(str::to_owned),
+                        "{}".into(),
+                        &CheckpointData {
+                            messages: Vec::new(),
+                            file_change_ids: Vec::new(),
+                            phase: Some(phase),
+                            flow: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        for tip in ["recovery", "initial"] {
+            runtime
+                .state()
+                .conversation_memory
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .set_active_branch_tip("conversation".into(), tip.into())
+                .await
+                .unwrap();
+            assert!(renderability_for(&runtime, "conversation")
+                .await
+                .errors
+                .is_empty());
+        }
+        let conn = rusqlite::Connection::open(root.path().join("messages.db")).unwrap();
+        conn.execute(
+            "UPDATE conversations SET active_tip_checkpoint_id='recovery' WHERE id='conversation'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE checkpoints SET parent_checkpoint_id='recovery' WHERE checkpoint_id='recovery'",
+            [],
+        )
+        .unwrap();
+        assert!(renderability_for(&runtime, "conversation")
+            .await
+            .errors
+            .iter()
+            .any(|error| error.contains("cycle")));
+        conn.execute("UPDATE checkpoints SET parent_checkpoint_id='outside-conversation' WHERE checkpoint_id='recovery'", []).unwrap();
+        assert!(renderability_for(&runtime, "conversation")
+            .await
+            .errors
+            .iter()
+            .any(|error| error.contains("outside this conversation")));
+    }
 
     #[test]
     fn context_compaction_seed_matches_runtime_threshold() {
