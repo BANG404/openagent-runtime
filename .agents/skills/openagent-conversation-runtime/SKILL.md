@@ -41,16 +41,15 @@ Terminal startup, environment refresh, overrides and approval identity follow
   null body even when the native proxy represents the empty payload as a
   string; otherwise successful branch and conversation mutations throw before
   the typed HTTP transport can reconcile durable state.
-- Keep conversation routing identifiers required in shared typed requests even
-  when an embedded adapter can resolve the owning run from in-process state.
-  The supervised HTTP transport must receive the same request without adding
-  hidden context.
+- Keep conversation routing identifiers required in shared typed requests.
+  The supervised HTTP transport receives them without adding hidden context.
 - Serializable request and command-routing types belong in
-  `rust/openagent-protocol`. Keep cancellation state, event buses, storage,
+  `<public-host>/crates/openagent-protocol`. Keep cancellation state, event buses, storage,
   providers, tools, and workspace behavior out of the protocol crate.
 - `RuntimeBuilder` construction is explicit and environment-independent.
-  OpenAgent directory discovery, default skills, SQLite opening, and launch
-  workspace selection belong in the `openagent-app` product composition.
+  OpenAgent directory discovery, defaults, resources and launch selection belong
+  in public App. The server composes explicit configuration and engine-owned
+  SQLite storage through RuntimeBuilder; public App never opens the database.
 
 ## Sources of truth
 

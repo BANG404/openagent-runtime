@@ -461,6 +461,19 @@ pub fn inspect_conversation_schema(data_dir: &Path) -> ConversationSchemaCompati
     ConversationSchemaCompatibility::Legacy(version)
 }
 
+/// Remove this engine's database files after its owner has stopped writers and
+/// completed a confirmed backup. Storage names remain an engine detail.
+pub fn reset_conversation_database(data_dir: &Path) -> Result<()> {
+    for name in ["messages.db", "messages.db-wal", "messages.db-shm"] {
+        match std::fs::remove_file(data_dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Failed to reset conversation storage"),
+        }
+    }
+    Ok(())
+}
+
 pub fn backup_conversation_database(data_dir: &Path, destination: &Path) -> Result<()> {
     let db_path = data_dir.join("messages.db");
     if !db_path.exists() {

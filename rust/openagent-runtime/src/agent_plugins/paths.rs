@@ -2,17 +2,7 @@
 
 use super::*;
 
-pub(crate) fn is_plugin_name(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
-        })
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && !value.contains("--")
-        && !value.contains("..")
-}
+pub(crate) use openagent_config::plugins::is_plugin_name;
 
 pub(super) fn string_field(
     object: &Map<String, Value>,

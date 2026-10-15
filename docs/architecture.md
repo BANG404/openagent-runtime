@@ -33,24 +33,25 @@ panic strategy; do not use a debug test alone to qualify release packaging.
 
 ## Layers
 
-| Layer | Location | Responsibility |
-| --- | --- | --- |
-| Protocol contracts | `rust/openagent-protocol` | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies |
-| Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, generic plugin capabilities, runtime events, development APIs, and remote gateway |
-| Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
-| Runtime sidecar | `rust/openagent-server` | Runs the application backend as the Tauri host's supervised authenticated HTTP/JSON process |
-| Client SDK | `<public-host>/sdk/typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
-| Tauri adapter | `<public-host>/sdk/typescript/src/tauriTransport.ts` | Maps SDK operations to the embedded command adapter or the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names |
-| HTTP adapter | `<public-host>/sdk/typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
+| Layer               | Location                                             | Responsibility                                                                                                                                                                                             |
+| ------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Protocol contracts  | `<public-host>/crates/openagent-protocol`            | Versioned input, model-binding, interrupt, command-routing, and submission data without execution, provider, persistence, workspace, or host dependencies                                                  |
+| Execution runtime   | `rust/openagent-runtime`                             | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, generic plugin capabilities, runtime events, development APIs, and remote gateway |
+| Product composition | `<public-host>/crates/openagent-app`                 | Public paths, settings/defaults, launch selection, resource installation, transition and update policies; opaque engine capability ports                                                                   |
+| Runtime sidecar     | `rust/openagent-server`                              | Runs the application backend as the Tauri host's supervised authenticated HTTP/JSON process                                                                                                                |
+| Client SDK          | `<public-host>/sdk/typescript/src/client.ts`         | Typed product methods and event projection used by desktop and web frontends                                                                                                                               |
+| Tauri adapter       | `<public-host>/sdk/typescript/src/tauriTransport.ts` | Maps SDK operations to the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names                                                                                |
+| HTTP adapter        | `<public-host>/sdk/typescript/src/httpTransport.ts`  | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API                                                                                                                          |
 
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
 when a wire contract changes incompatibly. Additive optional fields do not
 require a version increase.
 
 The public host owns the Tauri Builder, plugins, command/event projection, and
-thin binary entry points. It consumes `rust/openagent-app` only for product
-bootstrap and `rust/openagent-runtime` for execution APIs, while backend
-implementation and history remain in this private repository.
+thin binary entry points. It links public App and protocol code and supervises
+the private Runtime binary; it has no private Rust dependency. The server binds
+public product policy to private SQLite maintenance, model loading, package
+operations and execution. The Runtime core never depends on App.
 
 `openagent-app` owns the Tauri-independent versioned embedding resource manager:
 resource identity, GitHub download location, byte counts, SHA-256 verification,
@@ -58,8 +59,7 @@ staging, and atomic activation beneath the selected application-data root. The
 supervised `openagent-server` owns the complete desktop lifecycle around that
 manager, including status, preparation, Runtime progress events, and loading the
 verified model without restarting. Tauri supplies only an optional packaged seed
-path and proxies the finite operation and event contract. The explicit embedded
-debug adapter preserves that same contract for Runtime-local diagnosis.
+path and proxies the finite operation and event contract.
 
 Plugins can reuse the loaded encoder through the optional authenticated
 [embedding Host Bridge](plugin-embedding.md). Inference remains local and bounded;
@@ -217,7 +217,7 @@ directory, and restart the process to load a new runtime. A failed download or
 startup restarts the previous verified version. Active runs are not an
 ABI boundary and must not be transferred between processes; hosts drain them or
 explicitly cancel them before reloading, then restore durable conversations.
-`openagent-app` owns the reusable runtime-resource installer. It accepts a
+The public host runtime-resource module owns the reusable binary installer. It accepts a
 host-selected manifest URL, detached Minisign signature URL, trusted public key,
 and supported protocol version; verifies the manifest signature before parsing
 it; rejects unsafe versions, filenames, platforms, and protocol ranges; streams
@@ -225,7 +225,7 @@ the selected binary through declared size and SHA-256 checks; and atomically
 installs the complete manifest, signature, and executable beneath
 `OPENAGENT_HOME/resources/runtime/<version>/<target>/`. Installation never
 activates a candidate or opens durable application state. After the host has
-successfully restarted and restored through a candidate, `openagent-app`
+successfully restarted and restored through a candidate, the public host
 atomically records its verified version/target in `active.json` while retaining
 one previous verified selection. Startup re-verifies the stored signed manifest
 and executable and promotes the previous selection when the active resource is
@@ -279,19 +279,19 @@ The shared cross-transport surface currently covers:
 
 ## Capability matrix
 
-| Product capability | Tauri transport | HTTP transport |
-| --- | --- | --- |
-| Chat, `/compact`, and package-owned commands | Typed command | Authenticated run endpoint |
-| Live response and terminal state | Typed Tauri events | Conversation-scoped SSE |
-| Conversation create/list/update/delete/cancel | Typed commands | REST resources |
-| Durable history, branch switching, edit-and-fork | Typed commands | Conversation history and branch endpoints |
-| `ask_user`, approvals, direct render responses | Runtime interrupt commands | Interrupt resources using the same durable IDs |
-| Attachment upload, preview, digest-verified repair | Local attachment commands | Authenticated attachment resources |
-| File rollback, snippets, media, open path | Workspace commands | Conversation-scoped named capabilities and opaque asset grants |
-| Workspace, role, model, command, theme, language discovery | Local state | Read-only authenticated projections |
-| Desktop configuration, roles, hooks, plugins, memory, and workspace state | Finite typed product commands | Bearer-only finite desktop-operation map |
-| Browser-local links and downloads | OS opener/download commands | Browser UI capability; no controlled-PC side effect |
-| Provider secrets, updater, tray, Inspector, unrestricted OS access | Explicit local bridge | Intentionally unavailable |
+| Product capability                                                        | Tauri transport               | HTTP transport                                                 |
+| ------------------------------------------------------------------------- | ----------------------------- | -------------------------------------------------------------- |
+| Chat, `/compact`, and package-owned commands                              | Typed command                 | Authenticated run endpoint                                     |
+| Live response and terminal state                                          | Typed Tauri events            | Conversation-scoped SSE                                        |
+| Conversation create/list/update/delete/cancel                             | Typed commands                | REST resources                                                 |
+| Durable history, branch switching, edit-and-fork                          | Typed commands                | Conversation history and branch endpoints                      |
+| `ask_user`, approvals, direct render responses                            | Runtime interrupt commands    | Interrupt resources using the same durable IDs                 |
+| Attachment upload, preview, digest-verified repair                        | Local attachment commands     | Authenticated attachment resources                             |
+| File rollback, snippets, media, open path                                 | Workspace commands            | Conversation-scoped named capabilities and opaque asset grants |
+| Workspace, role, model, command, theme, language discovery                | Local state                   | Read-only authenticated projections                            |
+| Desktop configuration, roles, hooks, plugins, memory, and workspace state | Finite typed product commands | Bearer-only finite desktop-operation map                       |
+| Browser-local links and downloads                                         | OS opener/download commands   | Browser UI capability; no controlled-PC side effect            |
+| Provider secrets, updater, tray, Inspector, unrestricted OS access        | Explicit local bridge         | Intentionally unavailable                                      |
 
 Presentation capabilities are named SDK operations. The host application maps them to the
 existing desktop commands; HTTP maps them to conversation-scoped routes. This
@@ -476,7 +476,7 @@ desktop access.
   review third-party content before requesting or relying on an installation.
 - Product bootstrap fills missing `find-skills` and `terminal-file-tools`
   entrypoints under `~/.agents/skills/` without replacing existing user content.
-  The bundled [terminal file tools skill](../rust/static/skills/terminal-file-tools/SKILL.md)
+  The bundled [terminal file tools skill](https://github.com/BANG404/openagent/blob/main/crates/openagent-app/resources/skills/terminal-file-tools/SKILL.md)
   owns task-driven availability checks and installation guidance for `rg`, `fd`,
   and `bat`; bootstrap installs instructions, not command binaries. Both defaults
   use ordinary global discovery and remain subject to role skill associations.

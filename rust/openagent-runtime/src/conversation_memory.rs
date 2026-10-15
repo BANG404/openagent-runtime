@@ -139,7 +139,9 @@ use suggestions::*;
 use trace_storage::*;
 
 pub(crate) use memories::normalize_agent_memory_content;
-pub use schema::{backup_conversation_database, inspect_conversation_schema};
+pub use schema::{
+    backup_conversation_database, inspect_conversation_schema, reset_conversation_database,
+};
 
 impl ConversationMemory {
     pub fn from_path(db_path: PathBuf) -> Self {

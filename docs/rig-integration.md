@@ -18,8 +18,10 @@ its native `/api/chat` surface, and Cohere explicitly selects the native chat
 route. Provider registry aliases translate application names such as `azure`
 and `llamafile` to Rig's provider identifiers at construction time.
 
-Reasoning effort and Anthropic cache retention use `GenerationOptions`. Rig's
-selected wire maps them to provider fields and rejects unsupported settings.
+Reasoning effort and Anthropic cache retention use `GenerationOptions`. Public
+`AgentConfig` contains declarations only. The private `AgentGenerationOptions`
+extension in `config.rs` converts them to Rig options. Rig's selected wire maps
+them to provider fields and rejects unsupported settings.
 Flash extraction uses the native typed extractor, preserves its submission
 instructions and disables its internal retries: the Runtime Flash queue owns
 the retry budget and model fallback order. An outcome must contain the explicit

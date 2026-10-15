@@ -1,18 +1,14 @@
 use fs2::FileExt;
-use openagent_app::{
-    apply_persistence_transition, bootstrap_runtime, conversation_upgrade_requires_restart,
-    load_embedding_model, load_installed_embedding_model,
-    run_native_process_sandbox_helper_if_requested, EmbeddingResourceManager,
+mod bootstrap;
+mod plugin_updates;
+mod storage;
+use bootstrap::{
+    bootstrap_runtime, load_embedding_model, load_installed_embedding_model,
+    pending_desktop_persistence_transition, prepare_desktop_external_runtime_launch,
 };
-#[cfg(debug_assertions)]
-use openagent_app::{
-    pending_development_persistence_transition as pending_desktop_persistence_transition,
-    prepare_development_external_runtime_launch as prepare_desktop_external_runtime_launch,
-};
-#[cfg(not(debug_assertions))]
-use openagent_app::{
-    pending_persistence_transition as pending_desktop_persistence_transition,
-    prepare_external_runtime_launch as prepare_desktop_external_runtime_launch,
+use openagent_app::embedding_resource::EmbeddingResourceManager;
+use openagent_app::persistence::{
+    apply_persistence_transition, conversation_upgrade_requires_restart,
 };
 #[cfg(debug_assertions)]
 use openagent_runtime::commands::start_dev_api;
@@ -20,6 +16,7 @@ use openagent_runtime::commands::{
     effective_mcp_servers, set_workspace, start_desktop_gateway, start_remote_gateway,
     DesktopGatewayOptions,
 };
+use openagent_runtime::process_sandbox::run_native_process_sandbox_helper_if_requested;
 use openagent_runtime::state::RuntimeHost;
 use openagent_runtime::tracing_setup;
 use serde_json::json;
@@ -29,9 +26,16 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use storage::EngineStorage;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const DESKTOP_PRIMARY_LOCK_FILE: &str = "desktop-primary.lock";
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+const _: &str = env!(
+    "CODEX_BWRAP_SHA256",
+    "release Linux builds must embed the SHA-256 of the bundled Codex bwrap resource"
+);
 
 struct DesktopRuntimeHost {
     embedding_resource: EmbeddingResourceManager,
@@ -163,6 +167,7 @@ async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::O
 
 fn main() -> Result<(), String> {
     run_native_process_sandbox_helper_if_requested();
+    bootstrap::select_product_data_root().map_err(|error| format!("{error:#}"))?;
     if let Some(command) = argument_value("--desktop-bootstrap") {
         return run_desktop_bootstrap_command(&command);
     }
@@ -201,7 +206,7 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
                 .map_err(|error| format!("{error:#}"))?;
             write_json_line(json!({
                 "schema_version": 1,
-                "status": if conversation_upgrade_requires_restart(&launch.openagent_home) { "restart_required" } else { "ready" },
+                "status": if conversation_upgrade_requires_restart(&launch.openagent_home, &EngineStorage) { "restart_required" } else { "ready" },
                 "launch": {
                     "openagent_home": launch.openagent_home,
                     "workspace": launch.workspace,
@@ -213,6 +218,9 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
             }))
         }
         "apply-transition" => {
+            // Maintenance must never reset storage while a primary Runtime
+            // still owns it. Keep the lease until every transition step exits.
+            let _maintenance_lock = acquire_desktop_primary_lock()?;
             let Some(plan) = pending_desktop_persistence_transition()
                 .map_err(|error| format!("{error:#}"))?
             else {
@@ -222,7 +230,7 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
                 }));
             };
             let backup_dir =
-                apply_persistence_transition(&plan).map_err(|error| format!("{error:#}"))?;
+                apply_persistence_transition(&plan, &EngineStorage).map_err(|error| format!("{error:#}"))?;
             write_json_line(json!({
                 "schema_version": 1,
                 "status": "transition_applied",
@@ -251,7 +259,7 @@ async fn run() -> Result<(), String> {
         .transpose()?;
     if primary_desktop_services && !cfg!(debug_assertions) {
         if let Err(error) =
-            openagent_app::synchronize_plugins_for_runtime(env!("CARGO_PKG_VERSION")).await
+            plugin_updates::synchronize_plugins_for_runtime(env!("CARGO_PKG_VERSION")).await
         {
             eprintln!("[openagent] Runtime plugin synchronization deferred: {error}");
         }
@@ -259,7 +267,7 @@ async fn run() -> Result<(), String> {
     let diagnostic_logs_enabled = openagent_runtime::config::load_config()
         .map(|config| config.diagnostic_log_collection_enabled)
         .unwrap_or(true);
-    let bootstrap = bootstrap_runtime(false).map_err(|error| format!("{error:#}"))?;
+    let bootstrap = bootstrap_runtime().map_err(|error| format!("{error:#}"))?;
     let runtime = bootstrap.runtime;
     if let Err(error) = load_installed_embedding_model(runtime.clone()).await {
         eprintln!("[openagent] Failed to load verified embedding resource: {error}");

@@ -173,7 +173,7 @@ jobs:
           RELEASE_TAG: ${{ env.SDK_RELEASE_TAG }}
         run: |
           version="${RELEASE_TAG#sdk-v}"
-          protocol="$(sed -n 's/^pub const SDK_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' rust/openagent-protocol/src/lib.rs)"
+          protocol="$(node scripts/public-protocol.mjs --sdk)"
           node scripts/server-artifacts.mjs \
             --artifacts release-artifacts \
             --output release-artifacts/openagent-sdk-manifest.json \

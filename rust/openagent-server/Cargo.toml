@@ -21,9 +21,11 @@ path = "tests/plugin_process_confinement.rs"
 harness = false
 
 [dependencies]
-openagent-app = { path = "../openagent-app" }
+openagent-app = { workspace = true }
 openagent-runtime = { path = "../openagent-runtime" }
-openagent-protocol = { path = "../openagent-protocol" }
+openagent-protocol = { workspace = true }
+anyhow = "1"
+dirs = "5"
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal"] }
 tracing = "0.1"
@@ -31,6 +33,7 @@ async-trait = "0.1"
 fs2 = "0.4"
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 
 [build-dependencies]

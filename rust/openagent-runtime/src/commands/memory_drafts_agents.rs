@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::AgentGenerationOptions;
 use crate::config::McpServerCatalog;
 
 fn emit_flash_task_failed(

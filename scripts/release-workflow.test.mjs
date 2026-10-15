@@ -88,10 +88,7 @@ test("SDK release contains no public client or npm publication path", () => {
 
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {
   assert.match(releaseScript, /const lockPath = "Cargo\.lock"/);
-  assert.match(
-    releaseScript,
-    /const cargoPackages = \["openagent-runtime", "openagent-app", "openagent-server"\]/,
-  );
+  assert.match(releaseScript, /const cargoPackages = \["openagent-runtime", "openagent-server"\]/);
   assert.match(releaseScript, /Missing Cargo\.lock package/);
 });
 

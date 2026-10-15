@@ -80,9 +80,9 @@ persistence. See [`../../docs/rust-embedding.md`](../../docs/rust-embedding.md)
 and the compiling `tests/embedded_backend.rs` reference.
 
 `openagent-app` is the OpenAgent product composition layer. It applies the
-cross-platform `~/.openagent` application-data root, configuration, bundled
-skills, SQLite store, and launch-workspace policy before delegating construction
-to this crate. `OPENAGENT_HOME` overrides that complete root. Tauri and HTTP
+cross-platform application-data root, configuration, bundled skills, resources
+and launch-workspace policy. The private server binds it to engine-owned SQLite
+and delegates construction to this crate. `OPENAGENT_HOME` overrides that complete root. Tauri and HTTP
 hosts select transports outside the runtime. The Tauri debug composition opts
 into `~/.openagent-dev` when the override is absent. Product bootstrap stops
 when both the primary configuration and its backup are unreadable, preserving
@@ -127,7 +127,6 @@ bun scripts/test-agent-runtime-model.mjs --base origin/main
 The real-model command runs only when `rust/openagent-runtime/` changed and
 requires `OPENAGENT_TEST_MODEL` plus local provider credentials. It otherwise
 prints an explicit skip without making a provider request.
-
 
 Explicit Help problem reports use the separate `submit_problem_report` operation
 and write-only support receiver. They require an intentional upload and a

@@ -403,70 +403,30 @@ fn confined_entry(
     )
 }
 
-/// The plugin identity a trusted package walk established for one process.
-///
-/// Resolution is deliberately deferred to the launch. The session profile and
-/// the active workspace are both launch-time facts, and a policy frozen when
-/// the packages were assembled would keep granting writes to whatever workspace
-/// happened to be open then. Carrying the identity instead keeps a spawn site
-/// unable to start a plugin process without asking for its policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginProcessIdentity {
-    plugin_id: String,
-    package_root: PathBuf,
-    data_root: PathBuf,
-    declared_capabilities: Vec<String>,
+pub use openagent_config::plugin_identity::PluginProcessIdentity;
+
+trait PluginProcessIdentityPolicy {
+    fn resolve_policy(
+        &self,
+        session: &PermissionProfile,
+        active_workspace: Option<&Path>,
+    ) -> PluginProcessPolicy;
 }
 
-impl PluginProcessIdentity {
-    pub fn new(plugin_id: String, package_root: PathBuf, data_root: PathBuf) -> Self {
-        Self {
-            plugin_id,
-            package_root,
-            data_root,
-            declared_capabilities: Vec::new(),
-        }
-    }
-
-    /// Carry the package's own `capabilities` declarations into the resolution.
-    ///
-    /// They are diagnostics input only: the resolved policy never reads them, so
-    /// a declaration can explain a failure but never avoid one.
-    pub fn with_declared_capabilities(
-        mut self,
-        declared: impl IntoIterator<Item = String>,
-    ) -> Self {
-        self.declared_capabilities = declared.into_iter().collect();
-        self
-    }
-
-    pub fn plugin_id(&self) -> &str {
-        &self.plugin_id
-    }
-
-    /// Canonicalized package root established by the trusted loader.
-    pub fn package_root(&self) -> &Path {
-        &self.package_root
-    }
-
-    /// `<OPENAGENT_HOME>/plugin-data/<plugin>`, the plugin's own writable state.
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
-    }
-
-    pub fn resolve_policy(
+impl PluginProcessIdentityPolicy for PluginProcessIdentity {
+    fn resolve_policy(
         &self,
         session: &PermissionProfile,
         active_workspace: Option<&Path>,
     ) -> PluginProcessPolicy {
         resolve_plugin_process_policy(
             session,
-            &self.plugin_id,
-            &self.package_root,
-            &self.data_root,
+            self.plugin_id(),
+            self.package_root(),
+            self.data_root(),
             active_workspace,
         )
-        .with_declared_capabilities(self.declared_capabilities.iter().cloned())
+        .with_declared_capabilities(self.declared_capabilities().iter().cloned())
     }
 }
 
@@ -540,7 +500,8 @@ mod tests {
     use super::{
         is_host_credential, remove_host_credentials, reserved_plugin_process_exemption,
         resolve_plugin_process_policy, ManagedPluginProcess, PluginProcessIdentity,
-        PluginProcessLaunch, PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
+        PluginProcessIdentityPolicy, PluginProcessLaunch, PluginProcessPolicy,
+        SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,

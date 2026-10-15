@@ -5,15 +5,6 @@ use std::sync::OnceLock;
 use tokio::fs;
 use tokio::sync::Mutex;
 
-const DEFAULT_FIND_SKILLS: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../static/skills/find-skills/SKILL.md"
-));
-const DEFAULT_TERMINAL_FILE_TOOLS: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../static/skills/terminal-file-tools/SKILL.md"
-));
-
 /// Scope of user-installed Skills under `~/.agents/skills`. Workspace Skills
 /// use [`LOCAL_SKILL_SCOPE`]; both are part of a Skill's composite id.
 pub const GLOBAL_SKILL_SCOPE: &str = "global";
@@ -46,26 +37,6 @@ pub fn global_skills_dir() -> PathBuf {
 
 fn global_skills_dir_from(home: &Path) -> PathBuf {
     home.join(".agents").join("skills")
-}
-
-pub fn ensure_default_skills() -> std::io::Result<()> {
-    ensure_default_skills_in(&global_skills_dir())
-}
-
-fn ensure_default_skills_in(root: &Path) -> std::io::Result<()> {
-    for (name, content) in [
-        ("find-skills", DEFAULT_FIND_SKILLS),
-        ("terminal-file-tools", DEFAULT_TERMINAL_FILE_TOOLS),
-    ] {
-        let skill_dir = root.join(name);
-        let skill_path = skill_dir.join("SKILL.md");
-        if skill_path.exists() {
-            continue;
-        }
-        std::fs::create_dir_all(&skill_dir)?;
-        std::fs::write(skill_path, content)?;
-    }
-    Ok(())
 }
 
 pub fn local_skills_dir(workspace: &str) -> PathBuf {
@@ -331,9 +302,8 @@ pub fn name_to_dir(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_default_skills_in, format_skills_for_prompt, global_skills_dir_from,
-        parse_frontmatter, prompt_directory, retain_role_skills, SkillMetadata,
-        DEFAULT_FIND_SKILLS, DEFAULT_TERMINAL_FILE_TOOLS,
+        format_skills_for_prompt, global_skills_dir_from, parse_frontmatter, prompt_directory,
+        retain_role_skills, SkillMetadata,
     };
     use std::path::Path;
 
@@ -400,54 +370,6 @@ mod tests {
             global_skills_dir_from(Path::new("user-home")),
             Path::new("user-home").join(".agents").join("skills")
         );
-    }
-
-    #[test]
-    fn defaults_fill_missing_skills_without_overwriting_user_content() {
-        let root = tempfile::tempdir().unwrap();
-        let find_path = root.path().join("find-skills").join("SKILL.md");
-        let terminal_path = root.path().join("terminal-file-tools").join("SKILL.md");
-        std::fs::create_dir_all(find_path.parent().unwrap()).unwrap();
-        std::fs::write(&find_path, "user customized find skill").unwrap();
-
-        ensure_default_skills_in(root.path()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&find_path).unwrap(),
-            "user customized find skill"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&terminal_path).unwrap(),
-            DEFAULT_TERMINAL_FILE_TOOLS
-        );
-
-        std::fs::write(&terminal_path, "user customized terminal skill").unwrap();
-        ensure_default_skills_in(root.path()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&find_path).unwrap(),
-            "user customized find skill"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&terminal_path).unwrap(),
-            "user customized terminal skill"
-        );
-    }
-
-    #[tokio::test]
-    async fn fresh_defaults_are_discoverable_as_global_skills() {
-        let root = tempfile::tempdir().unwrap();
-        ensure_default_skills_in(root.path()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("find-skills/SKILL.md")).unwrap(),
-            DEFAULT_FIND_SKILLS
-        );
-        let skills = super::discover_skills(root.path(), super::GLOBAL_SKILL_SCOPE).await;
-        assert_eq!(skills.len(), 2);
-        for name in ["find-skills", "terminal-file-tools"] {
-            let skill = skills.iter().find(|skill| skill.name == name).unwrap();
-            assert_eq!(skill.dir_name, name);
-            assert_eq!(skill.scope, super::GLOBAL_SKILL_SCOPE);
-            assert!(!skill.description.is_empty());
-        }
     }
 
     #[test]

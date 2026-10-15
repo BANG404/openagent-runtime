@@ -41,13 +41,6 @@ test("contract changes select only direct downstream compatibility checks", () =
     typescript: true,
     host: true,
   });
-  assert.deepEqual(classifySdkChanges(["rust/openagent-protocol/src/lib.rs"]), {
-    ...none,
-    rust: true,
-    rustPackages: "openagent-protocol",
-    typescript: true,
-    host: true,
-  });
   assert.deepEqual(classifySdkChanges(["rust/openagent-server/src/main.rs"]), {
     ...none,
     rust: true,
@@ -57,13 +50,14 @@ test("contract changes select only direct downstream compatibility checks", () =
 
 test("multiple Rust modules select only the changed packages", () => {
   assert.deepEqual(
-    classifySdkChanges(["rust/openagent-runtime/src/model.rs", "rust/openagent-app/src/lib.rs"]),
+    classifySdkChanges([
+      "rust/openagent-runtime/src/model.rs",
+      "rust/openagent-server/src/main.rs",
+    ]),
     {
       ...none,
       rust: true,
-      rustPackages: "openagent-runtime,openagent-app",
-      typescript: true,
-      host: true,
+      rustPackages: "openagent-runtime,openagent-server",
     },
   );
 });

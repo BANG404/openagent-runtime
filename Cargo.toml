@@ -1,12 +1,15 @@
 [workspace]
 members = [
-    "rust/openagent-protocol",
     "rust/openagent-runtime",
-    "rust/openagent-app",
     "rust/openagent-benchmark",
     "rust/openagent-server",
 ]
 resolver = "2"
+
+[workspace.dependencies]
+openagent-protocol = { git = "https://github.com/BANG404/openagent.git", rev = "3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f" }
+openagent-app = { git = "https://github.com/BANG404/openagent.git", rev = "3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f" }
+openagent-config = { git = "https://github.com/BANG404/openagent.git", rev = "3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f" }
 
 [profile.release]
 opt-level = "s"

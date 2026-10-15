@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::AgentGenerationOptions;
 use openagent_protocol::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
 fn resolve_frontend_interrupt_channel(

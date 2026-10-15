@@ -1,11 +1,8 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { readPublicProtocol } from "./public-protocol.mjs";
 
-const manifests = [
-  "rust/openagent-runtime/Cargo.toml",
-  "rust/openagent-app/Cargo.toml",
-  "rust/openagent-server/Cargo.toml",
-];
-const cargoPackages = ["openagent-runtime", "openagent-app", "openagent-server"];
+const manifests = ["rust/openagent-runtime/Cargo.toml", "rust/openagent-server/Cargo.toml"];
+const cargoPackages = ["openagent-runtime", "openagent-server"];
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function requestedValue(flag) {
@@ -26,10 +23,7 @@ async function versions() {
 }
 
 async function verifyProtocolVersion() {
-  const rust = await readFile("rust/openagent-protocol/src/lib.rs", "utf8");
-  if (!rust.match(/SDK_PROTOCOL_VERSION: u32 = (\d+)/)?.[1]) {
-    throw new Error("Missing Runtime protocol version");
-  }
+  await readPublicProtocol();
 }
 
 const setVersion = requestedValue("--set");

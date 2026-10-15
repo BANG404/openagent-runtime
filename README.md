@@ -9,14 +9,15 @@ Its Rust implementation and history are not imported into the public repository.
 
 ## Packages
 
-- `rust/openagent-protocol`: behavior-free request, command-routing, interrupt,
+- `<public-host>/crates/openagent-protocol`: behavior-free request, command-routing, interrupt,
   model-binding, and protocol-version contracts.
+- `<public-host>/crates/openagent-config`: shared public product settings and
+  permission declarations, pinned with protocol to an immutable public revision.
 - `rust/openagent-runtime`: embeddable Tauri-independent execution engine,
   including chat/flash agents, Rig integrations, tools, checkpoints,
-  interrupts, Goal/Graph, persistence, events, and host capability ports.
-- `rust/openagent-app`: thin OpenAgent product composition that resolves the
-  application directory, installs bundled skills, opens SQLite, and builds the
-  runtime with product defaults.
+  interrupts, generic plugin capabilities, persistence, events, and host ports.
+- `<public-host>/crates/openagent-app`: public product paths, defaults, resources,
+  configuration preparation, transition and update policy.
 - `rust/openagent-server`: supervised authenticated HTTP/JSON Runtime sidecar
   used by the Tauri desktop host.
 - `docs/architecture.md`: protocol boundary and transport invariants.
@@ -32,8 +33,9 @@ duplicating it in the public host repository.
 cargo test --workspace
 ```
 
-The desktop host consumes `openagent-app` for product bootstrap and
-`openagent-runtime` for its Rust execution API. Other Rust applications can
+The desktop host links public App and protocol libraries and supervises the
+private server binary over authenticated HTTP. The server binds public policy
+to private execution and storage. Other Rust applications can
 depend on the runtime directly and construct it with `RuntimeBuilder`.
 
 ## Runtime and transport boundary
@@ -50,8 +52,7 @@ Ordinary debug and release desktop applications run one supervised
 `openagent-server` process as
 the sole durable-state Runtime. The typed Tauri transport keeps native
 capabilities local and routes product operations through a Rust-owned
-authenticated proxy. The source-level embedded adapter is available only via
-the explicit diagnostic command. The paired Remote Gateway keeps the existing
+authenticated proxy. The paired Remote Gateway keeps the existing
 cookie/CSRF authentication flow; the process Bearer token is retained by the
 host and is never exposed to WebView JavaScript.
 Runtime resource verification accepts the Base64-wrapped minisign detached
@@ -101,8 +102,8 @@ records the SDK protocol version, target files, byte sizes, and SHA-256 digests
 used by supervised desktop hosts. Windows x64, Linux x64, macOS arm64, and macOS
 x64 are first-class binary targets.
 
-The Rust crates remain private; the TypeScript SDK source is public in the host
-repository. Runtime releases stamp only Rust workspace metadata. Distribution of
+The execution, server and benchmark crates remain private. App, configuration,
+protocol and TypeScript clients are public in the host repository. Runtime
+releases stamp only private Rust workspace metadata. Distribution of
 Runtime sidecar binaries follows the existing GPL/commercial-license policy;
 this repository's release workflow does not publish an npm client.
-

@@ -145,7 +145,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 fn main() {
     // Must precede any async runtime: the wrapper mode takes over this process.
-    openagent_app::run_native_process_sandbox_helper_if_requested();
+    openagent_runtime::process_sandbox::run_native_process_sandbox_helper_if_requested();
 
     if !integration_enabled() {
         println!(

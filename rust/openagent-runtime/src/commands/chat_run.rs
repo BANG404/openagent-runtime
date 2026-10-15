@@ -1,5 +1,6 @@
 use super::*;
 use crate::cancellation::register_child_cancellation;
+use crate::config::AgentGenerationOptions;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChatAttemptFailure {

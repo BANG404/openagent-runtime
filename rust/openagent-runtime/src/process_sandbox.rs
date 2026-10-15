@@ -16,8 +16,10 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::process::Command;
 
+mod helper;
 #[path = "process_sandbox/native.rs"]
 mod native;
+pub use helper::run_native_process_sandbox_helper_if_requested;
 
 pub use native::NativeProcessSandbox;
 

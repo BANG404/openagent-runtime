@@ -28,10 +28,9 @@ export function classifySdkChanges(files, forceAll = false) {
     (file) => file === "Cargo.toml" || file === "Cargo.lock" || /\/Cargo\.toml$/.test(file),
   );
   const rustPackages = [
-    ["rust/openagent-protocol/", "openagent-protocol"],
     ["rust/openagent-runtime/", "openagent-runtime"],
-    ["rust/openagent-app/", "openagent-app"],
     ["rust/openagent-server/", "openagent-server"],
+    ["rust/openagent-benchmark/", "openagent-benchmark"],
   ]
     .filter(([prefix]) => normalized.some((file) => file.startsWith(prefix)))
     .map(([, packageName]) => packageName);
@@ -42,8 +41,6 @@ export function classifySdkChanges(files, forceAll = false) {
   const rustChanged = selectedRustPackages.length > 0;
   const hostContractChanged = normalized.some(
     (file) =>
-      file.startsWith("rust/openagent-protocol/") ||
-      file.startsWith("rust/openagent-app/") ||
       file === "rust/openagent-runtime/src/lib.rs" ||
       file === "rust/openagent-runtime/src/builder.rs" ||
       file === "rust/openagent-runtime/src/embedding.rs" ||
@@ -52,7 +49,8 @@ export function classifySdkChanges(files, forceAll = false) {
   const sandboxCommonChanged = normalized.some(
     (file) =>
       file === "rust/openagent-runtime/src/process_sandbox.rs" ||
-      file === "rust/openagent-runtime/src/process_sandbox/native.rs",
+      file === "rust/openagent-runtime/src/process_sandbox/native.rs" ||
+      file === "rust/openagent-runtime/src/process_sandbox/helper.rs",
   );
   const linuxSandboxChanged = normalized.some((file) =>
     file.startsWith("rust/openagent-runtime/src/process_sandbox/native/linux"),

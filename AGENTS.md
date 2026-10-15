@@ -1,18 +1,18 @@
 # OpenAgent SDK contributor guide
 
-This private repository owns OpenAgent's Runtime, application backend, and Rust
-transport implementations. It is checked out as the public host's `runtime/`
+This private repository owns OpenAgent's execution Runtime, conversation storage,
+and server transport implementations. It is checked out as the public host's `runtime/`
 submodule. The public TypeScript SDK belongs to the host's `sdk/typescript/`;
 keep Runtime implementation knowledge, diagnostics, and invariants here.
 
 ## Read the relevant SDK skill first
 
-| Change area | Required skill |
-| --- | --- |
-| Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime` |
-| Package-owned orchestration, generic flow projections, hidden continuation turns, child conversations, or subagent events | `openagent-goal-graph` |
-| Debugging conversation/checkpoint records | `inspect-conversation-checkpoints` |
-| Driving or diagnosing the running debug app/API | `openagent-dev-chat` |
+| Change area                                                                                                                     | Required skill                     |
+| ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| Chat streaming, checkpoints, compaction, interrupts, approvals, branches, provider projection, attachments, or runtime failures | `openagent-conversation-runtime`   |
+| Package-owned orchestration, generic flow projections, hidden continuation turns, child conversations, or subagent events       | `openagent-goal-graph`             |
+| Debugging conversation/checkpoint records                                                                                       | `inspect-conversation-checkpoints` |
+| Driving or diagnosing the running debug app/API                                                                                 | `openagent-dev-chat`               |
 
 The skills live under `.agents/skills/` in this repository. If a change also
 touches the host application's transcript UI, read the host repository's
@@ -20,12 +20,17 @@ touches the host application's transcript UI, read the host repository's
 
 ## Packages and ownership
 
-- `rust/openagent-protocol/` is the behavior-free contract boundary for raw
+- `<public-host>/crates/openagent-protocol/` is the behavior-free contract boundary for raw
   input, slash commands, model binding, interrupts, submission routing, and
   protocol versioning. Keep it free of execution, providers, persistence,
   workspace state, and host capabilities.
+- `openagent-config` is the public canonical settings and permission-declaration
+  implementation. Pin public crates to one immutable host revision in workspace
+  dependencies. Keep provider generation projection and policy enforcement here.
+  Release metadata resolves protocol constants from that exact public revision
+  with `node scripts/public-protocol.mjs`; it requires public GitHub access.
 - `rust/openagent-runtime/` owns the reusable Rust execution engine: chat and
-  flash agents, Rig integrations, configuration types, prompt context,
+  flash agents, Rig integrations, prompt context,
   persistence, checkpoints, interrupts, tools, terminal sessions, MCP, skills,
   roles, compaction, tracing, the development API, and remote gateway. Product
   domain state and tools live in standard Agent Plugin packages; Runtime only
@@ -34,34 +39,20 @@ touches the host application's transcript UI, read the host repository's
   `RuntimeBuilder` must not inspect
   process environment, choose application directories, install defaults, start
   transports, or otherwise apply OpenAgent product policy.
-- `rust/openagent-app/` is the thin OpenAgent product composition. It owns
-  application-directory discovery, product config/default skill setup, SQLite
-  opening, launch-workspace selection, and calls
-  `RuntimeBuilder`; do not move agent execution back into this crate.
-  User-scoped state defaults to the cross-platform `~/.openagent` root and may
-  be relocated only through `OPENAGENT_HOME`; keep configuration, SQLite,
-  logs, and other durable product state beneath that one root. Migrate the
-  former platform configuration directory only when the new default root does
-  not exist, and never merge two populated roots automatically.
-  The Tauri debug composition uses `~/.openagent-dev` unless
-  `OPENAGENT_HOME` is explicit, so development schemas cannot rewrite an
-  installed release's state. Persist an explicit configuration version and
-  inspect configuration plus SQLite compatibility before runtime bootstrap.
-  An interactive product host may replace incompatible state only after the
-  user confirms the reported transition and the SDK has durably backed up every
-  file in the affected settings/conversation scope. Non-interactive hosts must
-  stop with an actionable transition-required error. Never expose
-  `Config::default()` as a writable recovery snapshot for existing state before
-  that backup-and-consent boundary. First-run onboarding completion is durable
-  product configuration; keep it in the versioned config beneath the selected
-  application root rather than in host- or WebView-local storage.
+- `<public-host>/crates/openagent-app/` owns product paths, settings preparation,
+  bundled skills, resource installation, transition decisions and startup plugin
+  update policy. The server binds its opaque storage and package-operation ports
+  to the engine. No private App or protocol copy is maintained. Product safety
+  and confirmation policy belongs to the public configuration owner.
 - `rust/openagent-server/` owns the supervised authenticated HTTP process for
   the Tauri desktop. Keep it a thin lifecycle host over the product bootstrap
   and runtime. Its versioned `--desktop-bootstrap inspect|apply-transition`
-  JSON command is the desktop's startup boundary: the server inspects private
-  configuration and database compatibility, applies only a user-confirmed
+  JSON command is the desktop's startup boundary: public App policy uses the
+  engine storage adapter to inspect compatibility and apply a user-confirmed
   persistence transition, and returns behavior-free launch inputs before the
   supervised Runtime starts.
+  Transition application holds the same primary process lock as the running
+  server; an active writer prevents maintenance before any backup or reset.
 - `rust/openagent-benchmark/` owns the private, offline-first model benchmark
   CLI, JSONL fixture contract, deterministic graders, and aggregate reports. It
   must exercise Flash tasks through the runtime benchmark facade and Chat
@@ -88,11 +79,10 @@ touches the host application's transcript UI, read the host repository's
   wire-contract changes. Never copy private execution, prompts, provider payloads,
   persistence, or diagnostics into it. Runtime releases stamp Rust metadata only;
   public SDK validation and distribution use the host checkout.
-- Ordinary public-host builds do not link private SDK Rust crates. They compile
-  the server first, package it as a sidecar, and obtain product bootstrap inputs
-  through the server command boundary. `openagent-app`, `openagent-runtime`, and
-  `openagent-protocol` remain optional host dependencies used only by the
-  explicit `embedded-runtime` diagnostic. The public host owns the Tauri
+- Public-host builds use verified Runtime binaries and never link private SDK
+  Rust crates or require their source. Explicit authorized source development
+  builds the server separately. Product bootstrap uses its command boundary;
+  the Tauri host links public App and protocol crates. The public host owns the Tauri
   Builder, command/event adapters, signed Runtime-resource installation,
   desktop-local capabilities, and process lifecycle; do not copy agent runtime
   implementation into it.
@@ -146,10 +136,8 @@ touches the host application's transcript UI, read the host repository's
   context. Preserve an explicit user opt-in.
 - Update Rust commands, command registration, TypeScript contracts/adapters,
   and host frontend call sites together when an IPC contract changes.
-- Keep conversation routing identifiers required in shared typed requests even
-  when an embedded adapter can resolve the owning run from in-process state.
-  The supervised HTTP transport must receive the same request without adding
-  hidden context.
+- Keep conversation routing identifiers required in shared typed requests.
+  The supervised HTTP transport must receive them without adding hidden context.
 - Keep desktop-only operations behind the explicit local-capability bridge.
   Promote cross-frontend product operations to the typed operation map.
 - Keep the remote preference response and TypeScript contract aligned with the
@@ -181,11 +169,12 @@ From the SDK repository:
 cargo test --workspace
 ```
 
-The SDK workspace supplies the application package and dependencies:
+The private workspace supplies execution, server composition and benchmark packages:
 
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
+cargo test -p openagent-server --test desktop_bootstrap
 cargo run -p openagent-benchmark -- validate --cases rust/openagent-benchmark/fixtures/smoke.jsonl --cases rust/openagent-benchmark/fixtures/chat-regression.jsonl
 bun scripts/test-agent-runtime-model.mjs --base origin/main
 ```
@@ -287,7 +276,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   records as user data. Evolve formats carefully and test restoration/rollback.
 - After a runtime change, use `inspect-conversation-checkpoints` on an affected
   record. When a debug instance is available, also run `renderability
-  <conversation-id>` through `openagent-dev-chat` and report warnings/errors
+<conversation-id>` through `openagent-dev-chat` and report warnings/errors
   without exposing prompts or unrelated transcript content.
 - Keep provider secrets out of source control. Do not edit generated output.
 

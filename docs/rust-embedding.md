@@ -25,26 +25,26 @@ openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
 
 ## Supported extension surface
 
-| Concern | Integration boundary |
-| --- | --- |
-| Completion model | Implement `model::ModelBackend` and register it by configured provider ID with `RuntimeBuilder::model_backend` |
-| Tools | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers` |
-| Workspace | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle` |
-| Permissions | Set `Config.permission_profile` to managed path entries or explicitly disabled confinement |
+| Concern                  | Integration boundary                                                                                                                                                                |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Completion model         | Implement `model::ModelBackend` and register it by configured provider ID with `RuntimeBuilder::model_backend`                                                                      |
+| Tools                    | Build Rig tool registries and pass their handles with `RuntimeBuilder::tool_servers`                                                                                                |
+| Workspace                | Pass a fixed path with `workspace` or a shared host-owned cell with `workspace_handle`                                                                                              |
+| Permissions              | Set `Config.permission_profile` to managed path entries or explicitly disabled confinement                                                                                          |
 | Terminal process sandbox | Implement `process_sandbox::ProcessSandbox` and register it with `RuntimeBuilder::process_sandbox`; managed launches fail when the backend cannot enforce an advertised requirement |
-| Persistence | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store` |
-| Live output | Subscribe before submission with `OpenAgentRuntime::subscribe` |
-| Commands | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API |
-| Desktop capabilities | Optionally implement `RuntimeHost`; all methods have host-safe defaults |
+| Persistence              | Run ephemerally, pass `SqliteConversationStore`, or open the built-in store with `sqlite_store`                                                                                     |
+| Live output              | Subscribe before submission with `OpenAgentRuntime::subscribe`                                                                                                                      |
+| Commands                 | Use `OpenAgentRuntime::facade`; do not call module-level commands as an embedding API                                                                                               |
+| Desktop capabilities     | Optionally implement `RuntimeHost`; all methods have host-safe defaults                                                                                                             |
 
 Static host tools implement the re-exported `RuntimeTool` trait and can be
 registered with `RuntimeToolRegistry::new().tool(tool).run()`. Dynamic tools
 can use `RuntimeDynamicTool`; both routes produce a `RuntimeToolServer` handle
 accepted by `RuntimeBuilder::tool_servers`.
 
-The first-party `openagent-app` crate is not required. It is only the OpenAgent
-product composition for the conventional data directory, configuration file,
-bundled skills, SQLite database, and launch-workspace policy.
+The first-party public `openagent-app` crate is not required by the engine. It
+owns product directories, configuration, bundled skills, resource and transition
+policy. The private server supplies its opaque storage capability port.
 
 `ProcessSandbox` is a trusted command-preparation boundary. The runtime resolves
 managed filesystem roots to canonical host paths, checks whether the backend
