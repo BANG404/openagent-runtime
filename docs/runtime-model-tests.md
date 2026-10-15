@@ -60,6 +60,66 @@ latency. Rig's inclusive input counts cache reads and writes once; their
 separately reported subsets are never added again. Unreconciled counters and
 missing usage fail; see [Rig usage](rig-integration.md#usage).
 The probe passes only when a repeated request reports positive cache reads.
-Zero reads fail with an explicit ambiguity: the provider may be missing its
-cache or omitting cache statistics, so caching has not been verified. No
+Explicit zero reads fail because caching has not been verified. Missing cache-read
+counters fail separately from measured misses, including on the baseline. No
 arbitrary minimum hit percentage is imposed across providers.
+
+## Cache mutation and boundary matrix
+
+Run `bun scripts/test-agent-runtime-model.mjs --cache-matrix` explicitly (from the
+host: `bun run test:model:cache --cache-matrix`). The small `--cache-hit-rate`
+probe and this matrix select different exact ignored tests; neither runs during
+ordinary qualification. The default matrix makes **95 requests**: four phases
+for each of 23 scenarios plus three concurrent identical requests. Each request
+has a 180-second timeout with no retries. A failure is retained while later
+scenarios continue; a partial matrix never reports success.
+
+Every scenario gets a distinct run nonce and sends an anchor, a changed request,
+an exact repeat of the changed request, then the original anchor again. Output
+does not label anchors cold: shared tool prefixes may already have cache reads.
+Scenario selections reject duplicates so a prior scenario cannot warm a reused
+anchor. Output
+reports scenario/phase, inclusive input, reads, writes, elapsed time and read
+percentage. Changed and recovery samples are never pooled into the identical
+warm-request rate. Only the identical control requires positive reads; other
+scenarios measure provider behavior without assuming that a particular mutation
+must miss or preserve a particular percentage.
+
+| Dimension                 | Scenarios                                                                                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Capability and size       | Identical control; 1, 8, 16, 32, 64, 128 and 512 synthetic records. Use reported token counts to interpret provider thresholds; records and bytes are not tokens. |
+| System content            | Changes at the start, middle and tail of a long preamble                                                                                                          |
+| User and history          | New user tail, send-time metadata, appended history, edited history, reordered complete user/assistant pairs, a summary replacing history                         |
+| Tools                     | Add/remove/reorder definitions; change description/schema; change a paired tool result with its original identity                                                 |
+| Generation                | Output budget changes with identical input                                                                                                                        |
+| Routing under concurrency | Simultaneous identical requests after warm-up; record observations independently                                                                                  |
+| Retention                 | Optional delay before the identical anchor's recovery request                                                                                                     |
+| Multimodal                | Optional `image_add`, `image_remove`, `image_position` with a synthetic 1-pixel PNG; requires an image-capable binding                                            |
+
+`OPENAGENT_TEST_CACHE_SCENARIOS` selects comma-separated scenario names from
+`cache_hit_rate_tests/matrix.rs`; it must include `identical`. The default omits
+the three image scenarios. Select them explicitly for each image-capable model;
+unsupported image input fails and is never silently counted as verified.
+`OPENAGENT_TEST_CACHE_PARALLEL` selects 1–8 concurrent repeats (default 3).
+`OPENAGENT_TEST_CACHE_DELAY_SECONDS` selects 0–7200 seconds (default 0), applied
+once, after concurrent repeats and before the identical recovery request. For a
+retention experiment, select only `identical` and vary the delay across separate
+runs; do not infer a TTL from an immediate run. Long retention waits are opt-in.
+
+Repeat the selected matrix for each actual provider/model/API-mode/cache-retention
+binding and configured endpoint/account/region. The runner uses the selected
+production factory, including its Anthropic prompt-cache policy. It does not
+assert cross-model/account cache sharing, prescribe provider minimum token or
+TTL values, or infer routing/eviction behavior from latency. Upstream eviction,
+load, cache-block/token rounding, model revisions and account isolation are
+external experimental dimensions, not deterministic Runtime invariants. No
+finite local suite establishes every provider's cache behavior.
+
+Offline coverage validates all scenario requests through OpenAI Responses,
+Chat Completions and Anthropic encoders. Deterministic Runtime guards and the
+long-conversation lifecycle matrix are documented in
+[conversation-performance.md](conversation-performance.md#cache-design-and-invariants).
+Usage guards cover missing versus explicit zero, all-read/all-write/mixed input,
+subsets exceeding input, inconsistent totals, absent optional output/total,
+invalid baseline/repeat samples, empty/single samples, weighted denominators,
+baseline exclusion and `u64` overflow. Writes are never counted as reads.

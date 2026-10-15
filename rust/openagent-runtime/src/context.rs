@@ -753,6 +753,96 @@ mod title_tests {
     }
 
     #[tokio::test]
+    async fn cache_prefix_tracks_skills_roles_and_locale_without_early_churn() {
+        let _home = ScopedHome::take();
+        let workspace = tempfile::tempdir().unwrap();
+        let skill_dir = workspace.path().join(".agents/skills/cache-fixture");
+        tokio::fs::create_dir_all(&skill_dir).await.unwrap();
+        let skill_path = skill_dir.join("SKILL.md");
+        let mut config = Config::default();
+        config.language = "en".into();
+        tokio::fs::write(
+            &skill_path,
+            "---\nname: cache-fixture\ndescription: Cache fixture.\n---\nfirst body\n",
+        )
+        .await
+        .unwrap();
+        let first =
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await;
+        tokio::fs::write(
+            &skill_path,
+            "---\nname: cache-fixture\ndescription: Changed description.\n---\nchanged body\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first,
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await,
+            "discovery exposes names, so body/description edits must not churn the system prompt"
+        );
+        tokio::fs::write(
+            &skill_path,
+            "---\nname: renamed-fixture\ndescription: Cache fixture.\n---\nbody\n",
+        )
+        .await
+        .unwrap();
+        let renamed =
+            build_system_prompt(workspace.path().to_str(), &config, false, None, None, None).await;
+        assert_ne!(first, renamed);
+        let name_at = first.find("- cache-fixture").unwrap();
+        assert!(renamed.starts_with(&first[..name_at]));
+        let mut role = AgentRole {
+            id: "cache-role".into(),
+            scope: "global".into(),
+            name: "Cache role".into(),
+            description: "Read-only investigation.".into(),
+            skill_ids: vec![],
+            mcp_server_ids: vec![],
+            usage_count: 0,
+            created_at: 0,
+            updated_at: 0,
+            last_used_at: 0,
+        };
+        let role_prompt = build_system_prompt(
+            workspace.path().to_str(),
+            &config,
+            false,
+            None,
+            None,
+            Some(&role),
+        )
+        .await;
+        role.description = "Investigate cache behavior.".into();
+        let edited = build_system_prompt(
+            workspace.path().to_str(),
+            &config,
+            false,
+            None,
+            None,
+            Some(&role),
+        )
+        .await;
+        assert!(edited
+            .starts_with(&role_prompt[..role_prompt.find("Read-only investigation.").unwrap()]));
+        assert_ne!(role_prompt, edited);
+        config.language = "zh".into();
+        let localized = build_system_prompt(
+            workspace.path().to_str(),
+            &config,
+            false,
+            None,
+            None,
+            Some(&role),
+        )
+        .await;
+        assert_ne!(
+            edited.as_bytes()[0..32],
+            localized.as_bytes()[0..32],
+            "locale changes legitimately replace the fixed rules"
+        );
+    }
+
+    #[tokio::test]
     async fn system_prompt_includes_terminal_environment_and_mandatory_tools_in_both_languages() {
         let _home = ScopedHome::take();
         let workspace = tempfile::tempdir().expect("workspace tempdir");
@@ -975,6 +1065,151 @@ mod title_tests {
         };
 
         assert_eq!(plan.render(), "stable\n\n---\n\ncontext\n\n---\n\nvolatile");
+    }
+
+    #[tokio::test]
+    async fn cache_prefix_changes_only_at_the_affected_context_layer() {
+        let _home = ScopedHome::take();
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(workspace.path().join(".agents"))
+            .await
+            .unwrap();
+        let project_memory = workspace.path().join(".agents/memory.md");
+        for language in ["en", "zh"] {
+            let mut config = Config::default();
+            config.language = language.into();
+            let path = workspace.path().to_str();
+            let build = |config: Config| async move {
+                build_system_prompt(path, &config, false, None, None, None).await
+            };
+            let empty = build(config.clone()).await;
+            assert_eq!(
+                empty,
+                build(config.clone()).await,
+                "identical inputs must be byte-stable"
+            );
+            tokio::fs::write(&project_memory, " \n ").await.unwrap();
+            assert_eq!(
+                empty,
+                build(config.clone()).await,
+                "blank and absent memory are identical"
+            );
+            tokio::fs::write(&project_memory, [0xff, 0xfe])
+                .await
+                .unwrap();
+            assert_eq!(
+                empty,
+                build(config.clone()).await,
+                "unreadable UTF-8 is omitted"
+            );
+
+            tokio::fs::write(global_memory_path(), "global-cache-sentinel")
+                .await
+                .unwrap();
+            tokio::fs::write(&project_memory, "project-cache-sentinel")
+                .await
+                .unwrap();
+            let original = build(config.clone()).await;
+            let global_at = original.find("global-cache-sentinel").unwrap();
+            let project_at = original.find("project-cache-sentinel").unwrap();
+            assert!(global_at < project_at);
+            tokio::fs::write(&project_memory, "project-cache-changed")
+                .await
+                .unwrap();
+            let changed = build(config.clone()).await;
+            assert!(
+                changed.starts_with(&original[..project_at]),
+                "project edits must preserve the entire global-memory prefix"
+            );
+            assert!(!changed.contains("project-cache-sentinel"));
+            tokio::fs::write(global_memory_path(), "global-cache-changed")
+                .await
+                .unwrap();
+            let changed = build(config.clone()).await;
+            assert!(
+                changed.starts_with(&original[..global_at]),
+                "global edits must preserve all preceding rules"
+            );
+
+            let workspace_title = if language == "en" {
+                "## Current Workspace"
+            } else {
+                "## 当前工作区"
+            };
+            let before_workspace = &changed[..changed.find(workspace_title).unwrap()];
+            tokio::fs::create_dir_all(other.path().join(".agents"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                other.path().join(".agents/memory.md"),
+                "project-cache-changed",
+            )
+            .await
+            .unwrap();
+            let switched =
+                build_system_prompt(other.path().to_str(), &config, false, None, None, None).await;
+            assert!(
+                switched.starts_with(before_workspace),
+                "workspace switches must preserve rules and identical memory"
+            );
+            assert_ne!(changed, switched);
+
+            tokio::fs::write(workspace.path().join("DESIGN.md"), "volatile design input")
+                .await
+                .unwrap();
+            assert_eq!(
+                changed,
+                build_system_prompt(path, &config, true, None, None, None).await,
+                "recall flag and design content must not alter the preamble"
+            );
+
+            // Branch names are contextual, after both memory scopes.
+            for branch in ["cache-alpha", "cache-beta"] {
+                let git = tokio::process::Command::new("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(workspace.path())
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(git.status.success());
+                let git = tokio::process::Command::new("git")
+                    .args(["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+                    .current_dir(workspace.path())
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(git.status.success());
+                // Production uses rev-parse HEAD, so an unborn symbolic branch
+                // is not a usable fixture. Commit only an empty synthetic tree.
+                let git = tokio::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Cache Fixture",
+                        "-c",
+                        "user.email=cache-fixture@example.invalid",
+                        "-c",
+                        "core.hooksPath=",
+                        "-c",
+                        "commit.gpgSign=false",
+                        "commit",
+                        "--allow-empty",
+                        "--quiet",
+                        "-m",
+                        "cache fixture",
+                    ])
+                    .current_dir(workspace.path())
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(git.status.success());
+                let branched = build(config.clone()).await;
+                assert!(branched.starts_with(before_workspace));
+                assert!(branched.contains(branch));
+            }
+            tokio::fs::remove_file(global_memory_path()).await.unwrap();
+            tokio::fs::remove_file(&project_memory).await.unwrap();
+        }
     }
 
     #[tokio::test]

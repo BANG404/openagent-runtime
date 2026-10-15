@@ -3,10 +3,12 @@ use crate::checkpoint::input_context_tokens;
 use rig::completion::{CompletionRequest, Usage};
 use std::time::{Duration, Instant};
 
+mod matrix;
+
 fn measured_input(usage: Usage) -> Result<u64, String> {
     let input = input_context_tokens(usage);
-    let cached =
-        usage.cached_input_tokens.unwrap_or(0) + usage.cache_creation_input_tokens.unwrap_or(0);
+    let cached = u128::from(usage.cached_input_tokens.unwrap_or(0))
+        + u128::from(usage.cache_creation_input_tokens.unwrap_or(0));
     if input == 0 {
         return Err("provider did not report input usage".into());
     }
@@ -14,10 +16,15 @@ fn measured_input(usage: Usage) -> Result<u64, String> {
         || usage
             .total_tokens
             .zip(usage.output_tokens)
-            .is_some_and(|(total, output)| total != input + output)
-        || cached > input
+            .is_some_and(|(total, output)| {
+                u128::from(total) != u128::from(input) + u128::from(output)
+            })
+        || cached > u128::from(input)
     {
         return Err("provider cache counters do not reconcile with input usage".into());
+    }
+    if usage.cached_input_tokens.is_none() {
+        return Err("provider did not report cache-read usage; a miss was not measured".into());
     }
     Ok(input)
 }
@@ -26,11 +33,12 @@ fn warm_hit_rate(usages: &[Usage]) -> Result<f64, String> {
     if usages.len() < 2 {
         return Err("cache measurement needs a baseline and a repeated request".into());
     }
-    let mut input = 0;
-    let mut cached = 0;
+    measured_input(usages[0])?;
+    let mut input = 0_u128;
+    let mut cached = 0_u128;
     for usage in &usages[1..] {
-        input += measured_input(*usage)?;
-        cached += usage.cached_input_tokens.unwrap_or(0);
+        input += u128::from(measured_input(*usage)?);
+        cached += u128::from(usage.cached_input_tokens.unwrap_or(0));
     }
     Ok(cached as f64 / input as f64)
 }
@@ -111,7 +119,10 @@ async fn real_model_cache_hit_rate() -> Result<(), String> {
 #[test]
 fn cache_measurement_weights_repeated_input_and_excludes_baseline() {
     let usages = [
-        Usage::new().input_tokens(Some(500)).total_tokens(Some(500)),
+        Usage::new()
+            .input_tokens(Some(500))
+            .total_tokens(Some(500))
+            .cached_input_tokens(Some(0)),
         Usage::new()
             .input_tokens(Some(100))
             .total_tokens(Some(110))
@@ -150,7 +161,52 @@ fn cache_measurement_distinguishes_missing_invalid_and_zero_usage() {
             .cache_creation_input_tokens(Some(30))
     )
     .is_err());
-    let miss = Usage::new().input_tokens(Some(100)).total_tokens(Some(100));
+    let miss = Usage::new()
+        .input_tokens(Some(100))
+        .total_tokens(Some(100))
+        .cached_input_tokens(Some(0));
     assert_eq!(warm_hit_rate(&[miss, miss]).unwrap(), 0.0);
     assert!(warm_hit_rate(&[miss]).is_err());
+}
+
+#[test]
+fn cache_measurement_validates_every_phase_and_counter_boundary() {
+    let usage = |input, read, write| {
+        Usage::new()
+            .input_tokens(Some(input))
+            .cached_input_tokens(Some(read))
+            .cache_creation_input_tokens(Some(write))
+    };
+    for valid in [
+        usage(100, 0, 0),
+        usage(100, 100, 0),
+        usage(100, 0, 100),
+        usage(100, 40, 60),
+    ] {
+        assert_eq!(measured_input(valid).unwrap(), 100);
+    }
+    for invalid in [
+        usage(0, 0, 0),
+        usage(100, 60, 41),
+        usage(u64::MAX, u64::MAX, 1),
+        usage(u64::MAX, 0, 0)
+            .output_tokens(Some(1))
+            .total_tokens(Some(0)),
+        usage(100, 0, 0)
+            .output_tokens(Some(10))
+            .total_tokens(Some(111)),
+        Usage::new().input_tokens(Some(100)),
+        Usage::new().cached_input_tokens(Some(100)),
+    ] {
+        assert!(measured_input(invalid).is_err());
+        assert!(warm_hit_rate(&[invalid, usage(100, 100, 0)]).is_err());
+        assert!(warm_hit_rate(&[usage(100, 100, 0), invalid]).is_err());
+    }
+    assert!(warm_hit_rate(&[]).is_err());
+    let huge = usage(u64::MAX, u64::MAX, 0);
+    assert_eq!(warm_hit_rate(&[huge, huge, huge]).unwrap(), 1.0);
+    assert_eq!(
+        warm_hit_rate(&[usage(100, 100, 0), usage(100, 0, 100)]).unwrap(),
+        0.0
+    );
 }

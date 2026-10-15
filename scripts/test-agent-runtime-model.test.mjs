@@ -10,11 +10,21 @@ import { homedir } from "node:os";
 
 test("cache probe explicitly selects only its ignored real-provider test", () => {
   const args = modelTestArguments(true);
-  assert.ok(args.includes("real_model_cache_hit_rate"));
+  assert.ok(args.some((arg) => arg.endsWith("::real_model_cache_hit_rate")));
+  assert.ok(args.includes("--exact"));
   assert.ok(args.includes("--ignored"));
   assert.ok(args.includes("--lib"));
   assert.ok(!args.includes("local_test_model"));
   assert.ok(modelTestArguments().includes("local_test_model"));
+});
+
+test("cache mutation matrix is explicit and cannot run with the small probe", () => {
+  const args = modelTestArguments(true, true);
+  assert.ok(args.some((arg) => arg.endsWith("::real_model_cache_hit_rate_matrix")));
+  assert.ok(args.includes("--exact"));
+  assert.ok(
+    !modelTestArguments(true).some((arg) => arg.endsWith("::real_model_cache_hit_rate_matrix")),
+  );
 });
 
 test("real model test runs only for agent runtime changes", () => {

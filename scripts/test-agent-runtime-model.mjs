@@ -61,14 +61,19 @@ export function shouldRunAgentRuntimeModel(files) {
   return files.some((file) => file.replaceAll("\\", "/").startsWith("rust/openagent-runtime/"));
 }
 
-export function modelTestArguments(cacheHitRate = false) {
+export function modelTestArguments(cacheHitRate = false, cacheMatrix = false) {
   return [
     "test",
     "-p",
     "openagent-runtime",
     "--lib",
-    cacheHitRate ? "real_model_cache_hit_rate" : "local_test_model",
+    cacheMatrix
+      ? "commands::memory_drafts_agents::cache_hit_rate_tests::matrix::real_model_cache_hit_rate_matrix"
+      : cacheHitRate
+        ? "commands::memory_drafts_agents::cache_hit_rate_tests::real_model_cache_hit_rate"
+        : "local_test_model",
     "--",
+    ...(cacheHitRate || cacheMatrix ? ["--exact"] : []),
     "--ignored",
     "--test-threads=1",
     "--nocapture",
@@ -96,7 +101,8 @@ function changedFiles(base) {
 }
 
 export function main(argv = process.argv.slice(2)) {
-  const cacheHitRate = argv.includes("--cache-hit-rate");
+  const cacheMatrix = argv.includes("--cache-matrix");
+  const cacheHitRate = argv.includes("--cache-hit-rate") || cacheMatrix;
   const baseIndex = argv.indexOf("--base");
   const base = baseIndex >= 0 ? argv[baseIndex + 1] : "origin/main";
   if (!base) {
@@ -116,7 +122,10 @@ export function main(argv = process.argv.slice(2)) {
   console.log(
     `[agent-runtime-model] source=${source}; model=${env.OPENAGENT_TEST_MODEL}; provider=${env.OPENAGENT_TEST_PROVIDER || "openai"}`,
   );
-  const cargo = spawnSync("cargo", modelTestArguments(cacheHitRate), { stdio: "inherit", env });
+  const cargo = spawnSync("cargo", modelTestArguments(cacheHitRate, cacheMatrix), {
+    stdio: "inherit",
+    env,
+  });
   if (cargo.error) throw cargo.error;
   if (cargo.status !== 0) {
     throw new Error(`agent runtime real-model tests failed with status ${cargo.status}`);

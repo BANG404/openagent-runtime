@@ -69,6 +69,26 @@ or post-compaction hit rates. A real long-chat experiment must separately record
 provider-reported input/cache reads, model binding, compaction boundaries and
 prefix changes. Never infer caching from shorter latency.
 
+The ordinary `performance::cache_boundaries_survive_all_conversation_lifecycles`
+test runs all seven workloads at four turns, including tool follow-ups, backward
+checkpoint selection, cache clear/reload and process-local Runtime reconstruction.
+Both it and the opt-in load run require the **entire** system preamble and ordered
+tool definitions (including schemas and descriptions) to remain identical across
+requests. A nonempty shared prefix alone is insufficient: it would pass after
+an accidental edit near the beginning of the prompt. The synthetic usage tests
+still establish only accounting/persistence, never provider hit probability.
+
+Prompt-layer guards cover English/Chinese, repeat assembly, missing/blank/invalid
+UTF-8 memory, global/project memory edits, workspace and git-branch changes,
+skills discovery/body/name edits, role instructions and locale changes. They
+require byte identity before the changed layer, and require actual content
+updates when the layer changes. DESIGN.md content and the recall enable flag do
+not enter the system preamble. Existing projection/terminal-poll tests retain
+send-time metadata, tool identities and multimodal inputs and omit UI-only
+records; those tests do not claim provider cache hits. See the explicit
+[cache mutation matrix](runtime-model-tests.md#cache-mutation-and-boundary-matrix)
+for measured input-size, mutation, concurrent, delayed and image experiments.
+
 ## Comparing runs
 
 Compare the same source mode, machine, profile and payload, with idle hardware

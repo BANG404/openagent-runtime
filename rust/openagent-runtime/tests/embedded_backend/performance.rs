@@ -28,6 +28,7 @@ struct Measurements {
     cached_input_tokens: u64,
     first_preamble: Option<String>,
     common_prefix_bytes: Option<usize>,
+    tool_definitions: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -103,6 +104,7 @@ impl FixtureBackend for LoadModel {
                 })
                 .expect("production system prompt");
             if let Some(first) = &measurements.first_preamble {
+                assert_eq!(preamble, first, "the entire system prompt must remain byte-stable across turns, tools, compaction, restore and restart");
                 let common = first
                     .bytes()
                     .zip(preamble.bytes())
@@ -116,6 +118,15 @@ impl FixtureBackend for LoadModel {
                 );
             } else {
                 measurements.first_preamble = Some(preamble.to_owned());
+            }
+            let tools = serde_json::to_value(&request.tools).unwrap();
+            if let Some(first) = &measurements.tool_definitions {
+                assert_eq!(
+                    &tools, first,
+                    "tool schemas, descriptions and order must remain stable"
+                );
+            } else {
+                measurements.tool_definitions = Some(tools);
             }
         }
         if self.scenario == Scenario::ContextLimit && turn % self.interval == 0 && round == 0 {
@@ -581,7 +592,8 @@ async fn scenario(
     };
     assert_eq!(measurements.summaries, expected_summaries);
     assert!(
-        measurements.common_prefix_bytes.unwrap() > 0,
+        measurements.common_prefix_bytes.unwrap()
+            == measurements.first_preamble.as_ref().unwrap().len(),
         "stable system prefix must survive turns/compaction/restart"
     );
     json!({"scenario": name, "turns": turns, "messages": snapshot.messages.len(), "tool_calls": calls.load(Ordering::SeqCst), "compaction_boundaries": boundaries,
@@ -595,6 +607,24 @@ async fn scenario(
             "persisted_input_tokens": persisted_input, "persisted_cached_input_tokens": persisted_cache},
         "process_before": process_before, "process_after": process_after,
         "database_path": memory.db_path})
+}
+
+#[tokio::test]
+async fn cache_boundaries_survive_all_conversation_lifecycles() {
+    // A small correctness matrix runs normally; the ignored load test retains its
+    // configurable duration and artifact reporting. No provider hit rate is inferred.
+    let root = tempfile::tempdir().unwrap();
+    for workload in [
+        Scenario::History,
+        Scenario::Automatic,
+        Scenario::Manual,
+        Scenario::SummaryRetry,
+        Scenario::SummaryFailure,
+        Scenario::MissingUsage,
+        Scenario::ContextLimit,
+    ] {
+        scenario(workload, 4, 128, 2, root.path()).await;
+    }
 }
 
 #[tokio::test]
