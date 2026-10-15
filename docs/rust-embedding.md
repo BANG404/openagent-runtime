@@ -14,13 +14,13 @@ Pin an exact source revision in the embedding application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-openagent-runtime = { git = "https://github.com/BANG404/openagent-sdk.git", rev = "<sdk-commit>" }
+openagent-runtime = { git = "https://github.com/BANG404/openagent-runtime.git", rev = "<sdk-commit>" }
 ```
 
 During local development, a path dependency works as well:
 
 ```toml
-openagent-runtime = { path = "../openagent-sdk/rust/openagent-runtime" }
+openagent-runtime = { path = "../openagent-runtime/rust/openagent-runtime" }
 ```
 
 ## Supported extension surface

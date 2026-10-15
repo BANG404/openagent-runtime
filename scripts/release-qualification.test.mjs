@@ -68,7 +68,7 @@ function qualify(mode) {
           ...process.env,
           MOCK_MODE: mode,
           SDK_SHA: "immutable-sdk-sha",
-          SDK_REPOSITORY: "BANG404/openagent-sdk",
+          SDK_REPOSITORY: "BANG404/openagent-runtime",
           PRIVATE_GH_TOKEN: "fixture-private-token",
           PUBLIC_GH_TOKEN: "fixture-public-token",
           GITHUB_OUTPUT: output.replaceAll("\\", "/"),
