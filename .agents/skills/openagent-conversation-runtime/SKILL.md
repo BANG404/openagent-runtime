@@ -1028,6 +1028,10 @@ For the generic wake tool and process/child conditions, read
 
 ## Verification
 
+Long conversation, compaction and cache performance simulations follow
+[conversation performance](../../../docs/conversation-performance.md). Keep
+synthetic software load results separate from actual model cache hit rates.
+
 The experimental model/effect fault recorder, Runtime incident CLI and replay
 adapters are withdrawn. Their complete design and unfinished implementation
 remain on the local `archive/fault-replay-20261010` branch. Ordinary model IO,

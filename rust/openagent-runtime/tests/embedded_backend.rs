@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 mod compaction_multimodal;
 #[path = "embedded_backend/conversation_conditions.rs"]
 mod conversation_conditions;
+#[path = "embedded_backend/performance.rs"]
+mod performance;
 #[path = "embedded_backend/provider_compaction.rs"]
 mod provider_compaction;
 #[path = "embedded_backend/provider_tool_compaction.rs"]
