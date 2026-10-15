@@ -1,9 +1,9 @@
 # OpenAgent SDK contributor guide
 
-This private repository owns OpenAgent's reusable runtime, application backend,
-typed client, and transport implementations. It is normally checked out as the
-host application's `sdk/` submodule. Keep SDK implementation knowledge,
-diagnostics, and runtime invariants in this repository.
+This private repository owns OpenAgent's Runtime, application backend, and Rust
+transport implementations. It is checked out as the public host's `runtime/`
+submodule. The public TypeScript SDK belongs to the host's `sdk/typescript/`;
+keep Runtime implementation knowledge, diagnostics, and invariants here.
 
 ## Read the relevant SDK skill first
 
@@ -83,13 +83,11 @@ touches the host application's transcript UI, read the host repository's
   tool selection. Runtime lifecycle invariants such as approval allow/deny,
   cancellation, checkpoint persistence, branch ownership, and compaction
   belong to `openagent-runtime` software tests and must not affect model scores.
-- `typescript/` owns the private, behavior-free typed client plus Tauri and
-  authenticated HTTP transports. Product frontends call this client instead of
-  selecting native commands, HTTP routes, or event sources themselves. Its
-  source may expose contracts and transport adapters to pinned product builds
-  and development snapshots but must not be published as
-  `@bang404/openagent-sdk`. It never contains runtime implementation, prompts,
-  persistence, provider payloads, or diagnostics.
+- The public host's `sdk/typescript/` owns the behavior-free typed client and
+  browser/Tauri transports. Update that source and its callers alongside private
+  wire-contract changes. Never copy private execution, prompts, provider payloads,
+  persistence, or diagnostics into it. Runtime releases stamp Rust metadata only;
+  public SDK validation and distribution use the host checkout.
 - Ordinary public-host builds do not link private SDK Rust crates. They compile
   the server first, package it as a sidecar, and obtain product bootstrap inputs
   through the server command boundary. `openagent-app`, `openagent-runtime`, and
@@ -181,9 +179,6 @@ From the SDK repository:
 
 ```bash
 cargo test --workspace
-cd typescript && bun install --frozen-lockfile
-cd typescript && bun test
-cd typescript && bun run check
 ```
 
 The SDK workspace supplies the application package and dependencies:
@@ -274,7 +269,7 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   `binutils`, `libcap-dev`, and `pkg-config` before preparing the helper; a
   release Linux build without that digest remains a compile-time failure.
   Nightly and explicit full runs may additionally refresh development Runtime
-  and TypeScript-client artifacts for desktop/frontend debugging; each manifest
+  and public-host TypeScript-client artifacts for debugging; each manifest
   must identify the exact immutable SDK commit, and tag-triggered validation
   must not overwrite the development channel.
   Keep package classification in `scripts/sdk-ci-changes.mjs` aligned with crate
