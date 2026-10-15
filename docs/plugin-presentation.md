@@ -36,5 +36,10 @@ fails reload without replacing the last valid configuration. Appearance-only
 mutations share the language/theme path that preserves live services. Persistence,
 atomic writes and concurrent-setting merges remain in the ordinary config owner;
 the client selects and renders one enabled theme before applying overrides.
+`theme_overrides.opaque_background` defaults to false in legacy snapshots and
+persists the user's native-background switch without changing config version 1.
+It shares appearance-only service preservation, atomic saves, and conflict merging.
+Clients paint an opaque theme canvas when enabled; explicit theme/user canvas
+colors take precedence over native material independently of this switch.
 `config::appearance` covers additive defaults, normalization, round-trip and
 malformed input; settings tests cover the service-preserving classification.

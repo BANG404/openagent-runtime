@@ -63,7 +63,6 @@ export function classifySdkChanges(files, forceAll = false) {
   const windowsSandboxChanged = normalized.some((file) =>
     file.startsWith("rust/openagent-runtime/src/process_sandbox/native/windows"),
   );
-  const typescriptChanged = normalized.some((file) => file.startsWith("typescript/"));
 
   return {
     rust: cargoChanged || rustChanged,
@@ -71,8 +70,8 @@ export function classifySdkChanges(files, forceAll = false) {
     linuxSandbox: cargoChanged || sandboxCommonChanged || linuxSandboxChanged,
     macosSandbox: cargoChanged || sandboxCommonChanged || macosSandboxChanged,
     windowsSandbox: cargoChanged || sandboxCommonChanged || windowsSandboxChanged,
-    typescript: cargoChanged || typescriptChanged,
-    host: cargoChanged || hostContractChanged || typescriptChanged,
+    typescript: cargoChanged || hostContractChanged,
+    host: cargoChanged || hostContractChanged,
   };
 }
 
@@ -92,7 +91,9 @@ function main() {
 
   if (!forceAll && ZERO_SHA.test(baseSha)) {
     try {
-      baseSha = execFileSync("git", ["rev-parse", `${headSha}^`], { encoding: "utf8" }).trim();
+      baseSha = execFileSync("git", ["rev-parse", `${headSha}^`], {
+        encoding: "utf8",
+      }).trim();
     } catch {
       forceAll = true;
     }

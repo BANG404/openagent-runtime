@@ -16,6 +16,8 @@ pub struct ThemeColors {
 pub struct ThemeOverrides {
     pub light: ThemeColors,
     pub dark: ThemeColors,
+    /// Paint the theme canvas instead of exposing the desktop's native material.
+    pub opaque_background: bool,
     /// Empty follows the selected theme; other values are portable font presets.
     pub font_family: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,10 +63,12 @@ mod tests {
         let legacy: Config = toml::from_str("config_version = 1\ntheme = 'dark'\n").unwrap();
         assert!(legacy.theme_plugin.is_empty());
         assert_eq!(legacy.theme_overrides, Default::default());
+        assert!(!legacy.theme_overrides.opaque_background);
         let mut config: Config = toml::from_str(
             "config_version = 1\ntheme_plugin = 'my-theme'\n[theme_overrides]\nfont_family = 'serif'\nui_font_size = 99\ncode_font_size = 1\n[theme_overrides.light]\naccent = ' #aabbcc '\nbackground = 'url(secret)'\n[theme_overrides.dark]\nforeground = '#EEEEEE'\n",
         ).unwrap();
         normalize_config(&mut config);
+        config.theme_overrides.opaque_background = true;
         assert_eq!(config.theme_plugin, "my-theme");
         assert_eq!(
             config.theme_overrides.light.accent.as_deref(),
@@ -81,5 +85,8 @@ mod tests {
         assert!(config.theme_plugin.is_empty());
         assert!(config.theme_overrides.font_family.is_empty());
         assert!(toml::from_str::<Config>("[theme_overrides]\nui_font_size = 'bad'\n").is_err());
+        assert!(
+            toml::from_str::<Config>("[theme_overrides]\nopaque_background = 'bad'\n").is_err()
+        );
     }
 }

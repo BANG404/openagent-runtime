@@ -473,6 +473,7 @@ mod tests {
         assert!(presentation_only_change(&previous, &next));
         next.theme_plugin = "sample-theme".into();
         next.theme_overrides.light.accent = Some("#AABBCC".into());
+        next.theme_overrides.opaque_background = true;
         assert!(presentation_only_change(&previous, &next));
         next.agent_plugins_enabled.insert("example".into(), false);
         assert!(!presentation_only_change(&previous, &next));

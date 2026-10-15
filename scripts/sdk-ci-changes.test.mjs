@@ -25,14 +25,6 @@ test("documentation changes skip SDK capabilities", () => {
   assert.deepEqual(classifySdkChanges(["README.md", "docs/architecture.md"]), none);
 });
 
-test("TypeScript changes select the SDK client and public host", () => {
-  assert.deepEqual(classifySdkChanges(["typescript/src/client.ts"]), {
-    ...none,
-    typescript: true,
-    host: true,
-  });
-});
-
 test("runtime implementation changes select only their Rust package", () => {
   assert.deepEqual(classifySdkChanges(["rust/openagent-runtime/src/model.rs"]), {
     ...none,
@@ -46,12 +38,14 @@ test("contract changes select only direct downstream compatibility checks", () =
     ...none,
     rust: true,
     rustPackages: "openagent-runtime",
+    typescript: true,
     host: true,
   });
   assert.deepEqual(classifySdkChanges(["rust/openagent-protocol/src/lib.rs"]), {
     ...none,
     rust: true,
     rustPackages: "openagent-protocol",
+    typescript: true,
     host: true,
   });
   assert.deepEqual(classifySdkChanges(["rust/openagent-server/src/main.rs"]), {
@@ -63,14 +57,12 @@ test("contract changes select only direct downstream compatibility checks", () =
 
 test("multiple Rust modules select only the changed packages", () => {
   assert.deepEqual(
-    classifySdkChanges([
-      "rust/openagent-runtime/src/model.rs",
-      "rust/openagent-app/src/lib.rs",
-    ]),
+    classifySdkChanges(["rust/openagent-runtime/src/model.rs", "rust/openagent-app/src/lib.rs"]),
     {
       ...none,
       rust: true,
       rustPackages: "openagent-runtime,openagent-app",
+      typescript: true,
       host: true,
     },
   );
@@ -79,30 +71,42 @@ test("multiple Rust modules select only the changed packages", () => {
 test("platform sandbox paths select only the affected sandbox platform", () => {
   assert.deepEqual(
     classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/linux.rs"]),
-    { ...none, rust: true, rustPackages: "openagent-runtime", linuxSandbox: true },
-  );
-  assert.deepEqual(
-    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/macos.rs"]),
-    { ...none, rust: true, rustPackages: "openagent-runtime", macosSandbox: true },
-  );
-  assert.deepEqual(
-    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/windows.rs"]),
-    { ...none, rust: true, rustPackages: "openagent-runtime", windowsSandbox: true },
-  );
-});
-
-test("shared sandbox and Cargo changes select every affected platform", () => {
-  assert.deepEqual(
-    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native.rs"]),
     {
       ...none,
       rust: true,
       rustPackages: "openagent-runtime",
       linuxSandbox: true,
+    },
+  );
+  assert.deepEqual(
+    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/macos.rs"]),
+    {
+      ...none,
+      rust: true,
+      rustPackages: "openagent-runtime",
       macosSandbox: true,
+    },
+  );
+  assert.deepEqual(
+    classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native/windows.rs"]),
+    {
+      ...none,
+      rust: true,
+      rustPackages: "openagent-runtime",
       windowsSandbox: true,
     },
   );
+});
+
+test("shared sandbox and Cargo changes select every affected platform", () => {
+  assert.deepEqual(classifySdkChanges(["rust/openagent-runtime/src/process_sandbox/native.rs"]), {
+    ...none,
+    rust: true,
+    rustPackages: "openagent-runtime",
+    linuxSandbox: true,
+    macosSandbox: true,
+    windowsSandbox: true,
+  });
   assert.deepEqual(classifySdkChanges(["Cargo.lock"]), all);
 });
 

@@ -1,7 +1,8 @@
 # OpenAgent SDK and transports
 
 OpenAgent exposes one application contract through multiple transports. A
-frontend selects a transport once and calls `OpenAgentClient`; product code does
+frontend uses the public host SDK at `sdk/typescript/`, selects a transport once,
+and calls `OpenAgentClient`; product code does
 not select Tauri commands, HTTP routes, or event sources.
 
 ## Release footprint
@@ -38,9 +39,9 @@ panic strategy; do not use a debug test alone to qualify release packaging.
 | Execution runtime | `rust/openagent-runtime` | Embeddable Tauri-free chat/flash Agent execution, providers and tools, persistence, checkpoints, compaction, interrupts, generic plugin capabilities, runtime events, development APIs, and remote gateway |
 | Product composition | `rust/openagent-app` | OpenAgent application-directory discovery, product configuration/default skills, SQLite opening, launch-workspace selection, and runtime construction |
 | Runtime sidecar | `rust/openagent-server` | Runs the application backend as the Tauri host's supervised authenticated HTTP/JSON process |
-| Client SDK | `typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
-| Tauri adapter | `typescript/src/tauriTransport.ts` | Maps SDK operations to the embedded command adapter or the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names |
-| HTTP adapter | `typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
+| Client SDK | `<public-host>/sdk/typescript/src/client.ts` | Typed product methods and event projection used by desktop and web frontends |
+| Tauri adapter | `<public-host>/sdk/typescript/src/tauriTransport.ts` | Maps SDK operations to the embedded command adapter or the host-authenticated Runtime HTTP proxy, while preserving local Tauri capabilities and event names |
+| HTTP adapter | `<public-host>/sdk/typescript/src/httpTransport.ts` | Maps the same SDK operations to the authenticated Remote Gateway REST and SSE API |
 
 `OPENAGENT_PROTOCOL_VERSION` and `SDK_PROTOCOL_VERSION` must advance together
 when a wire contract changes incompatibly. Additive optional fields do not
@@ -65,7 +66,7 @@ Plugins can reuse the loaded encoder through the optional authenticated
 resource preparation stays at the host's existing setup boundary.
 
 The Tauri host runs `openagent-server` as a supervised sidecar and uses the
-typed desktop operation transport in `typescript/src/httpTransport.ts`. Paired
+typed desktop operation transport in `<public-host>/sdk/typescript/src/httpTransport.ts`. Paired
 browsers use the authenticated Remote Gateway REST/SSE contract through the same
 typed client. Rust applications embed `openagent-runtime` directly, construct it
 with `RuntimeBuilder`, and attach only the optional `RuntimeHost` capabilities

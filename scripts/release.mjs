@@ -6,7 +6,6 @@ const manifests = [
   "rust/openagent-server/Cargo.toml",
 ];
 const cargoPackages = ["openagent-runtime", "openagent-app", "openagent-server"];
-const packagePaths = ["typescript/package.json"];
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function requestedValue(flag) {
@@ -23,24 +22,13 @@ async function versions() {
       return [path, version];
     }),
   );
-  const packages = await Promise.all(
-    packagePaths.map(async (path) => {
-      const packageJson = JSON.parse(await readFile(path, "utf8"));
-      return [path, packageJson.version];
-    }),
-  );
-  return [...cargo, ...packages];
+  return cargo;
 }
 
 async function verifyProtocolVersion() {
   const rust = await readFile("rust/openagent-protocol/src/lib.rs", "utf8");
-  const typescript = await readFile("typescript/src/contracts.ts", "utf8");
-  const values = [
-    rust.match(/SDK_PROTOCOL_VERSION: u32 = (\d+)/)?.[1],
-    typescript.match(/OPENAGENT_PROTOCOL_VERSION = (\d+)/)?.[1],
-  ];
-  if (values.some((value) => !value) || new Set(values).size !== 1) {
-    throw new Error(`SDK protocol versions differ: ${values.join(", ")}`);
+  if (!rust.match(/SDK_PROTOCOL_VERSION: u32 = (\d+)/)?.[1]) {
+    throw new Error("Missing Runtime protocol version");
   }
 }
 
@@ -61,18 +49,15 @@ if (setVersion) {
     lock = lock.replace(packagePattern, (_, prefix, suffix) => prefix + setVersion + suffix);
   }
   await writeFile(lockPath, lock);
-  for (const path of packagePaths) {
-    const packageJson = JSON.parse(await readFile(path, "utf8"));
-    packageJson.version = setVersion;
-    await writeFile(path, `${JSON.stringify(packageJson, null, 2)}\n`);
-  }
 }
 
 const values = await versions();
 await verifyProtocolVersion();
 const unique = new Set(values.map(([, version]) => version));
 if (unique.size !== 1) {
-  throw new Error(`SDK versions differ:\n${values.map(([path, version]) => `${path}: ${version}`).join("\n")}`);
+  throw new Error(
+    `SDK versions differ:\n${values.map(([path, version]) => `${path}: ${version}`).join("\n")}`,
+  );
 }
 const version = values[0][1];
 const tag = requestedValue("--verify-tag");
