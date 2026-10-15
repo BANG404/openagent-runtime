@@ -41,13 +41,14 @@ struct LoadModel {
     measurements: Arc<Mutex<Measurements>>,
 }
 
-#[model_backend]
-impl ModelBackend for LoadModel {
+fixture_model_backend!(LoadModel);
+#[fixture_backend]
+impl FixtureBackend for LoadModel {
     async fn completion(
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         let started = Instant::now();
         assert_eq!(model, "load-flash");
         assert_eq!(request.tools[0].name, "submit");
@@ -63,20 +64,18 @@ impl ModelBackend for LoadModel {
         if self.scenario == Scenario::SummaryFailure
             || (self.scenario == Scenario::SummaryRetry && attempt == 0)
         {
-            return Err(ModelError::ProviderError(
-                "synthetic summary failure".into(),
-            ));
+            return Err(ModelError::Provider("synthetic summary failure".into()));
         }
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::ToolCall(ToolCall::from_wire(
                 format!("summary-{}-{attempt}", self.turn.load(Ordering::SeqCst)),
                 ToolFunction::new(
-                    "submit".into(),
+                    rig::message::ToolName::new("submit").unwrap(),
                     json!({"summary": "Preserve the load-test task and continue with the next numbered turn."}),
                 ),
             ))),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(json!({})),
+            raw_response: FixtureResponse::without_usage(json!({})),
             message_id: None,
         })
     }
@@ -85,7 +84,7 @@ impl ModelBackend for LoadModel {
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         assert_eq!(model, "load-chat");
         let turn = self.turn.load(Ordering::SeqCst);
         let round = self.round.fetch_add(1, Ordering::SeqCst);
@@ -96,16 +95,11 @@ impl ModelBackend for LoadModel {
                 .request_bytes
                 .push(serde_json::to_vec(&request.chat_history).unwrap().len());
             let preamble = request
-                .preamble
-                .as_deref()
-                .or_else(|| {
-                    request
-                        .chat_history
-                        .iter()
-                        .find_map(|message| match message {
-                            rig::completion::Message::System { content } => Some(content.as_str()),
-                            _ => None,
-                        })
+                .chat_history
+                .iter()
+                .find_map(|message| match message {
+                    rig::completion::Message::System { content } => Some(content.as_str()),
+                    _ => None,
                 })
                 .expect("production system prompt");
             if let Some(first) = &measurements.first_preamble {
@@ -125,7 +119,7 @@ impl ModelBackend for LoadModel {
             }
         }
         if self.scenario == Scenario::ContextLimit && turn % self.interval == 0 && round == 0 {
-            return Err(ModelError::ProviderError(
+            return Err(ModelError::Provider(
                 "Context size has been exceeded.".into(),
             ));
         }
@@ -133,7 +127,7 @@ impl ModelBackend for LoadModel {
             || (self.scenario == Scenario::ContextLimit && round == 1 && turn % self.interval == 0);
         let mut choices = Vec::new();
         if tool_round {
-            choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+            choices.push(Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                 id: format!("call-{turn}"),
                 internal_call_id: format!("internal-{turn}"),
                 call_id: None,
@@ -145,7 +139,7 @@ impl ModelBackend for LoadModel {
         } else {
             // Multiple chunks exercise streaming reduction, not one prebuilt final snapshot.
             for chunk in 0..8 {
-                choices.push(Ok(ModelStreamChoice::Message(format!(
+                choices.push(Ok(FixtureStreamChoice::Message(format!(
                     "answer-{turn}-{chunk}:{}\n",
                     payload(turn * 3 + 2 + chunk, self.payload_bytes / 8)
                 ))));
@@ -159,20 +153,21 @@ impl ModelBackend for LoadModel {
                     self.scenario,
                     Scenario::Automatic | Scenario::SummaryRetry | Scenario::SummaryFailure
                 );
-            usage.input_tokens = if trigger { 100_000 } else { 2_000 };
-            usage.output_tokens = 64;
-            usage.total_tokens = usage.input_tokens + usage.output_tokens;
+            let input = if trigger { 100_000 } else { 2_000 };
+            let cached = if turn > 1 { input / 2 } else { 0 };
+            usage.input_tokens = Some(input);
+            usage.output_tokens = Some(64);
+            usage.total_tokens = Some(input + 64);
             // Deliberately synthetic. Verifies normalization/aggregation only.
-            usage.cached_input_tokens = if turn > 1 { usage.input_tokens / 2 } else { 0 };
+            usage.cached_input_tokens = Some(cached);
             let mut measurements = self.measurements.lock().unwrap();
-            measurements.input_tokens += usage.input_tokens;
-            measurements.cached_input_tokens += usage.cached_input_tokens;
+            measurements.input_tokens += input;
+            measurements.cached_input_tokens += cached;
         }
-        choices.push(Ok(ModelStreamChoice::FinalResponse(ModelResponse::new(
-            json!({}),
-            usage,
-        ))));
-        Ok(ModelStreamResponse::stream(Box::pin(
+        choices.push(Ok(FixtureStreamChoice::FinalResponse(
+            FixtureResponse::new(json!({}), usage),
+        )));
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }
