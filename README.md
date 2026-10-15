@@ -1,11 +1,11 @@
 # OpenAgent SDK
 
-Private runtime implementation shared by OpenAgent hosts, plus the source for
-the typed desktop and browser transports.
+Private Runtime implementation shared by OpenAgent hosts. The public TypeScript
+SDK and desktop/browser client transports live in
+[the host repository](https://github.com/BANG404/openagent/tree/main/sdk/typescript).
 
-This repository is intentionally private. The desktop application consumes it
-as a pinned Git submodule so SDK source and history do not become part of the
-public application repository.
+This repository remains private and is pinned at the host's `runtime/` submodule.
+Its Rust implementation and history are not imported into the public repository.
 
 ## Packages
 
@@ -19,8 +19,6 @@ public application repository.
   runtime with product defaults.
 - `rust/openagent-server`: supervised authenticated HTTP/JSON Runtime sidecar
   used by the Tauri desktop host.
-- `typescript`: private typed client source plus Tauri and authenticated HTTP
-  transports consumed by pinned OpenAgent frontends; it is not published to npm.
 - `docs/architecture.md`: protocol boundary and transport invariants.
 - `docs/rust-embedding.md`: supported Rust host extension and lifecycle API.
 
@@ -32,10 +30,6 @@ duplicating it in the public host repository.
 
 ```powershell
 cargo test --workspace
-cd typescript
-bun install --frozen-lockfile
-bun test
-bun run check
 ```
 
 The desktop host consumes `openagent-app` for product bootstrap and
@@ -107,7 +101,8 @@ records the SDK protocol version, target files, byte sizes, and SHA-256 digests
 used by supervised desktop hosts. Windows x64, Linux x64, macOS arm64, and macOS
 x64 are first-class binary targets.
 
-The three Rust crates and the TypeScript client remain private. Distribution of
-Runtime sidecar binaries must use the project's existing GPL/commercial-license
-policy; the release workflow does not publish an npm client.
+The Rust crates remain private; the TypeScript SDK source is public in the host
+repository. Runtime releases stamp only Rust workspace metadata. Distribution of
+Runtime sidecar binaries follows the existing GPL/commercial-license policy;
+this repository's release workflow does not publish an npm client.
 
