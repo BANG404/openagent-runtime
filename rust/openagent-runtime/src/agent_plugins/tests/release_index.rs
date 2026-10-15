@@ -96,7 +96,14 @@ async fn static_index_checks_and_update_resolution_share_one_cached_snapshot_wit
     )
     .await;
     assert!(!resolved.stale);
-    assert_eq!(resolved.release.unwrap().tag_name, "v2.0.0");
+    // A first install has no installed version or parent gitlink. It still
+    // chooses exactly the same newest compatible published package as updates.
+    assert_eq!(
+        super::super::release_install::installable_release(resolved)
+            .unwrap()
+            .tag_name,
+        "v2.0.0"
+    );
     let report = indexed_check(&roots, &api, &endpoint, Duration::from_secs(600)).await;
     assert_eq!(report.check.cached, report.check.checked);
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);

@@ -769,6 +769,8 @@ mod update_cache;
 use update_cache::*;
 mod release_index;
 use release_index::*;
+mod release_install;
+pub(crate) use release_install::{install_repository_plugin, is_release_repository};
 mod releases;
 use releases::*;
 mod updates;
