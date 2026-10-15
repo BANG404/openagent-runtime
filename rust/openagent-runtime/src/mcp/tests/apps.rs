@@ -64,8 +64,8 @@ fn ui_resource_requires_mcp_apps_mime_type_and_size_limit() {
 async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
     let base = ToolServer::new().run();
     let mcp_tools = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "render_widget",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("render_widget").unwrap(),
             "Render widget",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("rendered")) }),
@@ -104,7 +104,7 @@ async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
 
     let composed = compose_tool_server(base, &[connection]).await;
     let names = composed
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("tool definitions")
         .into_iter()

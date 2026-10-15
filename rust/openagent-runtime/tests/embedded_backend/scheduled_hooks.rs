@@ -10,17 +10,18 @@ struct HookManagementModel {
     requests: Arc<AtomicUsize>,
 }
 
-#[model_backend]
-impl ModelBackend for HookManagementModel {
+fixture_model_backend!(HookManagementModel);
+#[fixture_backend]
+impl FixtureBackend for HookManagementModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::text("Hook management fixture")),
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::text("Hook management fixture")),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({})),
             message_id: None,
         })
     }
@@ -29,7 +30,7 @@ impl ModelBackend for HookManagementModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         assert!(request
             .tools
             .iter()
@@ -41,7 +42,7 @@ impl ModelBackend for HookManagementModel {
             assert!(history.contains("interval_minutes"));
         }
         let mut choices = if step < 2 {
-            vec![Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+            vec![Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                 id: format!("provider-manage-{step}"),
                 internal_call_id: format!("manage-{step}"),
                 call_id: None,
@@ -55,12 +56,14 @@ impl ModelBackend for HookManagementModel {
                 additional_params: None,
             }))]
         } else {
-            vec![Ok(ModelStreamChoice::Message("Schedule cancelled".into()))]
+            vec![Ok(FixtureStreamChoice::Message(
+                "Schedule cancelled".into(),
+            ))]
         };
-        choices.push(Ok(ModelStreamChoice::FinalResponse(
-            ModelResponse::without_usage(serde_json::json!({})),
+        choices.push(Ok(FixtureStreamChoice::FinalResponse(
+            FixtureResponse::without_usage(serde_json::json!({})),
         )));
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }

@@ -36,16 +36,18 @@ fn assistant_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> rig::compl
     let content = calls
         .iter()
         .map(|(id, name, arguments)| {
-            rig::message::AssistantContent::ToolCall(rig::message::ToolCall::new(
+            rig::message::AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
                 (*id).to_string(),
-                rig::message::ToolFunction::new((*name).to_string(), arguments.clone()),
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new(*name).unwrap(),
+                    arguments.clone(),
+                ),
             ))
         })
         .collect::<Vec<_>>();
-    rig::completion::Message::Assistant {
-        id: None,
-        content: rig::OneOrMany::many(content).expect("tool calls"),
-    }
+    rig::completion::Message::Assistant(rig::message::AssistantMessage::new(
+        (content).into_iter().collect::<Vec<_>>(),
+    ))
 }
 
 fn rejected_tool_result(tool_use_id: &str) -> SerializableMessage {
@@ -100,6 +102,7 @@ async fn append_durable_turn(
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content,
             tag: None,

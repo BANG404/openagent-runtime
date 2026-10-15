@@ -1,64 +1,16 @@
-//! Wire-shape normalization for OpenAI-compatible provider responses.
+//! Repair prematurely completed tool calls from OpenAI-compatible Responses.
 //!
-//! Rig's Responses decoder is strict about shapes that OpenAI-compatible
-//! providers do emit. Three of them matter here because rig either *silently
-//! skips* a frame it cannot decode or keeps a tool call the provider had not
-//! finished describing. The terminal `response.completed` frame is where
-//! provider token usage — including cached-input counts — lives, so a skipped
-//! terminal frame turns into "the provider reported no usage", which removes
-//! the transcript's cache-utilization footer.
-//!
-//! 1. Rig flattens `additional_parameters` inside its Responses
-//!    `CompletionResponse`, and that struct models `top_p` as `Option<f64>`.
-//!    This build enables `serde_json/arbitrary_precision` (through `starlark`,
-//!    via the pinned Codex helpers), under which a number inside a flattened
-//!    struct decodes as a map, so any provider that echoes `top_p` in its
-//!    response frames — MiniMax does — fails with
-//!    `invalid type: map, expected f64`. Dropping the echoed value keeps the
-//!    frame decodable; the request-side parameter is unaffected and rig's
-//!    request path never read the echo.
-//! 2. Providers may echo `null` for array-valued fields that rig models as a
-//!    plain `Vec`: MiniMax returns `"tools": null` when the request carried no
-//!    tools. Rig's `#[serde(default)]` tolerates a missing key, not an explicit
-//!    `null`.
-//! 3. MiniMax completes a `function_call` output item *before* it streams that
-//!    item's arguments, so `response.output_item.done` arrives with
-//!    `"arguments": ""` and only the later
-//!    `response.function_call_arguments.delta` carries the payload. Rig stores
-//!    the tool call it saw on `output_item.done` and surfaces the delta for
-//!    rendering only, so every function call would run with empty arguments —
-//!    the tool layer then reports a missing required field. The authoritative
-//!    payload is the terminal frame's `response.output` item, so an unfinished
-//!    `output_item.done` event is held back until that terminal frame arrives
-//!    and is then replayed with the provider's arguments restored.
-//!
-//! Non-streaming Responses bodies share the `top_p` and null-array repairs;
-//! typed Rig extractors use that completion path rather than SSE.
-//! Streaming normalization rewrites only the payload of `data:` lines of a Responses
-//! event stream, keeps the original frame order, and leaves every other byte —
-//! framing, comments, and payloads that already decode — untouched.
-//!
-//! Holding a frame back works on whole SSE events rather than individual
-//! lines: an SSE parser concatenates every `data:` field of one event, so
-//! replaying a lone `data:` line would corrupt the frame it lands next to. A
-//! held-back event keeps its own field lines and terminating blank line, and is
-//! re-emitted as a complete event in front of the terminal one.
+//! Some gateways complete a function-call item before streaming its arguments.
+//! Rig 0.44 retains the empty completed call, so defer that whole SSE event and
+//! restore its arguments from the terminal response output. All other events,
+//! metadata, usage and non-streaming bodies pass through to Rig unchanged.
 
 use bytes::Bytes;
 use futures::Stream;
-use rig::http_client::{sse::BoxedStream, Error as HttpError};
+use rig::http_client::{BoxedStream, Error as HttpError};
 use serde_json::Value;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-
-/// Fields whose presence means a `data:` payload may need normalization.
-///
-/// This keeps the hot path cheap: incremental text deltas, which dominate a
-/// stream, never reach the JSON parser.
-const INSPECTED_KEYS: [&str; 3] = ["\"top_p\"", "\"tools\"", "\"output\""];
-
-/// Array-valued fields rig decodes as a plain `Vec`.
-const ARRAY_FIELDS: [&str; 2] = ["output", "tools"];
 
 /// Output-item chunk whose arguments this module may have to restore.
 const FUNCTION_CALL_DONE_MARKER: &str = "\"response.output_item.done\"";
@@ -100,7 +52,7 @@ impl ResponsesSseStream {
         }
     }
 
-    /// Normalize every complete event buffered so far into `output`.
+    /// Forward every complete event buffered so far into `output`.
     fn drain_lines(&mut self, output: &mut Vec<u8>) {
         while let Some(offset) = self.pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=offset).collect();
@@ -111,16 +63,14 @@ impl ResponsesSseStream {
                 self.forward_event(event, output);
                 continue;
             }
-            let normalized = normalize_sse_line(&line);
-            self.event.extend_from_slice(&normalized);
+            self.event.extend_from_slice(&line);
         }
     }
 
     /// Forward one complete event, holding back an unfinished function call.
     ///
-    /// A held-back event is replayed as a complete event of its own — still in
-    /// its original position relative to the other events — as soon as a
-    /// terminal frame reveals its arguments.
+    /// A held-back event is replayed as a complete event before the terminal
+    /// frame that reveals its arguments.
     fn forward_event(&mut self, event: Vec<u8>, output: &mut Vec<u8>) {
         if unfinished_function_call(&event).is_some() {
             self.deferred.push(event);
@@ -178,20 +128,6 @@ impl Stream for ResponsesSseStream {
             }
         }
     }
-}
-
-/// Normalize one raw SSE line, preserving its newline terminator.
-fn normalize_sse_line(line: &[u8]) -> Vec<u8> {
-    let Some((body, terminator)) = split_data_line(line) else {
-        return line.to_vec();
-    };
-    if !INSPECTED_KEYS.iter().any(|key| body.contains(key)) {
-        return line.to_vec();
-    }
-    let Some(normalized) = normalize_responses_payload(body) else {
-        return line.to_vec();
-    };
-    render_data_line(&normalized, terminator)
 }
 
 /// Split a `data:` line into its JSON body and its newline terminator.
@@ -358,56 +294,10 @@ fn rewrite_function_call_arguments(
     Some(output)
 }
 
-/// Normalize one Responses `data:` payload.
-///
-/// Returns `None` when the payload needs no change, including when it is not a
-/// JSON object carrying a `response` (incremental deltas, provider errors, and
-/// anything already well-formed).
-pub(crate) fn normalize_responses_payload(payload: &str) -> Option<String> {
-    let mut value: Value = serde_json::from_str(payload).ok()?;
-    let response = value.get_mut("response")?.as_object_mut()?;
-    if !normalize_response_object(response) {
-        return None;
-    }
-    serde_json::to_string(&value).ok()
-}
-
-/// Apply the same response-field repairs to a successful non-streaming body.
-/// Errors, unrelated JSON objects, and already-decodable payloads are unchanged.
-pub(crate) fn normalize_responses_body(payload: &str) -> Option<String> {
-    let mut value: Value = serde_json::from_str(payload).ok()?;
-    if value.get("object").and_then(Value::as_str) != Some("response") {
-        return None;
-    }
-    if !normalize_response_object(value.as_object_mut()?) {
-        return None;
-    }
-    serde_json::to_string(&value).ok()
-}
-
-fn normalize_response_object(response: &mut serde_json::Map<String, Value>) -> bool {
-    let mut changed = false;
-
-    // The response echo of `top_p` cannot decode under
-    // `serde_json/arbitrary_precision`; see the module comment.
-    if response.get("top_p").is_some_and(|value| !value.is_null()) {
-        response.remove("top_p");
-        changed = true;
-    }
-    for field in ARRAY_FIELDS {
-        if response.get(field).is_some_and(Value::is_null) {
-            response.insert(field.to_string(), Value::Array(Vec::new()));
-            changed = true;
-        }
-    }
-    changed
-}
-
 /// MiniMax's function-call frame order, captured from a live stream: the
 /// provider completes the `function_call` output item with empty arguments and
 /// only then streams them, before stating them again on the terminal frame.
-/// The terminal frame also carries the `top_p` echo and the `null` tool array
-/// this module already repairs.
+/// The terminal metadata is decoded directly by Rig.
 ///
 /// Shared with the OpenAI-compatible client test in
 /// [`crate::commands::providers`], which serves it over HTTP.
@@ -442,8 +332,6 @@ data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_1"
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use rig::providers::openai::responses_api::streaming::StreamingCompletionChunk;
-    use rig::providers::openai::responses_api::Output;
     use serde_json::json;
 
     /// MiniMax's `response.completed` frame, trimmed to the fields that matter.
@@ -454,7 +342,7 @@ mod tests {
         .to_string()
     }
 
-    fn decode(payload: &str) -> Result<StreamingCompletionChunk, serde_json::Error> {
+    fn decode(payload: &str) -> Result<Value, serde_json::Error> {
         serde_json::from_str(payload.trim_start_matches("data: ").trim_end())
     }
 
@@ -481,73 +369,12 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn normalized_response_frame_decodes_with_rig() {
-        let frame = minimax_completed_frame();
-        // The build enables `serde_json/arbitrary_precision` through the pinned
-        // Codex helpers, which is exactly what breaks rig's flattened `top_p`.
-        assert!(
-            decode(&frame).is_err(),
-            "fixture should reproduce rig's arbitrary_precision decode failure"
-        );
-
-        let normalized = normalize_sse_line(frame.as_bytes());
-        let normalized = String::from_utf8(normalized).unwrap();
-        assert!(
-            decode(&normalized).is_ok(),
-            "normalized frame must decode: {normalized}"
-        );
-    }
-
-    #[test]
-    fn null_array_fields_become_empty_arrays() {
-        let payload = r#"{"type":"response.created","response":{"id":"resp_1","tools":null,"output":null,"top_p":null}}"#;
-        let normalized = normalize_responses_payload(payload).expect("normalized");
-        let value: Value = serde_json::from_str(&normalized).unwrap();
-        assert_eq!(value["response"]["tools"], Value::Array(Vec::new()));
-        assert_eq!(value["response"]["output"], Value::Array(Vec::new()));
-    }
-
-    #[test]
-    fn non_streaming_normalization_preserves_unrelated_and_valid_bodies() {
-        for payload in [
-            r#"{"error":{"message":"provider error"},"top_p":0.95}"#,
-            r#"{"object":"list","tools":null,"top_p":0.95}"#,
-            r#"{"object":"response","top_p":null,"output":[],"tools":[]}"#,
-            "not json",
-        ] {
-            assert!(normalize_responses_body(payload).is_none());
-        }
-        let body = normalize_responses_body(
-            r#"{"object":"response","tools":null,"output":null,"top_p":0.95}"#,
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(value["tools"], serde_json::json!([]));
-        assert_eq!(value["output"], serde_json::json!([]));
-        assert!(value.get("top_p").is_none());
-    }
-
-    #[test]
-    fn unrelated_lines_and_payloads_pass_through_byte_for_byte() {
-        for line in [
-            "event: response.output_text.delta\n",
-            "\n",
-            ": keep-alive\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"tools\":[]}}\n",
-            "data: not json\n",
-        ] {
-            assert_eq!(normalize_sse_line(line.as_bytes()), line.as_bytes());
-        }
-    }
-
     #[tokio::test]
-    async fn stream_normalizes_across_chunk_boundaries() {
+    async fn stream_preserves_metadata_across_chunk_boundaries() {
         let frame = minimax_completed_frame();
         let output = collect_stream(&frame, 17).await;
         assert_eq!(output.lines().count(), frame.lines().count());
-        assert!(!output.contains("\"top_p\""));
+        assert_eq!(output, frame);
         assert!(decode(output.split_inclusive('\n').next().unwrap()).is_ok());
     }
 
@@ -585,21 +412,15 @@ mod tests {
         assert_eq!(replayed["item"]["name"], json!("get_weather"));
         assert_eq!(replayed["item"]["call_id"], json!("call_01a097"));
         assert_eq!(replayed["item"]["arguments"], json!("{\"city\":\"Paris\"}"));
-        // Rig decodes the frame's arguments with `stringified_json`.
-        let Output::FunctionCall(call) =
-            serde_json::from_value::<Output>(replayed["item"].clone()).unwrap()
-        else {
-            panic!("expected the replayed frame to carry a function call");
-        };
-        assert_eq!(call.arguments, json!({"city": "Paris"}));
+        let arguments: Value =
+            serde_json::from_str(replayed["item"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, json!({"city": "Paris"}));
 
-        // Every frame the provider sent survives exactly once, except the
-        // function call this module restores and the terminal frame it already
-        // normalizes.
+        // Every frame survives exactly once; only the incomplete function
+        // call's arguments change.
         let untouched = |line: &&str| {
             let value: Value = serde_json::from_str(line.trim_start_matches("data: ")).unwrap();
             match value["type"].as_str() {
-                Some("response.completed" | "response.failed" | "response.incomplete") => false,
                 Some("response.output_item.done") => value["item"]["type"] != "function_call",
                 _ => true,
             }
@@ -618,18 +439,12 @@ mod tests {
         assert_eq!(data_fields_per_event(&output), vec![1; 7]);
     }
 
-    #[test]
-    fn completed_function_calls_that_carry_arguments_pass_through() {
-        let body = r#"event: response.output_item.done
-data: {"type":"response.output_item.done","sequence_number":4,"item":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}","id":"resp_1_fc_0","type":"function_call","status":"completed","call_id":"call_01a097"},"output_index":1}
+    #[tokio::test]
+    async fn completed_function_calls_that_carry_arguments_pass_through() {
+        let body = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","arguments":"{}"}}
 
 "#;
-        assert!(unfinished_function_call(body.as_bytes()).is_none());
-        let line = body
-            .split_inclusive('\n')
-            .find(|line| line.starts_with("data: "))
-            .unwrap();
-        assert_eq!(normalize_sse_line(line.as_bytes()), line.as_bytes());
+        assert_eq!(collect_stream(body, 3).await, body);
     }
 
     #[tokio::test]

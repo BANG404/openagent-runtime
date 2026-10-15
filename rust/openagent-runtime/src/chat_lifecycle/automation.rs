@@ -52,7 +52,7 @@ impl ChatLifecycleHook {
         if let Some(writer) = self.checkpoint_writer.as_ref() {
             invocation.context_session = Some(writer.context_session().await);
         }
-        let messages = crate::automation_hooks::run_automation_hook_messages(
+        let messages = Box::pin(crate::automation_hooks::run_automation_hook_messages(
             self.config.clone(),
             self.workspace.clone(),
             self.process_sandbox.clone(),
@@ -68,7 +68,7 @@ impl ChatLifecycleHook {
             },
             self.plugin_roots.as_ref(),
             Some(&self.runtime_handle),
-        )
+        ))
         .await;
         let mut context = AutomationHookContext::default();
         for message in messages {

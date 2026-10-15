@@ -402,6 +402,7 @@ mod tests {
 
     fn assistant(text: &str) -> SerializableMessage {
         SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: text.to_string(),
@@ -412,6 +413,7 @@ mod tests {
 
     fn tool_call(name: &str, value: &str) -> SerializableMessage {
         SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: format!("{name}-id"),
@@ -448,7 +450,7 @@ mod tests {
                     data: DocumentSourceKind::Base64("x".repeat(base64_chars)),
                     media_type: Some(rig::message::ImageMediaType::PNG),
                     detail: None,
-                    additional_params: None,
+                    native: None,
                 }),
             }],
             tag: None,
@@ -689,6 +691,7 @@ mod tests {
             tool_call("read_file", "src/main.rs"),
             user("keep user"),
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![
                     SerializableContent::Reasoning {

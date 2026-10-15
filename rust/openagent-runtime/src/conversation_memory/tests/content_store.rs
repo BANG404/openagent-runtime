@@ -411,7 +411,7 @@ async fn tool_images_share_user_blobs_and_restore_order_and_provider_metadata() 
         data: DocumentSourceKind::Base64(base64::engine::general_purpose::STANDARD.encode(&bytes)),
         media_type: Some(ImageMediaType::PNG),
         detail: Some(ImageDetail::High),
-        additional_params: Some(serde_json::json!({"provider_field":"preserved"})),
+        native: None,
     };
     let original = vec![
         ToolResultContent::text("before"),
@@ -506,7 +506,7 @@ async fn tool_images_share_user_blobs_and_restore_order_and_provider_metadata() 
     let rig::message::Message::User { content } = &request[1] else {
         panic!("user")
     };
-    let rig::message::UserContent::ToolResult(result) = content.first() else {
+    let Some(rig::message::UserContent::ToolResult(result)) = content.first() else {
         panic!("tool result")
     };
     assert_eq!(
@@ -749,12 +749,34 @@ async fn legacy_user_images_restore_exact_provider_metadata_and_share_tool_blobs
     else {
         panic!("user image reference")
     };
+    let mut typed_image = image.clone();
+    typed_image
+        .as_object_mut()
+        .unwrap()
+        .remove("additional_hint");
     assert_eq!(
         serde_json::to_value(rig::message::UserContent::Image(
             crate::checkpoint::attachment_provider_image(reference)
         ))
         .unwrap(),
-        image
+        typed_image
+    );
+    assert_eq!(
+        reference.additional_params.as_ref().unwrap()["additional_hint"],
+        "preserved"
+    );
+    let SerializableContent::ToolResult {
+        meta: Some(meta), ..
+    } = &restored.messages[1].content[0]
+    else {
+        panic!("tool image metadata")
+    };
+    assert_eq!(
+        meta.image_attachments[0]
+            .additional_params
+            .as_ref()
+            .unwrap()["additional_hint"],
+        "preserved"
     );
     assert!(!serde_json::to_string(&restored).unwrap().contains(&encoded));
     let conn = Connection::open(&memory.db_path).unwrap();

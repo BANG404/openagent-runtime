@@ -15,6 +15,7 @@ async fn preflight_compaction_keeps_original_user_before_replay_boundary() {
         "conversation".into(),
         None,
         vec![CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -157,6 +158,7 @@ fn compaction_replay_prompt_skips_trailing_tool_result() {
             tag: None,
         },
         SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: "call-1".into(),

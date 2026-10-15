@@ -1648,7 +1648,7 @@ fn temporary_terminal_result_ids(message: &Message) -> Option<std::collections::
         if !is_temporary_terminal_result(&result_content) {
             return None;
         }
-        ids.insert(result.id.clone());
+        ids.insert(result.call.to_string());
     }
     (!ids.is_empty()).then_some(ids)
 }
@@ -1657,10 +1657,11 @@ fn projected_terminal_poll_call(
     message: &Message,
     result_ids: &std::collections::HashSet<String>,
 ) -> Option<Message> {
-    let Message::Assistant { id, content } = message else {
+    let Message::Assistant(assistant) = message else {
         return None;
     };
-    let calls = content
+    let calls = assistant
+        .content
         .iter()
         .filter_map(|item| match item {
             AssistantContent::ToolCall(call) => Some(call.clone()),
@@ -1673,15 +1674,14 @@ fn projected_terminal_poll_call(
             !matches!(
                 call.function.name.as_str(),
                 "exec_command" | "write_stdin" | "terminal_read" | "terminal_write"
-            ) || !result_ids.contains(call.id.as_str())
+            ) || !result_ids.contains(&call.id.to_string())
         })
     {
         return None;
     }
-    Some(Message::Assistant {
-        id: id.clone(),
-        content: rig::OneOrMany::many(calls.into_iter().map(AssistantContent::ToolCall)).ok()?,
-    })
+    Some(Message::Assistant(assistant.clone().with_content(
+        calls.into_iter().map(AssistantContent::ToolCall).collect(),
+    )))
 }
 
 fn is_matching_terminal_poll_call(
@@ -2321,11 +2321,9 @@ mod tests {
     };
     use crate::tools::{ACTIVE_BRANCH_ID, ACTIVE_CONV_ID};
     use rig::completion::Message;
-    use rig::message::{
-        AssistantContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
-    };
+    use rig::message::{AssistantContent, Text, ToolResult, ToolResultContent, UserContent};
     use rig::tool::{Tool, ToolContext};
-    use rig::OneOrMany;
+
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -2645,19 +2643,15 @@ mod tests {
     }
 
     fn terminal_call(id: &str, name: &str) -> Message {
-        Message::Assistant {
-            id: None,
-            content: OneOrMany::one(AssistantContent::ToolCall(ToolCall {
-                id: id.to_string(),
-                call_id: None,
-                function: ToolFunction {
-                    name: name.to_string(),
-                    arguments: serde_json::json!({ "session_id": "session-1" }),
-                },
-                signature: None,
-                additional_params: None,
-            })),
-        }
+        Message::Assistant(rig::message::AssistantMessage::new(vec![
+            AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
+                id.to_string(),
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new(name.to_string()).unwrap(),
+                    serde_json::json!({ "session_id": "session-1" }),
+                ),
+            )),
+        ]))
     }
 
     fn terminal_poll_call(id: &str) -> Message {
@@ -2665,24 +2659,26 @@ mod tests {
     }
 
     fn terminal_call_with_text(id: &str, name: &str) -> Message {
-        let Message::Assistant { content, .. } = terminal_call(id, name) else {
+        let Message::Assistant(rig::message::AssistantMessage { content, .. }) =
+            terminal_call(id, name)
+        else {
             unreachable!();
         };
-        Message::Assistant {
-            id: None,
-            content: OneOrMany::many(
-                std::iter::once(AssistantContent::Text(Text::new("still waiting"))).chain(content),
-            )
-            .expect("assistant content"),
-        }
+        Message::Assistant(rig::message::AssistantMessage::new(
+            std::iter::once(AssistantContent::Text(Text::new("still waiting")))
+                .chain(content)
+                .into_iter()
+                .collect::<Vec<_>>(),
+        ))
     }
 
     fn terminal_poll_result(id: &str, temporary: bool) -> Message {
         Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: id.to_string(),
-                call_id: None,
-                content: OneOrMany::one(ToolResultContent::json(serde_json::json!({
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: rig::message::CallId::from_wire(id),
+                name: rig::message::ToolName::new("terminal_read").unwrap(),
+                is_error: false,
+                content: vec![ToolResultContent::json(serde_json::json!({
                     "output": "progress",
                     "status": if temporary { "running" } else { "exited:0" },
                     "temporary": temporary,
@@ -2690,15 +2686,15 @@ mod tests {
                         "kind": "terminal_poll",
                         "session_id": "session-1"
                     }
-                }))),
-            })),
+                }))],
+            })],
         }
     }
 
     #[test]
     fn temporary_terminal_poll_keeps_only_the_latest_observation_in_provider_history() {
         let original_prompt = Message::User {
-            content: OneOrMany::one(UserContent::Text(Text::new("run the tests"))),
+            content: vec![UserContent::Text(Text::new("run the tests"))],
         };
         let history = vec![
             original_prompt.clone(),
@@ -2721,7 +2717,7 @@ mod tests {
     #[test]
     fn terminal_write_to_a_running_session_continues_the_temporary_projection() {
         let original_prompt = Message::User {
-            content: OneOrMany::one(UserContent::Text(Text::new("run the server"))),
+            content: vec![UserContent::Text(Text::new("run the server"))],
         };
         let history = vec![
             original_prompt.clone(),
@@ -2742,39 +2738,40 @@ mod tests {
 
     #[test]
     fn temporary_terminal_poll_does_not_trim_a_mixed_tool_batch() {
-        let mixed_call = Message::Assistant {
-            id: None,
-            content: OneOrMany::many([
+        let mixed_call = Message::Assistant(rig::message::AssistantMessage::new(
+            ([
                 match terminal_poll_call("poll-2") {
-                    Message::Assistant { content, .. } => content.first().clone(),
+                    Message::Assistant(rig::message::AssistantMessage { content, .. }) => {
+                        content.first().unwrap().clone()
+                    }
                     _ => unreachable!(),
                 },
-                AssistantContent::ToolCall(ToolCall {
-                    id: "read-1".to_string(),
-                    call_id: None,
-                    function: ToolFunction {
-                        name: "read_file".to_string(),
-                        arguments: serde_json::json!({ "file_path": "README.md" }),
-                    },
-                    signature: None,
-                    additional_params: None,
-                }),
+                AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
+                    "read-1".to_string(),
+                    rig::message::ToolFunction::new(
+                        rig::message::ToolName::new("read_file".to_string()).unwrap(),
+                        serde_json::json!({ "file_path": "README.md" }),
+                    ),
+                )),
             ])
-            .expect("mixed tool calls"),
-        };
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ));
         let mixed_result = Message::User {
-            content: OneOrMany::many([
+            content: ([
                 match terminal_poll_result("poll-2", true) {
-                    Message::User { content } => content.first().clone(),
+                    Message::User { content } => content.first().unwrap().clone(),
                     _ => unreachable!(),
                 },
                 UserContent::ToolResult(ToolResult {
-                    id: "read-1".to_string(),
-                    call_id: None,
-                    content: OneOrMany::one(ToolResultContent::text("contents")),
+                    call: rig::message::CallId::from_wire("read-1"),
+                    name: rig::message::ToolName::new("read_file").unwrap(),
+                    is_error: false,
+                    content: vec![ToolResultContent::text("contents")],
                 }),
             ])
-            .expect("mixed tool results"),
+            .into_iter()
+            .collect::<Vec<_>>(),
         };
         let history = vec![
             terminal_poll_call("poll-1"),

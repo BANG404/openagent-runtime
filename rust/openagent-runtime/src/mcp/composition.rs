@@ -79,7 +79,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
         let definitions = connection
             .tool_source
             .tool_server
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .unwrap_or_default();
         plugin_owned_names.extend(
@@ -90,14 +90,14 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                         && !connection
                             .tool_source
                             .disabled_tools
-                            .contains(&definition.name)
+                            .contains(definition.name.as_str())
                 })
-                .map(|definition| definition.name),
+                .map(|definition| definition.name.to_string()),
         );
     }
     let mut composed = ToolServer::new();
-    for definition in base.get_tool_defs(None).await.unwrap_or_default() {
-        if plugin_owned_names.contains(&definition.name) {
+    for definition in base.tool_defs(None).await.unwrap_or_default() {
+        if plugin_owned_names.contains(definition.name.as_str()) {
             continue;
         }
         match proxy_tool(definition, base.clone()) {
@@ -107,11 +107,11 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
     }
     let composed = composed.run();
     let mut exposed = composed
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|definition| definition.name)
+        .map(|definition| definition.name.to_string())
         .collect::<HashSet<_>>();
     for connection in connections {
         if !connection.tools_active().await
@@ -123,7 +123,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
         let definitions = connection
             .tool_source
             .tool_server
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .unwrap_or_default();
         for definition in definitions {
@@ -131,7 +131,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                 || connection
                     .tool_source
                     .disabled_tools
-                    .contains(&definition.name)
+                    .contains(definition.name.as_str())
             {
                 continue;
             }
@@ -140,7 +140,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                     continue;
                 }
             }
-            if !exposed.insert(definition.name.clone()) {
+            if !exposed.insert(definition.name.to_string()) {
                 continue;
             }
             match proxy_tool_with_source_name(
@@ -156,7 +156,7 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
                     server_id: connection.server_id.clone(),
                 },
             ) {
-                Ok(tool) => composed.add_dynamic_tool(tool).await,
+                Ok(tool) => composed.add_dynamic_tool(tool),
                 Err(error) => tracing::warn!(error, "skipping invalid plugin tool definition"),
             }
         }
@@ -172,8 +172,6 @@ pub async fn compose_tool_server_for_role_with_embedding_and_mounts(
     if !restored_requests.is_empty() {
         let _ = mount_deferred_tools(&catalog, &load_state, &composed, &restored_requests).await;
     }
-    composed
-        .add_dynamic_tool(build_tool_load_tool(catalog, embedding_model, load_state))
-        .await;
+    composed.add_dynamic_tool(build_tool_load_tool(catalog, embedding_model, load_state));
     composed
 }

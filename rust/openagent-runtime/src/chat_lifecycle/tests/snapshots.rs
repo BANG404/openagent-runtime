@@ -1,6 +1,77 @@
 use super::*;
 
 #[tokio::test]
+async fn native_response_replaces_provisional_output_and_retry_keeps_hook_input() {
+    let snapshots = Arc::new(Mutex::new(HashMap::new()));
+    let writer = PromptCheckpointWriter::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(HashMap::new())),
+        snapshots.clone(),
+        "conversation".into(),
+        None,
+        Vec::new(),
+    )
+    .with_assistant_message_id(Some("stable-assistant".into()));
+    writer
+        .seed_initial_prompt(SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "hello".into(),
+            }],
+            tag: None,
+        })
+        .await;
+    writer.begin_model_response().await;
+    writer
+        .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
+            id: None,
+            tag: None,
+            content: vec![SerializableContent::Text {
+                text: "provisional".into(),
+            }],
+        })
+        .await;
+    let response = rig::completion::CompletionResponse::new(
+        vec![rig::message::AssistantContent::text("accepted")],
+        rig::completion::Usage::new(),
+        rig::message::Origin::new("openai.responses", "openai", "gpt-5"),
+        json!({}),
+    );
+    writer.attach_provider_response(&response).await;
+    {
+        let snapshots = snapshots.lock().await;
+        let snapshot = &snapshots["conversation"];
+        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(snapshot.messages[1].id, "stable-assistant");
+        assert_eq!(
+            crate::checkpoint::checkpoint_message_text(&snapshot.messages[1].content),
+            "accepted"
+        );
+        assert!(snapshot.messages[1].provider_state.is_some());
+    }
+    writer
+        .append_stream_message(SerializableMessage::User {
+            content: vec![SerializableContent::Text {
+                text: "hook feedback".into(),
+            }],
+            tag: None,
+        })
+        .await;
+    writer.discard_model_response().await;
+    let snapshots = snapshots.lock().await;
+    let snapshot = &snapshots["conversation"];
+    assert_eq!(snapshot.messages.len(), 2);
+    assert!(snapshot
+        .messages
+        .iter()
+        .all(|message| message.role == "user"));
+    assert_eq!(
+        crate::checkpoint::checkpoint_message_text(&snapshot.messages[1].content),
+        "hook feedback"
+    );
+}
+
+#[tokio::test]
 async fn selected_tool_progress_advances_branch_and_active_tips() {
     let data_dir = std::env::temp_dir().join(format!(
         "openagent-selected-tool-progress-{}",
@@ -118,6 +189,7 @@ async fn recovery_snapshots_preserve_the_command_user_message_id() {
         "conversation".into(),
         None,
         vec![CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -141,6 +213,7 @@ async fn recovery_snapshots_preserve_the_command_user_message_id() {
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: "ask-1".into(),
@@ -194,6 +267,7 @@ async fn stream_snapshot_uses_the_preallocated_assistant_message_id() {
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: "first".into(),
@@ -203,6 +277,7 @@ async fn stream_snapshot_uses_the_preallocated_assistant_message_id() {
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: " second".into(),
@@ -257,6 +332,7 @@ async fn initial_user_prompt_preserves_attachments_and_display_metadata() {
         "conversation".into(),
         None,
         vec![CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -421,6 +497,7 @@ async fn cancellation_persists_the_same_stream_snapshot_without_history_merge() 
         "conversation".into(),
         None,
         vec![CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -448,6 +525,7 @@ async fn cancellation_persists_the_same_stream_snapshot_without_history_merge() 
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: "partial".into(),
@@ -499,6 +577,7 @@ async fn failure_persists_a_ui_only_runtime_error_reason() {
         "conversation".into(),
         None,
         vec![CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -563,6 +642,7 @@ fn restores_history_and_prompt_from_before_completion_checkpoint() {
                     tag: None,
                 },
                 SerializableMessage::Assistant {
+                    provider_state: None,
                     id: None,
                     content: vec![SerializableContent::Text {
                         text: "completed tool round".into(),

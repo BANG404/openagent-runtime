@@ -117,26 +117,26 @@ impl OpenAgentRuntime {
 mod tests {
     use super::*;
     use crate::config::{Config, DefaultModelBinding, ProviderConfig};
-    use crate::model::{
-        model_backend, ModelAssistantContent, ModelBackend, ModelCompletionResponse, ModelContent,
-        ModelError, ModelRequest, ModelResponse, ModelStreamResponse,
-    };
+    use crate::model::{ModelAssistantContent, ModelBackend, ModelError, ModelRequest};
+    use crate::model_fixture::*;
     use rig::message::{ToolCall, ToolFunction};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
+    #[derive(Clone)]
     struct ScriptedStructuredBackend {
-        outputs: Mutex<VecDeque<ModelAssistantContent>>,
+        outputs: Arc<Mutex<VecDeque<ModelAssistantContent>>>,
         models: Arc<Mutex<Vec<String>>>,
     }
 
-    #[model_backend]
-    impl ModelBackend for ScriptedStructuredBackend {
+    fixture_model_backend!(ScriptedStructuredBackend);
+    #[fixture_backend]
+    impl FixtureBackend for ScriptedStructuredBackend {
         async fn completion(
             &self,
             model: &str,
             request: ModelRequest,
-        ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+        ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
             assert_eq!(request.tools.len(), 1);
             assert_eq!(request.tools[0].name, "submit");
             assert_eq!(request.tools[0].parameters["type"], "object");
@@ -152,10 +152,10 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("unexpected extra model request");
-            Ok(ModelCompletionResponse {
-                choice: ModelContent::one(content),
+            Ok(FixtureCompletionResponse {
+                choice: FixtureContent::one(content),
                 usage: crate::model::ModelUsage::new(),
-                raw_response: ModelResponse::without_usage(serde_json::json!({})),
+                raw_response: FixtureResponse::without_usage(serde_json::json!({})),
                 message_id: None,
             })
         }
@@ -164,15 +164,15 @@ mod tests {
             &self,
             _model: &str,
             _request: ModelRequest,
-        ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+        ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
             panic!("structured extraction must use Rig's completion path")
         }
     }
 
     fn submission(value: Value) -> ModelAssistantContent {
-        ModelAssistantContent::ToolCall(ToolCall::new(
+        ModelAssistantContent::ToolCall(ToolCall::from_wire(
             "structured-call".to_string(),
-            ToolFunction::new("submit".to_string(), value),
+            ToolFunction::new(rig::message::ToolName::new("submit").unwrap(), value),
         ))
     }
 
@@ -182,7 +182,7 @@ mod tests {
     ) -> (Arc<OpenAgentRuntime>, Arc<Mutex<Vec<String>>>) {
         let models = Arc::new(Mutex::new(Vec::new()));
         let backend = ScriptedStructuredBackend {
-            outputs: Mutex::new(outputs.into()),
+            outputs: Arc::new(Mutex::new(outputs.into())),
             models: models.clone(),
         };
         let runtime = OpenAgentRuntime::builder(config)

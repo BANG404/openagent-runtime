@@ -81,11 +81,11 @@ pub(super) fn proxy_tool_with_source_name(
     proxy_context: ToolProxyContext,
 ) -> Result<DynamicTool, String> {
     add_execution_timeout_parameter(&mut definition)?;
-    let exposed_name = definition.name.clone();
+    let exposed_name = definition.name.to_string();
     let source_name = source_name.unwrap_or_else(|| exposed_name.clone());
     let uses_runtime_timeout = tool_uses_runtime_execution_timeout(&exposed_name);
     let parameters = definition.parameters.clone();
-    Ok(DynamicTool::new(
+    Ok(DynamicTool::new_with_context(
         definition.name,
         definition.description,
         definition.parameters,

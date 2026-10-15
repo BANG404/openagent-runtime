@@ -152,6 +152,7 @@ pub(crate) async fn emit_chat_run_started(
 /// resolved before the next user prompt is sent.
 #[derive(Clone, Debug)]
 pub(super) struct PendingToolCall {
+    pub identity: rig::message::CallId,
     pub id: String,
     pub call_id: Option<String>,
     pub name: String,
@@ -167,7 +168,7 @@ pub(super) fn unresolved_tool_calls(history: &[Message]) -> Vec<PendingToolCall>
         })
         .flat_map(|content| content.iter())
         .filter_map(|content| match content {
-            UserContent::ToolResult(result) => Some(result.id.clone()),
+            UserContent::ToolResult(result) => Some(result.call.clone()),
             _ => None,
         })
         .collect::<std::collections::HashSet<_>>();
@@ -175,17 +176,18 @@ pub(super) fn unresolved_tool_calls(history: &[Message]) -> Vec<PendingToolCall>
     history
         .iter()
         .filter_map(|message| match message {
-            Message::Assistant { content, .. } => Some(content),
+            Message::Assistant(rig::message::AssistantMessage { content, .. }) => Some(content),
             _ => None,
         })
         .flat_map(|content| content.iter())
         .filter_map(|content| match content {
             AssistantContent::ToolCall(call) if !resolved_ids.contains(&call.id) => {
                 Some(PendingToolCall {
-                    id: call.id.clone(),
-                    call_id: call.call_id.clone(),
-                    name: call.function.name.clone(),
-                    arguments: call.function.arguments.clone(),
+                    identity: call.id.clone(),
+                    id: call.id.to_string(),
+                    call_id: call.id.provider().map(|id| id.as_str().to_owned()),
+                    name: call.function.name.to_string(),
+                    arguments: call.function.arguments_value(),
                 })
             }
             _ => None,
@@ -208,22 +210,12 @@ pub(super) fn pending_interrupt_call(
 }
 
 pub(super) fn tool_result_message(call: &PendingToolCall, output: String) -> Message {
-    Message::User {
-        content: OneOrMany::one(if let Some(call_id) = call.call_id.clone() {
-            UserContent::tool_result_with_call_id(
-                call.id.clone(),
-                call_id,
-                OneOrMany::one(ToolResultContent::text(output)),
-            )
-        } else {
-            UserContent::tool_result(
-                call.id.clone(),
-                OneOrMany::one(ToolResultContent::text(output)),
-            )
-        }),
-    }
+    Message::tool_result(
+        call.identity.clone(),
+        rig::message::ToolName::new(call.name.clone()).expect("recorded tool name is nonempty"),
+        output,
+    )
 }
-
 pub(super) fn messages_match(a: &Message, b: &Message) -> bool {
     serde_json::to_value(to_serializable(a)).ok() == serde_json::to_value(to_serializable(b)).ok()
 }
@@ -528,7 +520,7 @@ pub(super) async fn compact_conversation(
         .tool_server
         .lock()
         .await
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap_or_default();
     let (history, was_compacted, was_cancelled, compaction_error) = compact_history_middleware(
@@ -838,19 +830,13 @@ pub(super) async fn build_user_prompt(
             UserMessageContext::Quote { .. } => {}
         }
     }
-    content.push(UserContent::Text(Text {
-        text: text.to_string(),
-        additional_params: None,
-    }));
+    content.push(UserContent::Text(Text::new(text.to_string())));
     durable_content.push(SerializableContent::Text {
         text: text.to_string(),
     });
 
     if let Some(drafts_context) = load_mentioned_drafts_context(runtime, text, workspace).await {
-        content.push(UserContent::Text(Text {
-            text: drafts_context.clone(),
-            additional_params: None,
-        }));
+        content.push(UserContent::Text(Text::new(drafts_context.clone())));
         durable_content.push(SerializableContent::Text {
             text: drafts_context,
         });
@@ -913,10 +899,9 @@ pub(super) async fn build_user_prompt(
                 .store_attachment_blob(bytes.clone(), mime_type)
                 .await
                 .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
-            content.push(UserContent::Text(Text {
-                text: format!("Image attachment: {name}"),
-                additional_params: None,
-            }));
+            content.push(UserContent::Text(Text::new(format!(
+                "Image attachment: {name}"
+            ))));
             durable_content.push(SerializableContent::Text {
                 text: format!("Image attachment: {name}"),
             });
@@ -950,10 +935,9 @@ pub(super) async fn build_user_prompt(
                 .store_attachment_blob(bytes.clone(), mime_type)
                 .await
                 .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
-            content.push(UserContent::Text(Text {
-                text: format!("PDF attachment: {name}"),
-                additional_params: None,
-            }));
+            content.push(UserContent::Text(Text::new(format!(
+                "PDF attachment: {name}"
+            ))));
             durable_content.push(SerializableContent::Text {
                 text: format!("PDF attachment: {name}"),
             });
@@ -1010,16 +994,18 @@ pub(super) async fn build_user_prompt(
             .store_attachment_blob(bytes.clone(), mime_type)
             .await
             .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
-        content.push(UserContent::Text(Text {
-            text: format!("Document attachment: {name}"),
-            additional_params: None,
-        }));
+        content.push(UserContent::Text(Text::new(format!(
+            "Document attachment: {name}"
+        ))));
         durable_content.push(SerializableContent::Text {
             text: format!("Document attachment: {name}"),
         });
         // Both Anthropic and OpenAI-compatible chat endpoints accept these as
         // plain-text document blocks; the filename marker preserves the format.
-        content.push(UserContent::document(body, Some(DocumentMediaType::TXT)));
+        content.push(UserContent::document_text(
+            body,
+            Some(DocumentMediaType::TXT),
+        ));
         durable_content.push(SerializableContent::Attachment {
             blob_id,
             name,
@@ -1031,7 +1017,7 @@ pub(super) async fn build_user_prompt(
 
     Ok(BuiltUserPrompt {
         provider_message: Message::User {
-            content: OneOrMany::many(content).map_err(|e| e.to_string())?,
+            content: (content).into_iter().collect::<Vec<_>>(),
         },
         durable_message: SerializableMessage::User {
             content: durable_content,
@@ -1170,7 +1156,7 @@ mod draft_mention_tests {
     use crate::checkpoint::{messages_for_provider_from_serializable, to_serializable};
     use rig::completion::Message;
     use rig::message::{AssistantContent, Text, UserContent};
-    use rig::OneOrMany;
+
     use std::{collections::HashMap, sync::Arc};
 
     #[test]
@@ -1280,12 +1266,14 @@ mod draft_mention_tests {
     fn stale_approval_id_cannot_resolve_another_pending_tool() {
         let pending = vec![
             PendingToolCall {
+                identity: rig::message::CallId::from_wire("call-1"),
                 id: "call-1".into(),
                 call_id: None,
                 name: "read_file".into(),
                 arguments: serde_json::json!({}),
             },
             PendingToolCall {
+                identity: rig::message::CallId::from_wire("call-2"),
                 id: "call-2".into(),
                 call_id: None,
                 name: "read_file".into(),
@@ -1305,6 +1293,7 @@ mod draft_mention_tests {
     #[test]
     fn generated_ask_user_id_keeps_legacy_latest_call_fallback() {
         let pending = vec![PendingToolCall {
+            identity: rig::message::CallId::from_wire("provider-call"),
             id: "provider-call".into(),
             call_id: None,
             name: "ask_user".into(),
@@ -1334,24 +1323,20 @@ mod draft_mention_tests {
 
     #[test]
     fn pre_compaction_tool_call_is_not_resolved_for_a_new_provider_request() {
-        let tool_call = Message::Assistant {
-            id: None,
-            content: OneOrMany::one(AssistantContent::ToolCall(rig::message::ToolCall {
-                id: "call-before-compaction".into(),
-                call_id: None,
-                function: rig::message::ToolFunction {
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({ "url": "https://example.com" }),
-                },
-                signature: None,
-                additional_params: None,
-            })),
-        };
+        let tool_call = Message::Assistant(rig::message::AssistantMessage::new(vec![
+            AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
+                "call-before-compaction",
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new("read_file").unwrap(),
+                    serde_json::json!({ "url": "https://example.com" }),
+                ),
+            )),
+        ]));
         let summary = Message::System {
             content: "Base prompt\n\n## Compacted Conversation Context\n\nsummary".into(),
         };
         let replay = Message::User {
-            content: OneOrMany::one(UserContent::Text(Text::new("latest request"))),
+            content: vec![UserContent::Text(Text::new("latest request"))],
         };
         let stored = vec![tool_call, summary, replay]
             .iter()

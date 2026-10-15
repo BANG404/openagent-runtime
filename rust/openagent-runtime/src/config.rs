@@ -80,27 +80,28 @@ impl ReasoningEffort {
 }
 
 impl AgentConfig {
-    /// Rig carries provider-specific fields through `additional_params`.
-    /// ChatGPT OAuth uses the Responses API's nested `reasoning.effort`; models
-    /// explicitly marked as supporting reasoning effort use the conventional
-    /// OpenAI-compatible top-level `reasoning_effort` field.
-    pub fn reasoning_additional_params(&self) -> Option<serde_json::Value> {
-        (self.provider == "chatgpt" || self.supports_reasoning_effort)
-            .then_some(self.reasoning_effort)
-            .flatten()
-            .map(|effort| {
-                if self.provider == "chatgpt"
-                    || (self.provider == "openai"
-                        && self.openai_api_mode == OpenAiApiMode::Responses)
-                {
-                    serde_json::json!({ "reasoning": { "effort": effort.as_str() } })
-                } else {
-                    serde_json::json!({ "reasoning_effort": effort.as_str() })
-                }
-            })
+    /// Keep model-independent generation settings typed; Rig's selected wire
+    /// renders the correct provider dialect and rejects unsupported settings.
+    pub fn generation_options(&self) -> rig::completion::GenerationOptions {
+        use rig::completion::{CacheRetention, Effort, GenerationOptions};
+        let mut options = GenerationOptions::new();
+        if self.provider == "anthropic" {
+            options = options.cache(CacheRetention::Short);
+        }
+        if self.provider == "chatgpt" || self.supports_reasoning_effort {
+            if let Some(effort) = self.reasoning_effort {
+                options = options.reasoning(match effort {
+                    ReasoningEffort::Low => Effort::Low,
+                    ReasoningEffort::Medium => Effort::Medium,
+                    ReasoningEffort::High => Effort::High,
+                    ReasoningEffort::Xhigh => Effort::XHigh,
+                    ReasoningEffort::Max => Effort::Max,
+                });
+            }
+        }
+        options
     }
 }
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ProviderConfig {
     pub id: String,
@@ -1807,25 +1808,28 @@ prompt = "legacy"
             supports_vision: false,
         };
 
-        assert_eq!(
-            agent.reasoning_additional_params(),
-            Some(serde_json::json!({ "reasoning": { "effort": "xhigh" } }))
-        );
+        let expected =
+            rig::completion::GenerationOptions::new().reasoning(rig::completion::Effort::XHigh);
+        assert_eq!(agent.generation_options(), expected);
         agent.provider = "openai".into();
         agent.supports_reasoning_effort = false;
-        assert_eq!(agent.reasoning_additional_params(), None);
+        assert_eq!(
+            agent.generation_options(),
+            rig::completion::GenerationOptions::new()
+        );
 
         agent.supports_reasoning_effort = true;
-        assert_eq!(
-            agent.reasoning_additional_params(),
-            Some(serde_json::json!({ "reasoning": { "effort": "xhigh" } }))
-        );
+        assert_eq!(agent.generation_options(), expected);
 
         agent.openai_api_mode = OpenAiApiMode::ChatCompletions;
-        assert_eq!(
-            agent.reasoning_additional_params(),
-            Some(serde_json::json!({ "reasoning_effort": "xhigh" }))
-        );
+        let request =
+            rig::completion::CompletionRequest::new("hello").options(agent.generation_options());
+        let client = rig::providers::openai::OpenAIConfig::new("test-key").client();
+        let responses =
+            crate::model_fixture::encoded_body(&client.responses("gpt-5.6").wire, request.clone());
+        let chat = crate::model_fixture::encoded_body(&client.chat("gpt-5.6").wire, request);
+        assert_eq!(responses["reasoning"]["effort"], "xhigh");
+        assert_eq!(chat["reasoning_effort"], "xhigh");
     }
 
     #[test]

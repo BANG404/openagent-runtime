@@ -616,6 +616,7 @@ fn build_context_compaction_seed(threshold_tokens: usize, pending_text: &str) ->
     let assistant_chars = total_random_chars - user_chars;
     let now = now_millis();
     let make_message = |role: &str, text: String| CheckpointMessage {
+        provider_state: None,
         id: uuid::Uuid::new_v4().to_string(),
         role: role.to_string(),
         content: vec![SerializableContent::Text { text }],
@@ -1479,6 +1480,7 @@ mod tests {
     #[test]
     fn compaction_diagnosis_counts_legacy_and_inline_user_boundaries() {
         let tagged = |role: &str, text: &str| CheckpointMessage {
+            provider_state: None,
             id: uuid::Uuid::new_v4().to_string(),
             role: role.to_string(),
             content: vec![SerializableContent::Text {
@@ -1513,6 +1515,7 @@ mod tests {
     fn pending_tool_call_has_a_safe_approval_payload() {
         let snapshot = CheckpointData {
             messages: vec![CheckpointMessage {
+                provider_state: None,
                 id: "assistant".to_string(),
                 role: "assistant".to_string(),
                 content: vec![SerializableContent::ToolUse {
@@ -1552,6 +1555,7 @@ mod tests {
     fn pending_mermaid_call_is_frontend_interrupt_not_approval() {
         let snapshot = CheckpointData {
             messages: vec![CheckpointMessage {
+                provider_state: None,
                 id: "assistant".to_string(),
                 role: "assistant".to_string(),
                 content: vec![SerializableContent::ToolUse {

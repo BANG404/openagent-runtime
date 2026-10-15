@@ -1180,11 +1180,11 @@ where
 {
     let prompt = prompt.into();
     with_active_completion_model!(agent_config, None::<crate::RuntimeEventEmitter>, |model| {
-        crate::structured_output::extract_validated::<_, T>(
+        crate::structured_output::extract_validated::<T>(
             model,
             preamble,
             prompt.clone(),
-            agent_config.reasoning_additional_params(),
+            agent_config.generation_options(),
             &validate,
         )
         .await
@@ -1484,7 +1484,7 @@ where
         + 'static,
 {
     let tools = serde_json::to_string_pretty(&vec![rig::completion::ToolDefinition {
-        name: "submit".to_string(),
+        name: rig::message::ToolName::new("submit").expect("static tool name"),
         description: "Submit the structured data you extracted from the provided text.".to_string(),
         parameters: serde_json::to_value(schemars::schema_for!(T))
             .map_err(|error| error.to_string())?,
@@ -1577,12 +1577,13 @@ pub(crate) async fn run_flash_benchmark_task(
             .into_iter()
             .map(|message| match message.role {
                 BenchmarkMessageRole::User => Message::User {
-                    content: OneOrMany::one(UserContent::Text(Text::new(message.text))),
+                    content: vec![UserContent::Text(Text::new(message.text))],
                 },
-                BenchmarkMessageRole::Assistant => Message::Assistant {
-                    id: None,
-                    content: OneOrMany::one(AssistantContent::Text(Text::new(message.text))),
-                },
+                BenchmarkMessageRole::Assistant => {
+                    Message::Assistant(rig::message::AssistantMessage::new(vec![
+                        AssistantContent::Text(Text::new(message.text)),
+                    ]))
+                }
             })
             .collect()
     }
@@ -3268,21 +3269,14 @@ mod local_test_model_tests {
 
     fn user(text: &str) -> Message {
         Message::User {
-            content: OneOrMany::one(UserContent::Text(Text {
-                text: text.to_string(),
-                additional_params: None,
-            })),
+            content: vec![UserContent::Text(Text::new(text.to_string()))],
         }
     }
 
     fn assistant(text: &str) -> Message {
-        Message::Assistant {
-            id: None,
-            content: OneOrMany::one(AssistantContent::Text(Text {
-                text: text.to_string(),
-                additional_params: None,
-            })),
-        }
+        Message::Assistant(rig::message::AssistantMessage::new(vec![
+            AssistantContent::Text(Text::new(text.to_string())),
+        ]))
     }
 
     #[tokio::test]

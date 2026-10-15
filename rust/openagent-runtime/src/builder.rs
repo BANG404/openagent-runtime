@@ -342,7 +342,7 @@ mod tests {
             .tool_server
             .lock()
             .await
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .expect("tool definitions")
             .is_empty());

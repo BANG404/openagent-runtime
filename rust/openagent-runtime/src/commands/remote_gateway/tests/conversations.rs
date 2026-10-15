@@ -57,6 +57,7 @@ fn fork_validation_uses_the_renderable_parent_after_recovery_nodes_are_collapsed
         },
         data: CheckpointData {
             messages: vec![CheckpointMessage {
+                provider_state: None,
                 id: "edited-message".into(),
                 role: "user".into(),
                 content: Vec::new(),

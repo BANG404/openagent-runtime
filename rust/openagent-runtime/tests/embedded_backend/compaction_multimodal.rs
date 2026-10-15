@@ -15,13 +15,14 @@ struct MultimodalCompactionModel {
     block_flash: bool,
 }
 
-#[model_backend]
-impl ModelBackend for MultimodalCompactionModel {
+fixture_model_backend!(MultimodalCompactionModel);
+#[fixture_backend]
+impl FixtureBackend for MultimodalCompactionModel {
     async fn completion(
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         assert_eq!(request.tools.len(), 1);
         assert_eq!(request.tools[0].name, "submit");
         self.flash.lock().await.push((model.into(), request));
@@ -30,17 +31,20 @@ impl ModelBackend for MultimodalCompactionModel {
             futures::future::pending::<()>().await;
         }
         if self.fail_primary && model == "vision-flash" {
-            return Err(ModelError::ProviderError(
+            return Err(ModelError::Provider(
                 "temporary vision provider failure".into(),
             ));
         }
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
-                "summary".into(),
-                ToolFunction::new("submit".into(), serde_json::json!({"summary": SUMMARY})),
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::ToolCall(ToolCall::from_wire(
+                "summary".to_string(),
+                ToolFunction::new(
+                    rig::message::ToolName::new("submit").unwrap(),
+                    serde_json::json!({"summary": SUMMARY}),
+                ),
             ))),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({})),
             message_id: None,
         })
     }
@@ -49,7 +53,7 @@ impl ModelBackend for MultimodalCompactionModel {
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         assert_eq!(model, "host-model");
         assert!(request.tools.iter().all(|tool| tool.name != "submit"));
         let mut requests = self.chat.lock().await;
@@ -58,16 +62,16 @@ impl ModelBackend for MultimodalCompactionModel {
         drop(requests);
         let mut usage = openagent_runtime::model::ModelUsage::new();
         if measured {
-            usage.input_tokens = 120_000;
-            usage.output_tokens = 100;
-            usage.total_tokens = 120_100;
+            usage.input_tokens = Some(120_000);
+            usage.output_tokens = Some(100);
+            usage.total_tokens = Some(120_100);
         }
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter([
-                Ok(ModelStreamChoice::Message(
+                Ok(FixtureStreamChoice::Message(
                     "image inspection completed".into(),
                 )),
-                Ok(ModelStreamChoice::FinalResponse(ModelResponse::new(
+                Ok(FixtureStreamChoice::FinalResponse(FixtureResponse::new(
                     serde_json::json!({}),
                     usage,
                 ))),

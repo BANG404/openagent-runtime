@@ -19,12 +19,8 @@ impl AgentHook for ChatLifecycleHook {
     async fn on_tool_call_delta(
         &self,
         _ctx: &rig::agent::HookContext,
-        event: ToolCallDelta<'_>,
+        _event: ToolCallDelta<'_>,
     ) -> ObservationAction {
-        self.streamed_tool_call_ids.lock().await.insert(
-            event.internal_call_id.to_string(),
-            event.tool_call_id.to_string(),
-        );
         ObservationAction::continue_run()
     }
 
@@ -47,7 +43,7 @@ impl AgentHook for ChatLifecycleHook {
     ) -> ModelTurnAction {
         let config = self.config.lock().await.clone();
         let input_tokens = crate::checkpoint::input_context_tokens(event.usage);
-        let active_tokens = input_tokens.saturating_add(event.usage.output_tokens);
+        let active_tokens = input_tokens.saturating_add(event.usage.output_tokens.unwrap_or(0));
         let should_compact = config.context_compaction_enabled
             && input_tokens > 0
             && self.context_request_compactable.load(Ordering::SeqCst)
@@ -59,11 +55,13 @@ impl AgentHook for ChatLifecycleHook {
         // Publish the provider's per-request usage before tool execution or a
         // follow-up model round. The desktop composer uses this event for its
         // live context indicator; the full trace remains Inspector-only.
-        if event.usage.has_values() {
-            self.context_usage.lock().await.observe(
-                usize::try_from(crate::checkpoint::input_context_tokens(event.usage))
-                    .unwrap_or(usize::MAX),
-            );
+        if event.usage.is_reported() {
+            if let Some(input) = event.usage.input_tokens {
+                self.context_usage
+                    .lock()
+                    .await
+                    .observe(usize::try_from(input).unwrap_or(usize::MAX));
+            }
             self.events
                 .emit(
                     "chat-model-usage",
@@ -86,8 +84,8 @@ impl AgentHook for ChatLifecycleHook {
                     return None;
                 };
                 Some(crate::tool_approval::ApprovalCall {
-                    id: call.id.clone(),
-                    tool_name: call.function.name.clone(),
+                    id: call.id.to_string(),
+                    tool_name: call.function.name.to_string(),
                     args: serde_json::to_string(&call.function.arguments)
                         .unwrap_or_else(|_| "{}".to_string()),
                 })
@@ -96,7 +94,7 @@ impl AgentHook for ChatLifecycleHook {
         let has_tool_calls = !calls.is_empty();
         if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
             let definitions = match self.tool_server_handle.as_ref() {
-                Some(server) => server.get_tool_defs(None).await.unwrap_or_default(),
+                Some(server) => server.tool_defs(None).await.unwrap_or_default(),
                 None => Vec::new(),
             };
             calls.retain(|call| {
@@ -110,9 +108,9 @@ impl AgentHook for ChatLifecycleHook {
         }
         if config.approval_mode == ApprovalMode::Auto && calls.len() >= 2 {
             let Some(decisions) = self
-                .wait_for_tool_approval(crate::tool_approval::classify_batch_with_flash(
+                .wait_for_tool_approval(Box::pin(crate::tool_approval::classify_batch_with_flash(
                     &config, &calls,
-                ))
+                )))
                 .await
             else {
                 return ModelTurnAction::stop(
@@ -171,10 +169,11 @@ impl AgentHook for ChatLifecycleHook {
         _ctx: &rig::agent::HookContext,
         event: &rig::agent::InvalidToolCallContext,
     ) -> Option<rig::agent::InvalidToolCallAction> {
+        let call_id = event.tool_call_id.as_ref().map(ToString::to_string);
         let call = super::unavailable_tools::rejected_tool_call(
             &event.chat_history,
             &event.tool_name,
-            event.tool_call_id.as_deref(),
+            call_id.as_deref(),
             event.args.as_deref(),
         );
         if let Some(reason) = super::tool_validation::rejected_tool_protocol_error(
@@ -188,8 +187,8 @@ impl AgentHook for ChatLifecycleHook {
         }
         self.recover_unavailable_tool_call(
             &event.tool_name,
-            event.tool_call_id.as_deref(),
-            event.internal_call_id.as_deref(),
+            call_id.as_deref(),
+            call_id.as_deref(),
             event.args.as_deref(),
             &event.available_tools,
             &event.allowed_tools,
@@ -198,13 +197,20 @@ impl AgentHook for ChatLifecycleHook {
         .await
     }
 
-    async fn on_tool_call(
+    async fn on_dispatch(
         &self,
         ctx: &rig::agent::HookContext,
-        event: ToolCall<'_>,
-    ) -> ToolCallAction {
-        if let Some(error) = self.tool_argument_error(event.tool_name, event.args).await {
-            return ToolCallAction::skip(error);
+        event: DispatchEvent<'_>,
+    ) -> DispatchAction {
+        let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
+            return DispatchAction::proceed();
+        };
+        let call_id = event
+            .call_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| event.id.to_string());
+        if let Some(error) = self.tool_argument_error(tool_name, args).await {
+            return DispatchAction::skip(error);
         }
         self.note_dispatched_tool_call();
         let run_id = ctx.run_id().to_string();
@@ -221,9 +227,9 @@ impl AgentHook for ChatLifecycleHook {
                     run_id: &run_id,
                     turn: ctx.turn(),
                     phase: None,
-                    tool_name: Some(event.tool_name),
-                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
-                    tool_input: serde_json::from_str(event.args).ok(),
+                    tool_name: Some(tool_name),
+                    tool_use_id: Some(call_id.as_str()),
+                    tool_input: serde_json::from_str(args).ok(),
                     tool_response: None,
                     model_observation: None,
                     model_request_id: None,
@@ -235,7 +241,7 @@ impl AgentHook for ChatLifecycleHook {
             self.pending_pre_tool_context
                 .lock()
                 .await
-                .insert(event.internal_call_id.to_string(), messages);
+                .insert(call_id.as_str().to_string(), messages);
         }
         let context = self
             .run_automation_invocation(
@@ -250,9 +256,9 @@ impl AgentHook for ChatLifecycleHook {
                     run_id: &run_id,
                     turn: ctx.turn(),
                     phase: None,
-                    tool_name: Some(event.tool_name),
-                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
-                    tool_input: serde_json::from_str(event.args).ok(),
+                    tool_name: Some(tool_name),
+                    tool_use_id: Some(call_id.as_str()),
+                    tool_input: serde_json::from_str(args).ok(),
                     tool_response: None,
                     model_observation: None,
                     model_request_id: None,
@@ -264,17 +270,11 @@ impl AgentHook for ChatLifecycleHook {
             self.pending_pre_tool_context
                 .lock()
                 .await
-                .entry(event.internal_call_id.to_string())
+                .entry(call_id.as_str().to_string())
                 .or_default()
                 .extend(permission_context);
         }
-        let streamed_tool_call_id = self
-            .streamed_tool_call_ids
-            .lock()
-            .await
-            .get(event.internal_call_id)
-            .cloned();
-        let cached_id = event.tool_call_id.or(streamed_tool_call_id.as_deref());
+        let cached_id = Some(call_id.as_str());
         let cached_decision = if let Some(id) = cached_id {
             self.batch_approval_decisions.lock().await.remove(id)
         } else {
@@ -284,74 +284,33 @@ impl AgentHook for ChatLifecycleHook {
             Some(decision)
         } else {
             let config = self.config.lock().await.clone();
-            self.wait_for_tool_approval(crate::tool_approval::classify(
-                &config,
-                event.tool_name,
-                event.args,
-            ))
-            .await
+            self.wait_for_tool_approval(crate::tool_approval::classify(&config, tool_name, args))
+                .await
         };
         match decision {
-            None => ToolCallAction::skip(
+            None => DispatchAction::skip(
                 "Tool call did not run because the chat was cancelled during approval",
             ),
-            Some(crate::tool_approval::ApprovalDecision::Allow) => ToolCallAction::run(),
-            Some(crate::tool_approval::ApprovalDecision::Deny(reason)) => ToolCallAction::skip(
+            Some(crate::tool_approval::ApprovalDecision::Allow) => DispatchAction::proceed(),
+            Some(crate::tool_approval::ApprovalDecision::Deny(reason)) => DispatchAction::skip(
                 format!("Tool call denied because the tool approval task is disabled: {reason}"),
             ),
             Some(crate::tool_approval::ApprovalDecision::Require(reason)) => {
-                let claimed = self.approval_tool_call_ids_claimed.lock().await.clone();
-                let snapshot_tool_call_id = if streamed_tool_call_id.is_none() {
-                    if let Some(writer) = self.checkpoint_writer.as_ref() {
-                        let expected_args =
-                            serde_json::from_str::<serde_json::Value>(event.args).ok();
-                        writer
-                            .live_history()
-                            .await
-                            .iter()
-                            .rev()
-                            .find_map(|message| {
-                                let rig::completion::Message::Assistant { content, .. } = message
-                                else {
-                                    return None;
-                                };
-                                content.iter().find_map(|item| {
-                                    let rig::message::AssistantContent::ToolCall(call) = item
-                                    else {
-                                        return None;
-                                    };
-                                    (call.function.name == event.tool_name
-                                        && expected_args.as_ref() == Some(&call.function.arguments))
-                                    .then_some(call.id.clone())
-                                    .filter(|id| !claimed.contains(id))
-                                })
-                            })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let durable_tool_call_id = streamed_tool_call_id
-                    .as_deref()
-                    .or(snapshot_tool_call_id.as_deref())
-                    .or(event.tool_call_id);
-                if let Some(id) = durable_tool_call_id {
-                    self.approval_tool_call_ids_claimed
-                        .lock()
-                        .await
-                        .insert(id.to_string());
-                }
+                let durable_tool_call_id = Some(call_id.as_str());
+                self.approval_tool_call_ids_claimed
+                    .lock()
+                    .await
+                    .insert(call_id.clone());
                 crate::tool_approval::approval_interrupt(
                     &self.runtime_handle,
-                    event.tool_name,
+                    tool_name,
                     durable_tool_call_id,
-                    event.args,
+                    args,
                     &reason,
                 )
-                .map(ToolCallAction::skip)
+                .map(DispatchAction::skip)
                 .unwrap_or_else(|| {
-                    ToolCallAction::skip(format!(
+                    DispatchAction::skip(format!(
                         "Tool call requires approval but no interactive chat is available: {reason}"
                     ))
                 })
@@ -359,16 +318,30 @@ impl AgentHook for ChatLifecycleHook {
         }
     }
 
-    async fn on_tool_result(
+    async fn on_outcome(
         &self,
         ctx: &rig::agent::HookContext,
-        event: ToolResultEvent<'_>,
-    ) -> ToolResultAction {
+        event: OutcomeEvent<'_>,
+    ) -> OutcomeAction {
+        if let Some(response) = event.completion() {
+            if let Some(writer) = &self.checkpoint_writer {
+                writer.attach_provider_response(response).await;
+            }
+        }
+        let (Some(tool_name), Some(args), Some(result)) =
+            (event.tool_name(), event.tool_args(), event.tool_result())
+        else {
+            return OutcomeAction::proceed();
+        };
+        let call_id = event
+            .call_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| event.id.to_string());
         let mut messages = self
             .pending_pre_tool_context
             .lock()
             .await
-            .remove(event.internal_call_id)
+            .remove(call_id.as_str())
             .unwrap_or_default();
         let run_id = ctx.run_id().to_string();
         let context = self
@@ -384,10 +357,10 @@ impl AgentHook for ChatLifecycleHook {
                     run_id: &run_id,
                     turn: ctx.turn(),
                     phase: None,
-                    tool_name: Some(event.tool_name),
-                    tool_use_id: event.tool_call_id.or(Some(event.internal_call_id)),
-                    tool_input: serde_json::from_str(event.args).ok(),
-                    tool_response: Some(event.presentation.render()),
+                    tool_name: Some(tool_name),
+                    tool_use_id: Some(call_id.as_str()),
+                    tool_input: serde_json::from_str(args).ok(),
+                    tool_response: Some(result.output().render()),
                     model_observation: None,
                     model_request_id: None,
                 },
@@ -395,11 +368,14 @@ impl AgentHook for ChatLifecycleHook {
             .await;
         messages.extend(self.split_automation_context(context).await);
         if messages.is_empty() {
-            return ToolResultAction::keep();
+            return OutcomeAction::proceed();
         }
-        let mut content = event.presentation.as_content().clone();
+        let mut content = result.output().as_content().to_vec();
         content.push(rig::message::ToolResultContent::text(messages.join("\n\n")));
-        ToolResultAction::rewrite_output(ToolOutput::content(content))
+        match ToolOutput::content(content) {
+            Ok(output) => OutcomeAction::rewrite_tool_output(&event, output),
+            Err(error) => OutcomeAction::stop(format!("Invalid automation tool output: {error}")),
+        }
     }
 
     async fn on_completion_call(
@@ -453,14 +429,14 @@ impl AgentHook for ChatLifecycleHook {
             .collect::<Vec<_>>();
         let tool_defs = match self.tool_server_handle.as_ref() {
             Some(server) => server
-                .get_tool_defs(None)
+                .tool_defs(None)
                 .await
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|tool| {
                     self.active_tools
                         .as_ref()
-                        .is_none_or(|names| names.contains(&tool.name))
+                        .is_none_or(|names| names.iter().any(|name| name == tool.name.as_str()))
                 })
                 .collect(),
             None => Vec::new(),
@@ -643,11 +619,13 @@ impl AgentHook for ChatLifecycleHook {
                 .map(|tools| tools.to_vec())
                 .unwrap_or_default();
             let allow_view_image = names.iter().any(|name| name == "view_image");
-            if let Ok(definitions) = tool_server.get_tool_defs(None).await {
+            if let Ok(definitions) = tool_server.tool_defs(None).await {
                 crate::agent_plugins::extend_advertised_tool_names(
                     &config,
                     &mut names,
-                    definitions.into_iter().map(|definition| definition.name),
+                    definitions
+                        .into_iter()
+                        .map(|definition| definition.name.to_string()),
                     |name| !(name == "view_image" && !allow_view_image),
                 );
             }
@@ -658,6 +636,9 @@ impl AgentHook for ChatLifecycleHook {
         if let Some(active_tools) = active_tools {
             request_patch = request_patch.active_tools(active_tools);
             has_request_patch = true;
+        }
+        if let Some(writer) = &self.checkpoint_writer {
+            writer.begin_model_response().await;
         }
         if has_request_patch {
             return CompletionCallAction::patch(request_patch);
@@ -670,8 +651,8 @@ impl AgentHook for ChatLifecycleHook {
             kind,
             StepEventKind::CompletionCall
                 | StepEventKind::ModelTurnFinished
-                | StepEventKind::ToolCall
-                | StepEventKind::ToolResult
+                | StepEventKind::ToolDispatch
+                | StepEventKind::CompletionDispatch
                 | StepEventKind::ToolCallDelta
                 | StepEventKind::TextDelta
         )

@@ -1,10 +1,10 @@
 use openagent_runtime::checkpoint::{checkpoint_agent_messages, CheckpointPhase};
 use openagent_runtime::config::{ApprovalMode, Config, DefaultModelBinding, ProviderConfig};
 use openagent_runtime::conversation_memory::ConversationMemory;
-use openagent_runtime::model::{
-    model_backend, ModelAssistantContent, ModelBackend, ModelCompletionResponse, ModelContent,
-    ModelError, ModelRequest, ModelResponse, ModelStreamChoice, ModelStreamResponse, ModelToolCall,
-};
+#[path = "support/model.rs"]
+mod model_fixture;
+use model_fixture::*;
+use openagent_runtime::model::{ModelAssistantContent, ModelBackend, ModelError, ModelRequest};
 use openagent_runtime::{
     AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, ResumeInterruptRequest,
     RuntimeTool, RuntimeToolContext, RuntimeToolRegistry, SubmissionOutcome,
@@ -38,17 +38,18 @@ struct TerminalWakeModel {
     requests: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
-#[model_backend]
-impl ModelBackend for TerminalWakeModel {
+fixture_model_backend!(TerminalWakeModel);
+#[fixture_backend]
+impl FixtureBackend for TerminalWakeModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::text("wake completed")),
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::text("wake completed")),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({})),
             message_id: None,
         })
     }
@@ -56,16 +57,16 @@ impl ModelBackend for TerminalWakeModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         self.requests
             .lock()
             .await
             .push(serde_json::to_string(&request.chat_history).unwrap());
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter([
-                Ok(ModelStreamChoice::Message("wake completed".into())),
-                Ok(ModelStreamChoice::FinalResponse(
-                    ModelResponse::without_usage(serde_json::json!({})),
+                Ok(FixtureStreamChoice::Message("wake completed".into())),
+                Ok(FixtureStreamChoice::FinalResponse(
+                    FixtureResponse::without_usage(serde_json::json!({})),
                 )),
             ]),
         )))
@@ -299,18 +300,19 @@ impl RuntimeTool for HostEchoTool {
     }
 }
 
-#[model_backend]
-impl ModelBackend for HostModel {
+fixture_model_backend!(HostModel);
+#[fixture_backend]
+impl FixtureBackend for HostModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::text("embedded completion")),
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::text("embedded completion")),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({"host": true})),
             message_id: None,
         })
     }
@@ -319,7 +321,7 @@ impl ModelBackend for HostModel {
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
         assert_eq!(model, "host-model");
         assert_eq!(request.model.as_deref(), Some("host-model"));
@@ -327,10 +329,10 @@ impl ModelBackend for HostModel {
             request.tools.iter().any(|tool| tool.name == "host_echo"),
             "host tool registry should be projected to the model"
         );
-        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let response = FixtureResponse::without_usage(serde_json::json!({"host": true}));
         let choices = if request_number == 0 {
             vec![
-                Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                     id: "provider-call-1".to_string(),
                     internal_call_id: "runtime-call-1".to_string(),
                     call_id: None,
@@ -339,18 +341,18 @@ impl ModelBackend for HostModel {
                     signature: None,
                     additional_params: None,
                 })),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]
         } else {
             vec![
-                Ok(ModelStreamChoice::Message(
+                Ok(FixtureStreamChoice::Message(
                     "response from host backend".to_string(),
                 )),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]
         };
         let stream = futures::stream::iter(choices);
-        Ok(ModelStreamResponse::stream(Box::pin(stream)))
+        Ok(FixtureStreamResponse::stream(Box::pin(stream)))
     }
 }
 
@@ -359,13 +361,14 @@ struct PerRequestRetryModel {
     requests: Arc<AtomicUsize>,
 }
 
-#[model_backend]
-impl ModelBackend for PerRequestRetryModel {
+fixture_model_backend!(PerRequestRetryModel);
+#[fixture_backend]
+impl FixtureBackend for PerRequestRetryModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("chat uses the streaming model path")
     }
 
@@ -373,18 +376,18 @@ impl ModelBackend for PerRequestRetryModel {
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
         if matches!(request_number, 0 | 2) {
-            return Err(ModelError::ProviderError(format!(
+            return Err(ModelError::Provider(format!(
                 "synthetic failure for request {request_number}"
             )));
         }
 
-        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let response = FixtureResponse::without_usage(serde_json::json!({"host": true}));
         let choices = if request_number == 1 {
             vec![
-                Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                     id: "provider-retry-call".to_string(),
                     internal_call_id: "runtime-retry-call".to_string(),
                     call_id: None,
@@ -393,17 +396,17 @@ impl ModelBackend for PerRequestRetryModel {
                     signature: None,
                     additional_params: None,
                 })),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]
         } else {
             vec![
-                Ok(ModelStreamChoice::Message(
+                Ok(FixtureStreamChoice::Message(
                     "completed after per-request retries".to_string(),
                 )),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]
         };
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }
@@ -419,13 +422,14 @@ struct ContextRecoveryModel {
     reject_first_summary: bool,
 }
 
-#[model_backend]
-impl ModelBackend for ContextRecoveryModel {
+fixture_model_backend!(ContextRecoveryModel);
+#[fixture_backend]
+impl FixtureBackend for ContextRecoveryModel {
     async fn completion(
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         assert_eq!(model, "host-flash");
         assert_eq!(request.tools.len(), 1);
         assert_eq!(request.tools[0].name, "submit");
@@ -435,18 +439,18 @@ impl ModelBackend for ContextRecoveryModel {
         } else {
             "## Current progress\n- Recover the request.\n\n## Key decisions\n- Compact once.\n\n## Constraints and user preferences\n- Preserve the prompt.\n\n## Next steps\n- Finish.".to_string()
         };
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::ToolCall(ToolCall::from_wire(
                 "context-recovery-summary".to_string(),
                 ToolFunction::new(
-                    "submit".to_string(),
+                    rig::message::ToolName::new("submit").unwrap(),
                     serde_json::json!({
                         "summary": summary
                     }),
                 ),
             ))),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({"host": true})),
             message_id: None,
         })
     }
@@ -455,19 +459,19 @@ impl ModelBackend for ContextRecoveryModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         assert!(request.tools.iter().all(|tool| tool.name != "submit"));
         let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
         if self.fail_first && request_number == 0 {
-            return Err(ModelError::ProviderError(
+            return Err(ModelError::Provider(
                 "Context size has been exceeded.".to_string(),
             ));
         }
         let mut usage = openagent_runtime::model::ModelUsage::new();
         if self.large_first_usage && request_number == 0 {
-            usage.input_tokens = 120_000;
-            usage.output_tokens = 100;
-            usage.total_tokens = 120_100;
+            usage.input_tokens = Some(120_000);
+            usage.output_tokens = Some(100);
+            usage.total_tokens = Some(120_100);
         }
         if request_number == 0 {
             assert_eq!(
@@ -476,18 +480,18 @@ impl ModelBackend for ContextRecoveryModel {
                 "a user submission must reach the provider before automatic compaction"
             );
             if let Some((input, output)) = self.first_usage {
-                usage.input_tokens = input;
-                usage.output_tokens = output;
-                usage.total_tokens = input + output;
+                usage.input_tokens = Some(input);
+                usage.output_tokens = Some(output);
+                usage.total_tokens = Some(input + output);
             }
         }
-        let response = ModelResponse::new(serde_json::json!({"host": true}), usage);
-        Ok(ModelStreamResponse::stream(Box::pin(
+        let response = FixtureResponse::new(serde_json::json!({"host": true}), usage);
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(vec![
-                Ok(ModelStreamChoice::Message(
+                Ok(FixtureStreamChoice::Message(
                     "completed after context recovery".to_string(),
                 )),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]),
         )))
     }
@@ -1124,21 +1128,22 @@ struct BatchApprovalModel {
     approval_requests: Arc<AtomicUsize>,
 }
 
-#[model_backend]
-impl ModelBackend for BatchApprovalModel {
+fixture_model_backend!(BatchApprovalModel);
+#[fixture_backend]
+impl FixtureBackend for BatchApprovalModel {
     async fn completion(
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         assert_eq!(request.tools.len(), 1);
         assert_eq!(request.tools[0].name, "submit");
         self.approval_requests.fetch_add(1, Ordering::SeqCst);
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::ToolCall(ToolCall::new(
+        Ok(FixtureCompletionResponse {
+            choice: FixtureContent::one(ModelAssistantContent::ToolCall(ToolCall::from_wire(
                 "batch-approval-response".to_string(),
                 ToolFunction::new(
-                    "submit".to_string(),
+                    rig::message::ToolName::new("submit").unwrap(),
                     serde_json::json!({
                         "decisions": [
                             {"tool_call_id": "provider-call-1", "decision": "allow", "reason": "routine host operation"},
@@ -1149,7 +1154,7 @@ impl ModelBackend for BatchApprovalModel {
                 ),
             ))),
             usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::json!({"host": true})),
+            raw_response: FixtureResponse::without_usage(serde_json::json!({"host": true})),
             message_id: None,
         })
     }
@@ -1158,13 +1163,13 @@ impl ModelBackend for BatchApprovalModel {
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let request_number = self.stream_requests.fetch_add(1, Ordering::SeqCst);
-        let response = ModelResponse::without_usage(serde_json::json!({"host": true}));
+        let response = FixtureResponse::without_usage(serde_json::json!({"host": true}));
         let choices = if request_number == 0 {
             let mut choices = (1..=3)
                 .map(|index| {
-                    Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                    Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                         id: format!("provider-call-{index}"),
                         internal_call_id: format!("runtime-call-{index}"),
                         call_id: None,
@@ -1175,15 +1180,15 @@ impl ModelBackend for BatchApprovalModel {
                     }))
                 })
                 .collect::<Vec<_>>();
-            choices.push(Ok(ModelStreamChoice::FinalResponse(response)));
+            choices.push(Ok(FixtureStreamChoice::FinalResponse(response)));
             choices
         } else {
             vec![
-                Ok(ModelStreamChoice::Message("batch completed".to_string())),
-                Ok(ModelStreamChoice::FinalResponse(response)),
+                Ok(FixtureStreamChoice::Message("batch completed".to_string())),
+                Ok(FixtureStreamChoice::FinalResponse(response)),
             ]
         };
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }
@@ -1423,13 +1428,14 @@ struct ApprovalContinuationModel {
     release_continuation: Option<Arc<Notify>>,
 }
 
-#[model_backend]
-impl ModelBackend for ApprovalContinuationModel {
+fixture_model_backend!(ApprovalContinuationModel);
+#[fixture_backend]
+impl FixtureBackend for ApprovalContinuationModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("approval continuation uses streaming")
     }
 
@@ -1437,7 +1443,7 @@ impl ModelBackend for ApprovalContinuationModel {
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let request_number = self.requests.fetch_add(1, Ordering::SeqCst);
         if request_number == 1 {
             self.continuation_started.notify_one();
@@ -1446,19 +1452,19 @@ impl ModelBackend for ApprovalContinuationModel {
             }
         }
         let choice = if request_number < 2 {
-            ModelStreamChoice::ToolCall(ModelToolCall::new(
+            FixtureStreamChoice::ToolCall(FixtureToolCall::new(
                 format!("approval-call-{request_number}"),
                 "host_echo".to_string(),
                 serde_json::json!({"value": format!("round-{request_number}")}),
             ))
         } else {
-            ModelStreamChoice::Message("approval continuation completed".to_string())
+            FixtureStreamChoice::Message("approval continuation completed".to_string())
         };
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(vec![
                 Ok(choice),
-                Ok(ModelStreamChoice::FinalResponse(
-                    ModelResponse::without_usage(serde_json::json!({"host": true})),
+                Ok(FixtureStreamChoice::FinalResponse(
+                    FixtureResponse::without_usage(serde_json::json!({"host": true})),
                 )),
             ]),
         )))
@@ -1618,13 +1624,14 @@ struct PendingModel {
     streaming: Arc<Notify>,
 }
 
-#[model_backend]
-impl ModelBackend for PendingModel {
+fixture_model_backend!(PendingModel);
+#[fixture_backend]
+impl FixtureBackend for PendingModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("cancellation test uses streaming")
     }
 
@@ -1632,9 +1639,9 @@ impl ModelBackend for PendingModel {
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         self.streaming.notify_one();
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::pending(),
         )))
     }

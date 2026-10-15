@@ -3,8 +3,8 @@ use super::*;
 #[tokio::test]
 async fn builtin_proxy_preserves_strict_spawn_arguments_with_active_context() {
     let source = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "spawn_agent",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("spawn_agent").unwrap(),
             "Strict spawn argument probe",
             serde_json::json!({"type":"object"}),
             |_context, arguments| {
@@ -55,14 +55,14 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
     let config = Arc::new(Mutex::new(Config::default()));
     config.lock().await.language = "en".into();
     let source = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "relay_probe",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("relay_probe").unwrap(),
             "Probe plugin relay context",
             serde_json::json!({"type":"object"}),
             |_context, args| Box::pin(async move { Ok(ToolOutput::text(args.to_string())) }),
         ))
-        .dynamic_tool(DynamicTool::new(
-            "blocked_probe",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("blocked_probe").unwrap(),
             "Disabled fixture tool",
             serde_json::json!({"type":"object"}),
             |_context, _args| Box::pin(async { Ok(ToolOutput::text("blocked")) }),
@@ -92,7 +92,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         Some(&allowed),
     )
     .await;
-    assert_eq!(composed.get_tool_defs(None).await.unwrap().len(), 1);
+    assert_eq!(composed.tool_defs(None).await.unwrap().len(), 1);
     let loaded = composed
         .execute(
             "load_tool",
@@ -115,7 +115,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         &mounts,
     )
     .await;
-    let defs = restored.get_tool_defs(None).await.unwrap();
+    let defs = restored.tool_defs(None).await.unwrap();
     assert!(defs.iter().any(|tool| tool.name == "relay_probe"));
     assert!(!defs.iter().any(|tool| tool.name == "blocked_probe"));
     for language in ["en", "zh"] {
@@ -136,7 +136,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
         &mounts,
     )
     .await;
-    let defs = direct.get_tool_defs(None).await.unwrap();
+    let defs = direct.tool_defs(None).await.unwrap();
     assert_eq!(
         defs.iter()
             .filter(|tool| tool.name == "relay_probe")
@@ -155,8 +155,8 @@ async fn mcp_proxy_preserves_active_context_and_live_locale_for_direct_and_defer
     let config = Arc::new(Mutex::new(Config::default()));
     config.lock().await.language = "zh".into();
     let source = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "locale_probe",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("locale_probe").unwrap(),
             "Locale probe",
             serde_json::json!({
                 "type":"object", "additionalProperties": false,

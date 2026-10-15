@@ -34,7 +34,7 @@ pub async fn server_for_plugin_tool(
     for (server_id, source, lease) in sources {
         lease.ready().await?;
         let tools = source
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .map_err(|error| format!("plugin tool discovery failed: {error}"))?;
         if tools.iter().any(|tool| tool.name == tool_name) {

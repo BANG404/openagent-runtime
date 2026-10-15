@@ -1,10 +1,8 @@
 use super::*;
 use crate::checkpoint::{checkpoint_agent_messages, messages_from_checkpoint, CheckpointPhase};
 use crate::config::{ApprovalMode, DefaultModelBinding, ProviderConfig};
-use crate::model::{
-    model_backend, ModelBackend, ModelCompletionResponse, ModelError, ModelRequest, ModelResponse,
-    ModelStreamChoice, ModelStreamResponse, ModelToolCall,
-};
+use crate::model::{ModelBackend, ModelError, ModelRequest};
+use crate::model_fixture::*;
 use crate::{
     AgentInputRequest, CreateConversationRequest, OpenAgentRuntime, ResumeInterruptRequest,
 };
@@ -18,13 +16,14 @@ struct LoadApprovalModel {
     load_server: &'static str,
 }
 
-#[model_backend]
-impl ModelBackend for LoadApprovalModel {
+fixture_model_backend!(LoadApprovalModel);
+#[fixture_backend]
+impl FixtureBackend for LoadApprovalModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("approval fixture uses streaming")
     }
 
@@ -32,24 +31,19 @@ impl ModelBackend for LoadApprovalModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let round = self.requests.fetch_add(1, Ordering::SeqCst);
         // Exercise the actual Responses conversion, which rejects a missing
         // call_id on either a call or its result. Runtime metadata stays private.
-        for message in request.chat_history.iter() {
-            let items: Vec<rig::providers::openai::responses_api::InputItem> =
-                message.clone().try_into().expect("valid Responses history");
-            assert!(!serde_json::to_string(&items)
-                .unwrap()
-                .contains("\"load_tool\":{"));
-        }
+        let body = responses_body(request.clone());
+        assert!(!body.to_string().contains("\"load_tool\":{"));
         let loaded = request
             .tools
             .iter()
             .any(|tool| tool.name == "deferred_echo");
         assert_eq!(loaded, round > 0 && self.approve_load);
         let call = |id: &str, name: &str, arguments| {
-            ModelStreamChoice::ToolCall(ModelToolCall {
+            FixtureStreamChoice::ToolCall(FixtureToolCall {
                 id: format!("item-{id}"),
                 internal_call_id: format!("internal-{id}"),
                 call_id: Some(format!("call-{id}")),
@@ -74,13 +68,15 @@ impl ModelBackend for LoadApprovalModel {
         } else if round == 1 && self.approve_load {
             vec![call("echo", "deferred_echo", serde_json::json!({}))]
         } else {
-            vec![ModelStreamChoice::Message("approval load completed".into())]
+            vec![FixtureStreamChoice::Message(
+                "approval load completed".into(),
+            )]
         };
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices.into_iter().map(Ok).chain(std::iter::once(Ok(
-                ModelStreamChoice::FinalResponse(ModelResponse::without_usage(serde_json::json!(
-                    {}
-                ))),
+                FixtureStreamChoice::FinalResponse(FixtureResponse::without_usage(
+                    serde_json::json!({}),
+                )),
             )))),
         )))
     }
@@ -92,8 +88,8 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
     let executions = Arc::new(AtomicUsize::new(0));
     let deferred_executions = executions.clone();
     let source = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "deferred_echo",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("deferred_echo").unwrap(),
             "Deferred echo",
             serde_json::json!({"type":"object"}),
             move |_, _| {
@@ -106,8 +102,8 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
         ))
         .run();
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "base_echo",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("base_echo").unwrap(),
             "Base echo",
             serde_json::json!({"type":"object"}),
             |_, _| Box::pin(async { Ok(ToolOutput::text("base result")) }),
@@ -219,7 +215,7 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
             Duration::from_secs(5),
             facade.resume_interrupt(ResumeInterruptRequest {
                 conv_id: conv_id.into(),
-                interrupt_id: format!("item-{id}"),
+                interrupt_id: format!("call-{id}"),
                 response: serde_json::json!({"values":{"approved": id != "load" || approve_load}})
                     .to_string(),
                 branch_id: None,
@@ -241,11 +237,9 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
                 assert_eq!(mounts[0].tools, ["deferred_echo"]);
             }
         }
-        for message in messages_from_checkpoint(&snapshot.messages) {
-            let _: Vec<rig::providers::openai::responses_api::InputItem> = message
-                .try_into()
-                .expect("checkpoint retains Responses call identities");
-        }
+        let mut request = ModelRequest::new("continue");
+        request.chat_history = messages_from_checkpoint(&snapshot.messages);
+        responses_body(request);
     }
     let checkpoints = facade.renderable_checkpoints(conv_id.into()).await.unwrap();
     assert_eq!(

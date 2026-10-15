@@ -6,13 +6,14 @@ struct TerminalEnvironmentModel {
     approved: bool,
 }
 
-#[model_backend]
-impl ModelBackend for TerminalEnvironmentModel {
+fixture_model_backend!(TerminalEnvironmentModel);
+#[fixture_backend]
+impl FixtureBackend for TerminalEnvironmentModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("terminal fixture streams")
     }
 
@@ -20,7 +21,7 @@ impl ModelBackend for TerminalEnvironmentModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let round = self.requests.fetch_add(1, Ordering::SeqCst);
         let choice = if round == 0 {
             let command = if cfg!(windows) {
@@ -28,7 +29,7 @@ impl ModelBackend for TerminalEnvironmentModel {
             } else {
                 "printf ready > approval-ran.txt; printf '%s' \"$OPENAGENT_TERMINAL_FLOW_FIXTURE\""
             };
-            ModelStreamChoice::ToolCall(ModelToolCall::new(
+            FixtureStreamChoice::ToolCall(FixtureToolCall::new(
                 "terminal-environment-call".into(),
                 "exec_command".into(),
                 serde_json::json!({
@@ -48,13 +49,13 @@ impl ModelBackend for TerminalEnvironmentModel {
                 }),
                 "terminal result must reach the continuation"
             );
-            ModelStreamChoice::Message("terminal environment verified".into())
+            FixtureStreamChoice::Message("terminal environment verified".into())
         };
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter([
                 Ok(choice),
-                Ok(ModelStreamChoice::FinalResponse(
-                    ModelResponse::without_usage(serde_json::json!({"fixture": true})),
+                Ok(FixtureStreamChoice::FinalResponse(
+                    FixtureResponse::without_usage(serde_json::json!({"fixture": true})),
                 )),
             ]),
         )))

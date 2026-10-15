@@ -23,6 +23,7 @@ pub fn load_tool_metadata_from_result(text: &str) -> Option<crate::checkpoint::T
         return None;
     }
     Some(crate::checkpoint::ToolResultMeta {
+        is_error: false,
         image_attachments: Vec::new(),
         load_tool: Some(crate::checkpoint::ToolLoadMetadata {
             servers: result
@@ -76,30 +77,35 @@ pub(super) async fn mount_deferred_tools(
     requests: &[DeferredMountRequest],
 ) -> Vec<crate::checkpoint::ToolLoadServerMetadata> {
     let mut exposed = server
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|definition| definition.name)
+        .map(|definition| definition.name.to_string())
         .collect::<HashSet<_>>();
     let mut mounted = state.mounted.lock().await;
     let mut result = Vec::new();
 
     for request in requests {
-        let requested = request.tools.iter().collect::<HashSet<_>>();
+        let requested = request
+            .tools
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
         let mut server_tools = Vec::new();
         for tool in catalog.tools.iter().filter(|tool| {
             tool.server_id == request.server_id
                 && tool.lease.active()
                 && tool.mount_gate.active()
-                && (requested.is_empty() || requested.contains(&tool.definition.name))
+                && (requested.is_empty() || requested.contains(tool.definition.name.as_str()))
         }) {
             let key = format!("{}\0{}", tool.server_id, tool.definition.name);
-            let source_name = tool.definition.name.clone();
+            let source_name = tool.definition.name.to_string();
             let mounted_name = disambiguated_tool_name(&source_name, &tool.server_id, &exposed);
             if !mounted.contains(&key) {
                 let mut definition = tool.definition.clone();
-                definition.name = mounted_name.clone();
+                definition.name = rig::message::ToolName::new(mounted_name.clone())
+                    .expect("disambiguated tool name is nonempty");
                 if mounted_name != source_name {
                     definition.description = format!(
                         "MCP server `{}` tool `{}`. {}",
@@ -120,7 +126,7 @@ pub(super) async fn mount_deferred_tools(
                     },
                 ) {
                     Ok(dynamic_tool) => {
-                        server.add_dynamic_tool(dynamic_tool).await;
+                        server.add_dynamic_tool(dynamic_tool);
                         if let Some(ui_entry) =
                             tool.ui_tools.lock().await.get(&source_name).cloned()
                         {
@@ -250,7 +256,7 @@ pub(super) async fn build_deferred_catalog(
         let definitions = connection
             .tool_source
             .tool_server
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .unwrap_or_default();
         for definition in definitions {
@@ -258,7 +264,7 @@ pub(super) async fn build_deferred_catalog(
                 || connection
                     .tool_source
                     .disabled_tools
-                    .contains(&definition.name)
+                    .contains(definition.name.as_str())
             {
                 continue;
             }
@@ -293,8 +299,8 @@ pub(super) fn build_tool_load_tool(
     embedding_model: EmbeddingModel,
     state: ToolLoadState,
 ) -> DynamicTool {
-    DynamicTool::new(
-        TOOL_LOAD_NAME,
+    DynamicTool::new_with_context(
+        rig::message::ToolName::new(TOOL_LOAD_NAME).expect("static tool name"),
         "MCP capability loader. Describe the web search, webpage content, external data, or other connected MCP capability you need in natural language. Matching MCP server tools are mounted into the active tool set, and the result contains their exact names and schemas for direct use in subsequent requests.",
         load_schema(),
         move |context, arguments| {
@@ -370,7 +376,7 @@ pub(super) fn build_tool_load_tool(
                         .then_with(|| left_id.cmp(right_id))
                 });
 
-                let Some(server) = context.get::<ToolServerHandle>().cloned() else {
+                let Some(server) = context.scope::<ToolServerHandle>() else {
                     return Err(ToolExecutionError::new(
                         rig::tool::ToolErrorKind::Other,
                         "load tool server is not ready".to_string(),

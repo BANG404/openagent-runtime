@@ -74,6 +74,7 @@ impl PromptCheckpointWriter {
             })])
             .map_err(|error| error.to_string())?;
             snapshot.messages.push(CheckpointMessage {
+                provider_state: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 role: "assistant".to_string(),
                 content: Vec::new(),

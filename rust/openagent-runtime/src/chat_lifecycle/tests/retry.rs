@@ -28,6 +28,7 @@ async fn retry_request_sequence_tracks_requests_without_persistence() {
 
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: "next request".into(),
