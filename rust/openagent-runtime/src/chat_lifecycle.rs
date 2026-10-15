@@ -84,6 +84,10 @@ pub(crate) struct ChatLifecycleHook {
     plugin_roots: Option<crate::agent_plugins::AgentPluginRoots>,
     context_compaction_threshold: Arc<AtomicUsize>,
     context_usage: Arc<Mutex<crate::context_compaction::usage::ContextUsageTracker>>,
+    /// The completed provider response that requested compaction, consumed at
+    /// the next safe boundary after its tools/results or final text are saved.
+    response_compaction_turn: Arc<AtomicUsize>,
+    context_request_compactable: Arc<AtomicBool>,
     context_system_prompt: String,
     context_model_key: String,
     active_tools: Option<Arc<Vec<String>>>,

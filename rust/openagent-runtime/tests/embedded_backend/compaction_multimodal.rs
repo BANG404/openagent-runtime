@@ -53,11 +53,11 @@ impl ModelBackend for MultimodalCompactionModel {
         assert_eq!(model, "host-model");
         assert!(request.tools.iter().all(|tool| tool.name != "submit"));
         let mut requests = self.chat.lock().await;
-        let first = requests.is_empty();
+        let measured = requests.len() == 1;
         requests.push(request);
         drop(requests);
         let mut usage = openagent_runtime::model::ModelUsage::new();
-        if first {
+        if measured {
             usage.input_tokens = 120_000;
             usage.output_tokens = 100;
             usage.total_tokens = 120_100;

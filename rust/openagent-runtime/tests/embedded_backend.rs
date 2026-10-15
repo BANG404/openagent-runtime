@@ -20,6 +20,10 @@ use tokio::sync::Notify;
 mod compaction_multimodal;
 #[path = "embedded_backend/conversation_conditions.rs"]
 mod conversation_conditions;
+#[path = "embedded_backend/provider_compaction.rs"]
+mod provider_compaction;
+#[path = "embedded_backend/provider_tool_compaction.rs"]
+mod provider_tool_compaction;
 #[path = "embedded_backend/scheduled_hooks.rs"]
 mod scheduled_hooks;
 #[path = "embedded_backend/terminal_environment.rs"]
@@ -409,6 +413,7 @@ struct ContextRecoveryModel {
     compaction_requests: Arc<AtomicUsize>,
     fail_first: bool,
     large_first_usage: bool,
+    first_usage: Option<(u64, u64)>,
     reject_first_summary: bool,
 }
 
@@ -461,6 +466,18 @@ impl ModelBackend for ContextRecoveryModel {
             usage.input_tokens = 120_000;
             usage.output_tokens = 100;
             usage.total_tokens = 120_100;
+        }
+        if request_number == 0 {
+            assert_eq!(
+                self.compaction_requests.load(Ordering::SeqCst),
+                0,
+                "a user submission must reach the provider before automatic compaction"
+            );
+            if let Some((input, output)) = self.first_usage {
+                usage.input_tokens = input;
+                usage.output_tokens = output;
+                usage.total_tokens = input + output;
+            }
         }
         let response = ModelResponse::new(serde_json::json!({"host": true}), usage);
         Ok(ModelStreamResponse::stream(Box::pin(
@@ -1033,6 +1050,16 @@ async fn provider_usage_triggers_flash_compaction_and_retries_oversized_summary(
             SubmissionOutcome::RunCompleted
         );
         if text.starts_with("seed") {
+            assert_eq!(
+                streams.load(Ordering::SeqCst),
+                1,
+                "final compaction must not generate another Chat reply"
+            );
+            assert_eq!(
+                summaries.load(Ordering::SeqCst),
+                2,
+                "compact immediately after the completed provider response"
+            );
             let memory = runtime
                 .state()
                 .conversation_memory

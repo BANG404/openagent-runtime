@@ -381,7 +381,8 @@ Terminal startup, environment refresh, overrides and approval identity follow
   Registry reentry tests time the lock acquisition itself, excluding SQLite
   fixture setup and provider work from the deadlock deadline.
 - Before every distinct provider completion, persist the complete recovery
-  snapshot and evaluate compaction.
+  snapshot. Automatic threshold decisions come from the completed provider
+  response; consume them only after its content and tool results are durable.
 - Start projection at the newest compaction boundary. Combine consecutive
   trailing protocol `ToolResult` user messages only in the provider projection;
   keep each durable source message unchanged.
@@ -493,10 +494,10 @@ Terminal startup, environment refresh, overrides and approval identity follow
 
 ## Compaction
 
-Request accounting, provider calibration, window headroom and validated summary
+Provider usage, diagnostic calibration, window headroom and validated summary
 budgets follow [context budgets](references/context-budget.md).
 
-- The global context-compaction trigger defaults to 200,000 approximate tokens.
+- The global context-compaction trigger defaults to 200,000 provider-reported context tokens.
   Preserve an explicit user-configured global threshold, and let a per-model
   threshold override it for that model.
 - Estimate inline images with one bounded per-image token allowance. Exclude
@@ -509,8 +510,10 @@ budgets follow [context budgets](references/context-budget.md).
   goals and decisions to recent concrete implementation or verification, merge
   duplicates, and omit obsolete or merely chronological transcript detail.
 - A new compaction boundary is one tagged user message containing the compacted
-  context followed by the replayed prompt content and a final untrusted recent
-  checkpoint timeline. The timeline retains the configured number of newest
+  context and a final untrusted recent checkpoint timeline. In-flight recovery
+  includes the still-active prompt before that timeline; completed replies and
+  explicit /compact use summary-only boundaries without replaying answered input.
+  The timeline retains the configured number of newest
   user-text, tool-call, and assistant-text events, defaults to five, and excludes
   tool results, reasoning, UI-only records, and earlier compaction boundaries.
   Bound oversized individual event fields with an explicit truncation marker so
@@ -521,9 +524,9 @@ summary + tagged user replay` boundaries without emitting that shape again.
 - The combined boundary is a new application message with its own UUID.
   Preserve the replay's attachment references; never replace or deduplicate the
   original user message.
-- For preflight compaction, first persist `history + original prompt`; summarize
-  only the preceding provider history while using the pending prompt for token
-  budgeting. Then append and persist boundary + replay before streaming.
+- User submission does not evaluate automatic compaction thresholds. After a
+  completed final response exceeds the provider usage threshold, preserve the
+  response and append the summary boundary without generating another reply.
 - For in-flight compaction, first persist every observed stream item, then
   append and persist boundary + replay under the snapshot update lock before
   projecting the next request.

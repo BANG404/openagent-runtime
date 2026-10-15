@@ -740,7 +740,7 @@ macro_rules! stream_chat_agent_tracked {
                                 "",
                                 true,
                                 $context_compaction_threshold,
-                                $lifecycle_hook.compaction_reserved_tokens().await,
+                                $lifecycle_hook.compaction_reserved_tokens(true).await,
                                 Some($cancel.clone()),
                             ).await;
                             if compaction_was_cancelled {
@@ -1230,6 +1230,18 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     _ => {}
+                }
+            }
+            if !was_cancelled && stream_error.is_none() && interrupt.is_none() {
+                if let Some(turn) = $lifecycle_hook.take_response_compaction() {
+                    let (compacted, cancelled, error) = compact_completed_response(
+                        &runtime_events, $cid, $config, $fallback_agent, $system_prompt,
+                        $context_compaction_threshold, &$checkpoint_writer, &$lifecycle_hook,
+                        $cancel.clone(), turn,
+                    ).await?;
+                    was_runtime_compacted |= compacted;
+                    was_cancelled = cancelled;
+                    stream_error = error;
                 }
             }
             break;

@@ -45,6 +45,17 @@ impl AgentHook for ChatLifecycleHook {
         ctx: &rig::agent::HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
+        let config = self.config.lock().await.clone();
+        let input_tokens = crate::checkpoint::input_context_tokens(event.usage);
+        let active_tokens = input_tokens.saturating_add(event.usage.output_tokens);
+        let should_compact = config.context_compaction_enabled
+            && input_tokens > 0
+            && self.context_request_compactable.load(Ordering::SeqCst)
+            && active_tokens >= self.context_compaction_threshold.load(Ordering::SeqCst) as u64;
+        self.response_compaction_turn.store(
+            if should_compact { event.turn } else { 0 },
+            Ordering::SeqCst,
+        );
         // Publish the provider's per-request usage before tool execution or a
         // follow-up model round. The desktop composer uses this event for its
         // live context indicator; the full trace remains Inspector-only.
@@ -67,7 +78,6 @@ impl AgentHook for ChatLifecycleHook {
         if let Some(reason) = self.validate_model_tool_calls(event.content).await {
             return ModelTurnAction::stop(reason);
         }
-        let config = self.config.lock().await.clone();
         let mut calls = event
             .content
             .iter()
@@ -460,32 +470,13 @@ impl AgentHook for ChatLifecycleHook {
             &tool_defs,
         );
         let model_key = self.context_model_key.clone();
-        let context_tokens = {
-            let mut tracker = self.context_usage.lock().await;
-            let tokens = tracker.estimate(&model_key, &runtime_messages, overhead);
-            tracker.pending = Some(
-                crate::context_compaction::usage::ContextCalibration::request(
-                    model_key,
-                    &runtime_messages,
-                    overhead,
-                ),
-            );
-            tokens
-        };
-        self.events
-            .emit(
-                "chat-model-usage",
-                serde_json::json!({
-                    "conv_id": self.conv_id,
-                    "turn": event.turn,
-                    "usage": crate::checkpoint::TaskTokenUsage {
-                        context_tokens: Some(context_tokens as u64),
-                        active_context_tokens: Some(context_tokens as u64),
-                        ..Default::default()
-                    },
-                }),
-            )
-            .ok();
+        self.context_usage.lock().await.pending = Some(
+            crate::context_compaction::usage::ContextCalibration::request(
+                model_key,
+                &runtime_messages,
+                overhead,
+            ),
+        );
         let latest_compaction_boundary = latest_context_compaction_boundary(&runtime_messages);
         let has_new_input_after_boundary = latest_compaction_boundary.is_some_and(|index| {
             runtime_messages.iter().skip(index + 1).any(|message| {
@@ -511,6 +502,11 @@ impl AgentHook for ChatLifecycleHook {
                 }
                 crate::checkpoint::SerializableMessage::Assistant { .. } => false,
             });
+        let request_compactable = terminal_poll_history.is_none()
+            && (latest_compaction_boundary.is_none() || has_new_input_after_boundary);
+        self.context_request_compactable
+            .store(request_compactable, Ordering::SeqCst);
+        let measured_compaction = self.take_response_compaction().is_some();
         let should_compact = if terminal_poll_history.is_some() {
             false
         } else if force_after_tool_result {
@@ -518,9 +514,9 @@ impl AgentHook for ChatLifecycleHook {
                 .store(false, Ordering::SeqCst);
             true
         } else if config.context_compaction_enabled
-            && (latest_compaction_boundary.is_none() || has_new_input_after_boundary)
+            && request_compactable
             && runtime_messages.len() >= 2
-            && context_tokens >= self.context_compaction_threshold.load(Ordering::SeqCst)
+            && measured_compaction
         {
             true
         } else {

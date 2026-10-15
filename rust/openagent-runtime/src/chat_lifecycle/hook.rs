@@ -80,6 +80,8 @@ impl ChatLifecycleHook {
             plugin_roots: None,
             context_compaction_threshold: Arc::new(AtomicUsize::new(context_compaction_threshold)),
             context_usage: Arc::new(Mutex::new(Default::default())),
+            response_compaction_turn: Arc::new(AtomicUsize::new(0)),
+            context_request_compactable: Arc::new(AtomicBool::new(false)),
             context_system_prompt: String::new(),
             context_model_key: String::new(),
             active_tools: None,
@@ -184,6 +186,9 @@ impl ChatLifecycleHook {
     pub(crate) fn set_context_compaction_threshold(&self, threshold: usize) {
         self.context_compaction_threshold
             .store(threshold, Ordering::SeqCst);
+        self.response_compaction_turn.store(0, Ordering::SeqCst);
+        self.context_request_compactable
+            .store(false, Ordering::SeqCst);
     }
 
     pub(crate) async fn with_context_usage(
@@ -196,11 +201,16 @@ impl ChatLifecycleHook {
             match memory.get_context_calibrations(self.conv_id.clone()).await {
                 Ok(measurements) => self.context_usage.lock().await.measurements = measurements,
                 Err(error) => {
-                    tracing::warn!(%error, "context calibration unavailable; using request estimate")
+                    tracing::warn!(%error, "context diagnostic calibration unavailable")
                 }
             }
         }
         self
+    }
+
+    pub(crate) fn take_response_compaction(&self) -> Option<usize> {
+        let turn = self.response_compaction_turn.swap(0, Ordering::SeqCst);
+        (turn != 0).then_some(turn)
     }
 
     pub(crate) async fn context_calibration(
@@ -209,12 +219,12 @@ impl ChatLifecycleHook {
         self.context_usage.lock().await.measurements.last().cloned()
     }
 
-    pub(crate) async fn compaction_reserved_tokens(&self) -> usize {
+    pub(crate) async fn compaction_reserved_tokens(&self, include_replay: bool) -> usize {
         let definitions = match self.tool_server_handle.as_ref() {
             Some(server) => server.get_tool_defs(None).await.unwrap_or_default(),
             None => Vec::new(),
         };
-        let replay = match self.checkpoint_writer.as_ref() {
+        let replay = match self.checkpoint_writer.as_ref().filter(|_| include_replay) {
             Some(writer) => writer.latest_text_user_prompt().await,
             None => None,
         };

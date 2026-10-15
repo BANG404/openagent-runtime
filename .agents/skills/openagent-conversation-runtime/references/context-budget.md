@@ -1,26 +1,30 @@
 # Context budgets
 
-Automatic compaction is checked by the shared completion hook against the actual
-provider history and prompt, including attachments, system preamble and selected
-tool definitions. Do not add a separate character-only preflight in a command
-handler. Two messages make history compactable; a first oversized input cannot be
-made smaller by summarizing preceding history that does not exist.
+Automatic compaction thresholds use only the latest completed provider request's
+normalized input plus output tokens, including cached input exactly once.
+Compare in Rig's ModelTurnFinished hook, never on user submission or against
+local token estimates. Missing/zero input usage does not trigger automatic
+compaction, and persisted calibration samples do not make that decision.
+The pre-request hook still persists recovery snapshots and records diagnostic
+request samples, but publishes no estimated usage event.
 
-Provider input usage calibrates an exact request prefix. The next request charges
-that measured input plus estimated message growth (including generated output and
-tool results) and the change in preamble/tool overhead. Without valid usage, use
-the Unicode-aware local estimate and bounded image allowance. Missing usage must
-not erase a valid sample. Samples carry hashes, counts and the provider/model/API
-identity, never prompt text, and are stored with task usage. Restore at most the
-newest 64 conversation-scoped samples; only a matching model and exact request
-prefix may calibrate a request. Rollback, edits, model changes and compaction must
-never reuse a nonmatching sample. Product usage queries omit calibration data.
+Accept and persist the response before replacing its provider projection.
+For tool turns, let all calls and results finish, then consume the response's
+compaction decision before the next completion. For a tool-free final response,
+append a summary-only boundary after the reducer saves the reply, without
+replaying the answered input or issuing another Chat
+request. Fresh boundaries and temporary terminal-poll projections remain
+ineligible until ordinary new input/context arrives. Never carry a pending
+decision into a new execution, branch, model fallback, cancellation or interrupt.
+Manual compaction and provider context-limit recovery remain independent of
+usage availability.
 
-`context_tokens` remains the latest input-only measurement. Additive
-`active_context_tokens` carries latest input plus output, or the shared hook's
-pre-request estimate, for product context occupancy. Aggregate token/cache fields
-still describe cost across all provider requests, not window occupancy. Existing
-usage JSON without the additive fields remains readable without migration.
+`context_tokens` is the latest provider input-only measurement;
+`active_context_tokens` is that request's input plus output. Both occupancy
+and automatic thresholds use the same provider counters. Aggregate token/cache
+fields still describe cost across all provider requests. Existing usage JSON and
+private calibration samples remain readable without migration; local estimates
+remain for summary budgeting and diagnostic samples only.
 
 Optional `ProviderConfig.model_context_windows` values describe actual model
 windows. Normalize only configured models and integer windows from 1,000 through
@@ -33,7 +37,8 @@ tool definitions, compaction envelope and recent event timeline. The output budg
 is also capped at one quarter of the effective threshold and 16,000 approximate
 tokens. Validate every generated summary before accepting it; empty/oversized
 responses use the configured request retry policy. Failed/cancelled summaries
-leave the uncompacted checkpoint intact. A fresh boundary does not immediately
+leave the uncompacted checkpoint intact. A failed post-response summary preserves
+the completed reply without retrying Chat. A fresh boundary does not immediately
 compact again; new user input or tool results make it eligible again.
 
 Automatic, manual and context-limit recovery compaction use the configured Flash

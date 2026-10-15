@@ -65,19 +65,6 @@ pub(crate) struct ContextUsageTracker {
 }
 
 impl ContextUsageTracker {
-    pub fn estimate(
-        &self,
-        model_key: &str,
-        messages: &[SerializableMessage],
-        overhead: usize,
-    ) -> usize {
-        self.measurements
-            .iter()
-            .rev()
-            .find_map(|measurement| measurement.estimate(model_key, messages, overhead))
-            .unwrap_or_else(|| estimate_tokens(messages, "").saturating_add(overhead))
-    }
-
     pub fn observe(&mut self, input_tokens: usize) {
         if let Some(mut measurement) = self.pending.take() {
             if input_tokens > 0 {
@@ -137,10 +124,7 @@ mod tests {
         tracker.observe(10_000);
         tracker.pending = Some(ContextCalibration::request("model".into(), &messages, 0));
         tracker.observe(0);
-        assert_eq!(tracker.estimate("model", &messages, 0), 10_000);
-        assert_eq!(
-            tracker.estimate("other", &messages, 50),
-            estimate_tokens(&messages, "") + 50
-        );
+        assert_eq!(tracker.measurements.len(), 1);
+        assert_eq!(tracker.measurements[0].input_tokens, 10_000);
     }
 }

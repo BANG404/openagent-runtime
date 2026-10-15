@@ -3,6 +3,35 @@
 use super::*;
 
 impl PromptCheckpointWriter {
+    /// A completed request needs no replay. Keep its original user input and
+    /// answer in the durable transcript, with only the summary in future context.
+    pub(crate) async fn persist_completed_compaction(
+        &self,
+        summary: &rig::completion::Message,
+    ) -> Result<(), String> {
+        let _update = self.snapshot_update_lock.lock().await;
+        let mut boundary = to_serializable(summary);
+        if !crate::checkpoint::is_context_compaction_boundary(&boundary) {
+            return Err("Completed compaction did not contain a summary boundary".into());
+        }
+        boundary.set_tag(crate::checkpoint::AgentMessageTag::ContextCompaction);
+        let snapshot = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let snapshot = snapshots
+                .get_mut(&self.conv_id)
+                .ok_or_else(|| "Cannot compact an empty application snapshot".to_string())?;
+            append_serializable_message(&mut snapshot.messages, boundary);
+            snapshot.clone()
+        };
+        self.state.lock().await.unpersisted_compaction_message_id =
+            snapshot.messages.last().map(|message| message.id.clone());
+        self.conversation_histories.lock().await.insert(
+            self.conv_id.clone(),
+            checkpoint_agent_messages(&snapshot.messages),
+        );
+        self.persist_current_snapshot().await
+    }
+
     pub(crate) async fn stage_compaction(
         &self,
         prompt: &rig::completion::Message,

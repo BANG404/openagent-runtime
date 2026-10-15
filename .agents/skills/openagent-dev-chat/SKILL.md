@@ -25,7 +25,7 @@ python .agents/skills/openagent-dev-chat/scripts/openagent_dev.py conversation <
 python .agents/skills/openagent-dev-chat/scripts/openagent_dev.py diagnose <conv-id>
 ```
 
-## Trigger pre-flight context compaction
+## Trigger provider-measured context compaction
 
 Use the dedicated diagnostic instead of manually fabricating a large
 checkpoint. It reads the running application's configured compaction threshold,
@@ -37,10 +37,11 @@ python .agents/skills/openagent-dev-chat/scripts/openagent_dev.py context-compac
 ```
 
 The result reports `configured_threshold_tokens`, `seeded_estimated_tokens`,
-and the conversation ID. A successful request should contain a durable
-compaction boundary; verify it with `renderability <conv-id>` and `diagnose
-<conv-id>`. The command fails clearly when context compaction is disabled in
-the running configuration.
+and the conversation ID. The estimate describes fixture size only; automatic
+compaction waits for the provider's completed input-plus-output usage. Missing
+usage or usage below the threshold does not trigger compaction. Verify a
+triggered boundary with `renderability <conv-id>` and `diagnose <conv-id>`.
+The command fails clearly when context compaction is disabled.
 
 An HTTP 200 means only that the API request completed. Inspect `phase`: a value
 of `interrupted` requires recovery, while `final_completed` is the normal

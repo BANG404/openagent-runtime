@@ -1125,7 +1125,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                         "",
                         true,
                         attempt.context_compaction_threshold,
-                        chat_lifecycle_hook.compaction_reserved_tokens().await,
+                        chat_lifecycle_hook.compaction_reserved_tokens(true).await,
                         Some(cancel_flag.clone()),
                     )
                     .await;

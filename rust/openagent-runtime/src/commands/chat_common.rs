@@ -1,5 +1,76 @@
 use super::*;
 
+/// Compact an accepted final response after the stream reducer saved it.
+/// This updates the next request's projection without asking Chat to answer again.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compact_completed_response(
+    events: &crate::RuntimeEventEmitter,
+    conv_id: &str,
+    config: &Config,
+    agent: &AgentConfig,
+    system_prompt: &str,
+    threshold: usize,
+    writer: &crate::chat_lifecycle::PromptCheckpointWriter,
+    hook: &crate::chat_lifecycle::ChatLifecycleHook,
+    cancellation: Arc<crate::state::ChatCancellation>,
+    turn: usize,
+) -> Result<(bool, bool, Option<String>), String> {
+    let snapshot = writer
+        .snapshot_live_messages(CheckpointPhase::BeforeCompletion)
+        .await;
+    let history = crate::checkpoint::messages_for_provider_from_checkpoint(&snapshot.messages);
+    if history.len() < 2 {
+        return Ok((false, false, None));
+    }
+    writer.persist_current_snapshot().await?;
+    hook.run_automation_event(
+        crate::config::AutomationHookEvent::PreCompact,
+        conv_id,
+        turn,
+    )
+    .await;
+    let (compacted, did_compact, cancelled, error) = compact_history_middleware(
+        Some(events),
+        Some(conv_id),
+        config,
+        agent,
+        history,
+        system_prompt,
+        "",
+        true,
+        threshold,
+        hook.compaction_reserved_tokens(false).await,
+        Some(cancellation),
+    )
+    .await;
+    if cancelled {
+        return Ok((false, true, None));
+    }
+    if let Some(error) = error {
+        tracing::warn!(conv_id, %error, "Post-response compaction failed; retaining completed reply");
+        return Ok((false, false, None));
+    }
+    if !did_compact {
+        return Ok((false, false, None));
+    }
+    let Some(summary) = compacted.first().cloned() else {
+        return Ok((
+            false,
+            false,
+            Some("Context compaction returned an empty summary".into()),
+        ));
+    };
+    writer.persist_completed_compaction(&summary).await?;
+    hook.run_automation_event(
+        crate::config::AutomationHookEvent::PostCompact,
+        conv_id,
+        turn,
+    )
+    .await;
+    emit_compaction_progress(Some(events), Some(conv_id), "done", None);
+    Ok((true, false, None))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ChatRunStartedEvent {
     pub conv_id: String,
