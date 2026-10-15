@@ -9,9 +9,6 @@ const prepareWorkflow = readFileSync(
   new URL("../.github/workflows/prepare-release.yml", import.meta.url),
   "utf8",
 );
-const internalClientPackage = JSON.parse(
-  readFileSync(new URL("../typescript/package.json", import.meta.url), "utf8"),
-);
 
 test("SDK publication supports explicit immutable-tag dispatch", () => {
   assert.match(workflow, /push:\r?\n    tags: \["sdk-v\*"\]\r?\n  workflow_dispatch:/);
@@ -81,10 +78,12 @@ test("host-driven staging validates Runtime artifacts without publishing an npm 
 });
 
 test("SDK release contains no public client or npm publication path", () => {
-  assert.doesNotMatch(workflow, /harness-typescript|openagent-harness|verify-harness|publish-harness/i);
+  assert.doesNotMatch(
+    workflow,
+    /harness-typescript|openagent-harness|verify-harness|publish-harness/i,
+  );
   assert.doesNotMatch(workflow, /npm|NODE_AUTH_TOKEN|NPM_TOKEN/i);
-  assert.equal(internalClientPackage.private, true);
-  assert.equal(internalClientPackage.publishConfig, undefined);
+  assert.doesNotMatch(releaseScript, /typescript\/|packagePaths/);
 });
 
 test("release artifact stamping keeps the locked Rust workspace consistent", () => {
