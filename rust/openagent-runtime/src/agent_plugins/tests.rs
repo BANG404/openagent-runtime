@@ -1,6 +1,7 @@
 use super::*;
 
 mod release_index;
+mod release_install;
 
 fn write(path: &Path, content: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

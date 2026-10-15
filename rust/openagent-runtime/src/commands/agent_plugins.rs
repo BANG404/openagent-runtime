@@ -253,6 +253,14 @@ pub async fn install_marketplace_agent_plugin(
         progress.clone(),
     )
     .await?;
+    finish_plugin_install(state, summary, progress).await
+}
+
+async fn finish_plugin_install(
+    state: &AppState,
+    summary: AgentPluginSummary,
+    progress: agent_plugins::PluginInstallReporter,
+) -> Result<AgentPluginSummary, String> {
     let plugin_id = summary.id.clone();
     progress(&plugin_id, agent_plugins::PluginInstallStage::Connecting);
     super::settings::update_config(state, move |config| {
@@ -318,6 +326,17 @@ pub async fn install_official_agent_plugin(
     validate_official_plugin_source(&plugin_id, &source_url)?;
     if display_name.trim().is_empty() || display_name.len() > 256 {
         return Err("official plugin display name is invalid".to_string());
+    }
+    if agent_plugins::is_release_repository(&source_url) {
+        let progress = install_reporter(state);
+        let summary = agent_plugins::install_repository_plugin(
+            plugin_id,
+            source_url,
+            roots(state)?,
+            progress.clone(),
+        )
+        .await?;
+        return finish_plugin_install(state, summary, progress).await;
     }
     let marketplace_root = dirs::home_dir()
         .ok_or_else(|| "cannot locate the personal marketplace directory".to_string())?

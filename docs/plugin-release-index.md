@@ -1,7 +1,8 @@
 # Static plugin update metadata
 
 `agent_plugins/release_index.rs` owns the public static release-feed resolver.
-Both `check_plugin_updates` and `prepare_plugin_update` enter this resolver before
+Update checks, update activation, and first installation from an official
+GitHub repository subscription enter this resolver before
 any GitHub API request. The feed is
 `https://github.com/BANG404/openagent/releases/download/plugin-index/plugin-releases.json`;
 the public host's dedicated index workflow owns collection and publication every
@@ -24,7 +25,7 @@ digests, schema and timestamp before saving the snapshot. Cache a complete feed
 for ten minutes in derived `plugin-release-index-cache.json`. Refresh rejects a
 feed older than 48 hours; a failed refresh retains the prior snapshot for at most
 seven days with its failure and stale marker. Stale metadata cannot authorize an
-update. On cold failure no direct API fan-out occurs. Unknown or malformed cache
+update or first installation. On cold failure no direct API fan-out occurs. Unknown or malformed cache
 content is discarded; cache-write failures do not invalidate a successful fetch.
 The per-repository GitHub cache remains separate so its ETags cannot be used for
 the static feed. Client requests never carry credentials.
@@ -35,3 +36,12 @@ Tests in `agent_plugins/tests/release_index.rs` exercise the production check an
 shared resolution with loopback servers: one feed request, cached reuse,
 protocol selection, explicit empty histories, third-party checks, expired or
 malformed feed handling, and no API requests on feed failure.
+
+Official catalog repository URLs subscribe to compatible stable Releases;
+they never clone an unqualified default branch during installation. The
+`release_install` module downloads through the updater's SHA-256 verifier,
+validates package name, version/tag, protocol and repository, and uses the common
+atomic installer. A temporary extraction directory never becomes a trusted
+local-source association. Explicit archive and third-party marketplace sources
+retain their declared source semantics. Package releases and source checkouts
+advance independently of the public host's commit and desktop release.
