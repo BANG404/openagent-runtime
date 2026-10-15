@@ -830,34 +830,15 @@ pub(super) async fn probe_provider(
     }
 
     if provider.provider == "chatgpt" {
-        let builder = rig::providers::chatgpt::Client::builder();
-        let builder = if provider.base_url.trim().is_empty() {
-            builder
-        } else {
-            builder.base_url(provider.base_url.trim())
-        };
-        let client = if provider.api_key.trim().is_empty() {
-            let events = runtime.state().events.clone();
-            builder
-                .oauth()
-                .on_device_code(move |prompt| {
-                    if let Err(error) = super::providers::emit_provider_auth_device_code(
-                        &events,
-                        &prompt.verification_uri,
-                        &prompt.user_code,
-                    ) {
-                        tracing::warn!(%error, "failed to emit provider auth device code");
-                    }
-                })
-                .build()
-        } else {
-            builder.api_key(provider.api_key.as_str()).build()
-        }
-        .map_err(|error| error.to_string())?;
-        client
-            .authorize()
-            .await
-            .map_err(|error| error.to_string())?;
+        super::providers::make_provider_completion_model(
+            "chatgpt",
+            &provider.api_key,
+            &provider.base_url,
+            crate::config::OpenAiApiMode::Responses,
+            rig::providers::chatgpt::GPT_5_4,
+            Some(runtime.state().events.clone()),
+        )
+        .await?;
 
         let models = [
             rig::providers::chatgpt::GPT_5_4,

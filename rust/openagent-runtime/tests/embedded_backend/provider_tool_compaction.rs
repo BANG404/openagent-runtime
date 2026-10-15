@@ -6,13 +6,14 @@ struct ProviderToolModel {
     tools: Arc<AtomicUsize>,
 }
 
-#[model_backend]
-impl ModelBackend for ProviderToolModel {
+fixture_model_backend!(ProviderToolModel);
+#[fixture_backend]
+impl FixtureBackend for ProviderToolModel {
     async fn completion(
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         assert_eq!(
             self.tools.load(Ordering::SeqCst),
             1,
@@ -28,7 +29,7 @@ impl ModelBackend for ProviderToolModel {
         &self,
         model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         if self.inner.stream_requests.load(Ordering::SeqCst) > 0 {
             assert_eq!(
                 self.inner.compaction_requests.load(Ordering::SeqCst),
@@ -39,12 +40,12 @@ impl ModelBackend for ProviderToolModel {
         }
         self.inner.stream_requests.fetch_add(1, Ordering::SeqCst);
         let mut usage = openagent_runtime::model::ModelUsage::new();
-        usage.input_tokens = 100_000;
-        usage.output_tokens = 10;
-        usage.total_tokens = 100_010;
-        Ok(ModelStreamResponse::stream(Box::pin(
+        usage.input_tokens = Some(100_000);
+        usage.output_tokens = Some(10);
+        usage.total_tokens = Some(100_010);
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter([
-                Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                     id: "provider-compaction-tool".into(),
                     internal_call_id: "internal-compaction-tool".into(),
                     call_id: None,
@@ -53,7 +54,7 @@ impl ModelBackend for ProviderToolModel {
                     signature: None,
                     additional_params: None,
                 })),
-                Ok(ModelStreamChoice::FinalResponse(ModelResponse::new(
+                Ok(FixtureStreamChoice::FinalResponse(FixtureResponse::new(
                     serde_json::json!({}),
                     usage,
                 ))),

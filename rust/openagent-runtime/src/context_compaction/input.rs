@@ -3,7 +3,6 @@ use crate::config::{AgentConfig, OpenAiApiMode};
 use rig::message::{
     DocumentMediaType, DocumentSourceKind, Message, ToolResultContent, UserContent,
 };
-use rig::OneOrMany;
 
 fn text(content: &mut Vec<UserContent>, value: impl Into<String>) {
     content.push(UserContent::text(value));
@@ -234,7 +233,7 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
                 } => {
                     tool_result(
                         &mut message_content,
-                        &result.id,
+                        &result.call.to_string(),
                         &result.content.iter().cloned().collect::<Vec<_>>(),
                     );
                 }
@@ -280,7 +279,7 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
         return None;
     }
     let transcript = crate::structured_output::trace_prompt(&Message::User {
-        content: OneOrMany::many(content.clone()).ok()?,
+        content: (content.clone()).into_iter().collect::<Vec<_>>(),
     });
     Some(CompactionPlan {
         transcript,
@@ -332,7 +331,7 @@ impl CompactionPlan {
             }
         }
         Message::User {
-            content: OneOrMany::many(content).expect("summary instruction is nonempty"),
+            content: (content).into_iter().collect::<Vec<_>>(),
         }
     }
 }

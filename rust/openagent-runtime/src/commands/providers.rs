@@ -24,28 +24,28 @@ pub struct ProviderProbeResult {
 pub(super) fn make_anthropic_client(
     api_key: &str,
     base_url: &str,
-) -> Result<anthropic::Client, String> {
-    let builder = anthropic::Client::builder().api_key(api_key);
-    let builder = if base_url.trim().is_empty() {
-        builder
+) -> Result<anthropic::Anthropic, String> {
+    let config = anthropic::AnthropicConfig::new(api_key);
+    let config = if base_url.trim().is_empty() {
+        config
     } else {
-        builder.base_url(base_url.trim())
+        config.with_base_url(base_url.trim())
     };
-    builder.build().map_err(|e| e.to_string())
+    Ok(config.client())
 }
 
 pub(super) fn make_anthropic_completion_model(
     api_key: &str,
     base_url: &str,
     model_name: &str,
-) -> Result<anthropic::completion::CompletionModel, String> {
-    let client = make_anthropic_client(api_key, base_url)?;
-    Ok(
-        anthropic::completion::CompletionModel::with_model(client, model_name)
-            .with_automatic_caching(),
-    )
+) -> Result<rig::DynModel<rig::operation::Completion>, String> {
+    let mut model = make_anthropic_client(api_key, base_url)?.completion(model_name);
+    if model.wire.default_max_tokens.is_none() {
+        model.wire = model.wire.with_default_max_tokens(2_048);
+    }
+    model.wire = model.wire.with_prompt_caching();
+    Ok(model.erase())
 }
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct OpenAiCompatibilityHttpClient {
     inner: ReqwestClient,
@@ -106,22 +106,7 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
         U: From<Bytes> + WasmCompatSend + 'static,
     {
         let request = omit_openai_image_detail(request);
-        let is_responses = request.uri().path().ends_with("/responses");
-        let inner = self.inner.clone();
-        async move {
-            let response = inner.send::<_, Bytes>(request).await?;
-            let normalize = is_responses && response.status().is_success();
-            let (parts, body) = response.into_parts();
-            let body: LazyBody<U> = Box::pin(async move {
-                let bytes = body.await?;
-                let normalized = normalize
-                    .then(|| std::str::from_utf8(&bytes).ok())
-                    .flatten()
-                    .and_then(crate::openai_compat::normalize_responses_body);
-                Ok(U::from(normalized.map(Bytes::from).unwrap_or(bytes)))
-            });
-            Ok(Response::from_parts(parts, body))
-        }
+        self.inner.send(request)
     }
 
     fn send_multipart<U>(
@@ -142,16 +127,15 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
         T: Into<Bytes> + WasmCompatSend,
     {
         let request = omit_openai_image_detail(request);
-        // Compatible services answer the Responses API with wire shapes rig
-        // cannot always decode; a dropped terminal frame silently loses the
-        // provider's token usage, which the transcript's cache footer needs.
+        // Defer incomplete completed-call events until their arguments are
+        // available. Rig owns metadata and usage decoding.
         let is_responses = request.uri().path().ends_with("/responses");
         let inner = self.inner.clone();
         async move {
             let response = inner.send_streaming(request).await?;
             if is_responses {
                 let (parts, body) = response.into_parts();
-                let body: rig::http_client::sse::BoxedStream =
+                let body: rig::http_client::BoxedStream =
                     Box::pin(crate::openai_compat::ResponsesSseStream::new(body));
                 return Ok(Response::from_parts(parts, body));
             }
@@ -163,58 +147,10 @@ impl HttpClientExt for OpenAiCompatibilityHttpClient {
 pub(super) fn make_openai_responses_client(
     api_key: &str,
     base_url: &str,
-) -> Result<openai::Client<OpenAiCompatibilityHttpClient>, String> {
-    let builder = openai::Client::builder()
-        .api_key(api_key)
-        .http_client(OpenAiCompatibilityHttpClient::default());
-    let normalized_base_url = crate::config::normalize_openai_base_url(base_url);
-    let builder = builder.base_url(normalized_base_url);
-    builder.build().map_err(|e| e.to_string())
-}
-
-pub(super) fn make_openai_completions_client(
-    api_key: &str,
-    base_url: &str,
-) -> Result<openai::CompletionsClient<OpenAiCompatibilityHttpClient>, String> {
-    let builder = openai::CompletionsClient::builder()
-        .api_key(api_key)
-        .http_client(OpenAiCompatibilityHttpClient::default());
-    let normalized_base_url = crate::config::normalize_openai_base_url(base_url);
-    let builder = builder.base_url(normalized_base_url);
-    builder.build().map_err(|e| e.to_string())
-}
-
-macro_rules! configured_api_key_client {
-    ($module:ident, $api_key:expr, $base_url:expr) => {{
-        let builder = rig::providers::$module::Client::builder().api_key($api_key);
-        let builder = if $base_url.trim().is_empty() {
-            builder
-        } else {
-            builder.base_url($base_url.trim())
-        };
-        builder.build().map_err(|error| error.to_string())?
-    }};
-}
-
-/// Build a Rig provider client whose completion model speaks the OpenAI
-/// Responses dialect.
-///
-/// Rig's client for these providers is generic over its HTTP client, so a
-/// built-in Responses provider shares [`OpenAiCompatibilityHttpClient`] with the
-/// configurable OpenAI provider instead of waiting for a provider-specific
-/// workaround for the same wire shapes.
-macro_rules! configured_responses_client {
-    ($module:ident, $api_key:expr, $base_url:expr) => {{
-        let builder = rig::providers::$module::Client::builder()
-            .api_key($api_key)
-            .http_client(crate::commands::providers::OpenAiCompatibilityHttpClient::default());
-        let builder = if $base_url.trim().is_empty() {
-            builder
-        } else {
-            builder.base_url($base_url.trim())
-        };
-        builder.build().map_err(|error| error.to_string())?
-    }};
+) -> Result<openai::OpenAI, String> {
+    Ok(openai::OpenAIConfig::new(api_key)
+        .with_base_url(crate::config::normalize_openai_base_url(base_url))
+        .connect(OpenAiCompatibilityHttpClient::default()))
 }
 
 pub(crate) fn emit_provider_auth_device_code(
@@ -232,60 +168,42 @@ pub(crate) fn emit_provider_auth_device_code(
     )
 }
 
-/// Build a Rig 0.41 provider-native completion model and execute the supplied
-/// block with it. Every branch is intentionally concrete so provider dialect
-/// behavior stays in Rig's built-in client and `OpenAICompatibleProvider`
-/// hooks instead of being flattened into OpenAgent's generic OpenAI client.
-macro_rules! with_provider_completion_model {
-    ($provider:expr, $api_key:expr, $base_url:expr, $openai_api_mode:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
-        match $provider {
-            "anthropic" => {
-                let $model = make_anthropic_completion_model($api_key, $base_url, $model_name)?;
-                $body
-            }
-            "openai" => {
-                match $openai_api_mode {
-                    $crate::config::OpenAiApiMode::Responses => {
-                        let client = make_openai_responses_client($api_key, $base_url)?;
-                        let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                        $body
-                    }
-                    $crate::config::OpenAiApiMode::ChatCompletions => {
-                        let client = make_openai_completions_client($api_key, $base_url)?;
-                        let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                        $body
-                    }
-                }
-            }
-            "azure" => {
-                if $base_url.trim().is_empty() {
-                    return Err("Azure OpenAI requires its resource endpoint URL".to_string());
-                }
-                let client = rig::providers::azure::Client::builder()
-                    .api_key(rig::providers::azure::AzureOpenAIAuth::ApiKey(
-                        $api_key.to_string(),
-                    ))
-                    .azure_endpoint($base_url.trim().to_string())
-                    .build()
-                    .map_err(|error| error.to_string())?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "chatgpt" => {
-                let builder = rig::providers::chatgpt::Client::builder()
-                    .http_client(
-                        crate::commands::providers::OpenAiCompatibilityHttpClient::default(),
-                    );
-                let builder = if $base_url.trim().is_empty() {
-                    builder
-                } else {
-                    builder.base_url($base_url.trim())
-                };
-                let client = if $api_key.trim().is_empty() {
-                    let builder = builder.oauth();
-                    let builder = if let Some(events) = $auth_events {
-                        builder.on_device_code(move |prompt| {
-                            if let Err(error) = $crate::commands::providers::emit_provider_auth_device_code(
+/// Provider dialects share one erased Rig driver; only wire selection differs.
+pub(super) async fn make_provider_completion_model(
+    provider: &str,
+    api_key: &str,
+    base_url: &str,
+    openai_api_mode: crate::config::OpenAiApiMode,
+    model_name: &str,
+    auth_events: Option<crate::RuntimeEventEmitter>,
+) -> Result<rig::DynModel<rig::operation::Completion>, String> {
+    match provider {
+        "anthropic" => make_anthropic_completion_model(api_key, base_url, model_name),
+        "openai" => {
+            let client = make_openai_responses_client(api_key, base_url)?;
+            Ok(match openai_api_mode {
+                crate::config::OpenAiApiMode::Responses => client.responses(model_name).erase(),
+                crate::config::OpenAiApiMode::ChatCompletions => client.chat(model_name).erase(),
+            })
+        }
+        "chatgpt" => {
+            use rig::providers::chatgpt::{
+                auth::{AuthSource, Authenticator, DeviceCodeHandler},
+                DIALECT,
+            };
+            let config = openai::OpenAIConfig::with_key(&DIALECT, api_key);
+            let config = if base_url.trim().is_empty() {
+                config
+            } else {
+                config.with_base_url(base_url.trim())
+            };
+            let mut client = config.connect(OpenAiCompatibilityHttpClient::default());
+            if api_key.trim().is_empty() {
+                let allow_device_flow = auth_events.is_some();
+                let handler = auth_events
+                    .map(|events| {
+                        DeviceCodeHandler::new(move |prompt| {
+                            if let Err(error) = emit_provider_auth_device_code(
                                 &events,
                                 &prompt.verification_uri,
                                 &prompt.user_code,
@@ -293,136 +211,84 @@ macro_rules! with_provider_completion_model {
                                 tracing::warn!(%error, "failed to emit provider auth device code");
                             }
                         })
-                    } else {
-                        builder.allow_device_flow(false)
-                    };
-                    builder.build()
-                } else {
-                    builder.api_key($api_key).build()
-                }
-                .map_err(|error| error.to_string())?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
+                    })
+                    .unwrap_or_default();
+                client = client
+                    .authenticate(&Authenticator::new(
+                        AuthSource::OAuth,
+                        None,
+                        handler,
+                        allow_device_flow,
+                    ))
+                    .await
+                    .map_err(|error| error.to_string())?;
             }
-            "ollama" => {
-                let builder =
-                    rig::providers::ollama::Client::builder().api_key($api_key.to_string());
-                let builder = if $base_url.trim().is_empty() {
-                    builder
-                } else {
-                    builder.base_url($base_url.trim())
-                };
-                let client = builder.build().map_err(|error| error.to_string())?;
-                let $model = $crate::model::IdentifiedOllamaModel(
-                    rig::client::CompletionClient::completion_model(&client, $model_name),
-                );
-                $body
-            }
-            "llamafile" => {
-                let builder =
-                    rig::providers::llamafile::Client::builder().api_key(rig::client::Nothing);
-                let builder = if $base_url.trim().is_empty() {
-                    builder
-                } else {
-                    builder.base_url($base_url.trim())
-                };
-                let client = builder.build().map_err(|error| error.to_string())?;
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "gemini" => {
-                let client = configured_api_key_client!(gemini, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "mistral" => {
-                let client = configured_api_key_client!(mistral, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "cohere" => {
-                let client = configured_api_key_client!(cohere, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "xai" => {
-                let client = configured_responses_client!(xai, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "perplexity" => {
-                let client = configured_api_key_client!(perplexity, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "deepseek" => {
-                let client = configured_api_key_client!(deepseek, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "groq" => {
-                let client = configured_api_key_client!(groq, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "together" => {
-                let client = configured_api_key_client!(together, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "openrouter" => {
-                let client = configured_api_key_client!(openrouter, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "hyperbolic" => {
-                let client = configured_api_key_client!(hyperbolic, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "moonshot" => {
-                let client = configured_api_key_client!(moonshot, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "minimax" => {
-                let client = configured_api_key_client!(minimax, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "zai" => {
-                let client = configured_api_key_client!(zai, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "xiaomimimo" => {
-                let client = configured_api_key_client!(xiaomimimo, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "mira" => {
-                let client = configured_api_key_client!(mira, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "doubleword" => {
-                let client = configured_api_key_client!(doubleword, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            "huggingface" => {
-                let client = configured_api_key_client!(huggingface, $api_key, $base_url);
-                let $model = rig::client::CompletionClient::completion_model(&client, $model_name);
-                $body
-            }
-            other => return Err(format!("Unsupported provider type: {other}")),
+            Ok(client.responses(model_name).erase())
         }
-    }};
+        "ollama" => {
+            let config = rig::providers::ollama::OllamaConfig::new().with_api_key(api_key);
+            let config = if base_url.trim().is_empty() {
+                config
+            } else {
+                config.with_base_url(base_url.trim())
+            };
+            Ok(config.client().native_completion(model_name).erase())
+        }
+        "cohere" => {
+            let config = rig::providers::cohere::CohereConfig::new(api_key);
+            let config = if base_url.trim().is_empty() {
+                config
+            } else {
+                config.with_base_url(base_url.trim())
+            };
+            let mut model = config.client().completion(model_name);
+            model.wire = model
+                .wire
+                .with_route(rig::providers::cohere::ChatRoute::Native);
+            Ok(model.erase())
+        }
+        other => {
+            let vendor = match other {
+                "azure" => "azure.openai",
+                "llamafile" => "llamacpp",
+                other => other,
+            };
+            if other == "azure" && base_url.trim().is_empty() {
+                return Err("Azure OpenAI requires its resource endpoint URL".to_string());
+            }
+            let reference =
+                rig::providers::registry::ProviderRef::parse(&format!("{vendor}:{model_name}"))
+                    .map_err(|error| error.to_string())?;
+            let config = reference.config(api_key);
+            let config = if base_url.trim().is_empty() {
+                config
+            } else {
+                config.with_base_url(base_url.trim())
+            };
+            let reference = rig::providers::registry::ProviderRef::configured(config, model_name)
+                .map_err(|error| error.to_string())?;
+            Ok(reference.completion_model_with(api_key, OpenAiCompatibilityHttpClient::default()))
+        }
+    }
 }
 
+macro_rules! with_provider_completion_model {
+    ($provider:expr, $api_key:expr, $base_url:expr, $openai_api_mode:expr, $model_name:expr, $auth_events:expr, |$model:ident| $body:block) => {{
+        let $model = crate::commands::providers::make_provider_completion_model(
+            $provider,
+            $api_key,
+            $base_url,
+            $openai_api_mode,
+            $model_name,
+            $auth_events,
+        )
+        .await?;
+        $body
+    }};
+}
 /// Execute a block with either a host-registered completion backend or the
 /// built-in Rig provider selected by configuration. Both paths yield a normal
-/// Rig `CompletionModel`, so the surrounding Agent loop and all runtime
+/// Rig `DynModel<Completion>`, so the surrounding Agent loop and all runtime
 /// persistence invariants remain identical.
 macro_rules! with_runtime_completion_model {
     ($state:expr, $agent:expr, $auth_events:expr, |$model:ident| $body:block) => {{
@@ -431,7 +297,9 @@ macro_rules! with_runtime_completion_model {
             .get($agent.provider_id.as_str())
             .cloned()
         {
-            let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
+            let $model = backend
+                .completion_model($agent.model.as_str())
+                .map_err(|error| error.to_string())?;
             Box::pin(async { $body }).await
         } else {
             with_provider_completion_model!(
@@ -454,7 +322,9 @@ macro_rules! with_runtime_completion_model {
 macro_rules! with_active_completion_model {
     ($agent:expr, $auth_events:expr, |$model:ident| $body:block) => {{
         if let Some(backend) = crate::model::active_model_backend($agent.provider_id.as_str()) {
-            let $model = crate::model::RuntimeCompletionModel::new(backend, $agent.model.as_str());
+            let $model = backend
+                .completion_model($agent.model.as_str())
+                .map_err(|error| error.to_string())?;
             Box::pin(async { $body }).await
         } else {
             with_provider_completion_model!(
@@ -470,20 +340,13 @@ macro_rules! with_active_completion_model {
     }};
 }
 
+#[cfg(test)]
 pub(crate) fn reasoning_to_stream_text(reasoning: &rig::message::Reasoning) -> String {
-    reasoning
-        .content
-        .iter()
-        .map(|content| match content {
-            rig::message::ReasoningContent::Text { text, .. } => text.clone(),
-            rig::message::ReasoningContent::Summary(text) => text.clone(),
-            rig::message::ReasoningContent::Encrypted(_)
-            | rig::message::ReasoningContent::Redacted { .. } => String::new(),
-            _ => String::new(),
-        })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("")
+    if reasoning.redacted {
+        String::new()
+    } else {
+        reasoning.text.clone()
+    }
 }
 
 pub(crate) fn split_thinking_segments(input: &str, in_thinking: &mut bool) -> Vec<(bool, String)> {
@@ -513,6 +376,8 @@ mod compatibility_http_client_tests {
         emit_provider_auth_device_code, make_anthropic_completion_model, omit_openai_image_detail,
     };
     use rig::http_client::Request;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     #[test]
     fn chat_completion_request_omits_image_detail_only_from_image_parts() {
@@ -568,12 +433,33 @@ mod compatibility_http_client_tests {
         assert_eq!(request.body().as_ref(), body);
     }
 
-    #[test]
-    fn anthropic_compatible_model_has_required_max_tokens_fallback() {
-        let model = make_anthropic_completion_model("test-key", "", "MiniMax-M3")
-            .expect("Anthropic-compatible model");
-
-        assert_eq!(model.default_max_tokens, Some(2_048));
+    #[tokio::test]
+    async fn anthropic_compatible_model_has_required_max_tokens_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let captured = Arc::new(Mutex::new(None));
+        let requests = captured.clone();
+        let router = axum::Router::new().fallback(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let requests = requests.clone();
+            async move {
+                *requests.lock().await = Some(body);
+                axum::Json(serde_json::json!({
+                    "id":"msg_fixture", "type":"message", "role":"assistant", "model":"MiniMax-M3",
+                    "content":[{"type":"text", "text":"hello"}], "stop_reason":"end_turn",
+                    "usage":{"input_tokens":1,"output_tokens":1}
+                }))
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let model = make_anthropic_completion_model("test-key", &base_url, "MiniMax-M3").unwrap();
+        model
+            .call(rig::completion::CompletionRequest::new("hello"))
+            .await
+            .unwrap();
+        assert_eq!(captured.lock().await.as_ref().unwrap()["max_tokens"], 2_048);
+        server.abort();
     }
 
     #[tokio::test]
@@ -609,8 +495,8 @@ macro_rules! stream_chat_agent_tracked {
         $context_compaction_threshold:expr, $checkpoint_writer:expr, $lifecycle_hook:expr
     ) => {{
         // Keep the provider/tool streaming state on the heap. This macro is
-        // instantiated once for every concrete Rig provider branch; polling
-        // the resulting aggregate future inline can exceed Tokio's default
+        // retains tool, compaction and recovery futures; polling
+        // their combined state inline can exceed Tokio's default
         // worker-thread stack in debug builds before the first network await.
         Box::pin(async {
             let runtime_events = $runtime.state().events.clone();
@@ -628,6 +514,8 @@ macro_rules! stream_chat_agent_tracked {
             let mut in_tagged_thinking = false;
             let mut temporary_terminal_poll = false;
             let mut stream_items: Vec<serde_json::Value> = Vec::new();
+            let mut next_model_output = true;
+            let mut model_output_start = (0, 0);
             let mut mcp_ui_by_internal_call: std::collections::HashMap<
                 String,
                 crate::mcp::McpUiInvocation,
@@ -643,10 +531,9 @@ macro_rules! stream_chat_agent_tracked {
                     .begin_request(&history_vec, &prompt_message)
                     .await;
                 let mut stream = $agent
-                    .stream_chat(prompt_message.clone(), history_vec.clone())
+                    .prompt(prompt_message.clone()).history(history_vec.clone())
                     .tool_context($lifecycle_hook.tool_context())
-                    .max_turns($max_turns)
-                    .await;
+                    .max_turns($max_turns).stream();
             loop {
                 if $cancel.is_cancelled() {
                     was_cancelled = true;
@@ -707,14 +594,14 @@ macro_rules! stream_chat_agent_tracked {
                 }
                 let item = match item {
                     Ok(item) => item,
-                    Err(rig::agent::StreamingError::Prompt(error)) => match *error {
-                        rig::completion::PromptError::PromptCancelled { reason, .. }
+                    Err(error) => match error {
+                        rig::completion::PromptError::Cancelled { reason, .. }
                             if reason
                                 == crate::chat_lifecycle::QUEUED_MESSAGE_HANDOFF_REASON =>
                         {
                             break;
                         }
-                        rig::completion::PromptError::PromptCancelled {
+                        rig::completion::PromptError::Cancelled {
                             chat_history,
                             reason,
                         } if reason == crate::chat_lifecycle::CONTEXT_COMPACTION_INTERRUPT_REASON => {
@@ -803,20 +690,18 @@ macro_rules! stream_chat_agent_tracked {
                             break;
                         }
                     },
-                    Err(e) => {
-                        stream_error = Some(e.to_string());
-                        break;
-                    }
                 };
                 // A final approval from a multi-tool interrupt starts as a
                 // direct Rig ToolResult prompt. Only materialize it after the
                 // model request is under way, preserving the direct-resume
                 // path while keeping terminal checkpoint linkage intact.
+                if next_model_output && matches!(&item, MultiTurnStreamItem::StreamAssistantItem(_)) {
+                    model_output_start = (full_response.len(), stream_items.len());
+                    next_model_output = false;
+                }
                 match item {
                     // ── Text chunk ──────────────────────────────────────────
-                    MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(
-                        Text { text: chunk, .. },
-                    )) => {
+                    MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text { text: chunk, .. })) => {
                         for (is_thinking, part) in
                             split_thinking_segments(&chunk, &mut in_tagged_thinking)
                         {
@@ -826,6 +711,7 @@ macro_rules! stream_chat_agent_tracked {
                             if is_thinking {
                                 $checkpoint_writer.append_stream_message(
                                     crate::checkpoint::SerializableMessage::Assistant {
+                                        provider_state: None,
                                         id: None,
                                     content: vec![crate::checkpoint::SerializableContent::Reasoning {
                                         id: None,
@@ -865,6 +751,7 @@ macro_rules! stream_chat_agent_tracked {
                                 full_response.push_str(&part);
                                 $checkpoint_writer.append_stream_message(
                                     crate::checkpoint::SerializableMessage::Assistant {
+                                        provider_state: None,
                                         id: None,
                                         content: vec![crate::checkpoint::SerializableContent::Text {
                                             text: part.clone(),
@@ -903,61 +790,13 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     // ── Tool call ───────────────────────────────────────────
-                    MultiTurnStreamItem::StreamAssistantItem(
-                        StreamedAssistantContent::Reasoning(reasoning),
-                    ) => {
-                        let chunk = reasoning_to_stream_text(&reasoning);
-                        let reasoning_id = reasoning.id.clone();
-                        if !chunk.is_empty() || !reasoning.content.is_empty() {
-                            $checkpoint_writer.append_stream_message(
-                                crate::checkpoint::SerializableMessage::Assistant {
-                                    id: None,
-                                    content: vec![crate::checkpoint::SerializableContent::Reasoning {
-                                        id: reasoning_id,
-                                        text: chunk.clone(),
-                                        provider_content: reasoning.content.clone(),
-                                    }],
-                                    tag: temporary_terminal_poll.then_some(
-                                        crate::checkpoint::AgentMessageTag::TerminalPoll,
-                                    ),
-                                },
-                            ).await;
-                        }
-                        if !chunk.is_empty() {
-                            if let Some(last) = stream_items.last_mut() {
-                                if last.get("type").and_then(|v| v.as_str()) == Some("thinking") {
-                                    if let Some(serde_json::Value::String(content)) =
-                                        last.get_mut("content")
-                                    {
-                                        content.push_str(&chunk);
-                                    }
-                                } else {
-                                    stream_items.push(serde_json::json!({
-                                        "type": "thinking",
-                                        "content": chunk.trim_start(),
-                                    }));
-                                }
-                            } else {
-                                stream_items.push(serde_json::json!({
-                                    "type": "thinking",
-                                    "content": chunk.trim_start(),
-                                }));
-                            }
-                            runtime_events.emit("chat-thinking-chunk", serde_json::json!({
-                                "conv_id": $cid,
-                                "text": chunk,
-                            }))
-                            .ok();
-                        }
-                    }
-
-                    MultiTurnStreamItem::StreamAssistantItem(
-                        StreamedAssistantContent::ReasoningDelta { reasoning, id },
-                    ) => {
+                    MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning { text: reasoning, .. })) => {
+                        let id: Option<String> = None;
                         if !reasoning.is_empty() {
                             $checkpoint_writer.append_stream_message(
                                 crate::checkpoint::SerializableMessage::Assistant {
-                                    id: None,
+                                    provider_state: None,
+                                        id: None,
                                     content: vec![crate::checkpoint::SerializableContent::Reasoning {
                                         id: id.clone(),
                                         text: reasoning.clone(),
@@ -995,17 +834,10 @@ macro_rules! stream_chat_agent_tracked {
                         }
                     }
 
-                    MultiTurnStreamItem::StreamAssistantItem(
-                        StreamedAssistantContent::ToolCall {
-                            tool_call,
-                            internal_call_id,
-                        },
-                    ) => {
-                        $lifecycle_hook
-                            .record_streamed_tool_call(&internal_call_id, &tool_call.id)
-                            .await;
-                        let tc_name = tool_call.function.name.clone();
-                        let tc_args = tool_call.function.arguments.clone();
+                    MultiTurnStreamItem::ToolCall { tool_call } => {
+                        let internal_call_id = tool_call.id.to_string();
+                        let tc_name = tool_call.function.name.to_string();
+                        let tc_args = tool_call.function.arguments_value();
                         if tc_name == "load_tool" {
                             load_tool_calls.insert(internal_call_id.clone());
                         }
@@ -1016,22 +848,6 @@ macro_rules! stream_chat_agent_tracked {
                             tracing::debug!(arguments = %tc_args, "received ask_user arguments");
                         }
                         $tools_used.push(tc_name.clone());
-                        $checkpoint_writer.append_stream_message(
-                            crate::checkpoint::SerializableMessage::Assistant {
-                                id: None,
-                                content: vec![crate::checkpoint::SerializableContent::ToolUse {
-                                    id: tool_call.id.clone(),
-                                    call_id: tool_call.call_id.clone(),
-                                    name: tc_name.clone(),
-                                    input: tc_args.clone(),
-                                    signature: tool_call.signature.clone(),
-                                    additional_params: tool_call.additional_params.clone(),
-                                }],
-                                tag: temporary_terminal_poll.then_some(
-                                    crate::checkpoint::AgentMessageTag::TerminalPoll,
-                                ),
-                            },
-                        ).await;
                         if tc_name != "ask_user" {
                             let args = tc_args
                                 .as_str()
@@ -1083,18 +899,19 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     // ── Tool result ─────────────────────────────────────────
-                    MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
-                        tool_result,
-                        internal_call_id,
-                    }) => {
-                        let tool_use_id = tool_result.id.clone();
-                        let call_id = tool_result.call_id.clone();
+                    MultiTurnStreamItem::ToolResult { tool_result } => {
+                        let internal_call_id = tool_result.call.to_string();
+                        let tool_use_id = internal_call_id.clone();
+                        let call_id = tool_result.call.provider().map(|id| id.as_str().to_owned());
                         let mut result_content = tool_result.content.iter().cloned().collect::<Vec<_>>();
                         let content = crate::checkpoint::tool_result_text(&result_content);
                         let mut meta = load_tool_calls
                             .remove(&internal_call_id)
                             .then(|| crate::mcp::load_tool_metadata_from_result(&content))
                             .flatten();
+                        if tool_result.is_error {
+                            meta.get_or_insert_with(crate::checkpoint::ToolResultMeta::default).is_error = true;
+                        }
                         let mut mcp_ui = mcp_ui_by_internal_call.remove(&internal_call_id);
                         if let Some(ui) = mcp_ui.as_mut() {
                             ui.content = result_content
@@ -1223,10 +1040,30 @@ macro_rules! stream_chat_agent_tracked {
                     }
 
                     MultiTurnStreamItem::CompletionCall(call) => {
-                        if call.usage.has_values() {
+                        next_model_output = true;
+                        if call.usage.is_reported() {
                             last_usage = call.usage;
                         }
                         usage += call.usage;
+                    }
+
+                    MultiTurnStreamItem::ModelTurnRetried { .. } => {
+                        $checkpoint_writer.discard_model_response().await;
+                        full_response.truncate(model_output_start.0);
+                        let rejected_items = stream_items.split_off(model_output_start.1);
+                        let model = &($fallback_agent).model;
+                        $checkpoint_writer.append_retry_attempt(
+                            rejected_items.clone(), 1, 2, model, "",
+                        ).await?;
+                        stream_items.push(serde_json::json!({
+                            "type": "retry", "items": rejected_items,
+                            "attempt": 1, "maxAttempts": 2, "model": model,
+                        }));
+                        in_tagged_thinking = false;
+                        runtime_events.emit("chat-retry", serde_json::json!({
+                            "conv_id": $cid, "attempt": 2, "max_attempts": 2,
+                            "model": model, "restored_checkpoint": true,
+                        })).ok();
                     }
 
                     _ => {}
@@ -1267,8 +1104,8 @@ macro_rules! stream_chat_agent_tracked {
 mod tests {
     use super::{make_openai_responses_client, reasoning_to_stream_text};
     use futures::StreamExt;
-    use rig::completion::{CompletionModel, ToolDefinition};
-    use rig::message::{AssistantContent, Reasoning, ReasoningContent};
+    use rig::completion::{CompletionRequest, ToolDefinition};
+    use rig::message::{AssistantContent, Reasoning, ToolName};
 
     #[tokio::test]
     async fn ollama_tool_ids_survive_stream_and_checkpoint_approval() {
@@ -1291,30 +1128,27 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let client = rig::providers::ollama::Client::builder()
-            .api_key("")
-            .base_url(&base_url)
-            .build()
-            .unwrap();
-        let model = crate::model::IdentifiedOllamaModel(
-            rig::client::CompletionClient::completion_model(&client, "test-model"),
-        );
-        let request = model
-            .completion_request(rig::completion::Message::user("update goal"))
-            .build();
-        let mut stream = model.stream(request).await.unwrap();
+        let model = rig::providers::ollama::OllamaConfig::new()
+            .with_base_url(base_url)
+            .client()
+            .native_completion("test-model");
+        let request = CompletionRequest::new("update goal");
+        let mut stream = model.stream(request).unwrap();
         let mut emitted = Vec::new();
         while let Some(item) = stream.next().await {
-            if let rig::streaming::StreamedAssistantContent::ToolCall { tool_call, .. } =
-                item.unwrap()
+            if let rig::streaming::Item::Event(rig::streaming::StreamEvent::End {
+                content: AssistantContent::ToolCall(tool_call),
+                ..
+            }) = item.unwrap()
             {
-                assert!(!tool_call.id.trim().is_empty());
+                assert!(tool_call.id.provider().is_none());
                 emitted.push(tool_call.id);
             }
         }
         assert_eq!(emitted.len(), 2);
         assert_ne!(emitted[0], emitted[1]);
-        let durable = stream
+        let response = stream.finish().await.unwrap();
+        let durable = response
             .choice
             .iter()
             .filter_map(|item| match item {
@@ -1323,7 +1157,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(emitted, durable);
-        assert_eq!(stream.usage().input_tokens, 3);
+        assert_eq!(response.usage.input_tokens, Some(3));
         server.abort();
     }
 
@@ -1348,32 +1182,31 @@ mod tests {
 
     /// Drive one completion through `model` and return the arguments rig
     /// assembled for the provider's function call.
-    async fn captured_tool_arguments<M>(model: M) -> serde_json::Value
-    where
-        M: CompletionModel,
-    {
-        let request = model
-            .completion_request(rig::completion::Message::user("weather in Paris?"))
-            .tool(ToolDefinition {
-                name: "get_weather".to_string(),
-                description: "Get the weather for a city".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                }),
-            })
-            .build();
+    async fn captured_tool_arguments(
+        model: rig::DynModel<rig::operation::Completion>,
+    ) -> serde_json::Value {
+        let request = CompletionRequest::new("weather in Paris?").tool(ToolDefinition {
+            name: ToolName::new("get_weather").unwrap(),
+            description: "Get the weather for a city".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            }),
+        });
 
-        let mut stream = model.stream(request).await.unwrap();
+        let mut stream = model.stream(request).unwrap();
         while let Some(item) = stream.next().await {
             item.unwrap();
         }
         stream
+            .finish()
+            .await
+            .unwrap()
             .choice
             .iter()
             .find_map(|content| match content {
-                AssistantContent::ToolCall(call) => Some(call.function.arguments.clone()),
+                AssistantContent::ToolCall(call) => Some(call.function.arguments_value()),
                 _ => None,
             })
             .expect("the assistant turn should carry the tool call")
@@ -1385,7 +1218,7 @@ mod tests {
     async fn responses_stream_restores_arguments_completed_before_the_delta() {
         let base_url = serve_minimax_function_call_stream().await;
         let client = make_openai_responses_client("test-key", &base_url).unwrap();
-        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
+        let model = client.responses("MiniMax-M3").erase();
         assert_eq!(
             captured_tool_arguments(model).await,
             serde_json::json!({"city": "Paris"}),
@@ -1394,7 +1227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn responses_extractor_normalizes_non_streaming_provider_fields() {
+    async fn responses_extractor_decodes_native_provider_fields() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let router = axum::Router::new().fallback(|| async {
@@ -1410,20 +1243,24 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let client = make_openai_responses_client("test-key", &base_url).unwrap();
-        let model = rig::client::CompletionClient::completion_model(&client, "MiniMax-M3");
+        let client = rig::providers::openai::OpenAIConfig::new("test-key")
+            .with_base_url(&base_url)
+            .client();
+        let model = client.responses("MiniMax-M3").erase();
         #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
         struct Output {
             title: String,
         }
-        let response = rig::extractor::ExtractorBuilder::<_, Output>::new(model)
-            .build()
-            .extract_with_usage("Generate a title")
-            .await
-            .expect("normalized extraction");
-        assert_eq!(response.data.title, "Typed extraction");
-        assert_eq!(response.usage.total_tokens, 15);
-        assert_eq!(response.usage.cached_input_tokens, 8);
+        let response = rig::extractor::ExtractorBuilder::<Output>::from_agent_builder(
+            rig::agent::AgentBuilder::new(model),
+        )
+        .build()
+        .extract("Generate a title")
+        .await
+        .expect("normalized extraction");
+        assert_eq!(response.output.title, "Typed extraction");
+        assert_eq!(response.usage.total_tokens, Some(15));
+        assert_eq!(response.usage.cached_input_tokens, Some(8));
         server.abort();
     }
 
@@ -1433,8 +1270,15 @@ mod tests {
     #[tokio::test]
     async fn built_in_responses_provider_shares_the_compatibility_layer() -> Result<(), String> {
         let base_url = serve_minimax_function_call_stream().await;
-        let client = configured_responses_client!(xai, "test-key", &base_url);
-        let model = rig::client::CompletionClient::completion_model(&client, "grok-code-fast-1");
+        let model = super::make_provider_completion_model(
+            "xai",
+            "test-key",
+            &base_url,
+            crate::config::OpenAiApiMode::Responses,
+            "grok-code-fast-1",
+            None,
+        )
+        .await?;
         assert_eq!(
             captured_tool_arguments(model).await,
             serde_json::json!({"city": "Paris"}),
@@ -1445,15 +1289,12 @@ mod tests {
 
     #[test]
     fn visible_reasoning_excludes_opaque_provider_payloads() {
-        let mut reasoning = Reasoning::summaries(vec!["summary".into()]);
-        reasoning.id = Some("rs_1".into());
-        reasoning
-            .content
-            .push(ReasoningContent::Encrypted("gAAAAAopaque".into()));
-        reasoning.content.push(ReasoningContent::Redacted {
-            data: "redacted".into(),
-        });
-
+        let reasoning = Reasoning::new("summary");
         assert_eq!(reasoning_to_stream_text(&reasoning), "summary");
+        let reasoning = Reasoning {
+            redacted: true,
+            ..reasoning
+        };
+        assert_eq!(reasoning_to_stream_text(&reasoning), "");
     }
 }

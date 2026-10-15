@@ -5,8 +5,8 @@ async fn composed_tool_server_strips_execution_timeout_before_dispatch() {
     let observed = Arc::new(Mutex::new(None));
     let tool_observed = observed.clone();
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "bounded_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("bounded_tool").unwrap(),
             "Bounded",
             serde_json::json!({
                 "type": "object",
@@ -24,7 +24,7 @@ async fn composed_tool_server_strips_execution_timeout_before_dispatch() {
         .run();
 
     let composed = compose_tool_server(base, &[]).await;
-    let definitions = composed.get_tool_defs(None).await.expect("definitions");
+    let definitions = composed.tool_defs(None).await.expect("definitions");
     assert!(definitions[0]
         .parameters
         .get("properties")
@@ -48,8 +48,8 @@ async fn composed_tool_server_strips_execution_timeout_before_dispatch() {
 #[tokio::test(start_paused = true)]
 async fn composed_tool_server_stops_a_tool_at_its_selected_timeout() {
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "slow_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("slow_tool").unwrap(),
             "Slow",
             serde_json::json!({"type": "object", "properties": {}}),
             |_context, _arguments| {
@@ -86,8 +86,8 @@ async fn interrupt_and_terminal_tools_keep_their_own_waiting_contracts() {
         "write_stdin",
         "terminal_read",
     ] {
-        server = server.dynamic_tool(DynamicTool::new(
-            name,
+        server = server.dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new(name).unwrap(),
             name,
             serde_json::json!({"type": "object", "properties": {}}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("done")) }),
@@ -95,7 +95,7 @@ async fn interrupt_and_terminal_tools_keep_their_own_waiting_contracts() {
     }
     let composed = compose_tool_server(server.run(), &[]).await;
 
-    for definition in composed.get_tool_defs(None).await.expect("definitions") {
+    for definition in composed.tool_defs(None).await.expect("definitions") {
         assert!(definition
             .parameters
             .get("properties")

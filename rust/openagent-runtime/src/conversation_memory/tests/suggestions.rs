@@ -14,6 +14,7 @@ async fn follow_up_suggestions_are_restored_with_their_logical_turn() {
     let data = CheckpointData {
         messages: vec![
             CheckpointMessage {
+                provider_state: None,
                 id: "user".into(),
                 role: "user".into(),
                 content: vec![SerializableContent::Text {
@@ -31,6 +32,7 @@ async fn follow_up_suggestions_are_restored_with_their_logical_turn() {
                 metadata: None,
             },
             CheckpointMessage {
+                provider_state: None,
                 id: "assistant-record".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::Text {

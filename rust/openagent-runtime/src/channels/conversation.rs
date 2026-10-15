@@ -1280,6 +1280,7 @@ mod tests {
         let snapshot = CheckpointData {
             phase: Some(CheckpointPhase::Interrupted),
             messages: vec![CheckpointMessage {
+                provider_state: None,
                 id: "assistant".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::ToolUse {
@@ -1327,6 +1328,7 @@ mod tests {
         let snapshot = CheckpointData {
             phase: Some(CheckpointPhase::Interrupted),
             messages: vec![CheckpointMessage {
+                provider_state: None,
                 id: "assistant".into(),
                 role: "assistant".into(),
                 content: vec![

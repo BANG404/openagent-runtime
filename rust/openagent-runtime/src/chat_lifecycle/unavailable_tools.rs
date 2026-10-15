@@ -49,12 +49,12 @@ impl ChatLifecycleHook {
             self.unavailable_tool_calls.lock().await.insert(
                 internal_call_id.to_string(),
                 UnavailableToolCall {
-                    tool_use_id: call.id,
-                    call_id: call.call_id,
+                    tool_use_id: call.id.to_string(),
+                    call_id: call.id.provider().map(|id| id.as_str().to_owned()),
                     name: tool_name.to_string(),
-                    input: call.function.arguments,
-                    signature: call.signature,
-                    additional_params: call.additional_params,
+                    input: call.function.arguments_value(),
+                    signature: None,
+                    additional_params: None,
                 },
             );
         }
@@ -124,11 +124,13 @@ pub(super) fn rejected_tool_call(
     args: Option<&str>,
 ) -> rig::message::ToolCall {
     let recovered = chat_history.iter().rev().find_map(|message| {
-        let rig::completion::Message::Assistant { content, .. } = message else {
+        let rig::completion::Message::Assistant(rig::message::AssistantMessage { content, .. }) =
+            message
+        else {
             return None;
         };
         // The partial assistant turn carries the rejected call after every
-        // validated peer, and `OneOrMany` only iterates forward.
+        // validated peer, and the final matching call is authoritative.
         content
             .iter()
             .filter_map(|item| {
@@ -136,7 +138,7 @@ pub(super) fn rejected_tool_call(
                     return None;
                 };
                 let matches = match tool_call_id {
-                    Some(tool_call_id) => call.id == tool_call_id,
+                    Some(tool_call_id) => call.id.to_string() == tool_call_id,
                     None => call.function.name == tool_name,
                 };
                 matches.then(|| call.clone())
@@ -145,11 +147,10 @@ pub(super) fn rejected_tool_call(
     });
     recovered.unwrap_or_else(|| {
         rig::message::ToolCall::new(
-            tool_call_id.unwrap_or_default().to_string(),
-            rig::message::ToolFunction::new(
-                tool_name.to_string(),
-                args.and_then(|args| serde_json::from_str(args).ok())
-                    .unwrap_or(serde_json::Value::Null),
+            rig::message::CallId::from_wire(tool_call_id.unwrap_or_default()),
+            rig::message::ToolFunction::parse(
+                rig::message::ToolName::new(tool_name).expect("reported tool name is nonempty"),
+                args.unwrap_or_default(),
             ),
         )
     })

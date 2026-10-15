@@ -1,12 +1,28 @@
 use base64::Engine;
 use rig::completion::Message;
 use rig::message::{
-    AssistantContent, Document, DocumentMediaType, DocumentSourceKind, Image, ImageMediaType,
-    Reasoning, ReasoningContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent,
-    UserContent,
+    AssistantContent, AssistantMessage, CallId, Document, DocumentMediaType, DocumentSourceKind,
+    Image, ImageMediaType, Reasoning, Text, ToolCall, ToolFunction, ToolName, ToolResult,
+    ToolResultContent, UserContent,
 };
-use rig::OneOrMany;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// The durable pre-0.44 reasoning shape belongs to OpenAgent, independently of
+/// Rig's in-memory API. Old encrypted/signature blocks remain readable.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum ReasoningContent {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    Encrypted(String),
+    Redacted {
+        data: String,
+    },
+    Summary(String),
+}
 
 // ─── Conversation metadata ────────────────────────────────────────────────────
 
@@ -128,18 +144,23 @@ pub struct ChatTaskUsage {
 impl From<rig::completion::Usage> for TaskTokenUsage {
     fn from(usage: rig::completion::Usage) -> Self {
         Self {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-            context_tokens: Some(input_context_tokens(usage)),
-            active_context_tokens: Some(
-                input_context_tokens(usage).saturating_add(usage.output_tokens),
-            ),
+            input_tokens: input_context_tokens(usage),
+            output_tokens: usage.output_tokens.unwrap_or(0),
+            total_tokens: usage.total_tokens.unwrap_or_else(|| {
+                usage
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(usage.output_tokens.unwrap_or(0))
+            }),
+            context_tokens: usage.input_tokens,
+            active_context_tokens: usage
+                .input_tokens
+                .map(|input| input.saturating_add(usage.output_tokens.unwrap_or(0))),
             context_calibration: None,
-            cached_input_tokens: usage.cached_input_tokens,
-            cache_creation_input_tokens: usage.cache_creation_input_tokens,
-            tool_use_prompt_tokens: usage.tool_use_prompt_tokens,
-            reasoning_tokens: usage.reasoning_tokens,
+            cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
+            cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+            tool_use_prompt_tokens: usage.tool_use_prompt_tokens.unwrap_or(0),
+            reasoning_tokens: usage.reasoning_tokens.unwrap_or(0),
         }
     }
 }
@@ -147,26 +168,18 @@ impl From<rig::completion::Usage> for TaskTokenUsage {
 impl TaskTokenUsage {
     /// Attach the last provider request's input size to an aggregate usage row.
     pub fn with_context_usage(mut aggregate: Self, context_usage: rig::completion::Usage) -> Self {
-        aggregate.context_tokens = Some(input_context_tokens(context_usage));
-        aggregate.active_context_tokens =
-            Some(input_context_tokens(context_usage).saturating_add(context_usage.output_tokens));
+        aggregate.context_tokens = context_usage.input_tokens;
+        aggregate.active_context_tokens = context_usage
+            .input_tokens
+            .map(|input| input.saturating_add(context_usage.output_tokens.unwrap_or(0)));
         aggregate
     }
 }
 
-/// Normalize provider input counters into the full context size. Providers may
-/// include cached tokens in `input_tokens`, in `total_tokens`, or in separate
-/// cache fields, so use the largest non-duplicating representation.
+/// Rig reports all input tokens, including cache reads and writes. Cache and
+/// reasoning counters are subsets and must never be added to these totals.
 pub(crate) fn input_context_tokens(usage: rig::completion::Usage) -> u64 {
-    let reported_input = usage.total_tokens.saturating_sub(usage.output_tokens);
-    if reported_input > 0 {
-        return usage.input_tokens.max(reported_input);
-    }
-    let separately_reported_input = usage
-        .input_tokens
-        .saturating_add(usage.cached_input_tokens)
-        .saturating_add(usage.cache_creation_input_tokens);
-    separately_reported_input
+    usage.input_tokens.unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +410,7 @@ pub fn finalize_cancelled_checkpoint(data: &mut CheckpointData, completed_at: i6
         message.status = CheckpointMessageStatus::Aborted;
     }
     data.messages.push(CheckpointMessage {
+        provider_state: None,
         id: uuid::Uuid::new_v4().to_string(),
         role: "assistant".to_string(),
         content: vec![SerializableContent::RuntimeInterrupted {
@@ -506,6 +520,10 @@ pub struct CheckpointMessage {
     /// Ordered provider-compatible content belonging to this one logical
     /// application message.
     pub content: Vec<SerializableContent>,
+    /// Exact decoded provider envelope. Display content remains authoritative:
+    /// edited blocks are projected canonically, never with stale native items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_state: Option<AssistantMessage>,
     /// JSON-serialized UI-only StreamItem metadata. Attachment presentation is
     /// carried by Attachment content instead of this side channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,6 +580,7 @@ pub enum CheckpointMessageStatus {
 impl CheckpointMessage {
     pub fn from_chat_record(record: &ChatMessageRecord) -> Self {
         let mut message = Self {
+            provider_state: None,
             id: record.id.clone(),
             role: record.role.clone(),
             content: vec![SerializableContent::Text {
@@ -588,6 +607,10 @@ impl CheckpointMessage {
 
 impl CheckpointMessage {
     pub(crate) fn from_provider(message: SerializableMessage) -> Self {
+        let provider_state = match &message {
+            SerializableMessage::Assistant { provider_state, .. } => provider_state.clone(),
+            _ => None,
+        };
         let (role, mut content, tag) = match message {
             SerializableMessage::User { content, tag } => ("user", content, tag),
             SerializableMessage::Assistant { content, tag, .. } => ("assistant", content, tag),
@@ -603,6 +626,7 @@ impl CheckpointMessage {
         });
         content.retain(|item| !matches!(item, SerializableContent::ProviderMetadata { .. }));
         let mut checkpoint = Self {
+            provider_state,
             id: uuid::Uuid::new_v4().to_string(),
             role: role.to_string(),
             content,
@@ -686,10 +710,14 @@ pub(crate) fn append_serializable_message(
             incoming.timestamp,
         ));
     }
-    if let Some(previous) = messages
-        .last_mut()
-        .filter(|previous| previous.role == "assistant" && incoming.role == "assistant")
-    {
+    if let Some(previous) = messages.last_mut().filter(|previous| {
+        previous.role == "assistant"
+            && incoming.role == "assistant"
+            && previous.items.is_none()
+            && incoming.items.is_none()
+            && previous.provider_state.is_none()
+            && incoming.provider_state.is_none()
+    }) {
         for part in incoming.content.drain(..) {
             match (previous.content.last_mut(), part) {
                 (
@@ -866,6 +894,8 @@ pub enum SerializableMessage {
     Assistant {
         id: Option<String>,
         content: Vec<SerializableContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_state: Option<AssistantMessage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<AgentMessageTag>,
     },
@@ -1129,6 +1159,9 @@ pub enum SerializableContent {
 /// restore so the runtime can rebuild its per-turn tool registry safely.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToolResultMeta {
+    /// Rig 0.44 distinguishes refused/failed results from successful output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_tool: Option<ToolLoadMetadata>,
     /// Image positions refer to the original ordered tool result. Bytes are
@@ -1139,6 +1172,8 @@ pub struct ToolResultMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolImageAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<rig::message::Native>,
     pub position: usize,
     pub blob_id: String,
     pub mime_type: String,
@@ -1186,7 +1221,7 @@ pub fn attachment_provider_image(attachment: &ToolImageAttachment) -> Image {
         },
         media_type: attachment.media_type.clone(),
         detail: attachment.detail.clone(),
-        additional_params: attachment.additional_params.clone(),
+        native: attachment.native.clone(),
     }
 }
 
@@ -1283,12 +1318,7 @@ fn parse_provider_message_metadata(text: &str) -> Option<ProviderMessageMetadata
 pub(crate) fn provider_message_metadata_user_content(
     metadata: &ProviderMessageMetadata,
 ) -> UserContent {
-    UserContent::Text(Text {
-        text: format_provider_message_metadata(metadata),
-        additional_params: Some(serde_json::json!({
-            "openagent_provider_message_metadata": metadata,
-        })),
-    })
+    UserContent::Text(Text::new(format_provider_message_metadata(metadata)))
 }
 
 fn format_memory_context(entries: &[String]) -> String {
@@ -1369,7 +1399,7 @@ pub(crate) fn attachment_user_content(
                 ),
                 media_type: Some(media_type),
                 detail: None,
-                additional_params: None,
+                native: None,
             })
         }
         AttachmentKind::Document if mime_type == "application/pdf" => {
@@ -1381,7 +1411,7 @@ pub(crate) fn attachment_user_content(
                 additional_params: None,
             })
         }
-        AttachmentKind::Document => UserContent::document(
+        AttachmentKind::Document => UserContent::document_text(
             String::from_utf8_lossy(data).into_owned(),
             Some(DocumentMediaType::TXT),
         ),
@@ -1711,6 +1741,7 @@ pub fn checkpoint_agent_messages(messages: &[CheckpointMessage]) -> Vec<Serializ
                 }),
                 "user" => Some(SerializableMessage::User { content, tag }),
                 "assistant" => Some(SerializableMessage::Assistant {
+                    provider_state: message.provider_state.clone(),
                     id: Some(message.id.clone()),
                     content,
                     tag,
@@ -1781,17 +1812,96 @@ pub struct FileChange {
 
 // ─── Conversion helpers ───────────────────────────────────────────────────────
 
-/// Convert a rig Message to our serializable representation (full fidelity).
+fn assistant_content_to_serializable(content: &AssistantContent) -> SerializableContent {
+    match content {
+        AssistantContent::Text(text) => SerializableContent::Text {
+            text: text.text.clone(),
+        },
+        AssistantContent::Reasoning(reasoning) => {
+            let mut provider_content = Vec::new();
+            if let Some(native) = content.native_item() {
+                if let Some(encrypted) = native
+                    .get("encrypted_content")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    provider_content.push(ReasoningContent::Encrypted(encrypted.to_owned()));
+                }
+                if let Some(signature) = native.get("signature").and_then(serde_json::Value::as_str)
+                {
+                    provider_content.push(ReasoningContent::Text {
+                        text: reasoning.text.clone(),
+                        signature: Some(signature.to_owned()),
+                    });
+                }
+                if reasoning.redacted {
+                    if let Some(data) = native.get("data").and_then(serde_json::Value::as_str) {
+                        provider_content.push(ReasoningContent::Redacted {
+                            data: data.to_owned(),
+                        });
+                    }
+                }
+            }
+            SerializableContent::Reasoning {
+                id: content
+                    .native_item()
+                    .and_then(|item| item.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                text: reasoning_to_text(reasoning),
+                provider_content,
+            }
+        }
+        AssistantContent::ToolCall(call) => SerializableContent::ToolUse {
+            id: call.id.to_string(),
+            call_id: call.id.provider().map(|id| id.as_str().to_owned()),
+            name: call.function.name.to_string(),
+            input: call.function.arguments_value(),
+            signature: None,
+            additional_params: None,
+        },
+        _ => SerializableContent::Text {
+            text: "[unsupported content]".to_owned(),
+        },
+    }
+}
+
+/// Convert a Rig message at the persistence boundary. Canonical content drives
+/// editing and display; the original envelope retains provider provenance.
+fn assistant_message_content(assistant: &AssistantMessage) -> Vec<SerializableContent> {
+    let mut thinking = false;
+    let mut content = Vec::new();
+    for part in &assistant.content {
+        if let AssistantContent::Text(text) = part {
+            for (is_thinking, text) in
+                crate::commands::split_thinking_segments(&text.text, &mut thinking)
+            {
+                if is_thinking {
+                    content.push(SerializableContent::Reasoning {
+                        id: None,
+                        text,
+                        provider_content: Vec::new(),
+                    });
+                } else {
+                    content.push(SerializableContent::Text { text });
+                }
+            }
+        } else {
+            content.push(assistant_content_to_serializable(part));
+        }
+    }
+    content
+}
+
 pub fn to_serializable(msg: &Message) -> SerializableMessage {
     match msg {
         Message::User { content } => {
             let items = content
                 .iter()
-                .map(|c| match c {
-                    UserContent::Text(t) => parse_memory_context(&t.text)
+                .map(|content| match content {
+                    UserContent::Text(text) => parse_memory_context(&text.text)
                         .map(|entries| SerializableContent::Memory { entries })
                         .or_else(|| {
-                            parse_quoted_context(&t.text).map(|(text, source_message_id)| {
+                            parse_quoted_context(&text.text).map(|(text, source_message_id)| {
                                 SerializableContent::Quote {
                                     text,
                                     source_message_id,
@@ -1799,17 +1909,20 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
                             })
                         })
                         .or_else(|| {
-                            parse_provider_message_metadata(&t.text)
+                            parse_provider_message_metadata(&text.text)
                                 .map(|metadata| SerializableContent::ProviderMetadata { metadata })
                         })
                         .unwrap_or_else(|| SerializableContent::Text {
-                            text: t.text.clone(),
+                            text: text.text.clone(),
                         }),
-                    UserContent::ToolResult(tr) => SerializableContent::ToolResult {
-                        tool_use_id: tr.id.clone(),
-                        call_id: tr.call_id.clone(),
-                        content: tr.content.iter().cloned().collect(),
-                        meta: None,
+                    UserContent::ToolResult(result) => SerializableContent::ToolResult {
+                        tool_use_id: result.call.to_string(),
+                        call_id: result.call.provider().map(|id| id.as_str().to_owned()),
+                        content: result.content.clone(),
+                        meta: result.is_error.then(|| ToolResultMeta {
+                            is_error: true,
+                            ..Default::default()
+                        }),
                     },
                     other => SerializableContent::Multimodal {
                         content: other.clone(),
@@ -1821,37 +1934,21 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
                 tag: None,
             }
         }
-        Message::Assistant { id, content } => {
-            let items = content
-                .iter()
-                .map(|c| match c {
-                    AssistantContent::Text(t) => SerializableContent::Text {
-                        text: t.text.clone(),
-                    },
-                    AssistantContent::Reasoning(reasoning) => SerializableContent::Reasoning {
-                        id: reasoning.id.clone(),
-                        text: reasoning_to_text(reasoning),
-                        provider_content: reasoning.content.clone(),
-                    },
-                    AssistantContent::ToolCall(tc) => SerializableContent::ToolUse {
-                        id: tc.id.clone(),
-                        call_id: tc.call_id.clone(),
-                        name: tc.function.name.clone(),
-                        input: tc.function.arguments.clone(),
-                        signature: tc.signature.clone(),
-                        additional_params: tc.additional_params.clone(),
-                    },
-                    _ => SerializableContent::Text {
-                        text: "[unsupported content]".to_string(),
-                    },
-                })
-                .collect();
-            SerializableMessage::Assistant {
-                id: id.clone(),
-                content: items,
-                tag: None,
-            }
-        }
+        Message::Assistant(assistant) => SerializableMessage::Assistant {
+            id: assistant
+                .origin
+                .as_ref()
+                .and_then(|origin| origin.response_id.clone()),
+            content: assistant_message_content(assistant),
+            provider_state: (assistant.origin.is_some()
+                || assistant.stop.is_some()
+                || assistant
+                    .content
+                    .iter()
+                    .any(|block| block.native_item().is_some()))
+            .then(|| assistant.clone()),
+            tag: None,
+        },
         Message::System { content } => SerializableMessage::System {
             content: content.clone(),
             tag: is_context_compaction_system_message(content)
@@ -1859,7 +1956,6 @@ pub fn to_serializable(msg: &Message) -> SerializableMessage {
         },
     }
 }
-
 /// Restore Rig messages from the unified checkpoint stream.
 pub fn messages_from_checkpoint(messages: &[CheckpointMessage]) -> Vec<Message> {
     messages_from_serializable(&checkpoint_agent_messages(messages))
@@ -1872,25 +1968,6 @@ pub fn messages_from_checkpoint(messages: &[CheckpointMessage]) -> Vec<Message> 
 /// for rendering, branching, rollback, and later compaction summaries.
 pub fn messages_for_provider_from_checkpoint(messages: &[CheckpointMessage]) -> Vec<Message> {
     messages_for_provider_from_serializable(&checkpoint_agent_messages(messages))
-}
-
-/// Remove application-owned metadata that a provider would interpret as its
-/// own protocol identifier. Durable checkpoint IDs remain untouched.
-pub fn normalize_message_metadata_for_provider(provider: &str, messages: &mut [Message]) {
-    if provider != "chatgpt" {
-        return;
-    }
-
-    for message in messages {
-        if let Message::Assistant { id, .. } = message {
-            if id
-                .as_deref()
-                .is_some_and(|message_id| !message_id.starts_with("msg"))
-            {
-                *id = None;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1949,10 +2026,7 @@ pub fn request_for_provider_from_serializable(
     messages: &[SerializableMessage],
 ) -> Option<(Vec<Message>, Message)> {
     let (history, prompt) = serializable_request_for_provider(messages)?;
-    Some((
-        messages_to_rig(&history),
-        messages_to_rig(std::slice::from_ref(&prompt)).pop()?,
-    ))
+    materialize_provider_request(history, prompt)
 }
 
 pub fn request_for_provider_from_serializable_with_roles(
@@ -1960,10 +2034,19 @@ pub fn request_for_provider_from_serializable_with_roles(
     roles: &[ProviderRoleReference],
 ) -> Option<(Vec<Message>, Message)> {
     let (history, prompt) = serializable_request_for_provider_with_roles(messages, roles)?;
-    Some((
-        messages_to_rig(&history),
-        messages_to_rig(std::slice::from_ref(&prompt)).pop()?,
-    ))
+    materialize_provider_request(history, prompt)
+}
+
+/// Resolve result names and typed call identities against the complete request
+/// before separating the prompt. A result-only prompt cannot resolve its call.
+pub(crate) fn materialize_provider_request(
+    mut history: Vec<SerializableMessage>,
+    prompt: SerializableMessage,
+) -> Option<(Vec<Message>, Message)> {
+    history.push(prompt);
+    let mut messages = messages_to_rig(&history);
+    let prompt = messages.pop()?;
+    Some((messages, prompt))
 }
 
 /// Provider request projection that retains attachment blob references for
@@ -2170,18 +2253,34 @@ fn project_flow_command_prompts(messages: &[SerializableMessage]) -> Vec<Seriali
 }
 
 fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
+    // Older snapshots did not store a result's name. Resolve it from its paired
+    // call; missing pairs are already excluded by provider-history projection.
+    let calls = messages
+        .iter()
+        .filter_map(|message| match message {
+            SerializableMessage::Assistant { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|part| match part {
+            SerializableContent::ToolUse {
+                id, call_id, name, ..
+            } => Some((id.as_str(), (call_id.as_deref(), name.as_str()))),
+            _ => None,
+        })
+        .collect::<std::collections::HashMap<_, _>>();
     messages
         .iter()
-        .map(|msg| match msg {
+        .map(|message| match message {
             SerializableMessage::System { content, .. } => Message::System {
                 content: content.clone(),
             },
-            SerializableMessage::User { content, .. } => {
-                let items = content
+            SerializableMessage::User { content, .. } => Message::User {
+                content: content
                     .iter()
-                    .filter_map(|c| match c {
+                    .filter_map(|part| match part {
                         SerializableContent::Text { text } if !text.is_empty() => {
-                            Some(UserContent::Text(Text::new(text.clone())))
+                            Some(UserContent::Text(Text::new(text)))
                         }
                         SerializableContent::Memory { entries } if !entries.is_empty() => {
                             Some(memory_context_user_content(entries))
@@ -2201,24 +2300,24 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             call_id,
                             content,
                             meta,
-                        } => Some(UserContent::ToolResult(ToolResult {
-                            id: tool_use_id.clone(),
-                            call_id: call_id.clone(),
-                            content: OneOrMany::many(tool_result_provider_content(
-                                content,
-                                meta.as_ref(),
-                            ))
-                            .unwrap_or_else(|_| {
-                                OneOrMany::one(ToolResultContent::text(String::new()))
-                            }),
-                        })),
-                        SerializableContent::ToolUse { name, input, .. } => {
-                            Some(UserContent::Text(Text {
-                                text: format!("[Tool: {}] {}", name, input),
-                                additional_params: None,
-                            }))
+                        } => {
+                            let (paired_call_id, name) = calls.get(tool_use_id.as_str())?;
+                            let call = restored_call_id(
+                                messages,
+                                tool_use_id,
+                                call_id.as_deref().or(*paired_call_id),
+                            );
+                            let result = ToolResult {
+                                call,
+                                name: ToolName::new(*name).ok()?,
+                                content: tool_result_provider_content(content, meta.as_ref()),
+                                is_error: meta.as_ref().is_some_and(|meta| meta.is_error),
+                            };
+                            Some(UserContent::ToolResult(result))
                         }
-                        SerializableContent::Reasoning { .. } => None,
+                        SerializableContent::ToolUse { name, input, .. } => Some(
+                            UserContent::Text(Text::new(format!("[Tool: {name}] {input}"))),
+                        ),
                         SerializableContent::Attachment {
                             mime_type,
                             kind,
@@ -2231,94 +2330,113 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                         }
                         _ => None,
                     })
-                    .collect::<Vec<_>>();
-                Message::User {
-                    content: OneOrMany::many(items).unwrap_or_else(|_| {
-                        OneOrMany::one(UserContent::Text(Text {
-                            text: String::new(),
-                            additional_params: None,
-                        }))
-                    }),
+                    .collect(),
+            },
+            SerializableMessage::Assistant {
+                content,
+                provider_state,
+                ..
+            } => {
+                if let Some(original) = provider_state.as_ref() {
+                    if assistant_message_content(original) == *content {
+                        return Message::Assistant(original.clone());
+                    }
                 }
-            }
-            SerializableMessage::Assistant { id, content, .. } => {
                 let items = content
                     .iter()
-                    .filter_map(|c| match c {
-                        SerializableContent::Text { text } if !text.is_empty() => {
-                            Some(AssistantContent::Text(Text::new(text.clone())))
+                    .enumerate()
+                    .filter_map(|(index, part)| {
+                        if let Some(original) = provider_state
+                            .as_ref()
+                            .and_then(|state| state.content.get(index))
+                        {
+                            if assistant_content_to_serializable(original) == *part {
+                                return Some(original.clone());
+                            }
                         }
-                        SerializableContent::Reasoning {
-                            id,
-                            text,
-                            provider_content,
-                        } => {
-                            let content = if !provider_content.is_empty() {
-                                provider_content.clone()
-                            } else if looks_like_legacy_encrypted_reasoning(text) {
-                                vec![ReasoningContent::Encrypted(text.clone())]
-                            } else if !text.is_empty() {
-                                vec![ReasoningContent::Text {
-                                    text: text.clone(),
-                                    signature: None,
-                                }]
-                            } else {
-                                return None;
-                            };
-                            let mut reasoning = Reasoning::new("");
-                            reasoning.id = id.clone();
-                            reasoning.content = content;
-                            Some(AssistantContent::Reasoning(reasoning))
+                        match part {
+                            SerializableContent::Text { text } if !text.is_empty() => {
+                                Some(AssistantContent::Text(Text::new(text)))
+                            }
+                            SerializableContent::Reasoning {
+                                text,
+                                provider_content,
+                                ..
+                            } => {
+                                // Legacy opaque blocks remain durable, but have no known origin:
+                                // do not attach their signatures to a different provider/model.
+                                let text = if looks_like_legacy_encrypted_reasoning(text) {
+                                    String::new()
+                                } else if !text.is_empty() {
+                                    text.clone()
+                                } else {
+                                    provider_content
+                                        .iter()
+                                        .filter_map(|part| match part {
+                                            ReasoningContent::Text { text, .. }
+                                            | ReasoningContent::Summary(text) => {
+                                                Some(text.as_str())
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("")
+                                };
+                                (!text.is_empty())
+                                    .then(|| AssistantContent::Reasoning(Reasoning::new(text)))
+                            }
+                            SerializableContent::ToolUse {
+                                id,
+                                call_id,
+                                name,
+                                input,
+                                ..
+                            } => Some(AssistantContent::ToolCall(ToolCall::new(
+                                restored_call_id(messages, id, call_id.as_deref()),
+                                ToolFunction::new(ToolName::new(name.clone()).ok()?, input.clone()),
+                            ))),
+                            _ => None,
                         }
-                        SerializableContent::ToolUse {
-                            id,
-                            call_id,
-                            name,
-                            input,
-                            signature,
-                            additional_params,
-                        } => Some(AssistantContent::ToolCall(ToolCall {
-                            id: id.clone(),
-                            call_id: call_id.clone(),
-                            function: ToolFunction {
-                                name: name.clone(),
-                                arguments: input.clone(),
-                            },
-                            signature: signature.clone(),
-                            additional_params: additional_params.clone(),
-                        })),
-                        _ => None,
                     })
-                    .collect::<Vec<_>>();
-                Message::Assistant {
-                    id: id.clone(),
-                    content: OneOrMany::many(items).unwrap_or_else(|_| {
-                        OneOrMany::one(AssistantContent::Text(Text {
-                            text: String::new(),
-                            additional_params: None,
-                        }))
-                    }),
+                    .collect();
+                let mut assistant = AssistantMessage::new(items);
+                if let Some(state) = provider_state {
+                    assistant.origin = state.origin.clone();
+                    assistant.stop = state.stop.clone();
                 }
+                Message::Assistant(assistant)
             }
         })
         .collect()
 }
 
-fn reasoning_to_text(reasoning: &Reasoning) -> String {
-    reasoning
-        .content
+fn restored_call_id(
+    messages: &[SerializableMessage],
+    id: &str,
+    provider_id: Option<&str>,
+) -> CallId {
+    messages
         .iter()
-        .map(|content| match content {
-            ReasoningContent::Text { text, .. } => text.clone(),
-            ReasoningContent::Summary(text) => text.clone(),
-            ReasoningContent::Encrypted(_) | ReasoningContent::Redacted { .. } => String::new(),
-            _ => String::new(),
+        .find_map(|message| match message {
+            SerializableMessage::Assistant {
+                provider_state: Some(state),
+                ..
+            } => state
+                .tool_calls()
+                .find(|call| call.id.to_string() == id)
+                .map(|call| call.id.clone()),
+            _ => None,
         })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("")
+        .unwrap_or_else(|| CallId::from_wire(provider_id.unwrap_or(id)))
 }
 
+fn reasoning_to_text(reasoning: &Reasoning) -> String {
+    if reasoning.redacted {
+        String::new()
+    } else {
+        reasoning.text.clone()
+    }
+}
 fn looks_like_legacy_encrypted_reasoning(text: &str) -> bool {
     let text = text.trim();
     text.len() >= 80
@@ -2365,16 +2483,21 @@ mod checkpoint_message_tests {
     #[test]
     fn context_usage_does_not_double_count_cached_input() {
         let mut usage = rig::completion::Usage::new();
-        usage.input_tokens = 100;
-        usage.cached_input_tokens = 80;
-        usage.output_tokens = 5;
-        usage.total_tokens = 105;
+        usage.input_tokens = Some(100);
+        usage.cached_input_tokens = Some(80);
+        usage.output_tokens = Some(5);
+        usage.total_tokens = Some(105);
         assert_eq!(input_context_tokens(usage), 100);
         assert_eq!(TaskTokenUsage::from(usage).active_context_tokens, Some(105));
-        usage.input_tokens = 20;
-        assert_eq!(input_context_tokens(usage), 100);
-        usage.total_tokens = 0;
-        assert_eq!(input_context_tokens(usage), 100);
+        usage.input_tokens = Some(20);
+        assert_eq!(input_context_tokens(usage), 20);
+        usage.total_tokens = None;
+        assert_eq!(input_context_tokens(usage), 20);
+        usage.input_tokens = None;
+        assert_eq!(input_context_tokens(usage), 0);
+        assert_eq!(TaskTokenUsage::from(usage).active_context_tokens, None);
+        usage.input_tokens = Some(0);
+        assert_eq!(TaskTokenUsage::from(usage).active_context_tokens, Some(5));
         let legacy = serde_json::json!({"input_tokens":100,"output_tokens":5,"total_tokens":105,
             "cached_input_tokens":80,"cache_creation_input_tokens":0,
             "tool_use_prompt_tokens":0,"reasoning_tokens":0});
@@ -2463,14 +2586,8 @@ mod checkpoint_message_tests {
         assert!(hidden.text.starts_with(PROVIDER_METADATA_PREFIX));
         assert!(hidden.text.contains("2026-09-17"));
         assert_eq!(
-            hidden
-                .additional_params
-                .as_ref()
-                .and_then(|value| value.get("openagent_provider_message_metadata")),
-            Some(&serde_json::json!({
-                "local_date": "2026-09-17",
-                "utc_offset": "+08:00",
-            }))
+            parse_provider_message_metadata(&hidden.text),
+            Some(metadata.clone())
         );
         let UserContent::Text(visible) = provider_content.next().expect("user text") else {
             panic!("expected visible user text");
@@ -2493,6 +2610,7 @@ mod checkpoint_message_tests {
                     r#"{"servers":[{"server_id":"web","tools":["search"]}]}"#,
                 )],
                 meta: Some(ToolResultMeta {
+                    is_error: false,
                     image_attachments: Vec::new(),
                     load_tool: Some(ToolLoadMetadata {
                         servers: vec![ToolLoadServerMetadata {
@@ -2513,14 +2631,30 @@ mod checkpoint_message_tests {
                 tools: vec!["search".into()],
             }]
         );
-        let provider = messages_from_serializable(&durable);
-        let Message::User { content } = &provider[0] else {
+        let call = SerializableMessage::Assistant {
+            provider_state: None,
+            id: None,
+            tag: None,
+            content: vec![SerializableContent::ToolUse {
+                id: "load-1".into(),
+                call_id: Some("provider-load-1".into()),
+                name: "load_tool".into(),
+                input: serde_json::json!({}),
+                signature: None,
+                additional_params: None,
+            }],
+        };
+        let (_, provider) = materialize_provider_request(vec![call], durable[0].clone()).unwrap();
+        let Message::User { content } = &provider else {
             panic!("expected tool result user message");
         };
         let UserContent::ToolResult(result) = content.iter().next().expect("tool result") else {
             panic!("expected tool result content");
         };
-        assert_eq!(result.call_id.as_deref(), Some("provider-load-1"));
+        assert_eq!(
+            result.call.provider().map(|id| id.as_str()),
+            Some("provider-load-1")
+        );
     }
 
     #[test]
@@ -2633,6 +2767,7 @@ mod checkpoint_message_tests {
     fn turn_metadata_uses_visible_user_anchor_and_terminal_phase() {
         let messages = vec![
             CheckpointMessage {
+                provider_state: None,
                 id: "user-1".into(),
                 role: "user".into(),
                 content: vec![
@@ -2655,6 +2790,7 @@ mod checkpoint_message_tests {
                 metadata: None,
             },
             CheckpointMessage {
+                provider_state: None,
                 id: "assistant-1".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::Text { text: "hi".into() }],
@@ -2688,15 +2824,14 @@ mod checkpoint_message_tests {
     #[test]
     fn reasoning_round_trip_preserves_opaque_provider_metadata_without_displaying_it() {
         let opaque = format!("gAAAAA{}", "A".repeat(96));
-        let mut reasoning = Reasoning::summaries(vec!["visible summary".into()]);
-        reasoning.id = Some("rs_1".into());
-        reasoning
-            .content
-            .push(ReasoningContent::Encrypted(opaque.clone()));
-        let message = Message::Assistant {
-            id: Some("msg_1".into()),
-            content: OneOrMany::one(AssistantContent::Reasoning(reasoning.clone())),
-        };
+        let reasoning = AssistantContent::Reasoning(Reasoning::new("visible summary")).with_native(
+            serde_json::json!({"type":"reasoning", "id":"rs_1", "encrypted_content":opaque}),
+        );
+        let message = Message::Assistant(
+            rig::message::AssistantMessage::new(vec![reasoning]).with_origin(
+                rig::message::Origin::new("openai.responses", "openai", "gpt-5"),
+            ),
+        );
 
         let serialized = to_serializable(&message);
         let SerializableMessage::Assistant { content, .. } = &serialized else {
@@ -2711,9 +2846,75 @@ mod checkpoint_message_tests {
             panic!("expected reasoning content");
         };
         assert_eq!(text, "visible summary");
-        assert_eq!(provider_content, &reasoning.content);
+        assert_eq!(provider_content, &[ReasoningContent::Encrypted(opaque)]);
 
         assert_eq!(messages_from_serializable(&[serialized]), vec![message]);
+    }
+
+    #[test]
+    fn tagged_thinking_preserves_native_replay_and_edits_discard_stale_blocks() {
+        let original = Message::Assistant(
+            AssistantMessage::new(vec![
+            AssistantContent::text("<think>private</think>answer").with_native(
+                serde_json::json!({"type":"output_text", "text":"<think>private</think>answer"})
+            ),
+        ])
+            .with_origin(rig::message::Origin::new(
+                "openai.chat",
+                "openai",
+                "fixture",
+            )),
+        );
+        let mut stored = to_serializable(&original);
+        let SerializableMessage::Assistant { content, .. } = &stored else {
+            unreachable!();
+        };
+        assert!(
+            matches!(&content[0], SerializableContent::Reasoning { text, .. } if text == "private")
+        );
+        assert!(matches!(&content[1], SerializableContent::Text { text } if text == "answer"));
+        assert_eq!(messages_from_serializable(&[stored.clone()]), [original]);
+        let SerializableMessage::Assistant { content, .. } = &mut stored else {
+            unreachable!();
+        };
+        content[1] = SerializableContent::Text {
+            text: "edited".into(),
+        };
+        let restored = messages_from_serializable(&[stored]);
+        let Message::Assistant(assistant) = &restored[0] else {
+            unreachable!();
+        };
+        assert!(assistant
+            .content
+            .iter()
+            .all(|part| part.native_item().is_none()));
+        assert!(
+            matches!(&assistant.content[1], AssistantContent::Text(text) if text.text == "edited")
+        );
+    }
+
+    #[test]
+    fn tool_error_result_retains_name_identity_and_error_flag_across_request_split() {
+        let call = ToolCall::from_wire(
+            "call-1",
+            ToolFunction::new(ToolName::new("echo").unwrap(), serde_json::json!({})),
+        );
+        let assistant =
+            Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+                call.clone(),
+            )]));
+        let result = Message::User {
+            content: vec![UserContent::ToolResult(
+                call.error_result(vec![ToolResultContent::text("actionable failure")]),
+            )],
+        };
+        let (history, prompt) = materialize_provider_request(
+            vec![to_serializable(&assistant)],
+            to_serializable(&result),
+        )
+        .unwrap();
+        assert_eq!(history, [assistant]);
+        assert_eq!(prompt, result);
     }
 
     #[test]
@@ -2748,33 +2949,20 @@ mod checkpoint_message_tests {
     }
 
     #[test]
-    fn chatgpt_request_drops_application_assistant_ids_only() {
-        let assistant = |id: &str| Message::Assistant {
-            id: Some(id.to_string()),
-            content: OneOrMany::one(AssistantContent::Text(Text::new("reply"))),
+    fn provider_origin_is_independent_of_application_message_identity() {
+        let mut origin = rig::message::Origin::new("openai.responses", "openai", "gpt-5");
+        origin.response_id = Some("resp_provider_owned".into());
+        let assistant = Message::Assistant(
+            AssistantMessage::new(vec![AssistantContent::Text(Text::new("reply"))])
+                .with_origin(origin.clone()),
+        );
+        let mut checkpoint = CheckpointMessage::from_provider(to_serializable(&assistant));
+        checkpoint.id = "3e60d3f2-bd20-459a-a80a-760e4b182174".into();
+        let restored = messages_from_checkpoint(&[checkpoint]);
+        let Message::Assistant(assistant) = &restored[0] else {
+            panic!("assistant");
         };
-        let mut chatgpt_messages = vec![
-            assistant("3e60d3f2-bd20-459a-a80a-760e4b182174"),
-            assistant("msg_provider_owned"),
-        ];
-        let mut openai_messages = vec![assistant("3e60d3f2-bd20-459a-a80a-760e4b182174")];
-
-        normalize_message_metadata_for_provider("chatgpt", &mut chatgpt_messages);
-        normalize_message_metadata_for_provider("openai", &mut openai_messages);
-
-        assert!(matches!(
-            &chatgpt_messages[0],
-            Message::Assistant { id: None, .. }
-        ));
-        assert!(matches!(
-            &chatgpt_messages[1],
-            Message::Assistant { id: Some(id), .. } if id == "msg_provider_owned"
-        ));
-        assert!(matches!(
-            &openai_messages[0],
-            Message::Assistant { id: Some(id), .. }
-                if id == "3e60d3f2-bd20-459a-a80a-760e4b182174"
-        ));
+        assert_eq!(assistant.origin.as_ref(), Some(&origin));
     }
 
     #[test]
@@ -2806,6 +2994,7 @@ mod checkpoint_message_tests {
     #[test]
     fn plugin_message_audience_is_persisted_and_projected() {
         let message = CheckpointMessage {
+            provider_state: None,
             id: "plugin-message".into(),
             role: "assistant".into(),
             content: vec![SerializableContent::Text {
@@ -2937,6 +3126,7 @@ mod checkpoint_message_tests {
             tag: Some(AgentMessageTag::GoalBootstrap),
         }];
         let display = vec![CheckpointMessage {
+            provider_state: None,
             id: "user-message".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -3013,6 +3203,7 @@ mod checkpoint_message_tests {
         let source = vec![
             user_message("/graph plan and execute", None),
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text { text: "ok".into() }],
                 tag: None,
@@ -3044,6 +3235,7 @@ mod checkpoint_message_tests {
                 tag: None,
             },
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text {
                     text: "reply".into(),
@@ -3103,6 +3295,7 @@ mod checkpoint_message_tests {
         let provider = vec![
             user_message("hello", None),
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text {
                     text: "done".into(),
@@ -3118,6 +3311,7 @@ mod checkpoint_message_tests {
     #[test]
     fn stream_events_append_without_rebuilding_existing_snapshot_messages() {
         let original = CheckpointMessage {
+            provider_state: None,
             id: "stable-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -3139,6 +3333,7 @@ mod checkpoint_message_tests {
         append_serializable_message(
             &mut messages,
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text {
                     text: "repeat".into(),
@@ -3149,6 +3344,7 @@ mod checkpoint_message_tests {
         append_serializable_message(
             &mut messages,
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text {
                     text: "repeat".into(),
@@ -3186,6 +3382,7 @@ mod checkpoint_message_tests {
         // Some streaming adapters return only the assistant addition, omitting
         // the prompt that was supplied separately to stream_chat.
         let provider = vec![SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: "done".into(),
@@ -3194,6 +3391,7 @@ mod checkpoint_message_tests {
         }];
         let display = vec![
             CheckpointMessage {
+                provider_state: None,
                 id: "user".into(),
                 role: "user".into(),
                 content: vec![SerializableContent::Text {
@@ -3211,6 +3409,7 @@ mod checkpoint_message_tests {
                 metadata: None,
             },
             CheckpointMessage {
+                provider_state: None,
                 id: "assistant".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::Text {
@@ -3248,6 +3447,7 @@ mod checkpoint_message_tests {
         );
         let replay = user_message("same request", Some(AgentMessageTag::ContextCompaction));
         let display = CheckpointMessage {
+            provider_state: None,
             id: "original-user-id".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -3557,6 +3757,7 @@ mod checkpoint_message_tests {
             system_message("latest summary", Some(AgentMessageTag::ContextCompaction)),
             user_message("old request", Some(AgentMessageTag::ContextCompaction)),
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![tool_call("call-1"), tool_call("call-2")],
                 tag: None,
@@ -3572,7 +3773,7 @@ mod checkpoint_message_tests {
         assert_eq!(history.len(), 3);
         assert!(matches!(history[0], Message::System { .. }));
         assert!(matches!(history[1], Message::User { .. }));
-        assert!(matches!(history[2], Message::Assistant { .. }));
+        assert!(matches!(history[2], Message::Assistant(_)));
         let Message::User { content } = prompt else {
             panic!("tool results must form the user prompt");
         };
@@ -3590,7 +3791,7 @@ mod checkpoint_message_tests {
             data: DocumentSourceKind::Base64("aW1hZ2UtYnl0ZXM=".into()),
             media_type: Some(ImageMediaType::PNG),
             detail: Some(ImageDetail::High),
-            additional_params: Some(serde_json::json!({ "source": "tool" })),
+            native: None,
         };
         let result_content = vec![
             ToolResultContent::text("screenshot"),
@@ -3600,6 +3801,7 @@ mod checkpoint_message_tests {
         let messages = vec![
             user_message("inspect the page", None),
             SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::ToolUse {
                     id: "call-1".into(),
@@ -3647,11 +3849,14 @@ mod checkpoint_message_tests {
         let Message::User { content } = prompt else {
             panic!("tool result must be the provider prompt");
         };
-        let UserContent::ToolResult(result) = content.first() else {
+        let Some(UserContent::ToolResult(result)) = content.first() else {
             panic!("provider prompt must contain the tool result");
         };
-        assert_eq!(result.id, "call-1");
-        assert_eq!(result.call_id.as_deref(), Some("provider-call-1"));
+        assert_eq!(result.call.to_string(), "provider-call-1");
+        assert_eq!(
+            result.call.provider().map(|id| id.as_str()),
+            Some("provider-call-1")
+        );
         assert_eq!(
             result.content.iter().cloned().collect::<Vec<_>>(),
             result_content
@@ -3661,6 +3866,7 @@ mod checkpoint_message_tests {
     #[test]
     fn provider_request_rejects_unmatched_tool_protocol_messages() {
         let call = SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: "call-1".to_string(),

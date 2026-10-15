@@ -52,25 +52,32 @@ fn rejected_tool_call_prefers_the_provider_call_from_history() {
         Some("call-hallucinated"),
         Some(r#"{"query":"reported"}"#),
     );
-    assert_eq!(recovered.id, "call-hallucinated");
+    assert_eq!(recovered.id.to_string(), "call-hallucinated");
     assert_eq!(recovered.function.name, "web_search");
-    assert_eq!(recovered.function.arguments, json!({"query": "rig"}));
+    assert_eq!(
+        recovered.function.arguments_value(),
+        json!({"query": "rig"})
+    );
 
     // A provider that streamed no correlation id still recovers the
     // recorded call rather than the reported arguments.
     let uncorrelated = rejected_tool_call(&history, "web_search", None, Some(r#"{"q":1}"#));
-    assert_eq!(uncorrelated.id, "call-hallucinated");
-    assert_eq!(uncorrelated.function.arguments, json!({"query": "rig"}));
+    assert_eq!(uncorrelated.id.to_string(), "call-hallucinated");
+    assert_eq!(
+        uncorrelated.function.arguments_value(),
+        json!({"query": "rig"})
+    );
 
     // Name-delta providers may leave only argument fragments. Rig records
     // no call for them, so the reported payload is the only identity.
     let unrecorded = rejected_tool_call(&history, "gone", None, Some(r#"{"q":1}"#));
     assert_eq!(unrecorded.function.name, "gone");
-    assert_eq!(unrecorded.function.arguments, json!({"q": 1}));
+    assert_eq!(unrecorded.function.arguments_value(), json!({"q": 1}));
 
     let absent = rejected_tool_call(&history, "gone", Some("call-2"), Some("{"));
-    assert_eq!(absent.id, "call-2");
-    assert_eq!(absent.function.arguments, serde_json::Value::Null);
+    assert_eq!(absent.id.to_string(), "call-2");
+    assert_eq!(absent.function.arguments_value(), json!({}));
+    assert_eq!(absent.function.invalid_arguments.as_deref(), Some("{"));
 }
 
 #[tokio::test]
@@ -180,6 +187,7 @@ async fn unavailable_tool_call_result_stays_paired_in_the_checkpoint() {
         .await;
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::Text {
                 text: "checking".into(),
@@ -223,7 +231,7 @@ async fn unavailable_tool_call_result_stays_paired_in_the_checkpoint() {
         request_from_checkpoint(snapshot).expect("the paired result is projectable");
     assert!(matches!(
         history.last(),
-        Some(rig::completion::Message::Assistant { .. })
+        Some(rig::completion::Message::Assistant(_))
     ));
     assert!(matches!(prompt, rig::completion::Message::User { .. }));
 

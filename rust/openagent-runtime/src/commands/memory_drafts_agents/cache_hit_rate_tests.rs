@@ -1,22 +1,21 @@
 use super::local_test_model_tests::local_test_model_config;
 use crate::checkpoint::input_context_tokens;
-use crate::commands::providers::{
-    make_anthropic_completion_model, make_openai_completions_client, make_openai_responses_client,
-};
-use futures::StreamExt;
-use rig::completion::{CompletionModel, Usage};
+use rig::completion::{CompletionRequest, Usage};
 use std::time::{Duration, Instant};
 
 fn measured_input(usage: Usage) -> Result<u64, String> {
     let input = input_context_tokens(usage);
-    let separate =
-        usage.input_tokens + usage.cached_input_tokens + usage.cache_creation_input_tokens;
-    let reported = usage.total_tokens.saturating_sub(usage.output_tokens);
+    let cached =
+        usage.cached_input_tokens.unwrap_or(0) + usage.cache_creation_input_tokens.unwrap_or(0);
     if input == 0 {
         return Err("provider did not report input usage".into());
     }
-    if (reported > 0 && reported != usage.input_tokens && reported != separate)
-        || usage.cached_input_tokens + usage.cache_creation_input_tokens > input
+    if usage.total_tokens.is_some_and(|total| total < input)
+        || usage
+            .total_tokens
+            .zip(usage.output_tokens)
+            .is_some_and(|(total, output)| total != input + output)
+        || cached > input
     {
         return Err("provider cache counters do not reconcile with input usage".into());
     }
@@ -31,13 +30,13 @@ fn warm_hit_rate(usages: &[Usage]) -> Result<f64, String> {
     let mut cached = 0;
     for usage in &usages[1..] {
         input += measured_input(*usage)?;
-        cached += usage.cached_input_tokens;
+        cached += usage.cached_input_tokens.unwrap_or(0);
     }
     Ok(cached as f64 / input as f64)
 }
 
-async fn repeat_requests<M: CompletionModel>(
-    model: M,
+async fn repeat_requests(
+    model: rig::DynModel<rig::operation::Completion>,
     requests: usize,
 ) -> Result<Vec<Usage>, String> {
     // A unique prefix avoids inheriting another run's warm cache. Within this
@@ -49,19 +48,19 @@ async fn repeat_requests<M: CompletionModel>(
         ));
     }
     prompt.push_str("Reply only CACHE_PROBE_OK. Do not summarize the archive or call tools.");
-    let request = model.completion_request(prompt).max_tokens(256).build();
+    let request = CompletionRequest::new(prompt).max_tokens(256);
     let mut usages = Vec::with_capacity(requests);
     for index in 0..requests {
         let start = Instant::now();
         let usage = tokio::time::timeout(Duration::from_secs(180), async {
-            let mut stream = model.stream(request.clone()).await.map_err(|_| {
+            let stream = model
+                .stream(request.clone())
+                .map_err(|_| "provider request failed".to_string())?;
+            let response = stream.finish().await.map_err(|_| {
                 "provider streaming request failed (details omitted to protect credentials)"
                     .to_string()
             })?;
-            while let Some(chunk) = stream.next().await {
-                chunk.map_err(|_| "provider stream failed".to_string())?;
-            }
-            Ok::<_, String>(stream.usage())
+            Ok::<_, String>(response.usage)
         })
         .await
         .map_err(|_| "provider request timed out after 180 seconds".to_string())??;
@@ -71,10 +70,10 @@ async fn repeat_requests<M: CompletionModel>(
             index + 1,
             if index == 0 { "baseline" } else { "repeat" },
             input,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.output_tokens,
-            100.0 * usage.cached_input_tokens as f64 / input as f64,
+            usage.cached_input_tokens.unwrap_or(0),
+            usage.cache_creation_input_tokens.unwrap_or(0),
+            usage.output_tokens.unwrap_or(0),
+            100.0 * usage.cached_input_tokens.unwrap_or(0) as f64 / input as f64,
             start.elapsed().as_millis(),
         );
         usages.push(usage);
@@ -112,26 +111,18 @@ async fn real_model_cache_hit_rate() -> Result<(), String> {
 #[test]
 fn cache_measurement_weights_repeated_input_and_excludes_baseline() {
     let usages = [
-        Usage {
-            input_tokens: 500,
-            total_tokens: 500,
-            ..Usage::new()
-        },
-        Usage {
-            input_tokens: 100,
-            total_tokens: 110,
-            output_tokens: 10,
-            cached_input_tokens: 80,
-            ..Usage::new()
-        },
-        Usage {
-            input_tokens: 100,
-            total_tokens: 910,
-            output_tokens: 10,
-            cached_input_tokens: 600,
-            cache_creation_input_tokens: 200,
-            ..Usage::new()
-        },
+        Usage::new().input_tokens(Some(500)).total_tokens(Some(500)),
+        Usage::new()
+            .input_tokens(Some(100))
+            .total_tokens(Some(110))
+            .output_tokens(Some(10))
+            .cached_input_tokens(Some(80)),
+        Usage::new()
+            .input_tokens(Some(900))
+            .total_tokens(Some(910))
+            .output_tokens(Some(10))
+            .cached_input_tokens(Some(600))
+            .cache_creation_input_tokens(Some(200)),
     ];
     assert!((warm_hit_rate(&usages).unwrap() - 0.68).abs() < f64::EPSILON);
 }
@@ -139,34 +130,27 @@ fn cache_measurement_weights_repeated_input_and_excludes_baseline() {
 #[test]
 fn cache_measurement_distinguishes_missing_invalid_and_zero_usage() {
     assert!(measured_input(Usage::new()).is_err());
-    assert!(measured_input(Usage {
-        input_tokens: 100,
-        total_tokens: 90,
-        cached_input_tokens: 80,
-        ..Usage::new()
-    })
+    assert!(measured_input(
+        Usage::new()
+            .input_tokens(Some(100))
+            .total_tokens(Some(90))
+            .cached_input_tokens(Some(80))
+    )
     .is_err());
-    assert!(measured_input(Usage {
-        input_tokens: 100,
-        total_tokens: 100,
-        cached_input_tokens: 101,
-        ..Usage::new()
-    })
+    assert!(measured_input(
+        Usage::new()
+            .input_tokens(Some(100))
+            .total_tokens(Some(100))
+            .cached_input_tokens(Some(101))
+    )
     .is_err());
-    assert_eq!(
-        measured_input(Usage {
-            cached_input_tokens: 120,
-            cache_creation_input_tokens: 30,
-            ..Usage::new()
-        })
-        .unwrap(),
-        150
-    );
-    let miss = Usage {
-        input_tokens: 100,
-        total_tokens: 100,
-        ..Usage::new()
-    };
+    assert!(measured_input(
+        Usage::new()
+            .cached_input_tokens(Some(120))
+            .cache_creation_input_tokens(Some(30))
+    )
+    .is_err());
+    let miss = Usage::new().input_tokens(Some(100)).total_tokens(Some(100));
     assert_eq!(warm_hit_rate(&[miss, miss]).unwrap(), 0.0);
     assert!(warm_hit_rate(&[miss]).is_err());
 }

@@ -14,9 +14,9 @@ use crate::state::{ChatCancellation, SharedRuntimeHandle};
 use crate::tools::{AskUserInterruptEnvelope, WorkspaceArc};
 use crate::RuntimeEventEmitter;
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, ModelTurnAction, ModelTurnFinished,
-    ObservationAction, RequestPatch, StepEventKind, TextDelta, ToolCall, ToolCallAction,
-    ToolCallDelta, ToolResultAction, ToolResultEvent,
+    AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
+    ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction, OutcomeEvent,
+    RequestPatch, StepEventKind, TextDelta, ToolCallDelta,
 };
 use rig::message::ToolChoice;
 use rig::tool::ToolOutput;
@@ -99,7 +99,6 @@ pub(crate) struct ChatLifecycleHook {
     /// Development-only diagnostic: compact exactly once when the agent is
     /// about to continue after a completed tool result.
     force_compaction_after_tool_result: Arc<AtomicBool>,
-    streamed_tool_call_ids: Arc<Mutex<HashMap<String, String>>>,
     /// Turns this run has continued after Rig rejected a model tool call.
     /// Reset whenever a tool call dispatches, so a model that repairs itself
     /// keeps its full recovery budget.
@@ -169,6 +168,8 @@ pub(crate) struct PromptCheckpointWriter {
 
 #[derive(Default)]
 struct PromptCheckpointState {
+    /// Application-stream boundary captured before each model attempt.
+    model_response_start: usize,
     parent_checkpoint_id: Option<String>,
     /// User-authored display records supplied by the command boundary. Rig
     /// does not retain their application UUIDs, so every recovery snapshot in

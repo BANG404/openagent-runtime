@@ -36,7 +36,11 @@ impl OpenAgentFacade {
         Box::pin(async move {
             crate::model::scope_model_backends(
                 self.runtime.state().model_backends.clone(),
-                submit_agent_input_impl(self.runtime.clone(), self.runtime.state(), request),
+                Box::pin(submit_agent_input_impl(
+                    self.runtime.clone(),
+                    self.runtime.state(),
+                    request,
+                )),
             )
             .await
         })
@@ -53,12 +57,12 @@ impl OpenAgentFacade {
         Box::pin(async move {
             crate::model::scope_model_backends(
                 self.runtime.state().model_backends.clone(),
-                submit_plugin_agent_input_impl(
+                Box::pin(submit_plugin_agent_input_impl(
                     self.runtime.clone(),
                     self.runtime.state(),
                     request,
                     options,
-                ),
+                )),
             )
             .await
         })
@@ -71,7 +75,11 @@ impl OpenAgentFacade {
         Box::pin(async move {
             crate::model::scope_model_backends(
                 self.runtime.state().model_backends.clone(),
-                resume_interrupted_chat_impl(self.runtime.clone(), self.runtime.state(), request),
+                Box::pin(resume_interrupted_chat_impl(
+                    self.runtime.clone(),
+                    self.runtime.state(),
+                    request,
+                )),
             )
             .await
         })

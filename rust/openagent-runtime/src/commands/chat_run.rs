@@ -1,6 +1,5 @@
 use super::*;
 use crate::cancellation::register_child_cancellation;
-use crate::checkpoint::normalize_message_metadata_for_provider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChatAttemptFailure {
@@ -139,7 +138,7 @@ pub(super) async fn persist_chat_request_result(
     } else {
         "completed"
     };
-    let usage = usage.has_values().then(|| {
+    let usage = usage.is_reported().then(|| {
         let mut measured = crate::checkpoint::TaskTokenUsage::with_context_usage(
             crate::checkpoint::TaskTokenUsage::from(usage),
             context_usage,
@@ -773,10 +772,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         )
         .await
     };
-    let tool_defs = tool_server_handle
-        .get_tool_defs(None)
-        .await
-        .unwrap_or_default();
+    let tool_defs = tool_server_handle.tool_defs(None).await.unwrap_or_default();
     let mut chat_lifecycle_hook = crate::chat_lifecycle::ChatLifecycleHook::new(
         state.config.clone(),
         state.runtime_handle.clone(),
@@ -832,7 +828,7 @@ pub(crate) async fn send_chat_message_inner_with_profile(
             .collect::<Vec<_>>();
         let active_tool_names = active_tool_defs
             .iter()
-            .map(|tool| tool.name.clone())
+            .map(|tool| tool.name.to_string())
             .collect::<Vec<_>>();
         tracing::Span::current().record("gen_ai.tools", active_tool_names.join(",").as_str());
         let available_tools =
@@ -951,14 +947,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         let (trace_history, trace_prompt) =
             serializable_request_for_provider_with_roles(&request_messages, &provider_roles)
                 .ok_or_else(|| "Checkpoint did not produce a provider request".to_string())?;
-        let mut attempt_history = messages_from_serializable(&trace_history);
-        let prompt_message = messages_from_serializable(std::slice::from_ref(&trace_prompt))
-            .pop()
-            .ok_or_else(|| "Checkpoint provider prompt was empty".to_string())?;
-        normalize_message_metadata_for_provider(
-            attempt_agent.provider.as_str(),
-            &mut attempt_history,
-        );
+        let (attempt_history, prompt_message) = crate::checkpoint::materialize_provider_request(
+            trace_history.clone(),
+            trace_prompt.clone(),
+        )
+        .ok_or_else(|| "Checkpoint provider prompt was empty".to_string())?;
         final_attempt_history = attempt_history.clone();
 
         // Capture this before streaming: it is the request context for this
@@ -1007,13 +1000,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
                                             .preamble(system_prompt.as_str())
                                             .add_hook(chat_lifecycle_hook.clone())
                                             .tool_server_handle(tool_server_handle.clone());
-                                        let agent_builder = if let Some(params) =
-                                            attempt_agent.reasoning_additional_params()
-                                        {
-                                            agent_builder.additional_params(params)
-                                        } else {
-                                            agent_builder
-                                        };
+                                        let agent_builder = agent_builder
+                                            .options(attempt_agent.generation_options());
                                         let agent_builder =
                                             if let Some(tool_choice) = tool_choice.clone() {
                                                 agent_builder.tool_choice(tool_choice)

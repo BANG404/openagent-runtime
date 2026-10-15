@@ -50,13 +50,14 @@ struct ToolValidationModel {
     always_invalid: bool,
 }
 
-#[model_backend]
-impl ModelBackend for ToolValidationModel {
+fixture_model_backend!(ToolValidationModel);
+#[fixture_backend]
+impl FixtureBackend for ToolValidationModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         unreachable!("chat streams")
     }
 
@@ -64,7 +65,7 @@ impl ModelBackend for ToolValidationModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let round = self.requests.fetch_add(1, Ordering::SeqCst);
         let invalid = round == 0 || self.always_invalid;
         // Protocol repair replays the clean request. Ordinary tool failures
@@ -73,9 +74,9 @@ impl ModelBackend for ToolValidationModel {
             let history = serde_json::to_string(&request.chat_history).unwrap();
             if self.failure.protocol_failure() {
                 assert!(!history.contains("unknown_echo"));
-                assert!(!history.contains("invalid-item"));
+                assert!(!history.contains("provider-call-0"));
             } else {
-                assert!(history.contains("invalid-item"));
+                assert!(history.contains("provider-call-0"));
                 if let Some(error) = self.failure.argument_error() {
                     assert!(history.contains(error), "missing tool feedback: {history}");
                     assert!(history.contains("host echoed: peer"));
@@ -86,13 +87,13 @@ impl ModelBackend for ToolValidationModel {
             }
             assert!(!history.contains("Tool validation failed"));
         }
-        let response = ModelResponse::without_usage(serde_json::json!({"fixture": true}));
+        let response = FixtureResponse::without_usage(serde_json::json!({"fixture": true}));
         let mut choices = Vec::new();
         if invalid || round == 1 {
             // Schema failures do not discard a valid peer. Protocol damage
             // still prevents every member of the batch from executing.
             if invalid && !self.failure.unknown_tool() {
-                choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                choices.push(Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                     id: "valid-peer".into(),
                     internal_call_id: "valid-peer-internal".into(),
                     call_id: Some(format!("valid-peer-call-{round}")),
@@ -102,8 +103,10 @@ impl ModelBackend for ToolValidationModel {
                     additional_params: None,
                 })));
             }
-            choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
-                id: if invalid {
+            choices.push(Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
+                id: if invalid && self.failure.protocol_failure() {
+                    ""
+                } else if invalid {
                     "invalid-item"
                 } else {
                     "repaired-item"
@@ -138,10 +141,10 @@ impl ModelBackend for ToolValidationModel {
                 additional_params: None,
             })));
         } else {
-            choices.push(Ok(ModelStreamChoice::Message("recovered".into())));
+            choices.push(Ok(FixtureStreamChoice::Message("recovered".into())));
         }
-        choices.push(Ok(ModelStreamChoice::FinalResponse(response)));
-        Ok(ModelStreamResponse::stream(Box::pin(
+        choices.push(Ok(FixtureStreamChoice::FinalResponse(response)));
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }
@@ -265,7 +268,7 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
     let provider_history =
         serde_json::to_string(&checkpoint_agent_messages(&tip.data.messages)).unwrap();
     assert_eq!(
-        provider_history.contains("invalid-item"),
+        provider_history.contains("provider-call-0"),
         !failure.protocol_failure()
     );
     if let Some(error) = failure.argument_error() {
@@ -354,13 +357,14 @@ struct InvalidApprovalModel {
     requests: Arc<AtomicUsize>,
 }
 
-#[model_backend]
-impl ModelBackend for InvalidApprovalModel {
+fixture_model_backend!(InvalidApprovalModel);
+#[fixture_backend]
+impl FixtureBackend for InvalidApprovalModel {
     async fn completion(
         &self,
         _model: &str,
         _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureCompletionResponse<FixtureResponse>, ModelError> {
         panic!("invalid arguments must never invoke the approval model")
     }
 
@@ -368,12 +372,12 @@ impl ModelBackend for InvalidApprovalModel {
         &self,
         _model: &str,
         request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
+    ) -> Result<FixtureStreamResponse<FixtureResponse>, ModelError> {
         let round = self.requests.fetch_add(1, Ordering::SeqCst);
         let mut choices = Vec::new();
         if round == 0 {
             for id in ["invalid-first", "invalid-second"] {
-                choices.push(Ok(ModelStreamChoice::ToolCall(ModelToolCall {
+                choices.push(Ok(FixtureStreamChoice::ToolCall(FixtureToolCall {
                     id: id.into(),
                     internal_call_id: format!("internal-{id}"),
                     call_id: Some(format!("provider-{id}")),
@@ -389,14 +393,14 @@ impl ModelBackend for InvalidApprovalModel {
             assert!(history.contains("invalid-first"));
             assert!(history.contains("invalid-second"));
             assert_eq!(history.matches("arguments.value is required").count(), 2);
-            choices.push(Ok(ModelStreamChoice::Message(
+            choices.push(Ok(FixtureStreamChoice::Message(
                 "understood the errors".into(),
             )));
         }
-        choices.push(Ok(ModelStreamChoice::FinalResponse(
-            ModelResponse::without_usage(serde_json::json!({"fixture": true})),
+        choices.push(Ok(FixtureStreamChoice::FinalResponse(
+            FixtureResponse::without_usage(serde_json::json!({"fixture": true})),
         )));
-        Ok(ModelStreamResponse::stream(Box::pin(
+        Ok(FixtureStreamResponse::stream(Box::pin(
             futures::stream::iter(choices),
         )))
     }

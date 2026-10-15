@@ -68,6 +68,7 @@ async fn active_restore_cannot_erase_pending_approval_or_its_terminal_snapshot()
     let stale_checkpoint = writer.latest_checkpoint_id().await.unwrap();
     writer
         .append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: "pending-call".into(),

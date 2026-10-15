@@ -132,6 +132,7 @@ impl ConversationUi {
 
 pub(crate) fn ui_message(id: String, ui: ConversationUi, timestamp: i64) -> CheckpointMessage {
     CheckpointMessage {
+        provider_state: None,
         id,
         role: "ui".into(),
         content: vec![SerializableContent::Ui { ui }],

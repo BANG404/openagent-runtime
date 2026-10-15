@@ -27,6 +27,7 @@ async fn startup_recovery_terminalizes_an_orphaned_first_run_atomically() {
     let recovery = CheckpointData {
         messages: vec![
             CheckpointMessage {
+                provider_state: None,
                 id: "user".into(),
                 role: "user".into(),
                 content: vec![SerializableContent::Text {
@@ -44,6 +45,7 @@ async fn startup_recovery_terminalizes_an_orphaned_first_run_atomically() {
                 metadata: None,
             },
             CheckpointMessage {
+                provider_state: None,
                 id: "assistant".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::Text {
@@ -200,6 +202,7 @@ async fn startup_recovery_terminalizes_a_later_orphaned_turn() {
         .unwrap();
     let completed = CheckpointData {
         messages: vec![CheckpointMessage {
+            provider_state: None,
             id: "previous-user".into(),
             role: "user".into(),
             content: vec![SerializableContent::Text {
@@ -243,6 +246,7 @@ async fn startup_recovery_terminalizes_a_later_orphaned_turn() {
         messages: vec![
             completed.messages[0].clone(),
             CheckpointMessage {
+                provider_state: None,
                 id: "later-user".into(),
                 role: "user".into(),
                 content: vec![SerializableContent::Text {
@@ -260,6 +264,7 @@ async fn startup_recovery_terminalizes_a_later_orphaned_turn() {
                 metadata: None,
             },
             CheckpointMessage {
+                provider_state: None,
                 id: "later-assistant".into(),
                 role: "assistant".into(),
                 content: vec![SerializableContent::Text {

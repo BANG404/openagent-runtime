@@ -408,7 +408,7 @@ pub fn build_memory_agent_task(
                     }
                 }
             }
-            Message::Assistant { content, .. } => {
+            Message::Assistant(rig::message::AssistantMessage { content, .. }) => {
                 // Skip intermediate tool-calling steps; only include final text-only responses
                 let has_tool_use = content
                     .iter()
@@ -702,8 +702,8 @@ pub fn build_title_agent_preamble(language: &str) -> &'static str {
 #[cfg(test)]
 mod title_tests {
     use super::*;
-    use rig::message::{Text, ToolCall, ToolFunction};
-    use rig::OneOrMany;
+    use rig::message::Text;
+
     use std::sync::{Mutex, MutexGuard};
 
     /// `OPENAGENT_HOME` is process-global and the only way to control the global
@@ -1018,15 +1018,11 @@ mod title_tests {
         let long = "a".repeat(10_000);
         let messages = vec![
             Message::User {
-                content: OneOrMany::one(UserContent::Text(Text {
-                    text: "initial intent".into(),
-                    additional_params: None,
-                })),
+                content: vec![UserContent::Text(Text::new("initial intent"))],
             },
-            Message::Assistant {
-                id: None,
-                content: OneOrMany::one(AssistantContent::Text(Text::new(long.clone()))),
-            },
+            Message::Assistant(rig::message::AssistantMessage::new(vec![
+                AssistantContent::Text(Text::new(long.clone())),
+            ])),
         ];
         let task = build_title_agent_task(&messages, "en");
         assert!(task.contains("initial intent"));
@@ -1036,24 +1032,24 @@ mod title_tests {
 
     #[test]
     fn title_task_ignores_assistant_text_and_tools() {
-        let content = OneOrMany::many(vec![
-            AssistantContent::Text(Text {
-                text: "Implemented the scheduler".into(),
-                additional_params: None,
-            }),
-            AssistantContent::ToolCall(ToolCall {
-                id: "1".into(),
-                call_id: None,
-                function: ToolFunction {
-                    name: "edit_file".into(),
-                    arguments: serde_json::json!({}),
-                },
-                signature: None,
-                additional_params: None,
-            }),
+        let content = (vec![
+            AssistantContent::Text(Text::new("Implemented the scheduler")),
+            AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
+                "1",
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new("edit_file").unwrap(),
+                    serde_json::json!({}),
+                ),
+            )),
         ])
-        .unwrap();
-        let task = build_title_agent_task(&[Message::Assistant { id: None, content }], "en");
+        .into_iter()
+        .collect::<Vec<_>>();
+        let task = build_title_agent_task(
+            &[Message::Assistant(rig::message::AssistantMessage::new(
+                content,
+            ))],
+            "en",
+        );
         assert!(!task.contains("Implemented the scheduler"));
         assert!(!task.contains("edit_file"));
     }
@@ -1100,7 +1096,7 @@ pub fn build_hook_agent_task(
                     }
                 }
             }
-            Message::Assistant { content, .. } => {
+            Message::Assistant(rig::message::AssistantMessage { content, .. }) => {
                 let has_tool_use = content
                     .iter()
                     .any(|item| matches!(item, AssistantContent::ToolCall(_)));

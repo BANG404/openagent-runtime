@@ -37,6 +37,16 @@ fn store_blob(conn: &Connection, bytes: &[u8], mime: &str) -> Result<String> {
     Ok(id)
 }
 
+// Older Rig images flattened provider fields into the image object. Keep
+// those fields in the durable attachment even though native Image is typed.
+fn legacy_image_parameters(image: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut parameters = image.as_object()?.clone();
+    for key in ["type", "data", "media_type", "detail", "native"] {
+        parameters.remove(key);
+    }
+    (!parameters.is_empty()).then_some(serde_json::Value::Object(parameters))
+}
+
 fn externalize_tool_images(
     conn: &Connection,
     content: &mut Vec<ToolResultContent>,
@@ -80,6 +90,7 @@ fn externalize_tool_images(
         let mime_type = image_mime(image, &bytes);
         let blob_id = store_blob(conn, &bytes, &mime_type)?;
         attachments.push(ToolImageAttachment {
+            native: image.native.clone(),
             position,
             blob_id,
             mime_type,
@@ -87,7 +98,7 @@ fn externalize_tool_images(
             source_kind,
             media_type: image.media_type.clone(),
             detail: image.detail.clone(),
-            additional_params: image.additional_params.clone(),
+            additional_params: None,
             data: bytes,
         });
     }
@@ -121,9 +132,11 @@ pub(super) fn externalize_checkpoint_images(
                     let mut images = vec![ToolResultContent::Image(image)];
                     let mut meta = None;
                     externalize_tool_images(conn, &mut images, &mut meta)?;
-                    if let Some(image) =
+                    if let Some(mut image) =
                         meta.and_then(|meta| meta.image_attachments.into_iter().next())
                     {
+                        image.additional_params =
+                            part.get("content").and_then(legacy_image_parameters);
                         let object = part.as_object_mut().context("Invalid user image")?;
                         object.insert("type".into(), "image_attachment".into());
                         object.insert("image".into(), serde_json::to_value(image)?);
@@ -144,6 +157,18 @@ pub(super) fn externalize_checkpoint_images(
                 unreachable!()
             };
             externalize_tool_images(conn, &mut content, &mut meta)?;
+            if let Some(meta) = meta.as_mut() {
+                for attachment in &mut meta.image_attachments {
+                    if let Some(parameters) = part
+                        .get("content")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|parts| parts.get(attachment.position))
+                        .and_then(legacy_image_parameters)
+                    {
+                        attachment.additional_params = Some(parameters);
+                    }
+                }
+            }
             let Some(meta) = meta.filter(|meta| !meta.image_attachments.is_empty()) else {
                 continue;
             };

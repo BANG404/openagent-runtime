@@ -17,7 +17,7 @@ serde_json = "1"
 language-tags = "0.3.2"
 serde_yaml = "0.9"
 schemars = "1"
-rig = { version = "=0.41.0", features = ["rmcp"] }
+rig = { version = "=0.44.0", features = ["rmcp"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = "0.29"
@@ -92,6 +92,7 @@ codex-sandboxing = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+rig = { version = "=0.44.0", features = ["test-utils"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1"

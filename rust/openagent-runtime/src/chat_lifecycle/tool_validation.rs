@@ -18,7 +18,7 @@ impl ChatLifecycleHook {
 
     pub(super) async fn validate_model_tool_calls(
         &self,
-        content: &rig::OneOrMany<rig::message::AssistantContent>,
+        content: &[rig::message::AssistantContent],
     ) -> Option<String> {
         let reason = tool_turn_protocol_error(content, self.requires_provider_call_id)?;
         self.stop_for_tool_validation(reason).await
@@ -26,7 +26,7 @@ impl ChatLifecycleHook {
 
     pub(super) async fn tool_argument_error(&self, tool_name: &str, args: &str) -> Option<String> {
         let server = self.tool_server_handle.as_ref()?;
-        let definitions = server.get_tool_defs(None).await.ok()?;
+        let definitions = server.tool_defs(None).await.ok()?;
         tool_argument_validation_error(&definitions, tool_name, args)
     }
 }
@@ -43,8 +43,10 @@ pub(super) fn rejected_tool_protocol_error(
 fn recorded_rejected_tool_content<'a>(
     history: &'a [rig::completion::Message],
     call: &rig::message::ToolCall,
-) -> Option<&'a rig::OneOrMany<rig::message::AssistantContent>> {
-    let rig::completion::Message::Assistant { content, .. } = history.last()? else {
+) -> Option<&'a [rig::message::AssistantContent]> {
+    let rig::completion::Message::Assistant(rig::message::AssistantMessage { content, .. }) =
+        history.last()?
+    else {
         return None;
     };
     content.iter().any(|item| matches!(item, rig::message::AssistantContent::ToolCall(recorded) if recorded.id == call.id))
@@ -54,7 +56,7 @@ fn recorded_rejected_tool_content<'a>(
 /// A missing Responses call ID is recoverable by regenerating the batch, never
 /// by inventing an ID. Other identity damage remains outside validation rewind.
 pub(super) fn tool_turn_protocol_error(
-    content: &rig::OneOrMany<rig::message::AssistantContent>,
+    content: &[rig::message::AssistantContent],
     requires_provider_call_id: bool,
 ) -> Option<String> {
     let calls = content
@@ -64,11 +66,7 @@ pub(super) fn tool_turn_protocol_error(
             _ => None,
         })
         .collect::<Vec<_>>();
-    if !requires_provider_call_id
-        || calls
-            .iter()
-            .any(|call| call.id.trim().is_empty() || call.function.name.trim().is_empty())
-    {
+    if !requires_provider_call_id {
         return None;
     }
     calls
@@ -86,13 +84,9 @@ pub(super) fn tool_call_protocol_complete(
     call: &rig::message::ToolCall,
     requires_provider_call_id: bool,
 ) -> bool {
-    !call.id.trim().is_empty()
+    !call.id.to_string().trim().is_empty()
         && !call.function.name.trim().is_empty()
-        && (!requires_provider_call_id
-            || call
-                .call_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty()))
+        && (!requires_provider_call_id || call.id.provider().is_some())
 }
 
 /// Validate against the current composed registry before approval or execution.

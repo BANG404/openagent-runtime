@@ -47,10 +47,10 @@ use rig::message::{
     AssistantContent, DocumentMediaType, ImageMediaType, Text, ToolChoice, UserContent,
 };
 use rig::providers::{anthropic, openai};
-use rig::streaming::{StreamedAssistantContent, StreamedUserContent, StreamingChat};
+use rig::streaming::{Item, StreamEvent};
 use rig::tool::server::ToolServerHandle;
 use rig::tool::Tool;
-use rig::OneOrMany;
+
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::path::{Path, PathBuf};

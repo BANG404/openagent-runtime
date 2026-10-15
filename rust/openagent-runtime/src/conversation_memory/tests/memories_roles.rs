@@ -221,6 +221,7 @@ async fn attachment_blobs_are_deduplicated_and_hydrated_outside_checkpoint_json(
     let checkpoint_id = uuid::Uuid::new_v4().to_string();
     let data = CheckpointData {
         messages: vec![crate::checkpoint::CheckpointMessage {
+            provider_state: None,
             id: "user".into(),
             role: "user".into(),
             content: vec![crate::checkpoint::SerializableContent::Attachment {

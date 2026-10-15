@@ -3,6 +3,86 @@
 use super::*;
 
 impl PromptCheckpointWriter {
+    /// Rig rejected this attempt. Keep hook messages and earlier committed
+    /// rounds, and remove only assistant output since its dispatch boundary.
+    pub(crate) async fn discard_model_response(&self) {
+        let _update = self.snapshot_update_lock.lock().await;
+        let start = self.state.lock().await.model_response_start;
+        let messages = {
+            let mut snapshots = self.conversation_snapshots.lock().await;
+            let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
+                return;
+            };
+            let mut index = 0;
+            snapshot.messages.retain(|message| {
+                let retain = index < start || message.role != "assistant";
+                index += 1;
+                retain
+            });
+            checkpoint_agent_messages(&snapshot.messages)
+        };
+        self.conversation_histories
+            .lock()
+            .await
+            .insert(self.conv_id.clone(), messages);
+    }
+
+    pub(crate) async fn begin_model_response(&self) {
+        let _update = self.snapshot_update_lock.lock().await;
+        let start = self
+            .conversation_snapshots
+            .lock()
+            .await
+            .get(&self.conv_id)
+            .map_or(0, |snapshot| snapshot.messages.len());
+        self.state.lock().await.model_response_start = start;
+    }
+
+    /// Replace only this attempt's provisional assistant record at the model
+    /// outcome boundary. The decoded envelope preserves native item order and
+    /// provenance; committed tool stream events then update presentation only.
+    pub(crate) async fn attach_provider_response(
+        &self,
+        response: &rig::completion::CompletionResponse,
+    ) {
+        let Some(message) = response.message() else {
+            return;
+        };
+        let serialized = to_serializable(&message);
+        let incoming = CheckpointMessage::from_provider(serialized);
+        let _update = self.snapshot_update_lock.lock().await;
+        let start = self.state.lock().await.model_response_start;
+        let mut snapshots = self.conversation_snapshots.lock().await;
+        let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
+            return;
+        };
+        if let Some(current) = snapshot
+            .messages
+            .iter_mut()
+            .skip(start)
+            .find(|message| message.role == "assistant")
+        {
+            current.content = incoming.content;
+            current.provider_state = incoming.provider_state;
+        } else {
+            let mut incoming = incoming;
+            incoming.timestamp = Self::now_ms();
+            incoming.first_token_at = Some(incoming.timestamp);
+            if let Some(id) = &self.assistant_message_id {
+                if !snapshot.messages.iter().any(|message| &message.id == id) {
+                    incoming.id = id.clone();
+                }
+            }
+            snapshot.messages.push(incoming);
+        }
+        let messages = checkpoint_agent_messages(&snapshot.messages);
+        drop(snapshots);
+        self.conversation_histories
+            .lock()
+            .await
+            .insert(self.conv_id.clone(), messages);
+    }
+
     pub(crate) async fn prepare_tool_result_images(
         &self,
         content: &mut Vec<rig::message::ToolResultContent>,
@@ -89,6 +169,7 @@ impl PromptCheckpointWriter {
     /// append that follows it.
     pub(crate) async fn append_unavailable_tool_call(&self, call: &UnavailableToolCall) {
         self.append_stream_message(SerializableMessage::Assistant {
+            provider_state: None,
             id: None,
             content: vec![SerializableContent::ToolUse {
                 id: call.tool_use_id.clone(),
@@ -202,6 +283,7 @@ impl PromptCheckpointWriter {
                 ));
             } else {
                 snapshot.messages.push(CheckpointMessage {
+                    provider_state: None,
                     id: uuid::Uuid::new_v4().to_string(),
                     role: "user".to_string(),
                     content: vec![SerializableContent::Text { text }],

@@ -106,7 +106,7 @@ async fn unchanged_transport_reuses_connection_despite_catalog_and_mode_changes(
     assert!(retired.is_empty());
     let server = compose_tool_server(ToolServer::new().run(), &next).await;
     assert!(!server
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap()
         .iter()
@@ -232,7 +232,7 @@ async fn changed_credentials_and_disabled_tools_revoke_old_proxies() {
         let next_turn = compose_tool_server(ToolServer::new().run(), &next).await;
         if disable_tool {
             assert!(!next_turn
-                .get_tool_defs(None)
+                .tool_defs(None)
                 .await
                 .unwrap()
                 .iter()

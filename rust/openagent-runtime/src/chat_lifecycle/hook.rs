@@ -91,7 +91,6 @@ impl ChatLifecycleHook {
             force_compaction_after_tool_result: Arc::new(AtomicBool::new(
                 force_compaction_after_tool_result,
             )),
-            streamed_tool_call_ids: Arc::new(Mutex::new(HashMap::new())),
             unavailable_tool_call_recoveries: Arc::new(AtomicUsize::new(0)),
             unavailable_tool_calls: Arc::new(Mutex::new(HashMap::new())),
             approval_tool_call_ids_claimed: Arc::new(Mutex::new(HashSet::new())),
@@ -221,7 +220,7 @@ impl ChatLifecycleHook {
 
     pub(crate) async fn compaction_reserved_tokens(&self, include_replay: bool) -> usize {
         let definitions = match self.tool_server_handle.as_ref() {
-            Some(server) => server.get_tool_defs(None).await.unwrap_or_default(),
+            Some(server) => server.tool_defs(None).await.unwrap_or_default(),
             None => Vec::new(),
         };
         let replay = match self.checkpoint_writer.as_ref().filter(|_| include_replay) {
@@ -233,16 +232,5 @@ impl ChatLifecycleHook {
                 crate::context_compaction::estimate_tokens(&[to_serializable(&message)], "")
             }),
         )
-    }
-
-    pub(crate) async fn record_streamed_tool_call(
-        &self,
-        internal_call_id: &str,
-        provider_tool_call_id: &str,
-    ) {
-        self.streamed_tool_call_ids.lock().await.insert(
-            internal_call_id.to_string(),
-            provider_tool_call_id.to_string(),
-        );
     }
 }

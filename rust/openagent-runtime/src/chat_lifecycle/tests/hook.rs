@@ -124,7 +124,9 @@ fn first_response_accepts_text_reasoning_and_tool_use() {
         &SerializableContent::Reasoning {
             id: None,
             text: String::new(),
-            provider_content: vec![rig::message::ReasoningContent::Encrypted("opaque".into(),)],
+            provider_content: vec![crate::checkpoint::ReasoningContent::Encrypted(
+                "opaque".into(),
+            )],
         }
     ));
     assert!(is_observable_model_response(

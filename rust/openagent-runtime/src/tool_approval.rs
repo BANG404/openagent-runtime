@@ -31,7 +31,7 @@ pub(crate) async fn classify(config: &Config, tool_name: &str, args: &str) -> Ap
     match config.approval_mode {
         ApprovalMode::Off => ApprovalDecision::Allow,
         ApprovalMode::Manual => ApprovalDecision::Require(reason),
-        ApprovalMode::Auto => classify_with_flash(config, tool_name, args).await,
+        ApprovalMode::Auto => Box::pin(classify_with_flash(config, tool_name, args)).await,
     }
 }
 

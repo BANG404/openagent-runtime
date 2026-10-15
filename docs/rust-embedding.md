@@ -114,41 +114,25 @@ config.defaults.chat_model = DefaultModelBinding {
 };
 ```
 
-`ModelBackend` receives `ModelRequest`, which contains the exact projected
-history, system instructions, tool definitions, tool choice, output schema, and
-generation settings used by the built-in providers. Its stream returns
-`ModelStreamChoice` values. Tool calls returned by the backend are executed by
-the normal runtime tool server and are persisted through the same canonical
-checkpoint path as built-in providers.
-
-Use the re-exported model aliases instead of importing Rig internals directly:
+`ModelBackend::completion_model` supplies a Rig 0.44 native
+`DynModel<Completion>`. Return a built-in model or combine a custom `Wire` with
+a `Transport` through `Model::new(wire, transport).erase()`. Rig owns decoding,
+stream assembly, typed tool identities and the agent loop. OpenAgent supplies
+the same projected history, tool registry, approval, cancellation, retry and
+checkpoint boundaries used by built-in providers.
 
 ```rust
-use openagent_runtime::model::{
-    model_backend, ModelBackend, ModelCompletionResponse, ModelError,
-    ModelRequest, ModelResponse, ModelStreamResponse,
-};
+use openagent_runtime::model::{ModelBackend, ModelError};
 
-struct HostBackend;
+struct HostBackend {
+    model: rig::DynModel<rig::operation::Completion>,
+}
 
-#[model_backend]
 impl ModelBackend for HostBackend {
-    async fn completion(
-        &self,
-        model: &str,
-        request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        // Call the host model and convert its response.
-        todo!()
-    }
-
-    async fn stream(
-        &self,
-        model: &str,
-        request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
-        // Convert provider chunks to ModelStreamChoice values.
-        todo!()
+    fn completion_model(
+        &self, _model: &str,
+    ) -> Result<rig::DynModel<rig::operation::Completion>, ModelError> {
+        Ok(self.model.clone())
     }
 }
 ```
@@ -170,7 +154,7 @@ and durable checkpoint restoration through `OpenAgentFacade`.
 
 ```rust
 let bootstrap = openagent_runtime::OpenAgentRuntime::builder(config)
-    .model_backend("host-provider", HostBackend)
+    .model_backend("host-provider", host_backend)
     .workspace_handle(workspace)
     .tool_servers(primary_tools, recall_tools)
     .sqlite_store(application_data_root)?

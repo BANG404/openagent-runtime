@@ -37,7 +37,7 @@ async fn one_mcp_connection_registers_tools_in_both_tool_servers() {
         .expect("client failed to connect");
 
     let definitions = normal
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("failed to read tool definitions");
     assert_eq!(definitions.len(), 1);
@@ -113,28 +113,28 @@ async fn plugin_tool_can_reenter_the_connection_registry() {
 #[tokio::test]
 async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_dispatch() {
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "built_in",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("built_in").unwrap(),
             "Built in",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
         ))
         .run();
     let mcp_tools = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "allowed_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("allowed_tool").unwrap(),
             "Allowed",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("allowed")) }),
         ))
-        .dynamic_tool(DynamicTool::new(
-            "blocked_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("blocked_tool").unwrap(),
             "Blocked",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("blocked")) }),
         ))
-        .dynamic_tool(DynamicTool::new(
-            "other_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("other_tool").unwrap(),
             "Separate operation",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("other")) }),
@@ -166,7 +166,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
     .await;
     assert_eq!(
         filtered
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .expect("filtered definitions")
             .iter()
@@ -177,7 +177,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
 
     let composed = compose_tool_server(base, std::slice::from_ref(&connection)).await;
     let definitions = composed
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("composed definitions");
     assert_eq!(
@@ -213,10 +213,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         load_meta.load_tool.expect("load metadata").servers[0].tools,
         vec!["allowed_tool", "other_tool"]
     );
-    let definitions = composed
-        .get_tool_defs(None)
-        .await
-        .expect("loaded definitions");
+    let definitions = composed.tool_defs(None).await.expect("loaded definitions");
     assert!(definitions
         .iter()
         .any(|definition| definition.name == "allowed_tool"));
@@ -238,8 +235,8 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
 
     let restored = compose_tool_server_for_role_with_embedding_and_mounts(
         ToolServer::new()
-            .dynamic_tool(DynamicTool::new(
-                "built_in",
+            .dynamic_tool(DynamicTool::new_with_context(
+                rig::message::ToolName::new("built_in").unwrap(),
                 "Built in",
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
@@ -255,19 +252,19 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
     )
     .await;
     let restored_names = restored
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("restored definitions")
         .into_iter()
-        .map(|definition| definition.name)
+        .map(|definition| definition.name.to_string())
         .collect::<HashSet<_>>();
     assert!(restored_names.contains("allowed_tool"));
     assert!(restored_names.contains("other_tool"));
     assert!(!restored_names.contains("blocked_tool"));
 
     let plugin_tools = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "plugin_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("plugin_tool").unwrap(),
             "Plugin tool",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("plugin")) }),
@@ -297,7 +294,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
     )
     .await;
     let role_definitions = role_tools
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("role tool definitions");
     assert_eq!(
@@ -317,16 +314,16 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
 #[tokio::test]
 async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "legacy_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("legacy_tool").unwrap(),
             "Legacy plugin tool",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("legacy")) }),
         ))
         .run();
     let plugin_tools = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "legacy_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("legacy_tool").unwrap(),
             "Package plugin tool",
             serde_json::json!({"type": "object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("package")) }),
@@ -352,7 +349,7 @@ async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
 
     let composed = compose_tool_server(base, &[plugin_connection]).await;
     let definitions = composed
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("composed definitions");
     assert_eq!(
@@ -376,8 +373,8 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
     let mounts = crate::plugin_mcp_lifecycle::PluginMcpMounts::default();
     let gate = mounts.gate("plugin:lease:separate-server");
     let source = ToolServer::new()
-        .dynamic_tool(DynamicTool::new(
-            "leased_tool",
+        .dynamic_tool(DynamicTool::new_with_context(
+            rig::message::ToolName::new("leased_tool").unwrap(),
             "Lease probe",
             serde_json::json!({"type":"object"}),
             |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("called")) }),
@@ -414,7 +411,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .is_success());
     let inactive = compose_tool_server(base.clone(), &connections).await;
     assert!(!inactive
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap()
         .iter()
@@ -422,7 +419,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
     gate.mount(crate::config::McpToolMode::Relay, 60).unwrap();
     let relay = compose_tool_server(base.clone(), &connections).await;
     assert!(!relay
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap()
         .iter()
@@ -446,7 +443,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .insert("lease".into(), crate::config::McpToolMode::Direct);
     let overridden = compose_tool_server(base, &connections).await;
     assert!(overridden
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap()
         .iter()
@@ -478,8 +475,8 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
 async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
     async fn connection(server_id: &str, plugin_owned: bool, tool: &str) -> McpConnectionHandle {
         let tools = ToolServer::new()
-            .dynamic_tool(DynamicTool::new(
-                tool,
+            .dynamic_tool(DynamicTool::new_with_context(
+                rig::message::ToolName::new(tool).unwrap(),
                 "Fixture tool",
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("fixture")) }),
@@ -506,8 +503,8 @@ async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
 
     async fn composed_names(allowed: Option<&[String]>) -> Vec<String> {
         let base = ToolServer::new()
-            .dynamic_tool(DynamicTool::new(
-                "built_in",
+            .dynamic_tool(DynamicTool::new_with_context(
+                rig::message::ToolName::new("built_in").unwrap(),
                 "Built in",
                 serde_json::json!({"type": "object"}),
                 |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
@@ -522,11 +519,11 @@ async fn role_allowlist_is_exhaustive_for_ordinary_mcp_servers() {
         ];
         compose_tool_server_for_role(base, &connections, allowed)
             .await
-            .get_tool_defs(None)
+            .tool_defs(None)
             .await
             .expect("composed definitions")
             .iter()
-            .map(|definition| definition.name.clone())
+            .map(|definition| definition.name.to_string())
             .collect()
     }
 
@@ -567,7 +564,7 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         Arc::new(Mutex::new(HashMap::new())),
     );
     let definitions = server
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .expect("built-in tool definitions should be available");
 
@@ -616,28 +613,24 @@ async fn all_built_in_tools_convert_through_rig_provider_schema_families() {
         "Chat Groups tools must not be registered by Runtime"
     );
 
-    let gemini =
-        rig::providers::gemini::completion::gemini_api_types::Tool::try_from(definitions.clone())
-            .expect("all built-in tools should convert through Rig's Gemini adapter");
-    let gemini = serde_json::to_value(gemini).expect("Gemini tools should serialize");
+    let request = rig::completion::CompletionRequest::new("inspect").tools(definitions);
+    let gemini = rig::providers::gemini::GeminiConfig::new("test-key")
+        .client()
+        .completion("gemini-2.5-flash");
+    let gemini = crate::model_fixture::encoded_body(&gemini.wire, request.clone());
     assert_no_empty_provider_types(&gemini, "gemini.tools[0]");
-
-    for definition in definitions {
-        serde_json::to_value(rig::providers::openai::completion::ToolDefinition::from(
-            definition.clone(),
-        ))
-        .expect("OpenAI-compatible tool should serialize");
-        serde_json::to_value(
-            rig::providers::openai::responses_api::ResponsesToolDefinition::from(
-                definition.clone(),
-            ),
-        )
-        .expect("OpenAI Responses tool should serialize");
-        serde_json::to_value(rig::providers::cohere::completion::Tool::from(
-            definition.clone(),
-        ))
-        .expect("Cohere tool should serialize");
-        serde_json::to_value(rig::providers::ollama::ToolDefinition::from(definition))
-            .expect("Ollama tool should serialize");
-    }
+    let openai = rig::providers::openai::OpenAIConfig::new("test-key").client();
+    crate::model_fixture::encoded_body(&openai.chat("gpt-4.1").wire, request.clone());
+    crate::model_fixture::encoded_body(&openai.responses("gpt-4.1").wire, request.clone());
+    let mut cohere = rig::providers::cohere::CohereConfig::new("test-key")
+        .client()
+        .completion("command-a-03-2025");
+    cohere.wire = cohere
+        .wire
+        .with_route(rig::providers::cohere::ChatRoute::Native);
+    crate::model_fixture::encoded_body(&cohere.wire, request.clone());
+    let ollama = rig::providers::ollama::OllamaConfig::new()
+        .client()
+        .native_completion("qwen3");
+    crate::model_fixture::encoded_body(&ollama.wire, request);
 }

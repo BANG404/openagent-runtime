@@ -1,5 +1,4 @@
 use super::*;
-use crate::checkpoint::normalize_message_metadata_for_provider;
 use openagent_protocol::{ResumeInterruptRequest, SubmitInterruptResponseRequest};
 
 fn resolve_frontend_interrupt_channel(
@@ -499,12 +498,11 @@ pub(super) async fn resume_interrupted_chat_impl(
     let mut approval_checkpoint_payload = checkpoint_data.clone();
     append_serializable_message(&mut approval_checkpoint_payload.messages, prompt_message);
     approval_checkpoint_payload.phase = Some(CheckpointPhase::BeforeCompletion);
-    let (mut provider_history, prompt_message) = request_for_provider_from_checkpoint_with_roles(
+    let (provider_history, prompt_message) = request_for_provider_from_checkpoint_with_roles(
         &approval_checkpoint_payload.messages,
         &provider_roles,
     )
     .ok_or_else(|| "Resolved checkpoint did not produce a provider request".to_string())?;
-    normalize_message_metadata_for_provider(chat_agent.provider.as_str(), &mut provider_history);
 
     let conversation_recall_enabled = {
         let mem = state.conversation_memory.lock().await;
@@ -706,7 +704,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     .await
     .with_tool_server_handle(tool_server_handle.clone());
     let tool_defs = tool_server_handle
-        .get_tool_defs(None)
+        .tool_defs(None)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -775,13 +773,8 @@ pub(super) async fn resume_interrupted_chat_impl(
                                         .preamble(system_prompt.as_str())
                                         .add_hook(chat_lifecycle_hook.clone())
                                         .tool_server_handle(tool_server_handle);
-                                    let agent_builder = if let Some(params) =
-                                        chat_agent.reasoning_additional_params()
-                                    {
-                                        agent_builder.additional_params(params)
-                                    } else {
-                                        agent_builder
-                                    };
+                                    let agent_builder =
+                                        agent_builder.options(chat_agent.generation_options());
                                     let agent = agent_builder.build();
                                     stream_chat_agent_tracked!(
                                         runtime.as_ref(),

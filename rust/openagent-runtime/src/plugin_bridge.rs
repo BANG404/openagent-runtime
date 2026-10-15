@@ -1739,6 +1739,7 @@ mod tests {
         assert!(active["checkpoint_id"].is_string());
         writer
             .append_stream_message(SerializableMessage::Assistant {
+                provider_state: None,
                 id: None,
                 content: vec![SerializableContent::Text {
                     text: "Done".into(),

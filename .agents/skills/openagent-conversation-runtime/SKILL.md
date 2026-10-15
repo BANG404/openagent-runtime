@@ -10,6 +10,9 @@ Explicit local diagnostics follow [conversation trace export](../../../docs/conv
 Physical checkpoint storage, shared immutable versions and migrations follow
 [checkpoint storage](../../../docs/checkpoint-storage.md).
 
+Native Rig models, typed options, provider envelopes, call identities and usage
+accounting follow [Rig integration](../../../docs/rig-integration.md).
+
 Plugin session identity follows [content-free context sessions](../../../docs/plugin-context-sessions.md).
 Conversation run guards also hold the shared package-activity lease described in
 [local plugin refresh](../../../docs/local-plugin-refresh.md); terminal events
@@ -51,8 +54,8 @@ Terminal startup, environment refresh, overrides and approval identity follow
 
 ## Sources of truth
 
-- Ollama omits provider tool-call IDs. Its completion-model adapter assigns
-  unique IDs before Rig accumulates the response; live approval requests,
+- Ollama omits provider tool-call IDs. Rig's native decoder assigns distinct
+  local `CallId` values; live approval requests,
   checkpoint tool uses, and tool results must retain that same ID. Empty IDs
   cannot address the supervised HTTP interrupt route, and multiple calls must
   never share an approval identity.
@@ -288,34 +291,10 @@ Terminal startup, environment refresh, overrides and approval identity follow
   `/responses`, `/chat/completions`, or `/models` URL loses its endpoint suffix
   before the catalog suffix is appended. The selected API mode does not change
   the catalog route. Keep other providers' native catalog paths unchanged.
-- Normalize OpenAI-compatible Responses _frames_ in the runtime's compatibility
-  HTTP client before Rig decodes them, leaving every other byte of the event
-  stream untouched. Rig silently skips a frame it cannot decode, and the
-  terminal `response.completed` frame carries provider usage, so one undecodable
-  frame becomes "the provider reported no usage" and removes the transcript's
-  cache-utilization footer. Three shapes require it: an echoed `top_p` number,
-  which cannot decode through Rig's flattened `additional_parameters` while this
-  build enables `serde_json/arbitrary_precision` (through `starlark`, via the
-  pinned Codex helpers); a provider's explicit `null` for array-valued fields
-  such as `tools` and `output`; and a completed `function_call` item that
-  arrives with empty arguments on `response.output_item.done` before the
-  provider streams them, which leaves Rig holding a tool call that would run
-  with no arguments. Restore that call from the terminal frame's
-  `response.output` item, keyed by item id and then output index. Defer whole
-  SSE events rather than individual lines: an SSE parser joins the `data:`
-  fields of one event, so a replayed line would corrupt the frame it lands
-  beside. Keep the normalization in that compatibility client rather than per
-  provider config; cover each shape with a test that decodes a captured provider
-  frame through Rig's own Responses decoder, and cover the completed function
-  call through the compatibility client so the assembled tool call's arguments
-  are asserted.
-- Successful non-streaming `/responses` bodies use the same `top_p` and
-  null-array repairs before Rig's decoder. Keep the HTTP status, headers,
-  unrelated endpoint bodies, provider errors, and lazy-body failure propagation
-  intact. Verify typed extraction and provider usage through the HTTP adapter.
-- Construct Anthropic models through Rig's fallback-bearing model entry point
-  so Anthropic-compatible model names outside Rig's Claude catalog still carry
-  the required conservative `max_tokens` value.
+- Provider-native decoding, the narrowly scoped Responses early-tool-call
+  repair, and the Anthropic unknown-model output fallback follow
+  [Rig integration](../../../docs/rig-integration.md). Do not restore the old
+  `top_p` or null-array normalization now owned by Rig's decoder.
 - Keep model-facing tool definitions within the portable provider schema subset.
   Every exposed property must resolve to a concrete provider type; omit optional
   mixed-type hints that cannot be represented faithfully instead of emitting an
@@ -470,9 +449,9 @@ Terminal startup, environment refresh, overrides and approval identity follow
   selected model is enabled.
 - Keep ChatGPT OAuth reasoning effort in the provider/model configuration, not
   in `openagent-protocol` run inputs. Apply the resulting
-  `reasoning.effort` additional parameters to every Rig agent construction
-  path (ordinary chat, interrupt resume, and structured flash work); never
-  project that provider control to other dialects or registered host backends.
+  typed `GenerationOptions::reasoning` setting to every Rig agent construction
+  path (ordinary chat, interrupt resume, and structured Flash work). The selected
+  wire maps the option to its provider dialect and rejects unsupported settings.
 - Structured Flash and approval work uses `rig::extractor::ExtractorBuilder`
   with schema-derived typed responses and Rig's `submit` output tool. Do not
   register task-specific capture tools, stop the stream through a capture hook,
@@ -486,8 +465,8 @@ Terminal startup, environment refresh, overrides and approval identity follow
   semantic validator after extraction and retry invalid results through that
   same queue. Benchmark compaction additionally validates its per-case summary
   token budget. Preserve model-backend scoping and reasoning parameters.
-  Extraction uses `CompletionModel::completion`; registered backends must
-  implement that path as well as the streaming path used by ordinary Chat.
+  Extraction uses the native model's unary call; registered backends must
+  support it as well as the streaming path used by ordinary Chat.
 - Structured task traces retain stable task identities independently of the
   common `submit` function, and record its response schema. Classify no-data,
   decoding, semantic validation, and request failures separately in logs.
@@ -546,8 +525,8 @@ summary + tagged user replay` boundaries without emitting that shape again.
 
 ## Interrupts, approvals, and branches
 
-- Keep stream pause as transient per-turn control backed by Rig's
-  `PauseControl`; gate polling of the canonical multi-turn stream instead of
+- Keep stream pause as transient per-turn control owned by Runtime's
+  `ChatCancellation`; gate polling of the canonical multi-turn stream instead of
   dropping chunks or changing durable snapshots. Cancellation must release a
   paused stream immediately, and every new or resumed turn starts unpaused.
 - Keep automatic approval-model waits under the active turn's cancellation

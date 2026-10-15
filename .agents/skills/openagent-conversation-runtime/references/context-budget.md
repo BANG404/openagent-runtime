@@ -44,8 +44,8 @@ compact again; new user input or tool results make it eligible again.
 Automatic, manual and context-limit recovery compaction use the configured Flash
 binding, Rig typed extraction and the shared Flash retry/fallback queue. The Chat
 binding determines context accounting and thresholds; it does not generate the
-summary. Prefer a provider's reported total minus output when normalizing cached
-input so cache reads are not charged twice.
+summary. Rig's reported input already includes cached input; never add cache
+reads or writes again. See [Rig usage](../../../../docs/rig-integration.md#usage).
 
 Compaction plans preserve ordered user images, image-bearing tool results and
 hydrated attachments as Rig user content alongside source role/call labels.

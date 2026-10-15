@@ -18,6 +18,9 @@ pub mod file_tools;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod model;
+#[cfg(test)]
+#[path = "../tests/support/model.rs"]
+mod model_fixture;
 pub mod multi_agent_v2;
 pub mod permissions;
 pub(crate) mod plugin_bridge;

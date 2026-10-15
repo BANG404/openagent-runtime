@@ -329,9 +329,7 @@ struct ToolLoadState {
 }
 
 pub(crate) fn tool_context(server: &ToolServerHandle) -> rig::tool::ToolContext {
-    let mut context = rig::tool::ToolContext::new();
-    context.insert(server.clone());
-    context
+    rig::tool::ToolContext::new().with_scope(Arc::new(server.clone()))
 }
 
 #[derive(Clone)]

@@ -56,8 +56,9 @@ Metadata-only output reports normalized input, cache-read, cache-write and outpu
 tokens, elapsed milliseconds, and read percentage per request. The repeat
 summary divides the sum of repeated cache reads by their summed input tokens,
 excluding the baseline. It does not average percentages or infer hits from
-latency. Inclusive-input and separately reported cache counters share the
-Runtime input normalization; unreconciled counters and missing usage fail.
+latency. Rig's inclusive input counts cache reads and writes once; their
+separately reported subsets are never added again. Unreconciled counters and
+missing usage fail; see [Rig usage](rig-integration.md#usage).
 The probe passes only when a repeated request reports positive cache reads.
 Zero reads fail with an explicit ambiguity: the provider may be missing its
 cache or omitting cache statistics, so caching has not been verified. No

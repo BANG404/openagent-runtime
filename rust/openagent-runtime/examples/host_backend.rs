@@ -4,44 +4,26 @@
 //! `cargo run -p openagent-runtime --example host_backend`
 
 use openagent_runtime::config::{Config, DefaultModelBinding, ProviderConfig};
-use openagent_runtime::model::{
-    model_backend, ModelAssistantContent, ModelBackend, ModelCompletionResponse, ModelContent,
-    ModelError, ModelRequest, ModelResponse, ModelStreamChoice, ModelStreamResponse,
-};
+use openagent_runtime::model::{ModelBackend, ModelError};
 use openagent_runtime::{
     AgentInputRequest, OpenAgentRuntime, RuntimeToolRegistry, SubmissionOutcome,
 };
 
 struct HostBackend;
 
-#[model_backend]
 impl ModelBackend for HostBackend {
-    async fn completion(
+    fn completion_model(
         &self,
         _model: &str,
-        _request: ModelRequest,
-    ) -> Result<ModelCompletionResponse<ModelResponse>, ModelError> {
-        Ok(ModelCompletionResponse {
-            choice: ModelContent::one(ModelAssistantContent::text("hello from the host model")),
-            usage: openagent_runtime::model::ModelUsage::new(),
-            raw_response: ModelResponse::without_usage(serde_json::Value::Null),
-            message_id: None,
-        })
-    }
-
-    async fn stream(
-        &self,
-        _model: &str,
-        _request: ModelRequest,
-    ) -> Result<ModelStreamResponse<ModelResponse>, ModelError> {
-        let response = ModelResponse::without_usage(serde_json::Value::Null);
-        let chunks = futures::stream::iter(vec![
-            Ok(ModelStreamChoice::Message(
-                "hello from the host model".to_string(),
-            )),
-            Ok(ModelStreamChoice::FinalResponse(response)),
-        ]);
-        Ok(ModelStreamResponse::stream(Box::pin(chunks)))
+    ) -> Result<rig::DynModel<rig::operation::Completion>, ModelError> {
+        // This offline example uses Rig's scripted wire and transport. A real
+        // host returns Model::new(its_wire, its_transport).erase() here.
+        use rig::test_utils::{mock_final, MockCompletionModel, MockStreamEvent};
+        Ok(MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("hello from the host model"),
+            MockStreamEvent::FinalResponse(mock_final(rig::completion::Usage::new())),
+        ]])
+        .erase())
     }
 }
 

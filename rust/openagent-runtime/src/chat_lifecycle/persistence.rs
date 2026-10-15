@@ -175,6 +175,7 @@ impl PromptCheckpointWriter {
             };
             if let Some(content) = runtime_content {
                 snapshot.messages.push(CheckpointMessage {
+                    provider_state: None,
                     id: uuid::Uuid::new_v4().to_string(),
                     role: "assistant".to_string(),
                     content: vec![content],

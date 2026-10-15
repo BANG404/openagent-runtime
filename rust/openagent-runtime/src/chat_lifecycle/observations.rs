@@ -82,6 +82,7 @@ mod tests {
     #[test]
     fn observation_text_excludes_reasoning_and_bounds_utf8() {
         let mut message = CheckpointMessage::from_provider(SerializableMessage::Assistant {
+            provider_state: None,
             content: vec![SerializableContent::Text {
                 text: "界".repeat(10000),
             }],
@@ -120,6 +121,7 @@ mod tests {
                 }
             } else {
                 SerializableMessage::Assistant {
+                    provider_state: None,
                     content: vec![SerializableContent::Text { text: text.into() }],
                     id: None,
                     tag: None,

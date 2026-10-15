@@ -93,10 +93,9 @@ impl ChatLifecycleHook {
         event: &ModelTurnFinished<'_>,
     ) -> (Option<String>, Value) {
         let id = self.model_request_id.lock().await.take();
-        let message = rig::completion::Message::Assistant {
-            id: None,
-            content: event.content.clone(),
-        };
+        let message = rig::completion::Message::Assistant(rig::message::AssistantMessage::new(
+            event.content.clone(),
+        ));
         let mut value = project(&[message]);
         value["version"] = json!(1);
         value["request_id"] = json!(id);
@@ -104,7 +103,7 @@ impl ChatLifecycleHook {
             value["provider"] = json!(provider);
             value["model"] = json!(model);
         }
-        if event.usage.has_values() {
+        if event.usage.is_reported() {
             value["usage"] = json!(crate::checkpoint::TaskTokenUsage::from(event.usage));
         }
         (id, value)
@@ -132,29 +131,29 @@ mod tests {
         assert_eq!(bounded["truncated"], true);
         assert!(bounded.to_string().len() < 32768);
         assert!(!bounded.to_string().contains('\u{fffd}'));
-        let calls = rig::completion::Message::Assistant {
-            id: None,
-            content: rig::OneOrMany::one(rig::message::AssistantContent::ToolCall(
-                rig::message::ToolCall::new(
-                    "call-id".into(),
-                    rig::message::ToolFunction::new(
-                        "exec_command".into(),
-                        json!({"cmd":"fixture"}),
-                    ),
+        let calls = rig::completion::Message::Assistant(rig::message::AssistantMessage::new(vec![
+            rig::message::AssistantContent::ToolCall(rig::message::ToolCall::from_wire(
+                "call-id".to_string(),
+                rig::message::ToolFunction::new(
+                    rig::message::ToolName::new("exec_command").unwrap(),
+                    json!({"cmd":"fixture"}),
                 ),
             )),
-        };
-        let results = crate::checkpoint::messages_from_serializable(&[SerializableMessage::User {
-            content: vec![SerializableContent::ToolResult {
-                tool_use_id: "call-id".into(),
-                call_id: None,
-                content: vec![rig::message::ToolResultContent::text("fixture result")],
-                meta: None,
-            }],
-            tag: None,
-        }]);
-        let mut tool_round = vec![calls];
-        tool_round.extend(results);
+        ]));
+        let (mut tool_round, result) = crate::checkpoint::materialize_provider_request(
+            vec![crate::checkpoint::to_serializable(&calls)],
+            SerializableMessage::User {
+                content: vec![SerializableContent::ToolResult {
+                    tool_use_id: "call-id".to_string(),
+                    call_id: None,
+                    content: vec![rig::message::ToolResultContent::text("fixture result")],
+                    meta: None,
+                }],
+                tag: None,
+            },
+        )
+        .unwrap();
+        tool_round.push(result);
         let tool_projection = project(&tool_round);
         assert_eq!(
             tool_projection["messages"][0]["tool_calls"][0]["id"],
@@ -163,12 +162,12 @@ mod tests {
         assert_eq!(tool_projection["messages"][1]["role"], "tool");
         assert_eq!(tool_projection["messages"][1]["tool_call_id"], "call-id");
         assert_eq!(tool_projection["messages"][1]["content"], "fixture result");
-        let reasoning = rig::completion::Message::Assistant {
-            id: None,
-            content: rig::OneOrMany::one(rig::message::AssistantContent::Reasoning(
-                rig::message::Reasoning::new("reasoning-secret"),
-            )),
-        };
+        let reasoning =
+            rig::completion::Message::Assistant(rig::message::AssistantMessage::new(vec![
+                rig::message::AssistantContent::Reasoning(rig::message::Reasoning::new(
+                    "reasoning-secret",
+                )),
+            ]));
         assert!(!project(&[reasoning])
             .to_string()
             .contains("reasoning-secret"));

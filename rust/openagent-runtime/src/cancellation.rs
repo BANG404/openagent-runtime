@@ -14,7 +14,7 @@ pub struct ChatCancellation {
     cancelled: AtomicBool,
     cancellation_generation: AtomicU64,
     sender: watch::Sender<bool>,
-    pause_control: rig::streaming::PauseControl,
+    pause_control: AtomicBool,
     pause_sender: watch::Sender<bool>,
     memory_retrieval_skipped: AtomicBool,
     memory_retrieval_sender: watch::Sender<bool>,
@@ -53,7 +53,7 @@ impl ChatCancellation {
             cancelled: AtomicBool::new(false),
             cancellation_generation: AtomicU64::new(0),
             sender,
-            pause_control: rig::streaming::PauseControl::new(),
+            pause_control: AtomicBool::new(false),
             pause_sender,
             memory_retrieval_skipped: AtomicBool::new(false),
             memory_retrieval_sender,
@@ -95,17 +95,17 @@ impl ChatCancellation {
     }
 
     pub fn pause_stream(&self) {
-        self.pause_control.pause();
+        self.pause_control.store(true, Ordering::SeqCst);
         self.pause_sender.send_replace(true);
     }
 
     pub fn resume_stream(&self) {
-        self.pause_control.resume();
+        self.pause_control.store(false, Ordering::SeqCst);
         self.pause_sender.send_replace(false);
     }
 
     pub fn is_stream_paused(&self) -> bool {
-        self.pause_control.is_paused()
+        self.pause_control.load(Ordering::SeqCst)
     }
 
     pub fn subscribe_stream_pause(&self) -> watch::Receiver<bool> {
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_pause_uses_rig_control_and_wakes_on_resume() {
+    async fn stream_pause_wakes_on_resume() {
         let cancellation = ChatCancellation::new();
         let mut pause_rx = cancellation.subscribe_stream_pause();
 
