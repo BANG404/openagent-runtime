@@ -92,6 +92,10 @@ touches the host application's transcript UI, read the host repository's
 - Plugin update checks and activation share the static release-feed resolver;
   read [plugin release index](docs/plugin-release-index.md) for source routing,
   cache freshness, stale handling and verification.
+- The server evaluates public App's signed compatibility policy before bootstrap
+  inspection, transition application and ordinary startup. Follow
+  [product compatibility admission](docs/compatibility-policy.md); execution
+  construction remains policy-source independent.
 - Local-source associations, content refresh, task leases and host daemon
   preparation follow [local plugin refresh](docs/local-plugin-refresh.md).
 

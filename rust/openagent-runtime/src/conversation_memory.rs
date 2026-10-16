@@ -98,6 +98,18 @@ pub enum ConversationSchemaCompatibility {
     Invalid,
 }
 
+impl ConversationSchemaCompatibility {
+    /// Metadata for product policy. This does not grant migration capability.
+    pub fn version(self) -> Option<i64> {
+        match self {
+            Self::MissingOrEmpty => Some(0),
+            Self::Current => Some(CURRENT_SCHEMA_VERSION),
+            Self::Legacy(version) | Self::Future(version) => Some(version),
+            Self::Invalid => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationPageCursor {
     pub pinned: bool,

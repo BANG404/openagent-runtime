@@ -5903,6 +5903,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6476,13 +6482,17 @@ dependencies = [
 [[package]]
 name = "openagent-app"
 version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f#3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f"
+source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "dirs 5.0.1",
+ "fs2",
+ "minisign-verify",
  "openagent-config",
  "openagent-protocol",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -6512,7 +6522,7 @@ dependencies = [
 [[package]]
 name = "openagent-config"
 version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f#3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f"
+source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -6528,7 +6538,7 @@ dependencies = [
 [[package]]
 name = "openagent-protocol"
 version = "0.1.1"
-source = "git+https://github.com/BANG404/openagent.git?rev=3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f#3a65ec683a78bd6b8051be859dd56ccc0b4a3a2f"
+source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
 dependencies = [
  "serde",
  "serde_json",
@@ -6620,6 +6630,7 @@ dependencies = [
  "openagent-protocol",
  "openagent-runtime",
  "rusqlite",
+ "semver",
  "serde_json",
  "tempfile",
  "tokio",
@@ -9029,6 +9040,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "send_wrapper"

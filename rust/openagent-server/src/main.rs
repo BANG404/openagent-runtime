@@ -186,6 +186,21 @@ fn write_json_line(value: serde_json::Value) -> Result<(), String> {
 }
 
 fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
+    use openagent_app::compatibility_policy::Operation;
+    if !matches!(command, "inspect" | "apply-transition") {
+        return Err(format!("Unsupported --desktop-bootstrap command {command}; expected inspect or apply-transition"));
+    }
+    let operation = match std::env::var("OPENAGENT_POLICY_OPERATION").as_deref() {
+        Ok("online_activation") => Operation::OnlineActivation,
+        Ok("startup") | Err(_) => Operation::Startup,
+        Ok(_) => return Err("Invalid compatibility policy operation".into()),
+    };
+    let policy = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(bootstrap::inspect_compatibility_policy(operation))
+        .map_err(|error| format!("{error:#}"))?;
     match command {
         "inspect" => {
             if let Some(plan) = pending_desktop_persistence_transition()
@@ -194,6 +209,7 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
                 return write_json_line(json!({
                     "schema_version": 1,
                     "status": "transition_required",
+                    "compatibility_policy": policy,
                     "transition": {
                         "data_dir": plan.data_dir,
                         "backup_dir": plan.backup_dir,
@@ -206,7 +222,8 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
                 .map_err(|error| format!("{error:#}"))?;
             write_json_line(json!({
                 "schema_version": 1,
-                "status": if conversation_upgrade_requires_restart(&launch.openagent_home, &EngineStorage) { "restart_required" } else { "ready" },
+                "status": if policy.restart_required || conversation_upgrade_requires_restart(&launch.openagent_home, &EngineStorage) { "restart_required" } else { "ready" },
+                "compatibility_policy": policy,
                 "launch": {
                     "openagent_home": launch.openagent_home,
                     "workspace": launch.workspace,
@@ -248,6 +265,11 @@ async fn run() -> Result<(), String> {
     if !expose_product_api {
         return Err("openagent-server only supports the supervised desktop runtime".to_string());
     }
+    bootstrap::inspect_compatibility_policy(
+        openagent_app::compatibility_policy::Operation::Startup,
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))?;
     let primary_desktop_services = has_argument("--desktop-primary");
     if primary_desktop_services && !expose_product_api {
         return Err("--desktop-primary requires --desktop-api".to_string());

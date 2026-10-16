@@ -54,6 +54,9 @@ than a duplicated version range. Backups are synchronized and atomically
 published; an existing damaged backup blocks migration. After a committed
 migration, the active database reclaims pages with VACUUM while retaining the
 pre-upgrade backup. Space-reclamation failure is recoverable and logged.
+`ConversationSchemaCompatibility::version()` exposes read-only format metadata
+to product policy (zero for missing data, unknown for invalid data). It does not
+grant migration support or replace the authoritative support-window check.
 SDK desktop bootstrap reports `restart_required` for supported database
 upgrades. The online replacement path must reject that status before stopping
 the old Runtime; the updated desktop performs migration during normal startup.
