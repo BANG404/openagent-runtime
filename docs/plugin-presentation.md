@@ -13,7 +13,7 @@ after the prefix), and values are nonempty strings of at most 512 bytes.
 Control characters, semicolons, braces, markup, at signs, escapes, comments,
 URL/expression functions and `!important` reject the declaration. Unknown
 theme members and unsupported versions reject the package rather than silently
-ignoring its design. This is declarative data, with no asset-reading endpoint.
+ignoring its design. Theme values are declarative data; only declared UI/font files use the shared asset reader.
 
 Declare `theme-v1` or `integration-v1` in `compatibility.features` so an older
 Runtime rejects an unsupported package. These features do not change protocol
@@ -43,3 +43,21 @@ Clients paint an opaque theme canvas when enabled; explicit theme/user canvas
 colors take precedence over native material independently of this switch.
 `config::appearance` covers additive defaults, normalization, round-trip and
 malformed input; settings tests cover the service-preserving classification.
+
+## Package fonts
+
+Theme-v1 optionally carries `fonts` descriptors (family, package-relative entry,
+weight and style) gated by `theme-fonts-v1`. Manifest validation resolves
+containment and bounds before installation/projection: at most 16 unique
+family/weight/style faces, 8 MiB per file and 32 MiB total. WOFF2/WOFF/TTF/OTF
+require matching signatures. Defaults are normal weight/style; numeric weights
+are one/two ascending integers from 1 to 1000. Family names allow Unicode letters
+and numbers, spaces, underscore and hyphen within 100 UTF-8 bytes.
+
+`read_agent_plugin_asset` retains installed/enabled/error and declared-entry
+authorization; declared theme fonts join UI entries. Reads recheck containment,
+size and signature and return base64 content with encoding and font MIME. HTML
+responses retain their text shape. Never expose package paths as asset URLs.
+Clients own selected-face registration, stale-load cancellation and removal.
+Token-only themes need no new feature and remain accepted. An older Runtime
+rejects theme-fonts-v1 packages without mutating their installed state.

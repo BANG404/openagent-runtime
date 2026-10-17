@@ -39,6 +39,7 @@ pub(crate) fn declared_range(manifest: &Value) -> Result<Option<PluginProtocolRa
             "configuration-v1"
                 | "plugin-oauth-v1"
                 | "theme-v1"
+                | "theme-fonts-v1"
                 | "integration-v1"
                 | "conversation-observations-v1"
                 | "model-observations-v1"

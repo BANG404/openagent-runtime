@@ -597,8 +597,13 @@ pub async fn read_agent_plugin_asset(
                 .ui_components
                 .iter()
                 .any(|component| component.entry == entry)
+            && !declared
+                .summary
+                .theme
+                .as_ref()
+                .is_some_and(|theme| theme.fonts.iter().any(|font| font.entry == entry))
     {
-        return Err("Plugin asset is not a declared UI entry".to_string());
+        return Err("Plugin asset is not a declared UI or theme font entry".to_string());
     }
     agent_plugins::read_plugin_asset(roots.packages, plugin_id, entry).await
 }

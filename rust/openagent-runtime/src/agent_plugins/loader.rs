@@ -368,6 +368,18 @@ pub async fn read_plugin_asset(
         {
             return Err("plugin asset resolves outside the plugin root".to_string());
         }
+        if matches!(
+            Path::new(&entry).extension().and_then(|v| v.to_str()),
+            Some("woff2" | "woff" | "ttf" | "otf")
+        ) {
+            use base64::Engine;
+            let bytes = presentation::read_font(&plugin_root, &entry)?;
+            return Ok(AgentPluginAsset {
+                mime: presentation::font_mime(&entry, &bytes)?.into(),
+                content: base64::engine::general_purpose::STANDARD.encode(bytes),
+                encoding: Some("base64".into()),
+            });
+        }
         let bytes = std::fs::read(&resolved)
             .map_err(|error| format!("failed to read plugin asset: {error}"))?;
         let content = String::from_utf8(bytes)
@@ -381,6 +393,7 @@ pub async fn read_plugin_asset(
         Ok(AgentPluginAsset {
             content,
             mime: mime.to_string(),
+            encoding: None,
         })
     })
     .await

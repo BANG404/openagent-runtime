@@ -169,6 +169,9 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         None
     };
     let (plugin_type, theme) = presentation::parse_presentation(&value)?;
+    if let Some(theme) = &theme {
+        presentation::validate_fonts(&root, &value, theme)?;
+    }
     let configuration = configuration::parse(&value)?;
     let conversation_observations = observations::parse(&value, configuration.as_ref())?;
     let model_observations = observations::parse_kind(

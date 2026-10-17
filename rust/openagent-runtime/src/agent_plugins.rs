@@ -474,6 +474,8 @@ pub struct AgentPluginMarketplaceSource {
 pub struct AgentPluginAsset {
     pub content: String,
     pub mime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -721,7 +723,7 @@ use extensions::*;
 mod openai;
 use openai::*;
 mod presentation;
-pub use presentation::{AgentPluginTheme, AgentPluginType};
+pub use presentation::{AgentPluginTheme, AgentPluginThemeFont, AgentPluginType};
 mod manifest;
 use manifest::*;
 mod skills;
