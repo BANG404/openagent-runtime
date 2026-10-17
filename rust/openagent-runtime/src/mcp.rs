@@ -9,8 +9,7 @@ use crate::multi_agent_v2::{
     SpawnAgentTool, WaitAgentTool,
 };
 use crate::plugin_process_policy::{
-    reserved_plugin_process_exemption, ManagedPluginProcess, PluginProcessIdentity,
-    PluginProcessLaunch, PluginProcessPolicy,
+    ManagedPluginProcess, PluginProcessIdentity, PluginProcessLaunch, PluginProcessPolicy,
 };
 use crate::process_sandbox::SharedProcessSandbox;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};

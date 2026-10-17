@@ -16,11 +16,7 @@ pub async fn server_for_plugin_tool(
         let connections = connection_snapshot(connections).await;
         connections
             .iter()
-            .filter(|connection| {
-                connection.server_id.starts_with(&prefix)
-                    || (plugin_id == crate::agent_plugins::CUA_DRIVER_ID
-                        && connection.server_id == plugin_id)
-            })
+            .filter(|connection| connection.server_id.starts_with(&prefix))
             .map(|connection| {
                 (
                     connection.server_id.clone(),

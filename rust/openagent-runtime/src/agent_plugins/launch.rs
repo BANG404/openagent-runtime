@@ -41,15 +41,8 @@ pub(super) async fn load_installed_plugin_daemon(
 /// Resolve the executable of the daemon contract an installed package declares,
 /// from a package list the caller has already loaded.
 ///
-/// A reserved product capability runs a second process from the same package as
-/// the daemon — the Cua client attaches to the daemon the host supervises — so
-/// its mount point needs the package's executable without the daemon's
-/// arguments. Reading it out of the caller's snapshot keeps one walk of the
-/// packages root for the package's own MCP servers and for this entry, so the
-/// two cannot disagree about which file the package ships.
-///
-/// The executable belongs to the package: a reserved capability starts the file
-/// the manifest names or it does not start, whatever configuration holds.
+/// The package's validated daemon declaration owns the executable. A caller
+/// cannot replace it through persisted user MCP configuration.
 pub fn resolve_plugin_executable(
     installed: &[LoadedAgentPlugin],
     enabled_plugins: &std::collections::BTreeMap<String, bool>,

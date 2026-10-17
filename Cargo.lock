@@ -6482,7 +6482,7 @@ dependencies = [
 [[package]]
 name = "openagent-app"
 version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
+source = "git+https://github.com/BANG404/openagent.git?rev=6c44379f7099178486e3823799464edbfebee157#6c44379f7099178486e3823799464edbfebee157"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6522,7 +6522,7 @@ dependencies = [
 [[package]]
 name = "openagent-config"
 version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
+source = "git+https://github.com/BANG404/openagent.git?rev=6c44379f7099178486e3823799464edbfebee157#6c44379f7099178486e3823799464edbfebee157"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -6538,7 +6538,7 @@ dependencies = [
 [[package]]
 name = "openagent-protocol"
 version = "0.1.1"
-source = "git+https://github.com/BANG404/openagent.git?rev=6bf98095d16c794431ac68221731aa266df333c8#6bf98095d16c794431ac68221731aa266df333c8"
+source = "git+https://github.com/BANG404/openagent.git?rev=6c44379f7099178486e3823799464edbfebee157#6c44379f7099178486e3823799464edbfebee157"
 dependencies = [
  "serde",
  "serde_json",

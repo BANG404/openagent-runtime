@@ -10,17 +10,6 @@ pub(super) fn multi_agent_v2_legacy_enabled(config: &crate::config::Config) -> b
     config.multi_agent_v2.enabled
 }
 
-/// The reserved Cua Driver client entry is the lifecycle switch for the driver
-/// capability, so disabling that entry disables the package.
-pub(super) fn cua_driver_legacy_enabled(config: &crate::config::Config) -> bool {
-    config
-        .mcp
-        .servers
-        .iter()
-        .find(|server| server.id == CUA_DRIVER_ID)
-        .is_some_and(|server| server.enabled)
-}
-
 pub fn builtin_plugin_registry() -> &'static [BuiltinAgentPluginRegistration] {
     &[BuiltinAgentPluginRegistration {
         id: MULTI_AGENT_V2_ID,

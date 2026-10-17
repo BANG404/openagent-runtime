@@ -319,11 +319,6 @@ impl PluginProcessPolicy {
     }
 }
 
-/// Fixed product exemption for a reserved plugin identity, if any.
-pub fn reserved_plugin_process_exemption(_plugin_id: &str) -> Option<&'static str> {
-    None
-}
-
 /// Resolve the policy applied to every process this plugin package starts.
 ///
 /// The session profile is inherited rather than replaced: a user who confined
@@ -498,10 +493,9 @@ impl PluginProcessLaunch {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_host_credential, remove_host_credentials, reserved_plugin_process_exemption,
-        resolve_plugin_process_policy, ManagedPluginProcess, PluginProcessIdentity,
-        PluginProcessIdentityPolicy, PluginProcessLaunch, PluginProcessPolicy,
-        SESSION_PROFILE_DISABLED_REASON,
+        is_host_credential, remove_host_credentials, resolve_plugin_process_policy,
+        ManagedPluginProcess, PluginProcessIdentity, PluginProcessIdentityPolicy,
+        PluginProcessLaunch, PluginProcessPolicy, SESSION_PROFILE_DISABLED_REASON,
     };
     use crate::permissions::{
         FileSystemAccess, FileSystemPermissionEntry, FileSystemPermissionPath,
@@ -644,9 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reserved_topology_uses_the_standard_managed_policy() {
-        assert_eq!(reserved_plugin_process_exemption("example"), None);
-
+    fn desktop_plugins_use_the_standard_managed_policy() {
         let temp = tempdir().unwrap();
         let policy = resolve_plugin_process_policy(
             &PermissionProfile::workspace_write(),

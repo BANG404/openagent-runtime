@@ -45,3 +45,10 @@ copy from a file watcher or infer a source from a manifest-controlled path.
 
 Associated plugins use their local source instead of release-feed updates. Release
 checks exclude them and release activation requests direct the user to Refresh.
+
+All package MCP connections are identified by `plugin:<id>:<server>`. There
+are no reserved package executable substitutions or bare-ID connections.
+Persisted plugin-owned projections are retained as configuration data but are
+not executed; validated package mcp.json is the only source for their launch.
+Ordinary user MCP entries remain independent, even with a matching display name
+or bare ID. CUA uses this same path and owns its direct embedded runtime.

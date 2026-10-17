@@ -12,21 +12,12 @@ pub(super) fn is_plugin_owned_server(cfg: &McpServerConfig) -> bool {
 /// The identity is stamped only by the trusted package loader, so a plugin-owned
 /// entry without one did not come from a package walk and there is no policy to
 /// enforce; refusing it is what keeps "no plugin process starts unconfined by
-/// omission" true rather than aspirational. User-authored entries and recorded
-/// exemptions still spawn exactly as before.
+/// omission" true rather than aspirational. Ordinary
+/// user MCP processes still use their ordinary launch environment.
 pub(super) fn resolve_stdio_confinement<'a>(
     cfg: &'a McpServerConfig,
     launch: Option<&PluginProcessLaunch>,
 ) -> Result<Option<StdioConfinement<'a>>, String> {
-    if let Some(reason) = reserved_plugin_process_exemption(&cfg.id) {
-        tracing::info!(
-            "[MCP] '{}' launches outside the process sandbox: {}",
-            cfg.id,
-            reason
-        );
-        return Ok(None);
-    }
-
     let Some(identity) = cfg.plugin_process.as_ref() else {
         if is_plugin_owned_server(cfg) {
             return Err(format!(

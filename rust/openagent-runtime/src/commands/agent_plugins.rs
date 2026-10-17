@@ -505,10 +505,9 @@ pub(super) async fn mutate_plugin_package<T>(
     let _refresh = state.mcp_refresh_lock.lock().await;
     let mut connections = state.mcp_join_handles.lock().await;
     let prefix = format!("plugin:{id}:");
-    let (removed, retained): (Vec<_>, Vec<_>) = connections.drain(..).partition(|connection| {
-        connection.server_id().starts_with(&prefix)
-            || (id == agent_plugins::CUA_DRIVER_ID && connection.server_id() == id)
-    });
+    let (removed, retained): (Vec<_>, Vec<_>) = connections
+        .drain(..)
+        .partition(|connection| connection.server_id().starts_with(&prefix));
     for connection in &removed {
         connection.revoke();
     }
@@ -696,12 +695,11 @@ pub async fn resolve_host_plugin_daemon(
 ) -> Result<serde_json::Value, String> {
     let roots = roots(state)?;
     let config = state.config.lock().await.clone();
-    if id == agent_plugins::CUA_DRIVER_ID
-        && !config
-            .agent_plugins_host_access
-            .get(&id)
-            .copied()
-            .unwrap_or(false)
+    if !config
+        .agent_plugins_host_access
+        .get(&id)
+        .copied()
+        .unwrap_or(false)
     {
         return Err(format!(
             "Plugin '{id}' requires explicit host access before its desktop daemon can start"
@@ -823,7 +821,7 @@ mod tests {
         let servers = [
             locking_server("plugin:cua-driver:tools", &held, &ready),
             locking_server(
-                "cua-driver",
+                "plugin:cua-driver:secondary",
                 &package.join("reserved.txt"),
                 &temp.path().join("reserved-ready.txt"),
             ),
@@ -913,7 +911,7 @@ mod tests {
     async fn native_daemon_resolution_requires_live_grant_and_enablement() {
         let temp = tempfile::tempdir().unwrap();
         let roots = agent_plugins::AgentPluginRoots::under(temp.path());
-        let package = roots.packages.join(agent_plugins::CUA_DRIVER_ID);
+        let package = roots.packages.join("cua-driver");
         std::fs::create_dir_all(package.join("bin")).unwrap();
         std::fs::write(package.join("bin/driver.mjs"), "export {};\n").unwrap();
         std::fs::write(

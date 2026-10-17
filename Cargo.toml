@@ -7,9 +7,9 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-openagent-protocol = { git = "https://github.com/BANG404/openagent.git", rev = "6bf98095d16c794431ac68221731aa266df333c8" }
-openagent-app = { git = "https://github.com/BANG404/openagent.git", rev = "6bf98095d16c794431ac68221731aa266df333c8" }
-openagent-config = { git = "https://github.com/BANG404/openagent.git", rev = "6bf98095d16c794431ac68221731aa266df333c8" }
+openagent-protocol = { git = "https://github.com/BANG404/openagent.git", rev = "6c44379f7099178486e3823799464edbfebee157" }
+openagent-app = { git = "https://github.com/BANG404/openagent.git", rev = "6c44379f7099178486e3823799464edbfebee157" }
+openagent-config = { git = "https://github.com/BANG404/openagent.git", rev = "6c44379f7099178486e3823799464edbfebee157" }
 
 [profile.release]
 opt-level = "s"

@@ -27,13 +27,11 @@ pub const MCP_SCHEMA_1_0: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.sc
 
 /// Stable ids retained for host compatibility. Goal, Graph, and Chat Groups
 /// are ordinary installed plugins; they are deliberately absent from the
-/// Runtime registry below. Cua remains a host-reserved MCP id until its
-/// native desktop integration is fully package-owned.
+/// Runtime registry below. All package MCP servers use the portable loader.
 pub const CHAT_GROUPS_ID: &str = "chat-groups";
 pub const GOAL_ID: &str = "goal";
 pub const GRAPH_ID: &str = "graph";
 pub const MULTI_AGENT_V2_ID: &str = "multi-agent-v2";
-pub const CUA_DRIVER_ID: &str = "cua-driver";
 
 /// Installation phases describe work actually entered, not estimated download
 /// percentages. The reporter is shared with blocking package validation/copy.
@@ -68,9 +66,6 @@ pub fn enabled_plugin_map(config: &crate::config::Config) -> BTreeMap<String, bo
     enabled
         .entry(CHAT_GROUPS_ID.to_string())
         .or_insert_with(|| chat_groups_legacy_enabled(config));
-    enabled
-        .entry(CUA_DRIVER_ID.to_string())
-        .or_insert_with(|| cua_driver_legacy_enabled(config));
     for plugin in builtin_plugin_registry() {
         enabled
             .entry(plugin.id.to_string())
@@ -155,9 +150,8 @@ pub struct AgentPluginDaemonSummary {
 /// A manifest names a file inside the package, not a runnable program, and a
 /// JavaScript launcher is where that distinction becomes real: no platform this
 /// product ships on executes a `.mjs` file, so the interpreter that runs it is
-/// part of the shape. Resolving it here, once, is what the daemon supervisor and
-/// the reserved MCP client both consume, so neither re-derives the rule and
-/// neither can start something the package did not declare.
+/// part of the shape. The daemon supervisor consumes this validated shape
+/// without reinterpreting a package's executable declaration.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentPluginExecutable {
     /// The program to start: the package's own file, or its interpreter.

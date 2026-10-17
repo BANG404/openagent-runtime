@@ -681,23 +681,17 @@ summary + tagged user replay` boundaries without emitting that shape again.
   that request separate from authorization: only the user's persisted
   per-plugin host-access grant resolves the plugin to `Unmanaged`, with a
   recorded reason naming the explicit user authorization. Without that grant,
-  Cua Driver and every other plugin use the standard managed policy. A
-  plugin's executable is resolved from its installed package when
-  MCP servers are mounted, so its stored `command` is replaced before any spawn
-  and a bare token that only resolved because a host prepended its own directory
-  to `PATH` no longer decides which file runs. Resolution reads the same package
-  snapshot the package's own servers are merged from and reuses the daemon
-  path's canonicalize-and-contain rules, so a reserved client cannot start
-  anything outside its package. The daemon launch descriptor carries the
-  launcher's own arguments apart from the arguments the package declared for the
-  daemon, so a host that starts the same package for a different subcommand —
-  stopping the daemon it started — takes the resolved interpreter prefix from
-  the kernel instead of re-deriving it from a file extension it no longer sees. An entry whose package, launcher, or daemon
-  declaration is missing is disabled with a named `tracing::error!` instead of
-  being started, and the settings probe applies the identical substitution so a
-  manual test cannot disagree with the mount. The package's writable root is
-  exported to that child as `PLUGIN_DATA`, because a launcher that has to fetch
-  the program it runs must not write into the package it was loaded from. Product
+  every plugin uses the standard managed policy. Package MCP launches come only
+  from validated root `mcp.json` declarations, with common interpreter handling,
+  containment, `PLUGIN_ROOT` and `PLUGIN_DATA` expansion. Raw configuration
+  entries marked `plugin_owned` are retained as data but never executed or
+  accepted by the user-MCP probe. Package tests use the installed plugin's common
+  MCP test operation. No package ID reserves a bare connection, overrides a
+  stored executable or selects domain launch arguments. Package connections use
+  `plugin:<id>:<server>` for discovery, tool dispatch and mutation teardown.
+  Native daemon descriptors carry the validated executable and its full argument
+  list; hosts consume them without interpreting a package-specific subcommand.
+  Product
   bootstrap registers `NativeProcessSandbox` on every supported platform. Linux
   requires a trusted `bwrap` outside writable roots and uses a network namespace
   for restricted profiles; macOS uses the fixed `/usr/bin/sandbox-exec` path and

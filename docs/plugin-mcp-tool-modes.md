@@ -23,10 +23,10 @@ Config `agent_plugins_mcp_tool_modes` stores user overrides keyed by plugin ID.
 An override wins over package defaults and server overrides; deleting it restores
 the package policy. The additive map defaults to empty for version 1 config and
 uses the existing atomic save, conflict handling and service refresh boundary.
-Uninstall and package updates preserve it. Reserved daemon clients obey it too.
+Uninstall and package updates preserve it. All package MCP servers obey it.
 
 `extensions.openagent.mcp_tool_mode` selects `direct` or `relay` for the
-package's MCP tools, including a reserved daemon client. It defaults to
+package's MCP tools, including desktop-control servers. It defaults to
 `direct`. Optional `mcp_tool_modes` maps names from root `mcp.json` to per-server
 overrides. Invalid types or values reject the manifest; an override naming no
 loaded server produces a diagnostic. The portable MCP transport file keeps its
