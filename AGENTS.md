@@ -128,9 +128,10 @@ touches the host application's transcript UI, read the host repository's
   durable conversations. Runtime workspace switches must reject paths that have
   disappeared since bootstrap.
 - Quick chat is owned by the primary process only as a launcher. It creates the
-  durable conversation and routes the first turn through the selected
-  workspace's registered process; that workspace process owns execution,
-  stream events, and the visible transcript.
+  durable conversation, switches the current Runtime to the selected workspace,
+  and dispatches the first turn locally. The desktop selects that conversation
+  and reveals its existing main window after acceptance; no separate workspace
+  process or registration handshake is required.
 - Resolve workspace file paths through the existing safe resolver.
 - Keep stable provider-prompt content first and byte-stable. Append volatile
   time, memory, workspace, and compaction context later.

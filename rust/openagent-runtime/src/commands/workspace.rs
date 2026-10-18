@@ -23,6 +23,7 @@ pub struct WorkspaceLaunchContext {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickChatSubmission {
     pub workspace: String,
     pub text: String,
@@ -808,8 +809,11 @@ pub async fn submit_quick_chat(
     }
 
     let await_outcome = OpenAgentFacade::submission_requires_synchronous_outcome(&text)?;
-    send_remote_workspace_action(
-        &workspace,
+    // Quick chat belongs to this desktop's Runtime. Ordinary navigation switches
+    // it in place; a separate registered workspace process is not required.
+    set_workspace(runtime.clone(), Some(workspace)).await?;
+    super::remote_gateway::handle_workspace_action(
+        runtime,
         RemoteWorkspaceAction::Submit {
             conv_id: conv_id.clone(),
             text,
@@ -824,7 +828,6 @@ pub async fn submit_quick_chat(
         },
     )
     .await?;
-    open_workspace_window(workspace, Some(conv_id.clone()), None, false).await?;
     Ok(conv_id)
 }
 
