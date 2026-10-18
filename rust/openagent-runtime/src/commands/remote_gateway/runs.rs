@@ -8,7 +8,7 @@ pub(super) async fn get_input_queue(
     AxumPath(conv_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let workspace = conversation_workspace(&state, &conv_id).await?;
     let snapshot = send_remote_workspace_action(
         &workspace,
         RemoteWorkspaceAction::InputQueue {
@@ -30,11 +30,8 @@ pub(super) async fn mutate_input_queue(
     Json(mut action): Json<openagent_protocol::InputQueueAction>,
 ) -> Result<Json<serde_json::Value>, GatewayError> {
     authorize_write(&state, &headers).await?;
-    let (workspace, branch_id, _) = conversation_route(&state, &conv_id).await?;
-    if let openagent_protocol::InputQueueAction::Add {
-        input, delivery, ..
-    } = &mut action
-    {
+    let workspace = conversation_workspace(&state, &conv_id).await?;
+    if let openagent_protocol::InputQueueAction::Add { input, .. } = &mut action {
         if input.conv_id != conv_id {
             return Err(GatewayError::bad_request("Conversation identity mismatch"));
         }
@@ -49,9 +46,6 @@ pub(super) async fn mutate_input_queue(
         .await?;
         if let Some(binding) = input.model_binding.as_ref() {
             validate_model_binding(&state, binding).await?;
-        }
-        if *delivery == openagent_protocol::InputDelivery::NextTurn && input.branch_id.is_none() {
-            input.branch_id = Some(branch_id);
         }
     }
     if let openagent_protocol::InputQueueAction::Update { input, .. } = &action {

@@ -43,8 +43,12 @@ requests conflict; accepted inputs left by cancellation/failure become explicit
 retryable failures. Resume opens a new gate using that execution's assistant ID.
 Package continuation messages retain their independent hidden control mailbox.
 
-Desktop and remote use the same authenticated queue endpoints. Gateway writes
-retain pairing, CSRF, workspace routing, model validation and uploaded-path
+Desktop and remote use the same authenticated queue endpoints. They require
+an existing conversation in an authorized workspace, including a new
+conversation with no branches or checkpoints. Queue reads and controls never
+require or create a branch. Runtime resolves the selected branch at acceptance
+when available; branchless execution continues from the canonical active checkpoint tip.
+Gateway writes retain pairing, CSRF, workspace routing, model validation and uploaded-path
 checks. Existing queue blob references are reusable only by their owning input.
 Stale revisions, reused input identities and unavailable steering targets return
 HTTP 409 with a stable conflict reason; clients refresh before retrying edits.

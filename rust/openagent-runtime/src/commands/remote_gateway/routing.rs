@@ -59,10 +59,10 @@ pub(super) async fn validate_local_conversation_workspace(
     Ok(())
 }
 
-pub(super) async fn conversation_route(
+pub(super) async fn conversation_workspace(
     state: &GatewayState,
     conv_id: &str,
-) -> Result<(String, String, Option<String>), GatewayError> {
+) -> Result<String, GatewayError> {
     let app_state = state.runtime.state();
     let memory = app_state.conversation_memory.lock().await;
     let memory = memory
@@ -76,6 +76,18 @@ pub(super) async fn conversation_route(
     let workspace =
         canonical_workspace(&conversation.workspace).map_err(GatewayError::bad_request)?;
     ensure_workspace_allowed(state, &workspace).await?;
+    Ok(workspace)
+}
+
+pub(super) async fn conversation_route(
+    state: &GatewayState,
+    conv_id: &str,
+) -> Result<(String, String, Option<String>), GatewayError> {
+    let workspace = conversation_workspace(state, conv_id).await?;
+    let memory = state.runtime.state().conversation_memory.lock().await;
+    let memory = memory
+        .as_ref()
+        .ok_or_else(|| GatewayError::unavailable("Conversation storage is unavailable"))?;
     let branches = memory
         .get_branches(conv_id.to_string())
         .await

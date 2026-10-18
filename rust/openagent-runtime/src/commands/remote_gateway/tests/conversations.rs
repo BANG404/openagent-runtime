@@ -1,5 +1,73 @@
 use super::*;
 
+#[tokio::test]
+async fn input_queue_routing_accepts_branchless_conversations_and_preserves_workspace_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let runtime = OpenAgentRuntime::builder(Config::default())
+        .workspace(workspace.to_string_lossy())
+        .sqlite_store(root.path().join("db"))
+        .unwrap()
+        .build()
+        .unwrap()
+        .runtime;
+    for (id, path) in [("new", &workspace), ("foreign", &other)] {
+        crate::commands::create_conversation(
+            runtime.state(),
+            id.into(),
+            "New conversation".into(),
+            path.to_string_lossy().into_owned(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let state = gateway_state(
+        runtime.clone(),
+        None,
+        WorkspaceAuthorization::RuntimeSelected,
+        false,
+        false,
+        Some(false),
+    );
+    assert_eq!(
+        conversation_workspace(&state, "new").await.unwrap(),
+        canonical_workspace(&workspace.to_string_lossy()).unwrap()
+    );
+    assert!(conversation_route(&state, "new").await.is_err());
+    assert!(conversation_workspace(&state, "missing").await.is_err());
+    assert_eq!(
+        conversation_workspace(&state, "foreign")
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let facade = OpenAgentFacade::new(runtime.clone());
+    let queue = facade.input_queue("new".into()).await.unwrap();
+    assert!(queue.items.is_empty());
+    facade
+        .mutate_input_queue(openagent_protocol::InputQueueRequest {
+            conv_id: "new".into(),
+            action: openagent_protocol::InputQueueAction::SetPaused { paused: true },
+        })
+        .await
+        .unwrap();
+    assert!(facade.input_queue("new".into()).await.unwrap().paused);
+    let memory = runtime.state().conversation_memory.lock().await;
+    assert!(memory
+        .as_ref()
+        .unwrap()
+        .get_branches("new".into())
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 #[test]
 fn remote_preferences_include_transcript_reading_preferences() {
     let preferences = RemotePreferences {
