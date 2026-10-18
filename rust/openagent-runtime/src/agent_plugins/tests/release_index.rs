@@ -111,6 +111,51 @@ async fn static_index_checks_and_update_resolution_share_one_cached_snapshot_wit
 }
 
 #[tokio::test]
+async fn default_index_cache_reuses_recent_metadata_and_refreshes_after_two_minutes() {
+    let roots = PluginRoots::new();
+    write_installed_plugin(
+        &roots.packages(),
+        "1.0.0",
+        Some("https://github.com/example/demo-plugin"),
+    );
+    let (api, api_requests) = serve_release_sources(Vec::new()).await;
+    let (endpoint, payload, requests) = index_server(index_payload()).await;
+    indexed_check(&roots, &api, &endpoint, PLUGIN_UPDATE_FRESH_TTL).await;
+    payload.lock().unwrap()["repositories"][DEMO_REPOSITORY][0]["tag_name"] = Value::from("v2.1.0");
+
+    let cache_path = roots
+        .cache()
+        .with_file_name("plugin-release-index-cache.json");
+    let mut cache: Value =
+        serde_json::from_slice(&tokio::fs::read(&cache_path).await.unwrap()).unwrap();
+    cache["fetched_at"] = Value::from(unix_now() - 60);
+    tokio::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap())
+        .await
+        .unwrap();
+    let cached = indexed_check(&roots, &api, &endpoint, PLUGIN_UPDATE_FRESH_TTL).await;
+    assert_eq!(
+        demo_summary(&cached).latest_version.as_deref(),
+        Some("v2.0.0")
+    );
+    assert_eq!(cached.check.cached, cached.check.checked);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    cache["fetched_at"] = Value::from(unix_now() - 120);
+    tokio::fs::write(&cache_path, serde_json::to_vec(&cache).unwrap())
+        .await
+        .unwrap();
+    let refreshed = indexed_check(&roots, &api, &endpoint, PLUGIN_UPDATE_FRESH_TTL).await;
+    assert_eq!(refreshed.check.status, AgentPluginUpdateCheckStatus::Ok);
+    assert_eq!(
+        demo_summary(&refreshed).latest_version.as_deref(),
+        Some("v2.1.0")
+    );
+    assert_eq!(refreshed.check.cached, 0);
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(api_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn index_age_and_invalid_content_keep_stale_metadata_without_falling_back_to_github() {
     let roots = PluginRoots::new();
     write_installed_plugin(

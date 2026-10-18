@@ -620,7 +620,7 @@ const PLUGIN_UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// what keeps repeated checks from spending the anonymous 60-per-hour quota:
 /// inside the window no request is made at all, for authenticated and
 /// anonymous callers alike.
-const PLUGIN_UPDATE_FRESH_TTL: Duration = Duration::from_secs(600);
+const PLUGIN_UPDATE_FRESH_TTL: Duration = Duration::from_secs(120);
 /// How long a remembered release may still stand in for one that could not be
 /// refreshed. Past this the metadata is dropped rather than shown as current.
 const PLUGIN_UPDATE_STALE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);

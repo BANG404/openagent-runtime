@@ -6,7 +6,7 @@ GitHub repository subscription enter this resolver before
 any GitHub API request. The feed is
 `https://github.com/BANG404/openagent/releases/download/plugin-index/plugin-releases.json`;
 the public host's dedicated index workflow owns collection and publication every
-30 minutes. This fixed Release-asset URL follows public download redirects without
+10 minutes. This fixed Release-asset URL follows public download redirects without
 REST discovery or client credentials. The rolling `plugin-index` channel stays a
 prerelease and is never the latest application release. The publisher backs up the
 previous bytes before replacement and attempts restoration on upload failure;
@@ -22,7 +22,8 @@ Repositories absent from a successful snapshot use the existing GitHub resolver.
 
 Bound streamed input to 4 MiB and validate repository identity, URL containment,
 digests, schema and timestamp before saving the snapshot. Cache a complete feed
-for ten minutes in derived `plugin-release-index-cache.json`. Refresh rejects a
+for two minutes in derived `plugin-release-index-cache.json`. The same freshness
+window applies to the per-repository GitHub cache. Refresh rejects a
 feed older than 48 hours; a failed refresh retains the prior snapshot for at most
 seven days with its failure and stale marker. Stale metadata cannot authorize an
 update or first installation. On cold failure no direct API fan-out occurs. Unknown or malformed cache
