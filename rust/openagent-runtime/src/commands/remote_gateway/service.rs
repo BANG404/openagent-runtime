@@ -131,6 +131,10 @@ pub(super) fn gateway_router(state: GatewayState) -> Router {
         .route("/api/media-assets/{token}", get(remote_media_asset))
         .route("/api/conversations", post(create_conversation))
         .route(
+            "/api/conversations/{conv_id}/input-queue",
+            get(get_input_queue).post(mutate_input_queue),
+        )
+        .route(
             "/api/conversations/{conv_id}",
             get(conversation_state)
                 .patch(update_conversation_remote)

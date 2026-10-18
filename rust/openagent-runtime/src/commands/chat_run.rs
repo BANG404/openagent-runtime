@@ -362,6 +362,8 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     if run_profile.cancel_on_start {
         cancel_flag.cancel();
     }
+    cancel_flag.set_run_id(backend_persistence.assistant_msg_id.clone());
+    *cancel_flag.input_gate.lock().await = true;
     let _ = state.events.emit(
         "agent-execution-started",
         serde_json::json!({"conv_id": conv_id}),
@@ -1467,9 +1469,11 @@ pub(crate) async fn send_chat_message_inner_with_profile(
         .await;
     }
 
-    // Terminal events are the client's handoff signal for a queued follow-up.
-    // Release the per-conversation guard first so an event handler can submit
-    // that follow-up immediately without colliding with this completed run.
+    if let Err(error) = super::input_queue::seal_steering(state, &conv_id, &cancel_flag).await {
+        tracing::error!(%conv_id, %error, "Failed to seal steering receipts");
+    }
+    // Release the run guard before publishing terminal state. The durable
+    // dispatcher still waits for this input's receipt acknowledgement.
     emit_after_run_guard_released(_run_guard, || {
         let emit_result = if was_cancelled {
             state.events.emit(
@@ -1531,7 +1535,6 @@ pub(crate) async fn send_chat_message_inner_with_profile(
     });
 
     Ok(ChatTurnOutcome {
-        conv_id,
         persisted_response,
         was_cancelled,
         stream_error,

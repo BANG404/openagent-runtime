@@ -65,6 +65,10 @@ enum WorkspaceWindowRequest {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RemoteWorkspaceAction {
+    InputQueue {
+        conv_id: String,
+        action: Option<openagent_protocol::InputQueueAction>,
+    },
     SetConversationUiProps {
         conv_id: String,
         branch_id: String,

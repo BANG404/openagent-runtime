@@ -9,6 +9,17 @@ pub(super) async fn submit_agent_input_impl(
     state: &AppState,
     request: AgentInputRequest,
 ) -> Result<SubmissionOutcome, String> {
+    submit_agent_input_with_guard(runtime, state, request, None)
+        .await
+        .map(|(submission, _)| submission)
+}
+
+pub(super) async fn submit_agent_input_with_guard(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &AppState,
+    request: AgentInputRequest,
+    mut queued_guard: Option<crate::state::ConversationRunGuard>,
+) -> Result<(SubmissionOutcome, Option<ChatTurnOutcome>), String> {
     let AgentInputRequest {
         conv_id,
         text,
@@ -30,19 +41,39 @@ pub(super) async fn submit_agent_input_impl(
             Some(ResolvedPluginInvocation::Command(plugin_command)) => {
                 // The command can await a sandbox process before the model turn
                 // starts. Keep Stop attached to this same submission throughout.
-                let run_guard = state
-                    .conversation_run_locks
-                    .try_acquire(&conv_id)
-                    .await
-                    .map_err(|_| {
-                        "A chat run is already active for this conversation".to_string()
-                    })?;
+                let is_queued = queued_guard.is_some();
+                let run_guard = if let Some(guard) = queued_guard.take() {
+                    guard
+                } else {
+                    state
+                        .conversation_run_locks
+                        .try_acquire(&conv_id)
+                        .await
+                        .map_err(|_| {
+                            "A chat run is already active for this conversation".to_string()
+                        })?
+                };
                 let cancellation = Arc::new(crate::state::ChatCancellation::new());
-                state
-                    .cancel_flags
-                    .lock()
-                    .await
-                    .insert(conv_id.clone(), cancellation.clone());
+                {
+                    let mut flags = state.cancel_flags.lock().await;
+                    if is_queued {
+                        let memory = state.conversation_memory.lock().await.clone();
+                        if let Some(memory) = memory {
+                            if memory
+                                .input_queue(conv_id.clone())
+                                .await
+                                .map_err(|error| error.to_string())?
+                                .paused
+                            {
+                                cancellation.cancel();
+                            }
+                        }
+                    }
+                    flags.insert(conv_id.clone(), cancellation.clone());
+                }
+                if cancellation.is_cancelled() {
+                    return Err("Queued command was stopped before startup".into());
+                }
                 state
                     .active_run_branches
                     .lock()
@@ -151,14 +182,14 @@ pub(super) async fn submit_agent_input_impl(
                     },
                 )
                 .await
-                .map(|_| SubmissionOutcome::RunCompleted);
+                .map(|outcome| (SubmissionOutcome::RunCompleted, Some(outcome)));
             }
             None => {}
         }
     }
 
     match resolved {
-        ResolvedInput::Chat { text } => run_chat_input(
+        ResolvedInput::Chat { text } => run_chat_input_with_options(
             runtime,
             state,
             conv_id,
@@ -170,14 +201,32 @@ pub(super) async fn submit_agent_input_impl(
             model_binding,
             user_message_id,
             assistant_message_id,
+            None,
+            queued_guard,
         )
         .await
-        .map(|_| SubmissionOutcome::RunCompleted),
+        .map(|outcome| (SubmissionOutcome::RunCompleted, Some(outcome))),
         ResolvedInput::AgentCommand { command, .. } => match command {
             AgentCommand::Compact => {
+                let _guard = if let Some(guard) = queued_guard.take() {
+                    guard
+                } else {
+                    state
+                        .conversation_run_locks
+                        .try_acquire(&conv_id)
+                        .await
+                        .map_err(|_| {
+                            "A chat run is already active for this conversation".to_string()
+                        })?
+                };
                 compact_conversation(runtime.as_ref(), state, conv_id, model_binding)
                     .await
-                    .map(|changed| SubmissionOutcome::ImmediateCommand { command, changed })
+                    .map(|changed| {
+                        (
+                            SubmissionOutcome::ImmediateCommand { command, changed },
+                            None,
+                        )
+                    })
             }
         },
         ResolvedInput::ClientAction { action, .. } => Err(format!(
@@ -409,42 +458,12 @@ pub fn resolve_agent_input_text(text: String) -> Result<ResolvedInput, InputErro
     resolve_input(&text)
 }
 
-async fn run_chat_input(
-    runtime: Arc<OpenAgentRuntime>,
-    state: &AppState,
-    conv_id: String,
-    text: String,
-    parent_checkpoint_id: Option<String>,
-    branch_id: Option<String>,
-    attachment_paths: Vec<String>,
-    contexts: Vec<UserMessageContext>,
-    model_binding: Option<ChatModelBinding>,
-    user_message_id: Option<String>,
-    assistant_message_id: Option<String>,
-) -> Result<(), String> {
-    run_chat_input_with_options(
-        runtime,
-        state,
-        conv_id,
-        text,
-        parent_checkpoint_id,
-        branch_id,
-        attachment_paths,
-        contexts,
-        model_binding,
-        user_message_id,
-        assistant_message_id,
-        None,
-    )
-    .await
-}
-
 async fn run_plugin_chat_input(
     runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     request: AgentInputRequest,
     options: PluginAgentOptions,
-) -> Result<(), String> {
+) -> Result<ChatTurnOutcome, String> {
     run_chat_input_with_options(
         runtime,
         state,
@@ -458,6 +477,7 @@ async fn run_plugin_chat_input(
         request.user_message_id,
         request.assistant_message_id,
         Some(options),
+        None,
     )
     .await
 }
@@ -475,7 +495,8 @@ async fn run_chat_input_with_options(
     user_message_id: Option<String>,
     assistant_message_id: Option<String>,
     plugin_options: Option<PluginAgentOptions>,
-) -> Result<(), String> {
+    queued_guard: Option<crate::state::ConversationRunGuard>,
+) -> Result<ChatTurnOutcome, String> {
     let user_msg_id = user_message_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -514,6 +535,24 @@ async fn run_chat_input_with_options(
         plugin_tags: Vec::new(),
     };
     let mut run_profile = child_run_profile(state, &conv_id).await;
+    if queued_guard.is_some() {
+        let cancellation = Arc::new(crate::state::ChatCancellation::new());
+        let mut flags = state.cancel_flags.lock().await;
+        let memory = state.conversation_memory.lock().await.clone();
+        if let Some(memory) = memory {
+            if memory
+                .input_queue(conv_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+                .paused
+            {
+                cancellation.cancel();
+            }
+        }
+        flags.insert(conv_id.clone(), cancellation.clone());
+        run_profile.cancellation = Some(cancellation);
+    }
+    run_profile.run_guard = queued_guard;
     let (plugin_message, flow_override) = plugin_options
         .map(|options| {
             if options.run_guard.is_some() {
@@ -561,7 +600,6 @@ async fn run_chat_input_with_options(
         run_profile,
     )
     .await
-    .map(|_| ())
 }
 
 async fn child_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {

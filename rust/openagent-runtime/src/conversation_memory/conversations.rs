@@ -411,6 +411,8 @@ impl ConversationMemory {
         tokio::task::spawn_blocking(move || {
             let mut conn = Connection::open(&db_path)?;
             let transaction = conn.transaction()?;
+            transaction.execute("DELETE FROM conversation_inputs WHERE conv_id = ?1", params![conv_id])?;
+            transaction.execute("DELETE FROM conversation_input_queues WHERE conv_id = ?1", params![conv_id])?;
             transaction.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
             transaction.execute(
                 "DELETE FROM checkpoint_messages WHERE checkpoint_id IN (SELECT checkpoint_id FROM checkpoints WHERE thread_id = ?1)",

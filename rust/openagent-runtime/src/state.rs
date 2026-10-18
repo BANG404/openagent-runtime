@@ -76,6 +76,7 @@ pub trait RuntimeHost: Send + Sync + 'static {
 pub struct OpenAgentRuntime {
     state: AppState,
     host: OnceCell<Arc<dyn RuntimeHost>>,
+    pub(crate) input_queue_started: AtomicBool,
 }
 
 impl OpenAgentRuntime {
@@ -87,6 +88,7 @@ impl OpenAgentRuntime {
         Self {
             state,
             host: OnceCell::new(),
+            input_queue_started: AtomicBool::new(false),
         }
     }
 

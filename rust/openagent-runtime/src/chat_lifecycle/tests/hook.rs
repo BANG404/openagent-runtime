@@ -145,7 +145,7 @@ fn first_response_accepts_text_reasoning_and_tool_use() {
 }
 
 #[test]
-fn text_delta_handoff_follows_frontend_queue_state() {
+fn text_delta_handoff_is_reserved_for_package_continuations() {
     let turn_control = Arc::new(ChatCancellation::new());
     let hook = ChatLifecycleHook::new(
         Arc::new(Mutex::new(crate::config::Config::default())),

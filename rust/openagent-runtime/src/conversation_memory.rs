@@ -80,7 +80,7 @@ pub struct SubAgentPersistedConfig {
     pub model_binding: Option<String>,
     pub reasoning_effort: Option<String>,
 }
-const CURRENT_SCHEMA_VERSION: i64 = 11;
+const CURRENT_SCHEMA_VERSION: i64 = 12;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -138,6 +138,7 @@ mod search;
 mod suggestions;
 mod trace_export;
 pub(crate) use trace_export::ReportTraceTooLarge;
+mod input_queue;
 mod trace_storage;
 mod usage;
 

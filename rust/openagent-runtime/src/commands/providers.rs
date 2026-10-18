@@ -527,6 +527,7 @@ macro_rules! stream_chat_agent_tracked {
             let _active_model_request = $cancel.begin_model_request();
 
             'after_compaction: loop {
+                let mut steering_boundary = false;
                 $checkpoint_writer
                     .begin_request(&history_vec, &prompt_message)
                     .await;
@@ -596,8 +597,13 @@ macro_rules! stream_chat_agent_tracked {
                     Ok(item) => item,
                     Err(error) => match error {
                         rig::completion::PromptError::Cancelled { reason, .. }
+                            if reason == crate::chat_lifecycle::STEERING_BOUNDARY_REASON => {
+                            steering_boundary = true;
+                            break;
+                        }
+                        rig::completion::PromptError::Cancelled { reason, .. }
                             if reason
-                                == crate::chat_lifecycle::QUEUED_MESSAGE_HANDOFF_REASON =>
+                                == crate::chat_lifecycle::PACKAGE_MESSAGE_HANDOFF_REASON =>
                         {
                             break;
                         }
@@ -1070,6 +1076,16 @@ macro_rules! stream_chat_agent_tracked {
                 }
             }
             if !was_cancelled && stream_error.is_none() && interrupt.is_none() {
+                if super::input_queue::consume_steering(
+                    &$runtime, $cid, &$cancel, &$checkpoint_writer, $fallback_agent, !steering_boundary,
+                ).await? {
+                    let (projected_history, projected_prompt) = $checkpoint_writer.latest_request().await?
+                        .ok_or("Steering checkpoint did not produce a provider projection")?;
+                    history_vec = projected_history;
+                    prompt_message = projected_prompt;
+                    next_model_output = true;
+                    continue 'after_compaction;
+                }
                 if let Some(turn) = $lifecycle_hook.take_response_compaction() {
                     let (compacted, cancelled, error) = compact_completed_response(
                         &runtime_events, $cid, $config, $fallback_agent, $system_prompt,

@@ -317,6 +317,32 @@ pub(super) fn validate_current_schema(conn: &Connection) -> Result<()> {
             "updated_at",
         ],
     )?;
+    require_columns(
+        conn,
+        "conversation_input_queues",
+        &["conv_id", "revision", "paused"],
+    )?;
+    require_columns(
+        conn,
+        "conversation_inputs",
+        &[
+            "id",
+            "conv_id",
+            "payload_version",
+            "payload_json",
+            "source_digest",
+            "delivery",
+            "status",
+            "run_id",
+            "error",
+            "queue_order",
+            "created_at",
+            "updated_at",
+        ],
+    )?;
+    require_schema_object(conn, "index", "idx_conversation_inputs_order")?;
+    require_schema_object(conn, "index", "idx_conversation_inputs_active")?;
+    require_schema_object(conn, "index", "idx_conversation_inputs_assistant")?;
     Ok(())
 }
 
@@ -532,6 +558,13 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
+        if version == 11 {
+            super::input_queue::create_schema(&transaction)?;
+            transaction.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            transaction.commit()?;
+            validate_current_schema(&conn)?;
+            return Ok(Self { db_path });
+        }
         if (1..=10).contains(&version) {
             if version == 1 {
                 validate_schema(&transaction, false, false)?;
@@ -599,6 +632,7 @@ impl ConversationMemory {
             add_column_if_missing(&transaction, "subagent_configs", "task_name", "TEXT")?;
             migrate_checkpoint_content(&transaction)?;
             migrate_trace_payloads(&transaction)?;
+            super::input_queue::create_schema(&transaction)?;
             transaction
                 .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
                 .context("Failed to record SQLite schema version")?;
@@ -1006,6 +1040,7 @@ impl ConversationMemory {
         )?;
         migrate_checkpoint_content(&transaction)?;
         migrate_trace_payloads(&transaction)?;
+        super::input_queue::create_schema(&transaction)?;
         transaction
             .pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .context("Failed to record SQLite schema version")?;

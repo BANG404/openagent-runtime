@@ -85,6 +85,7 @@ pub use chat_entry::*;
 mod agent_facade;
 pub use agent_facade::*;
 mod agent_plugins;
+pub(crate) mod input_queue;
 mod local_plugin_refresh;
 pub use agent_plugins::*;
 pub use local_plugin_refresh::{

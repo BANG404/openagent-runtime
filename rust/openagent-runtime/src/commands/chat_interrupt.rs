@@ -606,6 +606,8 @@ pub(super) async fn resume_interrupted_chat_impl(
         flag.reset();
         flag.clone()
     };
+    cancel_flag.set_run_id(Some(assistant_message_id.clone()));
+    *cancel_flag.input_gate.lock().await = true;
     let is_subagent = {
         let mem = state.conversation_memory.lock().await;
         match mem.as_ref() {
@@ -947,8 +949,11 @@ pub(super) async fn resume_interrupted_chat_impl(
         .await;
     }
 
-    // A terminal event permits clients to dispatch their next queued turn.
-    // Release the resumed transition's guard before exposing that handoff.
+    if let Err(error) = super::input_queue::seal_steering(state, &conv_id, &cancel_flag).await {
+        tracing::error!(%conv_id, %error, "Failed to seal steering receipts");
+    }
+    // Release the resumed transition's guard before publishing terminal state.
+    // Next-turn dispatch remains owned by the durable Runtime inbox.
     emit_after_run_guard_released(_resume_guard, || {
         if was_cancelled {
             state

@@ -8,6 +8,20 @@ pub(crate) async fn handle_workspace_action(
 ) -> Result<Option<serde_json::Value>, String> {
     let state = runtime.state();
     match action {
+        RemoteWorkspaceAction::InputQueue { conv_id, action } => {
+            validate_local_conversation_workspace(state, &conv_id).await?;
+            let facade = OpenAgentFacade::new(runtime.clone());
+            let snapshot = if let Some(action) = action {
+                facade
+                    .mutate_input_queue(openagent_protocol::InputQueueRequest { conv_id, action })
+                    .await?
+            } else {
+                facade.input_queue(conv_id).await?
+            };
+            serde_json::to_value(snapshot)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
         RemoteWorkspaceAction::SetConversationUiProps {
             conv_id,
             branch_id,

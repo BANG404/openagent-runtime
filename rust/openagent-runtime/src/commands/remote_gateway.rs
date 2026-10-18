@@ -326,6 +326,7 @@ struct RemoteInterrupt {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct RemoteConversationState {
+    input_queue: Option<openagent_protocol::InputQueueSnapshot>,
     conv_id: String,
     title: Option<String>,
     phase: Option<CheckpointPhase>,
@@ -384,6 +385,23 @@ struct GatewayError {
 }
 
 impl GatewayError {
+    fn input_queue(message: String) -> Self {
+        let status = if matches!(
+            message.as_str(),
+            "queue_revision_conflict"
+                | "input_id_conflict"
+                | "active_run_conflict"
+                | "active_run_not_steerable"
+                | "queued_input_not_editable"
+                | "queued_input_not_retryable"
+        ) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Self { status, message }
+    }
+
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,

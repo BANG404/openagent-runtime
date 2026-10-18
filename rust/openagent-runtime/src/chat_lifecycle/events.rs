@@ -30,7 +30,7 @@ impl AgentHook for ChatLifecycleHook {
         _event: TextDelta<'_>,
     ) -> ObservationAction {
         if self.should_handoff_text_delta() {
-            ObservationAction::stop(QUEUED_MESSAGE_HANDOFF_REASON)
+            ObservationAction::stop(PACKAGE_MESSAGE_HANDOFF_REASON)
         } else {
             ObservationAction::continue_run()
         }
@@ -383,6 +383,21 @@ impl AgentHook for ChatLifecycleHook {
         ctx: &rig::agent::HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
+        if let Some(runtime) = self.runtime_handle.get() {
+            match crate::commands::input_queue::has_steering(
+                &runtime,
+                &self.conv_id,
+                self.turn_control.run_id(),
+            )
+            .await
+            {
+                Ok(true) => return CompletionCallAction::stop(STEERING_BOUNDARY_REASON),
+                Ok(false) => {}
+                Err(error) => {
+                    return CompletionCallAction::stop(format!("Input queue unavailable: {error}"))
+                }
+            }
+        }
         // Rig emits this event for every model request, including the
         // follow-up request after a tool result. Notify the webview here so
         // its thinking status accurately spans every request round.

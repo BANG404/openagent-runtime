@@ -504,6 +504,7 @@ pub(super) async fn compact_conversation(
             .entry(conv_id.clone())
             .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()));
         flag.reset();
+        flag.set_run_id(None);
         flag.clone()
     };
     let active_role = load_conversation_role(state, &conv_id).await;
@@ -1428,7 +1429,6 @@ impl Default for ChatRunProfile {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChatTurnOutcome {
-    pub(crate) conv_id: String,
     pub(crate) persisted_response: String,
     pub(crate) was_cancelled: bool,
     pub(crate) stream_error: Option<String>,

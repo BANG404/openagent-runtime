@@ -2,6 +2,86 @@
 
 use super::*;
 
+pub(super) async fn get_input_queue(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, GatewayError> {
+    authorize_read(&state, &headers).await?;
+    let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
+    let snapshot = send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::InputQueue {
+            conv_id,
+            action: None,
+        },
+    )
+    .await
+    .map_err(GatewayError::input_queue)?;
+    Ok(Json(snapshot.ok_or_else(|| {
+        GatewayError::unavailable("Queue state unavailable")
+    })?))
+}
+
+pub(super) async fn mutate_input_queue(
+    AxumState(state): AxumState<GatewayState>,
+    headers: HeaderMap,
+    AxumPath(conv_id): AxumPath<String>,
+    Json(mut action): Json<openagent_protocol::InputQueueAction>,
+) -> Result<Json<serde_json::Value>, GatewayError> {
+    authorize_write(&state, &headers).await?;
+    let (workspace, branch_id, _) = conversation_route(&state, &conv_id).await?;
+    if let openagent_protocol::InputQueueAction::Add {
+        input, delivery, ..
+    } = &mut action
+    {
+        if input.conv_id != conv_id {
+            return Err(GatewayError::bad_request("Conversation identity mismatch"));
+        }
+        validate_remote_attachment_paths(
+            &input
+                .attachments
+                .iter()
+                .filter(|path| !path.starts_with("queue-blob:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        if let Some(binding) = input.model_binding.as_ref() {
+            validate_model_binding(&state, binding).await?;
+        }
+        if *delivery == openagent_protocol::InputDelivery::NextTurn && input.branch_id.is_none() {
+            input.branch_id = Some(branch_id);
+        }
+    }
+    if let openagent_protocol::InputQueueAction::Update { input, .. } = &action {
+        validate_remote_attachment_paths(
+            &input
+                .attachments
+                .iter()
+                .filter(|path| !path.starts_with("queue-blob:"))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        if let Some(binding) = input.model_binding.as_ref() {
+            validate_model_binding(&state, binding).await?;
+        }
+    }
+    let snapshot = send_remote_workspace_action(
+        &workspace,
+        RemoteWorkspaceAction::InputQueue {
+            conv_id,
+            action: Some(action),
+        },
+    )
+    .await
+    .map_err(GatewayError::input_queue)?;
+    Ok(Json(snapshot.ok_or_else(|| {
+        GatewayError::unavailable("Queue state unavailable")
+    })?))
+}
+
 pub(super) async fn cancel_run(
     AxumState(state): AxumState<GatewayState>,
     headers: HeaderMap,

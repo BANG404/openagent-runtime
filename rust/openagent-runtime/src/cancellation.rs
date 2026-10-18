@@ -23,6 +23,9 @@ pub struct ChatCancellation {
     disconnect_generation: AtomicU64,
     disconnect_sender: watch::Sender<u64>,
     active_model_requests: AtomicUsize,
+    run_id: std::sync::RwLock<Option<String>>,
+    /// Serializes durable steering acceptance with the final safe boundary.
+    pub(crate) input_gate: Mutex<bool>,
 }
 
 pub struct ActiveModelRequestGuard {
@@ -44,6 +47,20 @@ impl Default for ChatCancellation {
 }
 
 impl ChatCancellation {
+    pub fn set_run_id(&self, id: Option<String>) {
+        *self
+            .run_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
+    pub fn run_id(&self) -> Option<String> {
+        self.run_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn new() -> Self {
         let (sender, _) = watch::channel(false);
         let (pause_sender, _) = watch::channel(false);
@@ -62,6 +79,8 @@ impl ChatCancellation {
             disconnect_generation: AtomicU64::new(0),
             disconnect_sender,
             active_model_requests: AtomicUsize::new(0),
+            run_id: std::sync::RwLock::new(None),
+            input_gate: Mutex::new(true),
         }
     }
 

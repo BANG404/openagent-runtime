@@ -122,7 +122,15 @@ pub(super) async fn load_conversation_state(
         })
         .unwrap_or_default();
     let interrupts = snapshot.as_ref().map(remote_interrupts).unwrap_or_default();
+    let input_queue = if let Some(runtime) = state.runtime_handle.get() {
+        super::super::input_queue::snapshot(&runtime, conv_id.into())
+            .await
+            .ok()
+    } else {
+        None
+    };
     RemoteConversationState {
+        input_queue,
         conv_id: conv_id.to_string(),
         title,
         phase: snapshot.as_ref().and_then(|snapshot| snapshot.phase),

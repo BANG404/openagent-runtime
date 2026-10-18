@@ -280,14 +280,6 @@ pub(super) async fn desktop_product_operation(
                     crate::commands::cancel_chat_message(runtime_state, conv_id).await?,
                 )
             }
-            "set_chat_queue_pending" => {
-                let conv_id = desktop_operation_arg(&request.args, "convId")?;
-                let pending = desktop_operation_arg(&request.args, "pending")?;
-                desktop_operation_value(
-                    crate::commands::set_chat_queue_pending(runtime_state, conv_id, pending)
-                        .await?,
-                )
-            }
             "save_workspace_prefs" => {
                 let workspace = desktop_operation_arg(&request.args, "workspace")?;
                 let recent_workspaces = desktop_operation_arg(&request.args, "recentWorkspaces")?;

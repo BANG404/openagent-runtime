@@ -102,8 +102,10 @@ Terminal startup, environment refresh, overrides and approval identity follow
   serves file estimation only and must never reconstruct conversation context.
 - Emit `chat-done`, `chat-cancelled`, and `chat-interrupted` only after the
   canonical in-memory snapshot is current and the per-conversation run guard is
-  released. Clients use terminal events to dispatch queued follow-up turns, so
-  observing one must mean that the next ordinary run can acquire the guard.
+  released. Runtime owns durable input dispatch; terminal events refresh client
+  projections and indicate that the next ordinary run can acquire the guard.
+  Follow [durable input queues](../../../docs/input-queue.md) for queue receipts,
+  steering boundaries, recovery and migration qualification.
   Every terminal event carries both the current streamed assistant message ID
   and the stable logical Turn response ID so clients can reject a stale event
   and reconcile an already-hydrated terminal checkpoint without duplication.
@@ -893,12 +895,13 @@ summary + tagged user replay` boundaries without emitting that shape again.
 - The unversioned configuration shape (`config_version = 0`) is inside the
   supported window: normalize it atomically while retaining the original bytes
   as `config.toml.pre-v1.bak`. The current conversation store migrates schema
-  versions 1 through 10 to version 11. Version 9 stops creating new
+  versions 1 through 11 to version 12. Version 9 stops creating new
   `chat_group_*` tables because Chat Groups owns that state in its plugin data;
   old tables are retained as inert legacy data and are never dropped.
   Version 10 adds subagent configuration storage. Version 11 shares immutable
   checkpoint content and lossless cold trace payloads; see
-  [checkpoint storage](../../../docs/checkpoint-storage.md). The migration backup remains the recovery point
+  [checkpoint storage](../../../docs/checkpoint-storage.md). Version 12 adds the
+  durable [input queue](../../../docs/input-queue.md). The migration backup remains the recovery point
   for every populated upgrade.
 - Treat SQLite `user_version` as the schema authority. Upgrade only through an
   explicit version step, and reject databases newer than the running build.

@@ -42,8 +42,9 @@ const MAX_CONSECUTIVE_UNAVAILABLE_TOOL_CALLS: usize = 3;
 /// replacing older in-flight messages with a compact summary.
 pub(crate) const CONTEXT_COMPACTION_INTERRUPT_REASON: &str = "openagent:context-compaction";
 /// A private control-flow reason used to stop a provider completion at its
-/// first text delta when the frontend has queued another user message.
-pub(crate) const QUEUED_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message-handoff";
+/// first text delta when a package continuation is waiting.
+pub(crate) const PACKAGE_MESSAGE_HANDOFF_REASON: &str = "openagent:queued-message-handoff";
+pub(crate) const STEERING_BOUNDARY_REASON: &str = "openagent:steering-boundary";
 
 /// A model tool call that Rig rejected before dispatch.
 ///

@@ -43,6 +43,19 @@ pub async fn cancel_chat_message(state: &AppState, conv_id: String) -> Result<()
         flag.clear_queued_user_messages().await;
     }
 
+    if let Some(memory) = state.conversation_memory.lock().await.clone() {
+        memory
+            .mutate_input_queue(
+                conv_id.clone(),
+                openagent_protocol::InputQueueAction::SetPaused { paused: true },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        super::input_queue::changed(state, &conv_id);
+    }
+    if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
+        flag.cancel();
+    }
     cancel_descendant_chat_messages(state, &conv_id).await
 }
 
@@ -80,14 +93,32 @@ pub(crate) async fn cancel_descendant_chat_messages(
     let descendant_flags = {
         let flags = state.cancel_flags.lock().await;
         cancelled_ids
-            .into_iter()
-            .filter(|id| id != conv_id)
-            .filter_map(|id| flags.get(&id).cloned())
+            .iter()
+            .filter(|id| id.as_str() != conv_id)
+            .filter_map(|id| flags.get(id).cloned())
             .collect::<Vec<_>>()
     };
     for flag in descendant_flags {
         flag.cancel();
         flag.clear_queued_user_messages().await;
+    }
+    if let Some(memory) = state.conversation_memory.lock().await.clone() {
+        for id in cancelled_ids.iter().filter(|id| id.as_str() != conv_id) {
+            memory
+                .mutate_input_queue(
+                    id.clone(),
+                    openagent_protocol::InputQueueAction::SetPaused { paused: true },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            super::input_queue::changed(state, id);
+        }
+    }
+    let flags = state.cancel_flags.lock().await;
+    for id in &cancelled_ids {
+        if let Some(flag) = flags.get(id) {
+            flag.cancel();
+        }
     }
     Ok(())
 }
@@ -119,22 +150,6 @@ pub async fn skip_memory_retrieval(state: &AppState, conv_id: String) -> Result<
     if let Some(flag) = state.cancel_flags.lock().await.get(&conv_id).cloned() {
         flag.skip_memory_retrieval();
     }
-    Ok(())
-}
-
-pub async fn set_chat_queue_pending(
-    state: &AppState,
-    conv_id: String,
-    pending: bool,
-) -> Result<(), String> {
-    let flag = {
-        let mut flags = state.cancel_flags.lock().await;
-        flags
-            .entry(conv_id)
-            .or_insert_with(|| Arc::new(crate::state::ChatCancellation::new()))
-            .clone()
-    };
-    flag.set_queued_message_pending(pending);
     Ok(())
 }
 

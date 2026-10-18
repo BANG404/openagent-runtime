@@ -229,6 +229,9 @@ impl RuntimeBuilder {
         if !runtime_handle.set(&runtime) {
             return Err(RuntimeBuilderError::RuntimeHandleAlreadyInitialized);
         }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::commands::input_queue::start_service(&runtime);
+        }
 
         Ok(RuntimeBootstrap {
             initial_locale,

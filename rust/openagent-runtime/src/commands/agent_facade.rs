@@ -16,6 +16,20 @@ pub struct OpenAgentFacade {
 }
 
 impl OpenAgentFacade {
+    pub async fn input_queue(
+        &self,
+        conv_id: String,
+    ) -> Result<openagent_protocol::InputQueueSnapshot, String> {
+        super::input_queue::snapshot(&self.runtime, conv_id).await
+    }
+
+    pub async fn mutate_input_queue(
+        &self,
+        request: openagent_protocol::InputQueueRequest,
+    ) -> Result<openagent_protocol::InputQueueSnapshot, String> {
+        super::input_queue::mutate(&self.runtime, request.conv_id, request.action).await
+    }
+
     pub fn new(runtime: Arc<OpenAgentRuntime>) -> Self {
         Self { runtime }
     }

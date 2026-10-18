@@ -51,6 +51,7 @@ mod attachments;
 mod checkpoints;
 mod content_store;
 mod conversations;
+mod input_queue;
 mod memories_roles;
 mod recovery;
 mod schema;
