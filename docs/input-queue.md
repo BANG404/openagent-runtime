@@ -42,6 +42,12 @@ projection. A final text response performs the same check before ending. Late
 requests conflict; accepted inputs left by cancellation/failure become explicit
 retryable failures. Resume opens a new gate using that execution's assistant ID.
 Package continuation messages retain their independent hidden control mailbox.
+After persisting an authored steering input and completing its receipt, Runtime
+emits `chat-input-consumed` with the conversation, owning run ID and canonical
+checkpoint message, before provider continuation. Acceptance emits no such
+event. Clients render steering only from that notification; rejected, deleted
+and cleared inputs never become authored transcript rows. The event preserves
+the durable message ID, timestamp, attachment references and quoted context.
 
 Desktop and remote use the same authenticated queue endpoints. They require
 an existing conversation in an authorized workspace, including a new

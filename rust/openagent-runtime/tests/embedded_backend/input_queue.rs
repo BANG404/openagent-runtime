@@ -221,6 +221,7 @@ async fn dispatch_waits_for_completion_and_resolves_the_future_branch_head() {
 #[tokio::test]
 async fn steering_is_bound_to_the_run_and_durable_before_provider_continuation() {
     let (runtime, model, directory) = fixture().await;
+    let mut events = runtime.subscribe();
     let run = start(&runtime, &model).await;
     let attachment = directory.path().join("steering.txt");
     tokio::fs::write(&attachment, "immutable steering attachment")
@@ -259,6 +260,12 @@ async fn steering_is_bound_to_the_run_and_durable_before_provider_continuation()
     tokio::fs::remove_file(&attachment).await.unwrap();
     mutate(&runtime, action("assistant-initial")).await;
     mutate(&runtime, add("next", "ordinary follow up")).await;
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(
+            event.name, "chat-input-consumed",
+            "Acceptance is not consumption"
+        );
+    }
     model.release.notify_one();
     run.await.unwrap().unwrap();
     idle(&runtime).await;
@@ -285,6 +292,25 @@ async fn steering_is_bound_to_the_run_and_durable_before_provider_continuation()
         .collect::<Vec<_>>();
     assert_eq!(authored.len(), 1);
     assert!(authored[0].timestamp > 0 && authored[0].tags.is_empty());
+    let mut consumed = Vec::new();
+    let mut continuation_started = false;
+    while let Ok(event) = events.try_recv() {
+        if event.name == "chat-input-consumed" {
+            assert!(
+                !continuation_started,
+                "Consumption must precede provider continuation"
+            );
+            consumed.push(event.payload);
+        } else if event.name == "chat-response-started" {
+            continuation_started = true;
+        }
+    }
+    assert_eq!(consumed.len(), 1);
+    assert_eq!(consumed[0]["run_id"], "assistant-initial");
+    assert_eq!(
+        consumed[0]["message"],
+        serde_json::to_value(authored[0]).unwrap()
+    );
     mutate(
         &runtime,
         InputQueueAction::Add {
@@ -301,6 +327,57 @@ async fn steering_is_bound_to_the_run_and_durable_before_provider_continuation()
         .unwrap()
         .items
         .is_empty());
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(
+            event.name, "chat-input-consumed",
+            "An acceptance retry cannot replay consumption"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removed_steering_never_publishes_an_authored_input() {
+    let (runtime, model, _directory) = fixture().await;
+    let run = start(&runtime, &model).await;
+    let mut events = runtime.subscribe();
+    for (id, remove) in [("deleted", false), ("cleared", true)] {
+        mutate(
+            &runtime,
+            InputQueueAction::Add {
+                input: input(id, "must remain outside the transcript"),
+                delivery: InputDelivery::Steer,
+                expected_run_id: Some("assistant-initial".into()),
+            },
+        )
+        .await;
+        mutate(
+            &runtime,
+            if remove {
+                InputQueueAction::Clear
+            } else {
+                InputQueueAction::Delete { id: id.into() }
+            },
+        )
+        .await;
+    }
+    model.release.notify_one();
+    run.await.unwrap().unwrap();
+    idle(&runtime).await;
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.name, "chat-input-consumed");
+    }
+    let checkpoints = runtime
+        .facade()
+        .renderable_checkpoints("queue".into())
+        .await
+        .unwrap();
+    assert!(!checkpoints
+        .last()
+        .unwrap()
+        .data
+        .messages
+        .iter()
+        .any(|message| message.id == "deleted" || message.id == "cleared"));
 }
 
 #[tokio::test]

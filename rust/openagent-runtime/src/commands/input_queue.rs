@@ -328,7 +328,7 @@ pub(crate) async fn consume_steering(
             Some(&memory),
         ))
         .await?;
-        writer
+        let message = writer
             .append_authored_input(item.id.clone(), prompt.durable_message)
             .await;
         writer.persist_current_snapshot_and_select().await?;
@@ -336,6 +336,16 @@ pub(crate) async fn consume_steering(
             .finish_queued_input(conv_id.into(), item.id, QueuedInputStatus::Completed, None)
             .await
             .map_err(|error| error.to_string())?;
+        if let Some(message) = message {
+            runtime
+                .state()
+                .events
+                .emit(
+                    "chat-input-consumed",
+                    serde_json::json!({ "conv_id": conv_id, "run_id": run_id, "message": message }),
+                )
+                .ok();
+        }
     }
     changed(runtime.state(), conv_id);
     Ok(true)

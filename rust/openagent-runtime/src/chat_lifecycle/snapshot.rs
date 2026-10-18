@@ -3,25 +3,30 @@
 use super::*;
 
 impl PromptCheckpointWriter {
-    pub(crate) async fn append_authored_input(&self, id: String, message: SerializableMessage) {
+    pub(crate) async fn append_authored_input(
+        &self,
+        id: String,
+        message: SerializableMessage,
+    ) -> Option<CheckpointMessage> {
         let _update = self.snapshot_update_lock.lock().await;
         let mut snapshots = self.conversation_snapshots.lock().await;
         let Some(snapshot) = snapshots.get_mut(&self.conv_id) else {
-            return;
+            return None;
         };
         if snapshot.messages.iter().any(|message| message.id == id) {
-            return;
+            return None;
         }
         let mut record = CheckpointMessage::from_provider(message);
         record.id = id;
         record.timestamp = Self::now_ms();
-        snapshot.messages.push(record);
+        snapshot.messages.push(record.clone());
         let history = checkpoint_agent_messages(&snapshot.messages);
         drop(snapshots);
         self.conversation_histories
             .lock()
             .await
             .insert(self.conv_id.clone(), history);
+        Some(record)
     }
 
     /// Rig rejected this attempt. Keep hook messages and earlier committed
