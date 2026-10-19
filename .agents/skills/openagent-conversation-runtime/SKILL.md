@@ -864,6 +864,8 @@ summary + tagged user replay` boundaries without emitting that shape again.
 
 ## Attachments and compatibility
 
+Large clipboard text follows [text attachment references](../../../docs/text-attachment-references.md).
+
 - Store attachment bytes in content-addressed `attachment_blobs`. Checkpoint
   content stores blob ID, filename, MIME type, and display kind—never source
   paths or inline bytes.

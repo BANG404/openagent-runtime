@@ -558,8 +558,13 @@ impl ConversationMemory {
             validate_current_schema(&conn)?;
             return Ok(Self { db_path });
         }
-        if version == 11 {
-            super::input_queue::create_schema(&transaction)?;
+        if (11..=12).contains(&version) {
+            if version == 11 {
+                super::input_queue::create_schema(&transaction)?;
+            }
+            // Schema 13 admits the text_reference checkpoint attachment kind.
+            // Its existing blob-backed tables require no data transformation.
+            validate_current_schema(&transaction)?;
             transaction.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
             transaction.commit()?;
             validate_current_schema(&conn)?;

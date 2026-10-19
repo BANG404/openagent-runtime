@@ -49,6 +49,23 @@ mod tests {
     }
 
     #[test]
+    fn text_reference_compaction_preserves_only_the_file_reference() {
+        let mut part = attachment(
+            AttachmentKind::TextReference,
+            "text/plain",
+            b"DO_NOT_INLINE_THIS_PASTE",
+        );
+        if let SerializableContent::Attachment { blob_id, .. } = &mut part {
+            *blob_id = format!("sha256:{}", "a".repeat(64));
+        }
+        let plan = plan(&[user(vec![part])]).unwrap();
+        let wire =
+            serde_json::to_string(&plan.summary_request("summarize", &agent(false))).unwrap();
+        assert!(!wire.contains("DO_NOT_INLINE_THIS_PASTE"));
+        assert!(wire.contains("Read this UTF-8 file"));
+    }
+
+    #[test]
     fn user_and_tool_images_preserve_bytes_and_source_order() {
         let messages = vec![user(vec![
             SerializableContent::Text {
@@ -246,6 +263,7 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
                     ));
                 }
                 SerializableContent::Attachment {
+                    blob_id,
                     name,
                     mime_type,
                     kind,
@@ -263,7 +281,7 @@ pub(super) fn plan(messages: &[SerializableMessage]) -> Option<CompactionPlan> {
                         );
                     } else {
                         message_content.push(crate::checkpoint::attachment_user_content(
-                            mime_type, *kind, data,
+                            mime_type, *kind, data, blob_id,
                         ));
                     }
                 }

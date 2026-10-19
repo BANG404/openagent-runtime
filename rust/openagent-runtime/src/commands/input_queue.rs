@@ -1,4 +1,5 @@
 //! Durable user inbox. Dispatch holds a process lease and the ordinary run guard.
+
 use super::*;
 use openagent_protocol::{
     AgentInputRequest, InputDelivery, InputQueueAction, InputQueueSnapshot, QueuedInputStatus,
@@ -418,13 +419,17 @@ async fn snapshot_attachments(
         return Err("Queued input exceeds attachment limits".into());
     }
     for locator in &mut input.attachments {
-        if locator.starts_with("queue-blob:") {
+        let reference = locator.starts_with(crate::checkpoint::TEXT_REFERENCE_PREFIX);
+        let source = locator
+            .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+            .unwrap_or(locator);
+        if source.starts_with("queue-blob:") {
             if !previous.is_some_and(|item| item.input.attachments.contains(locator)) {
                 return Err("Attachment does not belong to this queued input".into());
             }
             continue;
         }
-        let path = Path::new(locator);
+        let path = Path::new(source);
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
@@ -445,7 +450,16 @@ async fn snapshot_attachments(
             )
             .await
             .map_err(|e| e.to_string())?;
-        *locator = format!("queue-blob:{}:{}", blob.trim_start_matches("sha256:"), name);
+        *locator = format!(
+            "{}queue-blob:{}:{}",
+            if reference {
+                crate::checkpoint::TEXT_REFERENCE_PREFIX
+            } else {
+                ""
+            },
+            blob.trim_start_matches("sha256:"),
+            name
+        );
     }
     Ok(())
 }
@@ -455,12 +469,24 @@ pub(crate) async fn hydrate_attachments(
     input: &mut AgentInputRequest,
 ) -> Result<(), String> {
     for locator in &mut input.attachments {
-        if let Some((digest, name)) = locator
+        let reference = locator.starts_with(crate::checkpoint::TEXT_REFERENCE_PREFIX);
+        let source = locator
+            .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+            .unwrap_or(locator);
+        if let Some((digest, name)) = source
             .strip_prefix("queue-blob:")
             .and_then(|value| value.split_once(':'))
         {
-            *locator =
+            let path =
                 materialize_attachment_blob(state, format!("sha256:{digest}"), name.into()).await?;
+            *locator = format!(
+                "{}{path}",
+                if reference {
+                    crate::checkpoint::TEXT_REFERENCE_PREFIX
+                } else {
+                    ""
+                }
+            );
         }
     }
     Ok(())
@@ -729,4 +755,49 @@ async fn execute(
         )),
     )
     .await
+}
+
+#[cfg(test)]
+mod text_reference_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn text_reference_queue_snapshots_bytes_and_retains_delivery_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("paste.txt");
+        let body = uuid::Uuid::new_v4().to_string();
+        tokio::fs::write(&source, &body).await.unwrap();
+        let memory = ConversationMemory::try_new(root.path().join("store")).unwrap();
+        let runtime = OpenAgentRuntime::builder(Config::default())
+            .conversation_memory(memory)
+            .build()
+            .unwrap()
+            .runtime;
+        let mut input = AgentInputRequest {
+            conv_id: "conversation".into(),
+            text: "[File #1]".into(),
+            parent_checkpoint_id: None,
+            branch_id: None,
+            attachments: vec![format!("text-ref:{}", source.display())],
+            contexts: vec![],
+            model_binding: None,
+            user_message_id: None,
+            assistant_message_id: None,
+        };
+        snapshot_attachments(runtime.state(), &mut input, None)
+            .await
+            .unwrap();
+        assert!(input.attachments[0].starts_with("text-ref:queue-blob:"));
+        let mut forged = input.clone();
+        assert!(snapshot_attachments(runtime.state(), &mut forged, None)
+            .await
+            .is_err());
+        tokio::fs::remove_file(source).await.unwrap();
+        hydrate_attachments(runtime.state(), &mut input)
+            .await
+            .unwrap();
+        let path = input.attachments[0].strip_prefix("text-ref:").unwrap();
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), body);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 }

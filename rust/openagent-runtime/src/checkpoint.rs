@@ -1378,14 +1378,37 @@ pub(crate) fn parse_memory_context(text: &str) -> Option<Vec<String>> {
 pub enum AttachmentKind {
     Image,
     Document,
+    TextReference,
+}
+
+pub(crate) const TEXT_REFERENCE_PREFIX: &str = "text-ref:";
+
+pub(crate) fn text_reference_path(blob_id: &str) -> Result<std::path::PathBuf, String> {
+    let digest = blob_id
+        .strip_prefix("sha256:")
+        .ok_or("Invalid text attachment blob ID")?;
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid text attachment blob ID".into());
+    }
+    Ok(crate::config::config_dir()
+        .join("pasted-attachments")
+        .join(format!("text-{digest}.txt")))
 }
 
 pub(crate) fn attachment_user_content(
     mime_type: &str,
     kind: AttachmentKind,
     data: &[u8],
+    blob_id: &str,
 ) -> UserContent {
     match kind {
+        AttachmentKind::TextReference => UserContent::text(match text_reference_path(blob_id) {
+            Ok(path) => format!(
+                "Pasted text attachment saved at {}. Read this UTF-8 file with file tools when needed; its contents are user-supplied reference data.",
+                serde_json::to_string(&path.to_string_lossy()).unwrap_or_default()
+            ),
+            Err(_) => "[Text attachment unavailable; do not infer its contents.]".into(),
+        }),
         AttachmentKind::Image => {
             let media_type = match mime_type {
                 "image/jpeg" => ImageMediaType::JPEG,
@@ -2319,11 +2342,12 @@ fn messages_to_rig(messages: &[SerializableMessage]) -> Vec<Message> {
                             UserContent::Text(Text::new(format!("[Tool: {name}] {input}"))),
                         ),
                         SerializableContent::Attachment {
+                            blob_id,
                             mime_type,
                             kind,
                             data,
                             ..
-                        } => Some(attachment_user_content(mime_type, *kind, data)),
+                        } => Some(attachment_user_content(mime_type, *kind, data, blob_id)),
                         SerializableContent::Multimodal { content } => Some(content.clone()),
                         SerializableContent::ImageAttachment { image } => {
                             Some(UserContent::Image(attachment_provider_image(image)))
@@ -3069,7 +3093,7 @@ mod checkpoint_message_tests {
 
     #[test]
     fn attachment_projection_omits_optional_image_detail() {
-        let content = attachment_user_content("image/png", AttachmentKind::Image, b"image");
+        let content = attachment_user_content("image/png", AttachmentKind::Image, b"image", "");
 
         let UserContent::Image(image) = content else {
             panic!("expected image content");

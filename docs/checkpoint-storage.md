@@ -21,7 +21,11 @@ membership and the visible ancestry, rather than loading every ancestor body.
 It preserves the first visible owner, validates the selected branch head and
 parent, and rejects ancestry cycles.
 
-The Runtime owns SQLite schema 12, including the [conversation inbox](input-queue.md).
+The Runtime owns SQLite schema 13, including the [conversation inbox](input-queue.md)
+and [text attachment references](text-attachment-references.md). Schema 12 upgrades
+without rewriting messages or the inbox, after retaining a consistent pre-upgrade
+backup. The version boundary prevents older Runtimes from reading the new
+`text_reference` attachment kind.
 Every checkpoint remains a logically complete
 ordered snapshot. The parent checkpoint describes ancestry and never supplies
 missing messages during restore.

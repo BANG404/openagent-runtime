@@ -1,5 +1,31 @@
 use super::*;
 
+#[tokio::test]
+async fn text_reference_remote_paths_keep_the_upload_containment_boundary() {
+    let root = config::config_dir().join("pasted-attachments");
+    tokio::fs::create_dir_all(&root).await.unwrap();
+    let uploaded = root.join(format!("{}.txt", uuid::Uuid::new_v4()));
+    tokio::fs::write(&uploaded, "fixture").await.unwrap();
+    assert!(
+        validate_remote_attachment_paths(&[format!("text-ref:{}", uploaded.display())])
+            .await
+            .is_ok()
+    );
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    assert!(
+        validate_remote_attachment_paths(&[format!("text-ref:{}", outside.path().display())])
+            .await
+            .is_err()
+    );
+    assert!(validate_remote_attachment_inputs(&[RemoteAttachmentInput {
+        locator: "text-ref:sha256:../../escape".into(),
+        name: "paste.txt".into(),
+    }])
+    .await
+    .is_err());
+    tokio::fs::remove_file(uploaded).await.unwrap();
+}
+
 #[test]
 fn lan_access_keeps_loopback_open_and_gates_remote_peers() {
     let loopback: SocketAddr = "127.0.0.1:4000".parse().unwrap();

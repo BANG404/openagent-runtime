@@ -1,4 +1,37 @@
 use super::*;
+
+#[tokio::test]
+async fn text_reference_schema_upgrade_preserves_the_inbox_and_pre_upgrade_backup() {
+    let (memory, dir) = fixture().await;
+    memory
+        .mutate_input_queue("conversation".into(), add("retained"))
+        .await
+        .unwrap();
+    let db_path = memory.db_path.clone();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "user_version", 12).unwrap();
+    drop(conn);
+    drop(memory);
+    let migrated = ConversationMemory::try_new(dir.clone()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
+    validate_current_schema(&conn).unwrap();
+    let backup = Connection::open(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION)).unwrap();
+    assert_eq!(schema_version(&backup).unwrap(), 12);
+    let queue = migrated.input_queue("conversation".into()).await.unwrap();
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(queue.items[0].id, "retained");
+    assert_eq!(
+        backup
+            .query_row("SELECT count(*) FROM conversation_inputs", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    drop(backup);
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
 use openagent_protocol::{AgentInputRequest, InputDelivery, InputQueueAction, QueuedInputStatus};
 
 async fn fixture() -> (ConversationMemory, PathBuf) {

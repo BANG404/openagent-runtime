@@ -315,11 +315,26 @@ pub(super) fn hydrate_attachment_blobs(conn: &Connection, data: &mut CheckpointD
             }
             continue;
         }
-        let crate::checkpoint::SerializableContent::Attachment { blob_id, data, .. } = content
+        let crate::checkpoint::SerializableContent::Attachment {
+            blob_id,
+            data,
+            kind,
+            ..
+        } = content
         else {
             continue;
         };
         let bytes = load_checked_blob(conn, blob_id)?;
+        if *kind == crate::checkpoint::AttachmentKind::TextReference {
+            let path =
+                crate::checkpoint::text_reference_path(blob_id).map_err(anyhow::Error::msg)?;
+            // Checkpoint hydration already runs on the storage blocking worker.
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid attachment path"))?,
+            )?;
+            std::fs::write(path, &bytes)?;
+        }
         *data = bytes;
     }
     Ok(())

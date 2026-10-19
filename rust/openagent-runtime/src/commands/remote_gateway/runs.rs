@@ -39,7 +39,12 @@ pub(super) async fn mutate_input_queue(
             &input
                 .attachments
                 .iter()
-                .filter(|path| !path.starts_with("queue-blob:"))
+                .filter(|path| {
+                    !path
+                        .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+                        .unwrap_or(path)
+                        .starts_with("queue-blob:")
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
         )
@@ -53,7 +58,12 @@ pub(super) async fn mutate_input_queue(
             &input
                 .attachments
                 .iter()
-                .filter(|path| !path.starts_with("queue-blob:"))
+                .filter(|path| {
+                    !path
+                        .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+                        .unwrap_or(path)
+                        .starts_with("queue-blob:")
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
         )

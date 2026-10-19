@@ -825,7 +825,8 @@ pub(super) async fn build_user_prompt(
     }
 
     for raw_path in attachment_paths {
-        let path = PathBuf::from(raw_path);
+        let reference_path = raw_path.strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX);
+        let path = PathBuf::from(reference_path.unwrap_or(raw_path));
         let metadata = tokio::fs::metadata(&path)
             .await
             .map_err(|e| format!("Cannot read attachment {}: {e}", path.display()))?;
@@ -853,6 +854,9 @@ pub(super) async fn build_user_prompt(
             .and_then(|value| value.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if reference_path.is_some() && ext != "txt" {
+            return Err("Text references require a UTF-8 .txt attachment".into());
+        }
 
         let image_type = match ext.as_str() {
             "jpg" | "jpeg" => Some(ImageMediaType::JPEG),
@@ -976,6 +980,29 @@ pub(super) async fn build_user_prompt(
             .store_attachment_blob(bytes.clone(), mime_type)
             .await
             .map_err(|error| format!("Cannot persist attachment {name}: {error}"))?;
+        if reference_path.is_some() {
+            let reference_path = crate::checkpoint::text_reference_path(&blob_id)?;
+            tokio::fs::create_dir_all(reference_path.parent().ok_or("Invalid attachment path")?)
+                .await
+                .map_err(|error| error.to_string())?;
+            tokio::fs::write(&reference_path, &bytes)
+                .await
+                .map_err(|error| error.to_string())?;
+            content.push(crate::checkpoint::attachment_user_content(
+                mime_type,
+                AttachmentKind::TextReference,
+                &bytes,
+                &blob_id,
+            ));
+            durable_content.push(SerializableContent::Attachment {
+                blob_id,
+                name,
+                mime_type: mime_type.to_string(),
+                kind: AttachmentKind::TextReference,
+                data: bytes,
+            });
+            continue;
+        }
         content.push(UserContent::Text(Text::new(format!(
             "Document attachment: {name}"
         ))));

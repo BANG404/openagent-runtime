@@ -202,13 +202,27 @@ pub(crate) async fn handle_workspace_action(
             let preparation = async {
                 let mut paths = Vec::with_capacity(attachments.len());
                 for attachment in attachments {
-                    let path = if attachment.locator.starts_with("sha256:") {
-                        materialize_attachment_blob(state, attachment.locator, attachment.name)
-                            .await?
+                    let reference = attachment
+                        .locator
+                        .starts_with(crate::checkpoint::TEXT_REFERENCE_PREFIX);
+                    let locator = attachment
+                        .locator
+                        .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+                        .unwrap_or(&attachment.locator)
+                        .to_string();
+                    let path = if locator.starts_with("sha256:") {
+                        materialize_attachment_blob(state, locator, attachment.name).await?
                     } else {
-                        attachment.locator
+                        locator
                     };
-                    paths.push(path);
+                    paths.push(format!(
+                        "{}{path}",
+                        if reference {
+                            crate::checkpoint::TEXT_REFERENCE_PREFIX
+                        } else {
+                            ""
+                        }
+                    ));
                 }
                 let now = now_secs();
                 let memory = state.conversation_memory.lock().await;

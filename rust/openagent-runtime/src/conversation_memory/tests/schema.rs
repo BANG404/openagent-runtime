@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn text_reference_schema_upgrade_rejects_damaged_v12_without_advancing_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = ConversationMemory::try_new(dir.path().to_path_buf()).unwrap();
+    let db_path = memory.db_path.clone();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("DROP TABLE conversation_inputs; PRAGMA user_version = 12;")
+        .unwrap();
+    drop(conn);
+    drop(memory);
+    assert!(ConversationMemory::try_new(dir.path().to_path_buf()).is_err());
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), 12);
+    assert!(migration_backup_path(&db_path, CURRENT_SCHEMA_VERSION).exists());
+}
+
+#[test]
 fn fresh_database_is_created_at_current_schema_without_backup() {
     let dir = std::env::temp_dir().join(format!("openagent-fresh-schema-{}", uuid::Uuid::new_v4()));
     let memory = ConversationMemory::try_new(dir.clone()).unwrap();

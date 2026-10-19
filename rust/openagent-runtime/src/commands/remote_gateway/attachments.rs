@@ -47,10 +47,13 @@ pub(super) async fn remote_attachment_preview(
     Query(query): Query<AttachmentPreviewQuery>,
 ) -> Result<Json<AttachmentPreview>, GatewayError> {
     authorize_read(&state, &headers).await?;
-    if !blob_id.starts_with("sha256:") || query.name.trim().is_empty() || query.name.len() > 255 {
+    if query.name.trim().is_empty() || query.name.len() > 255 {
         return Err(GatewayError::bad_request(
             "Invalid attachment preview request",
         ));
+    }
+    if !blob_id.starts_with("sha256:") {
+        validate_remote_attachment_paths(std::slice::from_ref(&blob_id)).await?;
     }
     read_attachment_preview(state.runtime.state(), blob_id, query.name)
         .await
@@ -91,6 +94,9 @@ pub(super) async fn validate_remote_attachment_paths(paths: &[String]) -> Result
         .await
         .map_err(|_| GatewayError::bad_request("Remote attachment storage is unavailable"))?;
     for path in paths {
+        let path = path
+            .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+            .unwrap_or(path);
         let resolved = tokio::fs::canonicalize(path)
             .await
             .map_err(|_| GatewayError::bad_request("Remote attachment is unavailable"))?;
@@ -115,8 +121,12 @@ pub(super) async fn validate_remote_attachment_inputs(
         if attachment.name.trim().is_empty() || attachment.name.len() > 255 {
             return Err(GatewayError::bad_request("Invalid attachment name"));
         }
-        if attachment.locator.starts_with("sha256:") {
-            let digest = attachment.locator.trim_start_matches("sha256:");
+        let locator = attachment
+            .locator
+            .strip_prefix(crate::checkpoint::TEXT_REFERENCE_PREFIX)
+            .unwrap_or(&attachment.locator);
+        if locator.starts_with("sha256:") {
+            let digest = locator.trim_start_matches("sha256:");
             if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(GatewayError::bad_request("Invalid attachment blob ID"));
             }

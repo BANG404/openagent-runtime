@@ -80,7 +80,7 @@ pub struct SubAgentPersistedConfig {
     pub model_binding: Option<String>,
     pub reasoning_effort: Option<String>,
 }
-const CURRENT_SCHEMA_VERSION: i64 = 12;
+const CURRENT_SCHEMA_VERSION: i64 = 13;
 const SQLITE_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
