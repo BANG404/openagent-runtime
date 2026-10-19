@@ -35,7 +35,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "plugin manifest must contain a JSON object".to_string())?;
-    let plugin_protocol = crate::plugin_compatibility::declared_range(&value)?;
+    let compatibility = crate::plugin_compatibility::declared_compatibility(&value)?;
     // OpenAI also publishes legacy root manifests without an Agent Plugins
     // schema. A schema-bearing root manifest remains the portable format.
     let is_portable = manifest_is_root && object.get("$schema").is_some();
@@ -188,7 +188,7 @@ pub(super) fn validate_manifest(root: &Path) -> Result<Manifest, String> {
         conversation_observations,
         model_observations,
         ui_components,
-        plugin_protocol,
+        compatibility,
         mcp_tool_mode: value
             .pointer("/extensions/openagent/mcp_tool_mode")
             .map(|mode| parse_mcp_tool_mode(mode, "mcp_tool_mode"))

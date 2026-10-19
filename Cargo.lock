@@ -6546,7 +6546,7 @@ dependencies = [
 
 [[package]]
 name = "openagent-runtime"
-version = "0.1.1"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6620,7 +6620,7 @@ dependencies = [
 
 [[package]]
 name = "openagent-server"
-version = "0.1.1"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "async-trait",

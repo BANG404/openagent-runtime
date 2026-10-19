@@ -290,6 +290,7 @@ fn allowed(plugin: &str, operation: &str) -> bool {
                 | "mcp.unmount"
                 | "mcp.status"
                 | "runtime.permissions"
+                | "runtime.plugin_contract"
                 | "embedding.status"
                 | "embedding.embed"
         )
@@ -1412,6 +1413,7 @@ async fn dispatch(
         ));
     }
     match operation.as_str() {
+        "runtime.plugin_contract" => Ok(crate::plugin_compatibility::runtime_contract()),
         "embedding.status" | "embedding.embed" => {
             crate::plugin_embedding::execute(runtime, &plugin, &operation, args).await
         }
@@ -1896,6 +1898,7 @@ mod tests {
         assert!(allowed("plugin-f", "locale.get"));
         assert!(allowed("plugin-g", "embedding.status"));
         assert!(allowed("plugin-g", "embedding.embed"));
+        assert!(allowed("plugin-g", "runtime.plugin_contract"));
         assert!(!allowed("plugin-d", "filesystem.read"));
     }
 

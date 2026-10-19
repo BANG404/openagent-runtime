@@ -180,13 +180,12 @@ pub(super) fn release_supports_plugin_protocol(release: &GitHubLatestRelease) ->
     let Ok(value) = serde_json::from_str::<Value>(metadata) else {
         return false;
     };
-    value
-        .get("plugin_protocol")
-        .cloned()
-        .and_then(|range| {
-            serde_json::from_value::<crate::plugin_compatibility::PluginProtocolRange>(range).ok()
-        })
-        .is_some_and(|range| range.accepts(openagent_protocol::PLUGIN_PROTOCOL_VERSION))
+    let declaration = serde_json::json!({"extensions":{"openagent":{"compatibility":{
+        "plugin_protocol": value.get("plugin_protocol"),
+        "features": value.get("features").cloned().unwrap_or_else(|| serde_json::json!([]))
+    }}}});
+    crate::plugin_compatibility::declared_compatibility(&declaration)
+        .is_ok_and(|compatibility| compatibility.check().is_ok())
 }
 
 pub(super) fn github_repository_path(repository: &str) -> Option<String> {

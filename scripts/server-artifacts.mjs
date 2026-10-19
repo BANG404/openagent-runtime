@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateRuntimeIdentity } from "./runtime-version.mjs";
 
 export const SERVER_ARTIFACTS = {
   "linux-x64": "openagent-server-linux-x64",
@@ -12,9 +13,17 @@ export const SERVER_ARTIFACTS = {
 
 export async function createServerManifest({ artifactsDirectory, version, protocolVersion, sdkSha }) {
   const artifacts = {};
+  let pluginContract;
   for (const [target, file] of Object.entries(SERVER_ARTIFACTS)) {
     const path = join(artifactsDirectory, file);
     const bytes = await readFile(path);
+    const identity = JSON.parse(await readFile(`${path}.version.json`, "utf8"));
+    validateRuntimeIdentity(identity, version.split("+")[0]);
+    if (identity.sdk_protocol !== protocolVersion) throw new Error("Runtime binary protocol differs from release manifest");
+    if (pluginContract && JSON.stringify(pluginContract) !== JSON.stringify(identity.plugin_contract)) {
+      throw new Error("Platform Runtime binaries disagree on the plugin contract");
+    }
+    pluginContract = identity.plugin_contract;
     artifacts[target] = {
       file: basename(file),
       sha256: createHash("sha256").update(bytes).digest("hex"),
@@ -26,6 +35,7 @@ export async function createServerManifest({ artifactsDirectory, version, protoc
     version,
     ...(sdkSha ? { sdk_sha: sdkSha } : {}),
     protocol: { min: protocolVersion, max: protocolVersion },
+    plugin_contract: pluginContract,
     artifacts,
   };
 }

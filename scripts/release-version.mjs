@@ -37,10 +37,14 @@ function git(args) {
 export function createSdkReleasePlan(sha) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("SDK SHA must be a full lowercase commit SHA");
   git(["rev-parse", "--verify", `${sha}^{commit}`]);
+  const manifest = git(["show", `${sha}:Cargo.toml`]);
+  const version = manifest.match(/\[workspace\.package\]\s*\r?\nversion = "(\d+\.\d+\.\d+)"/)?.[1];
+  if (!version) throw new Error("Runtime workspace must declare its release version");
   const exactTag = git(["tag", "--points-at", sha, "--list", "sdk-v*", "--sort=-version:refname"])
     .split(/\r?\n/)
     .find(Boolean);
   if (exactTag) {
+    if (exactTag !== `sdk-v${version}`) throw new Error("Runtime source version disagrees with its release tag");
     return { releaseRequired: false, tag: exactTag, version: exactTag.slice(5), releaseSha: sha };
   }
 
@@ -55,7 +59,11 @@ export function createSdkReleasePlan(sha) {
   if (bump === "none") {
     return { releaseRequired: false, tag: baseTag, version: baseTag.slice(5), releaseSha };
   }
-  const version = bumpSdkVersion(baseTag, bump);
+  const minimum = bumpSdkVersion(baseTag, bump);
+  const declared = parseSdkVersion(`sdk-v${version}`);
+  const required = parseSdkVersion(`sdk-v${minimum}`);
+  const precedence = declared.reduce((result, part, index) => result || Math.sign(part - required[index]), 0);
+  if (precedence < 0) throw new Error(`Runtime workspace version ${version} must be at least ${minimum} for ${bump} changes`);
   return { releaseRequired: true, tag: `sdk-v${version}`, version, releaseSha: sha, baseTag, bump };
 }
 

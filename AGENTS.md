@@ -77,7 +77,7 @@ touches the host application's transcript UI, read the host repository's
 - The public host's `sdk/typescript/` owns the behavior-free typed client and
   browser/Tauri transports. Update that source and its callers alongside private
   wire-contract changes. Never copy private execution, prompts, provider payloads,
-  persistence, or diagnostics into it. Runtime releases stamp Rust metadata only;
+  persistence, or diagnostics into it. Runtime releases inherit the declared workspace package version;
   public SDK validation and distribution use the host checkout.
 - Public-host builds use verified Runtime binaries and never link private SDK
   Rust crates or require their source. Explicit authorized source development
@@ -92,6 +92,8 @@ touches the host application's transcript UI, read the host repository's
 - Plugin update checks and activation share the static release-feed resolver;
   read [plugin release index](docs/plugin-release-index.md) for source routing,
   cache freshness, stale handling and verification.
+  Runtime/plugin contract admission and recoverable candidate replacement follow
+  [plugin compatibility](docs/plugin-runtime-compatibility.md).
 - The server evaluates public App's signed compatibility policy before bootstrap
   inspection, transition application and ordinary startup. Follow
   [product compatibility admission](docs/compatibility-policy.md); execution
@@ -207,11 +209,13 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 - This private repository uses direct, focused pushes to `main`; it does not use
   pull requests or run CI for ordinary `main` updates. Local verification is the
   authoring gate, so run the affected commands above before each push.
-- Host-driven SDK releases calculate the next independent SDK SemVer from
-  Conventional Commits after the newest ancestor `sdk-v*` tag, then tag the
-  exact immutable gitlink commit without creating a version-only source commit.
-  Release jobs stamp package metadata in their build worktrees; a SHA with no
-  release-worthy SDK commits reuses its newest ancestor release. SDK release
+- Host-driven SDK releases use `[workspace.package].version` as the independent
+  Runtime SemVer, inherited by the engine and server. Conventional Commits after
+  the newest ancestor `sdk-v*` tag enforce the minimum required bump; authors
+  update source version and lockfile before qualification. Release tags must
+  equal that declared version. Publication reuses qualified binaries, verifies
+  their `--version-json` identity and never stamps versions after compilation.
+  A commit with no release-worthy changes reuses its newest ancestor release. SDK release
   tags, nightly schedules, and manual dispatches with `full` selected send the
   immutable SDK commit to the host repository's trusted `sdk-ci.yml`
   workflow with every capability and the full cross-platform tier selected.

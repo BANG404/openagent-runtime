@@ -79,7 +79,7 @@ pub(super) fn load_one(root: &Path, data_root: &Path) -> LoadedAgentPlugin {
         Ok(manifest) => manifest,
         Err(error) => return invalid_summary(&root, error),
     };
-    if let Err(error) = crate::plugin_compatibility::check(manifest.plugin_protocol) {
+    if let Err(error) = manifest.compatibility.check() {
         let mut invalid = invalid_summary(&root, error);
         // Keep update provenance so an incompatible package can be repaired.
         invalid.summary.id = manifest.name.clone();

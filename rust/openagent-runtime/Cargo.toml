@@ -1,6 +1,6 @@
 [package]
 name = "openagent-runtime"
-version = "0.1.1"
+version.workspace = true
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Embeddable OpenAgent execution engine and runtime services"

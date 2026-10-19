@@ -137,8 +137,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SDK_RELEASE_TAG }}
-      - name: Stamp release artifact versions
-        run: node scripts/release.mjs --set "${SDK_RELEASE_TAG#sdk-v}"
       - run: node scripts/release.mjs --verify-tag "$SDK_RELEASE_TAG"
 
   github-release:

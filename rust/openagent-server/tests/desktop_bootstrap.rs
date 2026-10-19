@@ -22,6 +22,7 @@ fn isolated_command(root: &Path, workspace: &Path) -> Command {
         )
         .env("OPENAGENT_POLICY_SHELL_VERSION", "1.0.0")
         .env("OPENAGENT_POLICY_OPERATION", "startup")
+        .env("OPENAGENT_RUNTIME_PLUGIN_UPDATE_PROTOCOL", "1")
         .env_remove("OPENAGENT_POLICY_PREVIOUS_RUNTIME")
         .arg("--openagent-workspace")
         .arg(workspace);
@@ -33,6 +34,73 @@ fn bootstrap(root: &Path, workspace: &Path, operation: &str) -> Output {
         .args(["--desktop-bootstrap", operation])
         .output()
         .unwrap()
+}
+
+#[test]
+fn binary_identity_is_versioned_and_does_not_initialize_user_data() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("unused-home");
+    let output = Command::new(env!("CARGO_BIN_EXE_openagent-server"))
+        .env("OPENAGENT_HOME", &home)
+        .arg("--version-json")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(identity["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(identity["plugin_contract"]["plugin_protocol"], 1);
+    assert!(identity["plugin_contract"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| feature == "configuration-v1"));
+    assert!(!home.exists());
+}
+
+#[test]
+fn online_plugin_conflicts_and_older_shells_are_gated_without_package_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let server = PolicyServer::start();
+    let package = root.path().join("plugins/future");
+    fs::create_dir_all(&package).unwrap();
+    let bytes = serde_json::json!({"name":"future","version":"1.0.0",
+        "extensions":{"openagent":{"compatibility":{
+            "plugin_protocol":{"min":1,"max":1},"features":["future-api-v99"]}}}})
+    .to_string();
+    fs::write(package.join("plugin.json"), &bytes).unwrap();
+    for (lifecycle, expected) in [
+        (Some("1"), "plugins_incompatible"),
+        (None, "restart_required"),
+    ] {
+        let mut command = isolated_command(root.path(), workspace.path());
+        command
+            .env("OPENAGENT_POLICY_TEST_URL", &server.url)
+            .env("OPENAGENT_POLICY_OPERATION", "online_activation")
+            .env("OPENAGENT_POLICY_PREVIOUS_RUNTIME", "1.5.0");
+        if let Some(version) = lifecycle {
+            command.env("OPENAGENT_RUNTIME_PLUGIN_UPDATE_PROTOCOL", version);
+        } else {
+            command.env_remove("OPENAGENT_RUNTIME_PLUGIN_UPDATE_PROTOCOL");
+        }
+        let output = command
+            .args(["--desktop-bootstrap", "inspect"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let inspection: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(inspection["status"], expected);
+        assert_eq!(inspection["plugin_conflicts"][0]["id"], "future");
+        assert_eq!(
+            fs::read_to_string(package.join("plugin.json")).unwrap(),
+            bytes
+        );
+        assert!(!root.path().join("plugin-data/future").exists());
+    }
 }
 
 struct PolicyServer {

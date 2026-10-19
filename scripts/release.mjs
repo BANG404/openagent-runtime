@@ -11,10 +11,14 @@ function requestedValue(flag) {
 }
 
 async function versions() {
+  const workspace = await readFile("Cargo.toml", "utf8");
+  const workspaceVersion = workspace.match(/\[workspace\.package\]\s*\r?\nversion = "([^"]+)"/)?.[1];
   const cargo = await Promise.all(
     manifests.map(async (path) => {
       const content = await readFile(path, "utf8");
-      const version = content.match(/^version = "([^"]+)"/m)?.[1];
+      const version = /^version\.workspace = true$/m.test(content)
+        ? workspaceVersion
+        : content.match(/^version = "([^"]+)"/m)?.[1];
       if (!version) throw new Error(`Missing package version in ${path}`);
       return [path, version];
     }),
@@ -29,9 +33,14 @@ async function verifyProtocolVersion() {
 const setVersion = requestedValue("--set");
 if (setVersion) {
   if (!versionPattern.test(setVersion)) throw new Error(`Invalid SemVer: ${setVersion}`);
+  const workspace = await readFile("Cargo.toml", "utf8");
+  if (!/\[workspace\.package\]\s*\r?\nversion = "[^"]+"/.test(workspace)) {
+    throw new Error("Missing Runtime workspace version");
+  }
+  await writeFile("Cargo.toml", workspace.replace(/(\[workspace\.package\]\s*\r?\nversion = ")[^"]+"/, (_, prefix) => `${prefix}${setVersion}"`));
   for (const path of manifests) {
     const content = await readFile(path, "utf8");
-    await writeFile(path, content.replace(/^version = "[^"]+"/m, `version = "${setVersion}"`));
+    if (!/^version\.workspace = true$/m.test(content)) throw new Error(`Package ${path} must inherit the Runtime workspace version`);
   }
   const lockPath = "Cargo.lock";
   let lock = await readFile(lockPath, "utf8");

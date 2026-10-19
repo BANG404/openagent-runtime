@@ -18,6 +18,18 @@ fn release_metadata_and_automation_tags_preserve_compatibility_and_semver() {
             "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":2,\"max\":3}} -->",
             false,
         ),
+        (
+            "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":1,\"max\":1},\"features\":[\"configuration-v1\"]} -->",
+            true,
+        ),
+        (
+            "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":1,\"max\":1},\"features\":[\"configuration-v2\"]} -->",
+            false,
+        ),
+        (
+            "<!-- openagent-plugin {\"plugin_protocol\":{\"min\":1,\"max\":1},\"features\":null} -->",
+            false,
+        ),
         ("<!-- openagent-plugin {} -->", false),
         ("<!-- openagent-plugin broken", false),
     ] {

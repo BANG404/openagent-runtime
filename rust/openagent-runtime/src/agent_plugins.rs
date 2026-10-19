@@ -534,7 +534,7 @@ struct Manifest {
     conversation_observations: Option<observations::ConversationObservations>,
     model_observations: Option<observations::ConversationObservations>,
     ui_components: Vec<crate::conversation_ui::ConversationUiComponent>,
-    plugin_protocol: Option<crate::plugin_compatibility::PluginProtocolRange>,
+    compatibility: crate::plugin_compatibility::PluginCompatibility,
     mcp_tool_mode: McpToolMode,
     mcp_tool_modes: BTreeMap<String, McpToolMode>,
     i18n: Option<crate::plugin_i18n::AgentPluginI18n>,
@@ -769,6 +769,7 @@ mod release_install;
 pub(crate) use release_install::{install_repository_plugin, is_release_repository};
 mod releases;
 use releases::*;
+pub mod runtime_update;
 mod updates;
 #[cfg(test)]
 use updates::*;

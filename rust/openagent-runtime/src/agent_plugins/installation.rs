@@ -15,6 +15,15 @@ pub(super) fn plugin_transaction_lock(packages_root: &Path) -> Result<std::fs::F
 /// Shared across installers and processes; only orphan recovery is exclusive.
 /// Dropping the file releases the OS lock, including after a crash.
 pub(super) fn active_plugin_transaction(packages_root: &Path) -> Result<std::fs::File, String> {
+    let home = packages_root
+        .parent()
+        .ok_or("Plugin directory has no application root")?;
+    if runtime_update::pending(&AgentPluginRoots::under(home))? {
+        return Err(
+            "A Runtime/plugin update is pending; finish or recover it before changing plugins"
+                .into(),
+        );
+    }
     let lock = plugin_transaction_lock(packages_root)?;
     FileExt::lock_shared(&lock)
         .map_err(|error| format!("failed to lock plugin transaction: {error}"))?;

@@ -462,8 +462,8 @@ pub(crate) async fn activate_plugin_update(
         } else {
             return Err(format!("Agent Plugin '{id}' is no longer installed"));
         };
-        let active = load_one(&destination, &data_root);
-        if active.summary.error.is_some() || active.summary.version != current_version {
+        let active = validate_manifest(&destination)?;
+        if active.name != id || active.version != current_version {
             return Err("installed plugin changed while downloading its update".to_string());
         }
         let staging = packages_root.join(format!(".{id}.{}.updating", uuid::Uuid::new_v4()));
@@ -481,6 +481,9 @@ pub(crate) async fn activate_plugin_update(
                 return Err(
                     "updated plugin manifest name does not match installed plugin".to_string(),
                 );
+            }
+            if validated.summary.repository != active.repository {
+                return Err("updated plugin repository does not match its subscription".into());
             }
             let version = validated.summary.version.as_deref().unwrap_or_default();
             if plugin_release_version(version) != plugin_release_version(&release.tag_name) {

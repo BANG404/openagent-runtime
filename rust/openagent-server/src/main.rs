@@ -167,7 +167,17 @@ async fn start_primary_desktop_services(runtime: Arc<openagent_runtime::state::O
 
 fn main() -> Result<(), String> {
     run_native_process_sandbox_helper_if_requested();
+    if has_argument("--version-json") {
+        return write_json_line(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "sdk_protocol": openagent_protocol::SDK_PROTOCOL_VERSION,
+            "plugin_contract": openagent_runtime::plugin_compatibility::runtime_contract()
+        }));
+    }
     bootstrap::select_product_data_root().map_err(|error| format!("{error:#}"))?;
+    if let Some(command) = argument_value("--runtime-plugin-update") {
+        return run_runtime_plugin_update_command(&command);
+    }
     if let Some(command) = argument_value("--desktop-bootstrap") {
         return run_desktop_bootstrap_command(&command);
     }
@@ -183,6 +193,65 @@ fn write_json_line(value: serde_json::Value) -> Result<(), String> {
     std::io::stdout()
         .flush()
         .map_err(|error| format!("Failed to flush desktop bootstrap response: {error}"))
+}
+
+fn plugin_update_inputs() -> Result<
+    (
+        openagent_runtime::agent_plugins::AgentPluginRoots,
+        std::collections::BTreeMap<String, bool>,
+    ),
+    String,
+> {
+    let config = openagent_runtime::config::load_config().map_err(|e| e.to_string())?;
+    Ok((
+        openagent_runtime::agent_plugins::AgentPluginRoots::under(
+            openagent_runtime::config::config_dir(),
+        ),
+        openagent_runtime::agent_plugins::enabled_plugin_map(&config),
+    ))
+}
+
+fn run_runtime_plugin_update_command(command: &str) -> Result<(), String> {
+    use openagent_runtime::agent_plugins::runtime_update;
+    let (roots, enabled) = plugin_update_inputs()?;
+    let version = env!("CARGO_PKG_VERSION");
+    match command {
+        "prepare" => {
+            let source = std::env::var("OPENAGENT_PREVIOUS_RUNTIME_VERSION")
+                .map_err(|_| "Runtime plugin preparation requires the running source version")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let result = runtime.block_on(async move {
+                let prepare = runtime_update::prepare(roots, enabled, source, version.into());
+                if has_argument("--runtime-plugin-owner-stdin") {
+                    tokio::select! {
+                        result = prepare => result,
+                        _ = wait_for_shutdown_from(
+                            BufReader::new(tokio::io::stdin()), true,
+                            std::future::pending::<Result<(), String>>(),
+                        ) => Err("Desktop owner closed during plugin preparation".into()),
+                    }
+                } else {
+                    prepare.await
+                }
+            });
+            // stdin uses a blocking worker; do not await that read after a
+            // successful preparation while the desktop still holds its pipe.
+            runtime.shutdown_background();
+            result?;
+        }
+        "rollback" => {
+            let _primary = runtime_update::rollback_requires_stopped_runtime(&roots)?
+                .then(acquire_desktop_primary_lock)
+                .transpose()?;
+            runtime_update::rollback(&roots)?;
+        }
+        "commit" => runtime_update::commit(&roots, version)?,
+        _ => return Err("Unknown Runtime/plugin update command".into()),
+    }
+    write_json_line(json!({"schema_version":1,"status":command,"runtime_version":version}))
 }
 
 fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
@@ -220,9 +289,19 @@ fn run_desktop_bootstrap_command(command: &str) -> Result<(), String> {
             }
             let launch = prepare_desktop_external_runtime_launch()
                 .map_err(|error| format!("{error:#}"))?;
+            let (roots, enabled) = plugin_update_inputs()?;
+            let conflicts = if matches!(operation, Operation::OnlineActivation)
+                || openagent_runtime::agent_plugins::runtime_update::pending(&roots)? {
+                openagent_runtime::agent_plugins::runtime_update::inspect(&roots, &enabled, env!("CARGO_PKG_VERSION"))?
+            } else { Vec::new() };
+            let unsupported_update_host = matches!(operation, Operation::OnlineActivation)
+                && std::env::var("OPENAGENT_RUNTIME_PLUGIN_UPDATE_PROTOCOL").as_deref() != Ok("1");
             write_json_line(json!({
                 "schema_version": 1,
-                "status": if policy.restart_required || conversation_upgrade_requires_restart(&launch.openagent_home, &EngineStorage) { "restart_required" } else { "ready" },
+                "status": if unsupported_update_host || policy.restart_required || conversation_upgrade_requires_restart(&launch.openagent_home, &EngineStorage) { "restart_required" } else if matches!(operation, Operation::OnlineActivation) && !conflicts.is_empty() { "plugins_incompatible" } else { "ready" },
+                "restart_reason": unsupported_update_host.then_some("Upgrade the desktop shell to coordinate Runtime/plugin transactions"),
+                "plugin_conflicts": conflicts,
+                "plugin_contract": openagent_runtime::plugin_compatibility::runtime_contract(),
                 "compatibility_policy": policy,
                 "launch": {
                     "openagent_home": launch.openagent_home,
@@ -279,7 +358,40 @@ async fn run() -> Result<(), String> {
     let _desktop_primary_lock = primary_desktop_services
         .then(acquire_desktop_primary_lock)
         .transpose()?;
-    if primary_desktop_services && !cfg!(debug_assertions) {
+    let (plugin_roots, plugin_enabled) = plugin_update_inputs()?;
+    let startup_roots = plugin_roots.clone();
+    let _plugin_process_lease = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        if primary_desktop_services {
+            openagent_runtime::agent_plugins::runtime_update::activate_on_startup(
+                &startup_roots,
+                &plugin_enabled,
+                env!("CARGO_PKG_VERSION"),
+            )?;
+        }
+        let lease =
+            openagent_runtime::agent_plugins::runtime_update::process_lease(&startup_roots)?;
+        if openagent_runtime::agent_plugins::runtime_update::pending(&startup_roots)? {
+            let plugin_conflicts = openagent_runtime::agent_plugins::runtime_update::conflicts(
+                &openagent_runtime::agent_plugins::runtime_update::inventory(
+                    &startup_roots,
+                    &plugin_enabled,
+                )?,
+            );
+            if !plugin_conflicts.is_empty() {
+                return Err(format!(
+                    "Runtime startup would disable enabled plugins: {}",
+                    serde_json::to_string(&plugin_conflicts).map_err(|e| e.to_string())?
+                ));
+            }
+        }
+        Ok(lease)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if primary_desktop_services
+        && !cfg!(debug_assertions)
+        && !openagent_runtime::agent_plugins::runtime_update::pending(&plugin_roots)?
+    {
         if let Err(error) =
             plugin_updates::synchronize_plugins_for_runtime(env!("CARGO_PKG_VERSION")).await
         {
