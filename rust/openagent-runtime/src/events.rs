@@ -68,8 +68,44 @@ impl RuntimeEventEmitter {
     pub fn emit<T: Serialize>(&self, name: &str, payload: T) -> Result<(), EventSinkError> {
         let payload = serde_json::to_value(payload)
             .map_err(|error| EventSinkError::new(format!("failed to serialize {name}: {error}")))?;
+        #[cfg(debug_assertions)]
+        validate_public_event(name, &payload)?;
         self.sink.emit(RuntimeEvent::new(name, payload))
     }
+}
+
+/// Debug/test producers are checked against the same public envelopes used by
+/// generated clients. Release streaming avoids cloning and decoding each chunk.
+#[cfg(debug_assertions)]
+fn validate_public_event(name: &str, payload: &Value) -> Result<(), EventSinkError> {
+    type WireEvent =
+        openagent_protocol::OpenAgentWireEvent<Value, Value, Value, Value, Value, Value, Value>;
+    let wire_name = match name {
+        "chat-input-consumed" => "chat.input_consumed",
+        "chat-input-queue-changed" => "chat.input_queue_changed",
+        "agent-plugin-install-progress" => "plugin.install_progress",
+        "chat-run-started" => "chat.run_started",
+        "chat-response-started" => "chat.response_started",
+        "chat-model-usage" => "chat.model_usage",
+        "chat-memory-retrieval" => "chat.memory_retrieval",
+        "chat-chunk" => "chat.chunk",
+        "chat-thinking-chunk" => "chat.thinking_chunk",
+        "chat-tool-call" => "chat.tool_call",
+        "chat-tool-result" => "chat.tool_result",
+        "chat-file-change" => "chat.file_change",
+        "chat-checkpoint" => "chat.checkpoint",
+        "chat-retry" => "chat.retry",
+        "context-compaction-progress" => "chat.compaction_progress",
+        "chat-done" => "chat.done",
+        "chat-follow-up-suggestions" => "chat.follow_up_suggestions",
+        "new-conversation-suggestions-updated" => "conversation.new_suggestions",
+        "chat-interrupted" => "chat.interrupted",
+        "chat-cancelled" => "chat.cancelled",
+        _ => return Ok(()),
+    };
+    serde_json::from_value::<WireEvent>(serde_json::json!({"name": wire_name, "payload": payload}))
+        .map(|_| ())
+        .map_err(|error| EventSinkError::new(format!("invalid public event {name}: {error}")))
 }
 
 /// In-process event transport for embedders and transport adapters.
@@ -146,6 +182,25 @@ mod tests {
         let bus = RuntimeEventBus::new(1);
         bus.emitter()
             .emit("chat-done", json!({ "conv_id": "conversation-1" }))
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn rejects_producer_drift_in_public_fields_and_stages() {
+        let emitter = RuntimeEventBus::new(1).emitter();
+        assert!(emitter
+            .emit("chat-chunk", json!({"text": "missing identity"}))
+            .is_err());
+        assert!(emitter
+            .emit(
+                "chat-memory-retrieval",
+                json!({"conv_id": "one", "stage": "invented"})
+            )
+            .is_err());
+        // Package-owned extension events retain their own schemas.
+        emitter
+            .emit("package-custom-event", json!({"extension": true}))
             .unwrap();
     }
 }

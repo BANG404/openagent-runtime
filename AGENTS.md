@@ -210,7 +210,8 @@ cargo check --manifest-path src-tauri/Cargo.toml --all-targets
   pull requests or run CI for ordinary `main` updates. Local verification is the
   authoring gate, so run the affected commands above before each push.
 - Host-driven SDK releases use `[workspace.package].version` as the independent
-  Runtime SemVer, inherited by the engine and server. Conventional Commits after
+  Runtime SemVer, inherited by the engine, server and internal benchmark package.
+  Internal `publish = false` packages have no independent release flow. Conventional Commits after
   the newest ancestor `sdk-v*` tag enforce the minimum required bump; authors
   update source version and lockfile before qualification. Release tags must
   equal that declared version. Publication reuses qualified binaries, verifies

@@ -71,26 +71,7 @@ pub(super) async fn compact_completed_response(
     Ok((true, false, None))
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct ChatRunStartedEvent {
-    pub conv_id: String,
-    pub message: String,
-    pub msg_id: String,
-    pub asst_msg_id: String,
-    pub workspace: String,
-    pub title: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub pinned: bool,
-    pub parent_conv_id: Option<String>,
-    pub compacted_from_conv_id: Option<String>,
-    pub flow_kind: Option<String>,
-    pub flow_status: Option<String>,
-    pub role_id: Option<String>,
-    pub source: &'static str,
-    pub is_new: bool,
-    pub user_visible: bool,
-}
+pub(crate) use openagent_protocol::ChatRunStartedEvent;
 
 /// Announce a turn that was started outside the desktop composer.
 ///
@@ -139,7 +120,7 @@ pub(crate) async fn emit_chat_run_started(
                 flow_kind: conversation.flow_kind,
                 flow_status: conversation.flow_status,
                 role_id: conversation.role_id,
-                source,
+                source: source.to_string(),
                 is_new,
                 user_visible: source != "condition_hook",
             },

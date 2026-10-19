@@ -817,6 +817,11 @@ pub(crate) async fn run_chat_case(
         };
         let submission_outcome = match submission {
             Ok(SubmissionOutcome::RunCompleted) => "run_completed",
+            Ok(SubmissionOutcome::RunAccepted) => {
+                anyhow::bail!(
+                    "direct Runtime submission unexpectedly returned transport acceptance"
+                )
+            }
             Ok(SubmissionOutcome::ImmediateCommand { .. }) => "immediate_command",
             Err(error) if turn.cancel_after_ms.is_some() => {
                 *event_counts

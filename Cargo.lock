@@ -6481,8 +6481,8 @@ dependencies = [
 
 [[package]]
 name = "openagent-app"
-version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=54155fddc03cf3da9becac23238fd6062fa0b197#54155fddc03cf3da9becac23238fd6062fa0b197"
+version = "0.1.1"
+source = "git+https://github.com/BANG404/openagent.git?rev=84fde8ccd2d43a1c6abad2cbfcf7536887906c52#84fde8ccd2d43a1c6abad2cbfcf7536887906c52"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6505,7 +6505,7 @@ dependencies = [
 
 [[package]]
 name = "openagent-benchmark"
-version = "0.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6521,8 +6521,8 @@ dependencies = [
 
 [[package]]
 name = "openagent-config"
-version = "0.1.0"
-source = "git+https://github.com/BANG404/openagent.git?rev=54155fddc03cf3da9becac23238fd6062fa0b197#54155fddc03cf3da9becac23238fd6062fa0b197"
+version = "0.1.1"
+source = "git+https://github.com/BANG404/openagent.git?rev=84fde8ccd2d43a1c6abad2cbfcf7536887906c52#84fde8ccd2d43a1c6abad2cbfcf7536887906c52"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -6538,7 +6538,7 @@ dependencies = [
 [[package]]
 name = "openagent-protocol"
 version = "0.1.1"
-source = "git+https://github.com/BANG404/openagent.git?rev=54155fddc03cf3da9becac23238fd6062fa0b197#54155fddc03cf3da9becac23238fd6062fa0b197"
+source = "git+https://github.com/BANG404/openagent.git?rev=84fde8ccd2d43a1c6abad2cbfcf7536887906c52#84fde8ccd2d43a1c6abad2cbfcf7536887906c52"
 dependencies = [
  "serde",
  "serde_json",
@@ -6546,7 +6546,7 @@ dependencies = [
 
 [[package]]
 name = "openagent-runtime"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6620,7 +6620,7 @@ dependencies = [
 
 [[package]]
 name = "openagent-server"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10573,7 +10573,7 @@ version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8464ec13c3691491391d9fce00f6416c9a48e46972f72d7865688be2080192c9"
 dependencies = [
- "rand 0.10.2",
+ "rand 0.9.5",
 ]
 
 [[package]]

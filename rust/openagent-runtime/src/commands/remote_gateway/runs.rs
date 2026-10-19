@@ -178,7 +178,10 @@ pub(super) async fn submit_run(
     )
     .await
     .map_err(GatewayError::bad_request)?;
-    let body = outcome.unwrap_or_else(|| serde_json::json!({ "type": "run_accepted" }));
+    let body = outcome.unwrap_or_else(|| {
+        serde_json::to_value(openagent_protocol::SubmissionOutcome::RunAccepted)
+            .expect("submission outcome is serializable")
+    });
     Ok((StatusCode::OK, Json(body)).into_response())
 }
 

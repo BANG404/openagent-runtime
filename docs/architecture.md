@@ -302,12 +302,20 @@ is closed in source and each Rust match arm deserializes named arguments into th
 existing runtime command types. It must never become an arbitrary command name,
 path, method, or untyped value dispatcher.
 
-The desktop adapter additionally exposes an explicit local-capability bridge
-through `invokeLocal`, `listenLocal`, and `emitLocal`. It is used for operating
-system integration and development-only surfaces such as windows, updater
-actions, tray control, locale plugins, and Inspector commands.
-HTTP transports reject these calls instead of silently emulating privileged
-desktop access.
+The public Client SDK's generic client exposes typed Runtime operations and
+subscriptions. OS integration, windows, installation, updater, tray and local
+events use the separate `tauriClient` entry, with an optional Tauri dependency.
+Runtime absence never selects an embedded execution path. Native status reports
+starting, ready or unavailable independently of the ordinary HTTP proxy.
+
+Public `openagent-protocol` declarations generate the shared TypeScript request,
+queue, resource and event envelope types. Runtime producers reuse public payloads
+such as `ChatRunStartedEvent` and `SubmissionOutcome` rather than copying their
+fields or transport acceptance tags. Domain projections remain generic at the
+public boundary; execution and stored checkpoint representations stay private.
+Debug/test event emitters validate known public envelopes against that schema,
+so malformed fields or stages fail producer tests. Release streaming retains its
+ordinary serialization cost. Package-owned event schemas remain independent.
 
 ## Runtime invariants
 
