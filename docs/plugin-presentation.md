@@ -44,6 +44,13 @@ colors take precedence over native material independently of this switch.
 `config::appearance` covers additive defaults, normalization, round-trip and
 malformed input; settings tests cover the service-preserving classification.
 
+`theme_overrides.style_contrast` is an optional 0–100 integer in the same
+version 1 configuration. The pinned public config crate normalizes and persists
+it, including explicit zero; missing values let clients use their default 60.
+Runtime forwards the field unchanged through ordinary settings snapshots and
+appearance-only saves without refreshing live services. Clients own the final
+interaction-fill transformation; package theme tokens remain source data.
+
 ## Package fonts
 
 Theme-v1 optionally carries `fonts` descriptors (family, package-relative entry,
