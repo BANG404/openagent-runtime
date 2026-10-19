@@ -10,9 +10,9 @@ resolver = "2"
 version = "4.1.0"
 
 [workspace.dependencies]
-openagent-protocol = { git = "https://github.com/BANG404/openagent.git", rev = "1be50776f0e81804bc9c89a3c6b9af3b329be840" }
-openagent-app = { git = "https://github.com/BANG404/openagent.git", rev = "1be50776f0e81804bc9c89a3c6b9af3b329be840" }
-openagent-config = { git = "https://github.com/BANG404/openagent.git", rev = "1be50776f0e81804bc9c89a3c6b9af3b329be840" }
+openagent-protocol = { git = "https://github.com/BANG404/openagent.git", rev = "54155fddc03cf3da9becac23238fd6062fa0b197" }
+openagent-app = { git = "https://github.com/BANG404/openagent.git", rev = "54155fddc03cf3da9becac23238fd6062fa0b197" }
+openagent-config = { git = "https://github.com/BANG404/openagent.git", rev = "54155fddc03cf3da9becac23238fd6062fa0b197" }
 
 [profile.release]
 opt-level = "s"

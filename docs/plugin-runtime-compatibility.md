@@ -5,6 +5,8 @@ inherit it. Qualified binaries expose it with `--version-json`, together with
 the SDK transport protocol and plugin contract. Publication compares the
 source, tag and binary identities. Hashes identify source/artifact integrity,
 never plugin compatibility.
+The pinned public App startup policy records successful synchronization by
+Runtime release version and plugin protocol, without executable fingerprints.
 
 Plugin releases keep independent package versions. Admission uses the integer
 `plugin_protocol` range and every required `features` name. Missing historical
