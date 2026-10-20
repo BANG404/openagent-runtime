@@ -36,6 +36,7 @@ pub fn load_tool_metadata_from_result(text: &str) -> Option<crate::checkpoint::T
                 })
                 .collect(),
         }),
+        ..Default::default()
     })
 }
 

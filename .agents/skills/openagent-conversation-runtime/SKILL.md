@@ -1026,6 +1026,13 @@ SQL and checkpoint payload versions.
 
 ## Diagram output
 
+Completed MCP Apps invocations, including the fetched resource and sanitized
+result envelope, persist in `ToolResultMeta.mcp_ui` beside the paired result.
+Terminal checkpoint refresh and history restore project that same presentation;
+provider history includes only tool result content, never UI resources or metadata.
+The optional field defaults to absent for older checkpoints; no resource is
+invented or fetched while restoring a legacy result.
+
 Default Mermaid diagrams are reply-text AGUI `Mermaid(source: ..., title?: ...)`
 components. Main and subagent registries do not register `render_mermaid` and do
 not wait for frontend validation or create diagram interrupts. The optional

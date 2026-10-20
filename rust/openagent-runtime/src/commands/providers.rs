@@ -956,6 +956,7 @@ macro_rules! stream_chat_agent_tracked {
                             if let Some(result) = ui.tool_result.as_mut().and_then(serde_json::Value::as_object_mut) {
                                 result.insert("content".into(), serde_json::Value::Array(ui.content.clone()));
                             }
+                            meta.get_or_insert_with(crate::checkpoint::ToolResultMeta::default).mcp_ui = Some(ui.clone());
                         }
                         // A call the turn could not dispatch never reached the
                         // tool-call item above, so record its assistant ToolUse

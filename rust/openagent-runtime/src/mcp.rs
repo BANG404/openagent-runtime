@@ -77,7 +77,7 @@ pub struct McpProbeOutcome {
 const MCP_UI_MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Metadata needed to associate a model tool call with an MCP Apps resource.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpUiToolDescriptor {
     pub server_id: String,
     pub tool_name: String,
@@ -88,7 +88,7 @@ pub struct McpUiToolDescriptor {
 
 /// A fetched MCP Apps HTML resource. The raw metadata is retained so the host
 /// can enforce CSP and permission policy without interpreting server HTML.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpUiResource {
     pub uri: String,
     pub mime_type: String,
@@ -97,7 +97,7 @@ pub struct McpUiResource {
     pub meta: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpUiInvocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,

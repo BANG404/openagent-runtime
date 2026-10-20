@@ -1168,6 +1168,10 @@ pub struct ToolResultMeta {
     /// hydrated only for execution; persistence and product IPC contain refs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_attachments: Vec<ToolImageAttachment>,
+    /// Completed MCP Apps presentation, retained for terminal reconciliation
+    /// and history restore. Never included in provider-facing tool content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_ui: Option<crate::mcp::McpUiInvocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2625,6 +2629,73 @@ mod checkpoint_message_tests {
     }
 
     #[test]
+    fn mcp_ui_survives_checkpoint_without_entering_provider_history() {
+        let ui: crate::mcp::McpUiInvocation = serde_json::from_value(serde_json::json!({
+            "descriptor": {"server_id":"mermaid", "tool_name":"render_mermaid",
+                "resource_uri":"ui://mermaid/app", "visibility":["model"], "meta":null},
+            "resource": {"uri":"ui://mermaid/app", "mime_type":"text/html;profile=mcp-app",
+                "text":"<html>PRIVATE_UI_RESOURCE</html>", "blob":null, "meta":null},
+            "arguments":{"source":"graph TD; A-->B"},
+            "content":[{"type":"text", "text":"prepared"}],
+            "structured_content":{"source":"graph TD; A-->B"}, "meta":null,
+            "result_meta":{"widget":"PRIVATE_UI_METADATA"}, "is_error":false
+        }))
+        .unwrap();
+        let stored = SerializableMessage::User {
+            content: vec![SerializableContent::ToolResult {
+                tool_use_id: "ui-1".into(),
+                call_id: None,
+                content: vec![ToolResultContent::text("prepared")],
+                meta: Some(ToolResultMeta {
+                    mcp_ui: Some(ui.clone()),
+                    ..Default::default()
+                }),
+            }],
+            tag: None,
+        };
+        let checkpoint = CheckpointMessage::from_provider(stored);
+        let encoded = serde_json::to_vec(&checkpoint).unwrap();
+        let restored: CheckpointMessage = serde_json::from_slice(&encoded).unwrap();
+        let durable = checkpoint_agent_messages(&[restored]);
+        let SerializableMessage::User { content, .. } = &durable[0] else {
+            panic!("expected result")
+        };
+        let SerializableContent::ToolResult {
+            meta: Some(meta), ..
+        } = &content[0]
+        else {
+            panic!("expected metadata")
+        };
+        assert_eq!(meta.mcp_ui.as_ref(), Some(&ui));
+        let call = SerializableMessage::Assistant {
+            provider_state: None,
+            id: None,
+            tag: None,
+            content: vec![SerializableContent::ToolUse {
+                id: "ui-1".into(),
+                call_id: None,
+                name: "render_mermaid".into(),
+                input: serde_json::json!({}),
+                signature: None,
+                additional_params: None,
+            }],
+        };
+        let (_, provider) = materialize_provider_request(vec![call], durable[0].clone()).unwrap();
+        let projected = serde_json::to_string(&provider).unwrap();
+        assert!(projected.contains("prepared"));
+        assert!(!projected.contains("PRIVATE_UI"));
+        assert!(!projected.contains("resource_uri"));
+        for legacy in [
+            serde_json::json!({}),
+            serde_json::json!({"is_error":false,"image_attachments":[]}),
+        ] {
+            let meta: ToolResultMeta = serde_json::from_value(legacy).unwrap();
+            assert_eq!(meta.mcp_ui, None);
+            assert!(serde_json::to_value(meta).unwrap().get("mcp_ui").is_none());
+        }
+    }
+
+    #[test]
     fn load_tool_metadata_survives_checkpoint_and_stays_out_of_provider_messages() {
         let stored = SerializableMessage::User {
             content: vec![SerializableContent::ToolResult {
@@ -2642,6 +2713,7 @@ mod checkpoint_message_tests {
                             tools: vec!["search".into()],
                         }],
                     }),
+                    ..Default::default()
                 }),
             }],
             tag: None,
