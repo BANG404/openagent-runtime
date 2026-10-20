@@ -50,18 +50,6 @@ pub(super) async fn submit_remote_interrupt_response(
 ) -> Result<StatusCode, GatewayError> {
     authorize_write(&state, &headers).await?;
     let (workspace, _, _) = conversation_route(&state, &conv_id).await?;
-    let snapshot = load_conversation_state(state.runtime.state(), &conv_id).await;
-    let durable_interrupt_kind = snapshot
-        .interrupts
-        .iter()
-        .find(|interrupt| interrupt.id == interrupt_id)
-        .map(|interrupt| interrupt.kind.as_str());
-    if durable_interrupt_kind.is_some_and(|kind| kind != "render_mermaid") {
-        return Err(GatewayError::bad_request(
-            "Direct interrupt responses are limited to frontend-assisted tools",
-        ));
-    }
-    let durable_interrupt = durable_interrupt_kind == Some("render_mermaid");
     let live_interrupt = state
         .runtime
         .state()
@@ -70,7 +58,7 @@ pub(super) async fn submit_remote_interrupt_response(
         .await
         .get(&interrupt_id)
         .is_some_and(|pending| pending.conv_id == conv_id);
-    if !durable_interrupt && !live_interrupt {
+    if !live_interrupt {
         return Err(GatewayError::bad_request(
             "Interrupt is stale or already resolved",
         ));
@@ -92,7 +80,6 @@ pub(super) async fn submit_remote_interrupt_response(
 
 pub(super) fn remote_interrupts(snapshot: &CheckpointData) -> Vec<RemoteInterrupt> {
     let accepts_user_response = snapshot.phase == Some(CheckpointPhase::Interrupted);
-    let accepts_frontend_tool_response = snapshot.phase == Some(CheckpointPhase::BeforeCompletion);
     let resolved = snapshot
         .messages
         .iter()
@@ -116,9 +103,7 @@ pub(super) fn remote_interrupts(snapshot: &CheckpointData) -> Vec<RemoteInterrup
             if resolved.contains(id.as_str()) {
                 return None;
             }
-            if !accepts_user_response
-                && !(accepts_frontend_tool_response && name == "render_mermaid")
-            {
+            if !accepts_user_response {
                 return None;
             }
             let (kind, fields) = if name == "ask_user" {
@@ -126,8 +111,6 @@ pub(super) fn remote_interrupts(snapshot: &CheckpointData) -> Vec<RemoteInterrup
                     .map(|args| args.fields)
                     .unwrap_or_default();
                 ("ask_user", fields)
-            } else if name == "render_mermaid" {
-                ("render_mermaid", Vec::new())
             } else {
                 ("tool_approval", Vec::new())
             };
@@ -156,10 +139,6 @@ pub(super) fn validate_interrupt_value(
                 "Approval requires values.approved boolean",
             ));
         }
-    } else if interrupt.kind == "render_mermaid" {
-        // Frontend-rendered Mermaid returns the renderer's structured payload,
-        // not an ask_user answer envelope.
-        return Ok(());
     } else if !value
         .get("cancelled")
         .and_then(serde_json::Value::as_bool)

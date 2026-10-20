@@ -305,7 +305,7 @@ Terminal startup, environment refresh, overrides and approval identity follow
 - Add the optional `execution_timeout_secs` argument to every composed Agent
   tool except terminal and interrupt tools. Default it to 60 seconds, reject
   values outside 1 through 600 seconds, remove it before dispatch, and bound the
-  underlying tool future. `ask_user` and `render_mermaid` are interrupt tools;
+  underlying tool future. `ask_user` is an interrupt tool;
   every `terminal_*` tool keeps its own execution and waiting contract. Apply
   the same composition to primary, resumed, MCP, and delegated-role registries.
 - Only external MCP/plugin tool proxies inject the reserved `_openagent`
@@ -1023,3 +1023,12 @@ warnings/errors.
 For persistence changes, include fixtures for every supported legacy schema,
 fresh creation, migration rollback, backup creation, and rejection of future
 SQL and checkpoint payload versions.
+
+## Diagram output
+
+Default Mermaid diagrams are reply-text AGUI `Mermaid(source: ..., title?: ...)`
+components. Main and subagent registries do not register `render_mermaid` and do
+not wait for frontend validation or create diagram interrupts. The optional
+Mermaid package owns its ordinary MCP tool and MCP Apps resource; its calls use
+the same approval and execution policy as other package tools. Full and compact
+English/Chinese prompts must teach the same AGUI contract.

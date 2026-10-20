@@ -538,61 +538,6 @@ impl RuntimeTool for AskUserTool {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RenderMermaidArgs {
-    #[serde(default)]
-    title: Option<String>,
-    source: String,
-}
-
-struct RenderMermaidTool {
-    state: Arc<BenchmarkState>,
-}
-
-impl RuntimeTool for RenderMermaidTool {
-    const NAME: &'static str = "render_mermaid";
-    type Args = RenderMermaidArgs;
-    type Output = String;
-    type Error = BenchmarkToolError;
-
-    fn description(&self) -> String {
-        "Render a Mermaid diagram directly in chat. Pass complete Mermaid source beginning with a supported declaration such as flowchart or sequenceDiagram.".into()
-    }
-
-    fn parameters(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["source"],
-            "properties": {
-                "title": { "type": "string" },
-                "source": { "type": "string" }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut RuntimeToolContext,
-        args: RenderMermaidArgs,
-    ) -> std::result::Result<String, BenchmarkToolError> {
-        self.state
-            .record_call(Self::NAME, serde_json::to_value(&args).unwrap_or_default())
-            .await;
-        let source = args.source.trim();
-        if !(source.starts_with("flowchart")
-            || source.starts_with("graph")
-            || source.starts_with("sequenceDiagram"))
-        {
-            return Err(BenchmarkToolError(
-                "render_mermaid source needs a supported declaration".into(),
-            ));
-        }
-        Ok(serde_json::json!({"ok": true, "status": "rendered"}).to_string())
-    }
-}
-
 pub(crate) async fn run_chat_case(
     mut config: Config,
     scenario: &ChatScenario,
@@ -666,9 +611,6 @@ pub(crate) async fn run_chat_case(
                 state: state.clone(),
             })
             .tool(AskUserTool {
-                state: state.clone(),
-            })
-            .tool(RenderMermaidTool {
                 state: state.clone(),
             })
             .run();
@@ -946,7 +888,6 @@ pub(crate) async fn run_chat_case(
         "benchmark_write_file",
         "benchmark_unstable",
         "ask_user",
-        "render_mermaid",
     ] {
         benchmark_calls.entry(name.to_string()).or_default();
     }

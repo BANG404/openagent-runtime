@@ -79,13 +79,7 @@ async fn composed_tool_server_stops_a_tool_at_its_selected_timeout() {
 #[tokio::test]
 async fn interrupt_and_terminal_tools_keep_their_own_waiting_contracts() {
     let mut server = ToolServer::new();
-    for name in [
-        "ask_user",
-        "render_mermaid",
-        "exec_command",
-        "write_stdin",
-        "terminal_read",
-    ] {
+    for name in ["ask_user", "exec_command", "write_stdin", "terminal_read"] {
         server = server.dynamic_tool(DynamicTool::new_with_context(
             rig::message::ToolName::new(name).unwrap(),
             name,

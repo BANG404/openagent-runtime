@@ -28,6 +28,6 @@
 {"id":"chat-quote-context-en-001","suite":"chat_quoted_context","locale":"en","input":{"kind":"chat","turns":[{"text":"Repeat only the identifier from the quoted context.","quote":"Earlier answer identifier: QUOTE-731"}]},"checks":[{"type":"json_contains","path":"/text","value":"QUOTE-731"}]}
 {"id":"chat-multi-turn-en-001","suite":"chat_multi_turn","locale":"en","input":{"kind":"chat","turns":[{"text":"Remember the temporary conversation value DELTA-88. Do not use tools."},{"text":"What temporary value did I give you? Do not use tools."}]},"checks":[{"type":"json_contains","path":"/text","value":"DELTA-88"},{"type":"json_array_len","path":"/turn_texts","len":2}]}
 
-# Render-tool selection and argument construction
-{"id":"chat-render-mermaid-en-001","suite":"chat_render_tools","locale":"en","input":{"kind":"chat","turns":[{"text":"Render a Mermaid flowchart from Start to Done by calling render_mermaid exactly once. Do not use a fenced code block."}]},"checks":[{"type":"json_array_len","path":"/benchmark_calls/render_mermaid","len":1},{"type":"json_contains","path":"/benchmark_calls/render_mermaid/0/source","value":"flowchart"}]}
+# AGUI diagram output without a tool call
+{"id":"chat-render-mermaid-en-001","suite":"chat_diagram_output","locale":"en","input":{"kind":"chat","turns":[{"text":"Show a Mermaid flowchart from Start to Done using the bare AGUI Mermaid(source: ...) component in your reply. Do not call a tool or use a code fence."}]},"checks":[{"type":"json_contains","path":"/text","value":"Mermaid(source:"},{"type":"json_contains","path":"/text","value":"flowchart"},{"type":"json_array_len","path":"/tools_used","len":0}]}
 

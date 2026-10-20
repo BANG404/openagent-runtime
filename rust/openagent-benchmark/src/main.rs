@@ -1258,7 +1258,7 @@ mod tests {
             "chat_attachments",
             "chat_quoted_context",
             "chat_multi_turn",
-            "chat_render_tools",
+            "chat_diagram_output",
         ] {
             assert!(
                 suites.contains(required),

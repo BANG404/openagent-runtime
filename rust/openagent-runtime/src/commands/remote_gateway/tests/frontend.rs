@@ -32,7 +32,7 @@ fn debug_frontend_proxy_recognizes_websocket_upgrades() {
 }
 
 #[test]
-fn mermaid_interrupt_is_visible_while_completion_waits_for_the_frontend() {
+fn diagrams_do_not_create_frontend_interrupts_during_completion() {
     let snapshot: CheckpointData = serde_json::from_value(serde_json::json!({
         "messages": [{
             "id": "assistant-1",
@@ -51,8 +51,5 @@ fn mermaid_interrupt_is_visible_while_completion_waits_for_the_frontend() {
     }))
     .unwrap();
 
-    let interrupts = remote_interrupts(&snapshot);
-    assert_eq!(interrupts.len(), 1);
-    assert_eq!(interrupts[0].id, "mermaid-1");
-    assert_eq!(interrupts[0].kind, "render_mermaid");
+    assert!(remote_interrupts(&snapshot).is_empty());
 }

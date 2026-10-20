@@ -11,7 +11,7 @@ use crate::{RuntimeEventBus, RuntimeEventEmitter, RuntimeEventReceiver};
 use rig::completion::Message;
 use rig::tool::server::ToolServerHandle;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{atomic::AtomicBool, Arc, Weak};
 use tokio::sync::{oneshot, Mutex, OnceCell, OwnedMutexGuard, RwLock};
 
@@ -421,9 +421,6 @@ pub struct AppState {
     pub(crate) plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts,
     /// Per-request oneshot channels for frontend-assisted tools.
     pub interrupt_channels: InterruptChannels,
-    /// Results submitted by the frontend before a Mermaid tool invocation has
-    /// established its ephemeral response channel.
-    pub frontend_tool_results: Arc<Mutex<HashMap<String, VecDeque<String>>>>,
     /// Weak runtime handle made available to tools after construction.
     pub runtime_handle: SharedRuntimeHandle,
     /// Background terminal sessions started via `terminal_start`.
@@ -494,7 +491,6 @@ impl AppState {
             plugin_bridge: Arc::new(crate::plugin_bridge::PluginBridge::default()),
             plugin_mcp_mounts: crate::plugin_mcp_lifecycle::PluginMcpMounts::default(),
             interrupt_channels,
-            frontend_tool_results: Arc::new(Mutex::new(HashMap::new())),
             runtime_handle,
             terminal_sessions,
             terminal_approval_grants,

@@ -14,16 +14,7 @@ fn resolve_frontend_interrupt_channel(
         return Ok(interrupt_id.to_string());
     }
 
-    let matches = channels
-        .iter()
-        .filter(|(_, channel)| channel.conv_id == conv_id)
-        .map(|(request_id, _)| request_id.as_str())
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [request_id] => Ok((*request_id).to_string()),
-        [] => Err(format!("Unknown interrupt_id: {interrupt_id}")),
-        _ => Err("Multiple frontend render requests are pending for this conversation".to_string()),
-    }
+    Err(format!("Unknown interrupt_id: {interrupt_id}"))
 }
 
 fn resumed_turn_response_message_id(metadata: &str, fallback: &str) -> String {
@@ -44,70 +35,8 @@ pub(super) async fn submit_interrupt_response_impl(
         interrupt_id,
         response,
     } = request;
-    // Mermaid responses are frontend-produced tool results, never approval
-    // decisions. Queue them even when a transient channel exists so restore
-    // and live event paths share the same deterministic handoff.
-    let is_pending_mermaid = {
-        let snapshots = state.conversation_snapshots.lock().await;
-        snapshots.get(&conv_id).is_some_and(|snapshot| {
-            snapshot.messages.iter().any(|message| {
-                message.role == "assistant"
-                    && message.content.iter().any(|content| {
-                        matches!(content, crate::checkpoint::SerializableContent::ToolUse { id, name, .. } if id == &interrupt_id && name == "render_mermaid")
-                    })
-            }) && !snapshot.messages.iter().any(|message| {
-                message.role == "user"
-                    && message.content.iter().any(|content| {
-                        matches!(content, crate::checkpoint::SerializableContent::ToolResult { tool_use_id, .. } if tool_use_id == &interrupt_id)
-                    })
-            })
-        })
-    };
-    if is_pending_mermaid {
-        state
-            .frontend_tool_results
-            .lock()
-            .await
-            .entry(conv_id)
-            .or_default()
-            .push_back(response);
-        return Ok(());
-    }
     let mut channels = state.interrupt_channels.lock().await;
-    let channel_id = match resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id) {
-        Ok(channel_id) => channel_id,
-        Err(error) => {
-            drop(channels);
-            let snapshots = state.conversation_snapshots.lock().await;
-            let pending_mermaid = snapshots.get(&conv_id).is_some_and(|snapshot| {
-                let has_call = snapshot.messages.iter().any(|message| {
-                    message.role == "assistant"
-                        && message.content.iter().any(|content| {
-                            matches!(content, crate::checkpoint::SerializableContent::ToolUse { id, name, .. } if id == &interrupt_id && name == "render_mermaid")
-                        })
-                });
-                let resolved = snapshot.messages.iter().any(|message| {
-                    message.role == "user"
-                        && message.content.iter().any(|content| {
-                            matches!(content, crate::checkpoint::SerializableContent::ToolResult { tool_use_id, .. } if tool_use_id == &interrupt_id)
-                        })
-                });
-                has_call && !resolved
-            });
-            drop(snapshots);
-            if pending_mermaid {
-                state
-                    .frontend_tool_results
-                    .lock()
-                    .await
-                    .entry(conv_id)
-                    .or_default()
-                    .push_back(response);
-                return Ok(());
-            }
-            return Err(error);
-        }
-    };
+    let channel_id = resolve_frontend_interrupt_channel(&channels, &conv_id, &interrupt_id)?;
     let channel = channels
         .remove(&channel_id)
         .ok_or_else(|| format!("Unknown interrupt_id: {interrupt_id}"))?;
@@ -227,12 +156,7 @@ pub(super) async fn resume_interrupted_chat_impl(
     // actual output (or denial), never the raw form response, and does not need
     // to repeat the call.
     let mut resolved_tool_output = response.clone();
-    if tool_call.name == "render_mermaid" {
-        // Mermaid is frontend-assisted, not an approval request. The frontend
-        // returns the renderer's structured result directly, including when a
-        // durable interrupted checkpoint is being restored.
-        resolved_tool_output = response.clone();
-    } else if matches!(
+    if matches!(
         tool_call.name.as_str(),
         "exec_command" | "terminal_exec" | "terminal_start"
     ) {
@@ -440,8 +364,6 @@ pub(super) async fn resume_interrupted_chat_impl(
                     submit_label: args.submit_label,
                     cancel_label: args.cancel_label,
                 })
-        } else if next.name == "render_mermaid" {
-            None
         } else {
             Some(AskUserRequestPayload {
                 request_id: next.id.clone(),
@@ -1005,7 +927,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frontend_channel_resolution_accepts_durable_remote_id_for_one_live_render() {
+    fn channel_resolution_rejects_unknown_request_ids() {
         let (sender, _receiver) = tokio::sync::oneshot::channel();
         let mut channels = std::collections::HashMap::new();
         channels.insert(
@@ -1016,8 +938,12 @@ mod tests {
             },
         );
 
-        assert_eq!(
+        assert!(
             resolve_frontend_interrupt_channel(&channels, "conversation", "durable-tool-id")
+                .is_err()
+        );
+        assert_eq!(
+            resolve_frontend_interrupt_channel(&channels, "conversation", "ephemeral-request")
                 .unwrap(),
             "ephemeral-request"
         );

@@ -87,7 +87,6 @@ The default `benchmark` profile registers only deterministic tools:
 | `benchmark_read_file` / `benchmark_write_file` | Whole-file rewrite stress track for isolated workspace files; this is intentionally harder than the production edit representation |
 | `benchmark_unstable` | Exercise failure diagnosis and retry behavior |
 | `ask_user` | Measure whether the model requests missing user input |
-| `render_mermaid` | Construct valid Mermaid source for inline rendering |
 
 `tool_profile: "production"` keeps OpenAgent's real Runtime-owned registry.
 Use it for repository tools and multimodal projection. Package-owned Goal,
@@ -118,7 +117,7 @@ required:
 | Text and image attachments | `chat_attachments` | grounded response from supplied content |
 | Quoted prior response | `chat_quoted_context` | correct reference handling |
 | Multi-turn recall | `chat_multi_turn` | retained value in the next model turn |
-| HTML and Mermaid rendering | `chat_render_tools` | exact render tool selection and arguments |
+| AGUI Mermaid diagrams | `chat_diagram_output` | bare component source in reply text with no tool call |
 
 Adding a model feature requires a new deterministic suite or an explicit
 mapping to an existing row. Removing one of these suites fails the benchmark

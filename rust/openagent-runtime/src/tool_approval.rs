@@ -276,7 +276,7 @@ fn require_all(
 }
 
 fn bypasses_approval(tool_name: &str) -> bool {
-    matches!(tool_name, "ask_user" | "render_mermaid")
+    matches!(tool_name, "ask_user")
 }
 
 fn has_missing_required_arguments(tool_name: &str, args: &str) -> bool {

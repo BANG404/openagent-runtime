@@ -3,11 +3,7 @@
 use super::*;
 
 pub(super) fn tool_uses_runtime_execution_timeout(name: &str) -> bool {
-    !name.starts_with("terminal_")
-        && !matches!(
-            name,
-            "ask_user" | "render_mermaid" | "exec_command" | "write_stdin"
-        )
+    !name.starts_with("terminal_") && !matches!(name, "ask_user" | "exec_command" | "write_stdin")
 }
 
 pub(super) fn add_execution_timeout_parameter(

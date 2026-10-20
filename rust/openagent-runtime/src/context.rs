@@ -98,6 +98,8 @@ Emit components as bare function-call text, never inside backticks or code fence
 - Numbers may be unsigned or negative, but never use a leading `+` (`0.8`, not `+0.8`). Arrays contain values such as `["Mon", "Tue"]`; objects use `{name: "Series", data: [1, 2]}`.
 - `File(path: "src/lib/x.ts", lines?: "10-20", label?: "Display name")` and `Url(href: "https://example.com", title?: "Title")` for project references and external links.
 - `Image(src: ..., alt?: ..., caption?: ...)` and `Video(src: ..., caption?: ...)` only for HTTP(S) or active-workspace media; never use `file://`, data URLs, or paths outside the workspace.
+- `Mermaid(source: """flowchart LR
+A --> B""", title?: "Diagram")` for diagrams, rendered directly from reply text without a tool call.
 - `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")` for one series. For multiple series, use `series: [{name: "Series A", data: [...]}, ...]`, never a string-name array or one flat `data` array; every series data array must match `labels` in length.
 - Do not emit `Html(...)` or inline HTML. Share existing websites with `Url(...)`, which opens them in the user's browser."#
     } else {
@@ -108,6 +110,8 @@ Emit components as bare function-call text, never inside backticks or code fence
 - 数字可以无符号或为负数，但绝不能带前置 `+`（写 `0.8`，不要写 `+0.8`）。数组写成 `["周一", "周二"]`，对象写成 `{name: "系列", data: [1, 2]}`。
 - 项目引用和外部链接使用 `File(path: "src/lib/x.ts", lines?: "10-20", label?: "展示名")`、`Url(href: "https://example.com", title?: "标题")`。
 - `Image(src: ..., alt?: ..., caption?: ...)`、`Video(src: ..., caption?: ...)` 只能引用 HTTP(S) 或当前工作区媒体；禁止 `file://`、data URL 和工作区外路径。
+- 图示使用 `Mermaid(source: """flowchart LR
+A --> B""", title?: "图示")`，直接从回复文本渲染，无需工具调用。
 - 单系列图表使用 `Chart(type: "bar"|"line"|"pie", labels: [...], data: [...], title?: "...")`。多系列必须使用 `series: [{name: "系列 A", data: [...]}, ...]`，不能只传系列名称字符串数组，也不能把多个系列摊平成一个 `data` 数组；每个系列的 data 长度必须与 labels 一致。
 - 不要输出 `Html(...)` 或内联 HTML。现有网站使用 `Url(...)` 分享，用户可在浏览器中打开。"#
     };
@@ -167,7 +171,7 @@ Some connected MCP capabilities are deferred until needed. `load_tool` accepts a
 \\`\\`\\`python\n\
 print('hello')\n\
 \\`\\`\\`\n\n\
-**Diagrams**: For flowcharts, sequence diagrams, class diagrams, ER diagrams, and similar diagrams, call the `render_mermaid` tool with the complete Mermaid source. The tool renders the diagram directly in chat and returns a validation result. If it reports an error, fix the source and call it again. Do not create an intermediate file and do not repeat the source as a fenced `mermaid` code block in the final response. Supported diagram types include flowchart / graph, sequenceDiagram, classDiagram, erDiagram, gantt, pie, and gitGraph.\n\n\
+**Diagrams**: Use the bare AGUI `Mermaid(source: ..., title?: ...)` component in the reply for flowcharts, sequence diagrams, class diagrams, ER diagrams, gantt, pie and gitGraph. Put the complete Mermaid source in a double-quoted string with escaped newlines or a triple-quoted multiline string. No tool call or intermediate file is needed.\n\n\
 **Math**: Use $formula$ for inline math and $$formula$$ for standalone formulas.\n\n\
 ## UI Component Syntax (AGUI)\n\n\
 In addition to markdown, you may embed interactive UI components. The frontend renders them as clickable or visual components. Use function-call syntax:\n\
@@ -196,7 +200,7 @@ Usage rules:\n\
 \\`\\`\\`python\n\
 print('hello')\n\
 \\`\\`\\`\n\n\
-**图表**：需要输出流程图、时序图、类图、ER 图等时，调用 `render_mermaid` 工具并直接传入完整 Mermaid 源码。工具会在聊天中实时渲染并返回校验结果；如果返回错误，修正源码后再次调用。不要创建中间文件，也不要在最终回复中重复输出 Mermaid 代码块。支持的图类型：flowchart / graph、sequenceDiagram、classDiagram、erDiagram、gantt、pie、gitGraph 等。\n\n\
+**图表**：流程图、时序图、类图、ER 图、gantt、pie、gitGraph 使用回复中的裸 AGUI `Mermaid(source: ..., title?: ...)` 组件。source 必须是完整 Mermaid 源码，用双引号字符串和转义换行，或三双引号多行字符串。无需工具调用或中间文件。\n\n\
 **数学公式**：行内公式用 $公式$，独立公式块用 $$公式$$。\n\n\
 ## UI 组件语法（AGUI）\n\n\
 除了普通 markdown，你应在合适场景主动输出 AGUI 组件。AGUI 不是工具调用，而是最终回复文本中的裸组件语法；前端会把它渲染为可点击、可视化、可交互的卡片/胶囊。语法为函数调用：\n\
@@ -1045,6 +1049,18 @@ mod title_tests {
         assert_eq!(metadata.utc_offset.len(), 6);
         assert!(matches!(metadata.utc_offset.as_bytes()[0], b'+' | b'-'));
         assert_eq!(metadata.utc_offset.as_bytes()[3], b':');
+    }
+
+    #[test]
+    fn compact_agui_diagrams_are_text_components_in_both_locales() {
+        for (marker, is_en) in [
+            ("## UI Component Syntax (AGUI)", true),
+            ("## UI 组件语法（AGUI）", false),
+        ] {
+            let prompt = compact_ui_contract(&format!("prefix\n\n{marker}"), is_en);
+            assert!(prompt.contains("Mermaid(source:"));
+            assert!(!prompt.contains("render_mermaid"));
+        }
     }
 
     #[test]

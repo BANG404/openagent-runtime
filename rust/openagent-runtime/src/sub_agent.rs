@@ -10,9 +10,8 @@ use crate::mcp::compose_tool_server_for_role_with_embedding;
 use crate::state::{ChatCancellation, EmbeddingModel, InterruptChannels, SharedRuntimeHandle};
 use crate::terminal::{ExecCommandTool, TerminalApprovalGrants, TerminalSessions, WriteStdinTool};
 use crate::tools::{
-    AskUserTool, ManageChatHooksTool, RenderMermaidTool, ScheduleChatHookTool,
-    SearchAgentMemoryTool, ToolCallError, UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc,
-    ACTIVE_CONV_ID,
+    AskUserTool, ManageChatHooksTool, ScheduleChatHookTool, SearchAgentMemoryTool, ToolCallError,
+    UpdateAgentMemoryTool, ViewImageTool, WorkspaceArc, ACTIVE_CONV_ID,
 };
 use rig::tool::server::ToolServer;
 use rig::tool::Tool;
@@ -539,10 +538,6 @@ impl Tool for DispatchRoleTool {
                     config: tool.config.clone(),
                 });
             let tool_server = sub_tools
-                .tool(RenderMermaidTool {
-                    runtime_handle: tool.runtime_handle.clone(),
-                    interrupt_channels: tool.interrupt_channels.clone(),
-                })
                 .tool(SearchAgentMemoryTool {
                     conversation_memory: tool.conversation_memory.clone(),
                     workspace: tool.workspace.clone(),

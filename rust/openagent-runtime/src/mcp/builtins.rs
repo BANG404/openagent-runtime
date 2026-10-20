@@ -36,10 +36,6 @@ pub fn build_base_tool_server(
         cancel_flags: _cancel_flags.clone(),
     };
     let server = server
-        .tool(RenderMermaidTool {
-            runtime_handle: runtime_handle.clone(),
-            interrupt_channels: interrupt_channels.clone(),
-        })
         .tool(SearchAgentMemoryTool {
             conversation_memory: conversation_memory.clone(),
             workspace: workspace.clone(),
