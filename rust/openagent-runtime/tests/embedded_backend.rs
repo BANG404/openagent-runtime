@@ -699,6 +699,22 @@ async fn host_backend_runs_through_the_canonical_agent_loop() {
         "events: {observed_events:#?}"
     );
     assert!(streamed_text.contains("response from host backend"));
+    let call_index = observed_events
+        .iter()
+        .position(|(name, _)| name == "chat-tool-call")
+        .expect("tool call must reach live subscribers before completion");
+    let result_index = observed_events
+        .iter()
+        .position(|(name, _)| name == "chat-tool-result")
+        .expect("tool result must reach live subscribers before completion");
+    assert!(call_index < result_index);
+    let call = &observed_events[call_index].1;
+    assert_eq!(call["name"], "host_echo");
+    assert_eq!(call["tool_use_id"], "provider-call-1");
+    assert_eq!(
+        call["tool_use_id"],
+        observed_events[result_index].1["tool_use_id"]
+    );
     assert_eq!(
         facade
             .conversations(None)

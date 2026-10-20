@@ -65,9 +65,15 @@ an unchanged projection restores the original provider envelope intact.
 
 Tool identities use `CallId`: a provider identity remains a provider identity,
 and an omitted wire identity becomes a distinct local identity. Checkpoints,
-interrupts, approvals and tool results retain that same identity. Responses
-requires a provider identity; a locally minted UUID cannot repair its missing
-protocol ID. Tool-result errors retain `is_error` through checkpoint metadata.
+interrupts, approvals and tool results retain that same identity.
+Tool-call events expose the identity's string representation as `tool_use_id`,
+matching tool-result events and the public protocol. Never serialize Rig's
+tagged `CallId` directly into that field: debug event validation rejects it
+before live subscribers receive the call, even though durable history remains
+renderable. Apply the string projection to ordinary and MCP UI calls alike.
+The Responses API requires a provider identity; a locally minted UUID cannot
+repair its missing protocol ID. Tool-result errors retain `is_error` through
+checkpoint metadata.
 The live tool registry travels in a scoped `ToolContext` handle, never a
 serialized context value.
 Legacy image fields outside Rig's typed image schema remain in attachment

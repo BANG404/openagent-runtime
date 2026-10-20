@@ -885,7 +885,7 @@ macro_rules! stream_chat_agent_tracked {
                         if let Some(mcp_ui) = mcp_ui {
                             runtime_events.emit("chat-tool-call", serde_json::json!({
                                 "conv_id": $cid,
-                                "tool_use_id": &tool_call.id,
+                                "tool_use_id": &internal_call_id,
                                 "name": &tc_name,
                                 "args": &tc_args,
                                 "mcp_ui": &mcp_ui,
@@ -895,7 +895,7 @@ macro_rules! stream_chat_agent_tracked {
                         } else {
                             runtime_events.emit("chat-tool-call", serde_json::json!({
                                 "conv_id": $cid,
-                                "tool_use_id": &tool_call.id,
+                                "tool_use_id": &internal_call_id,
                                 "name": &tc_name,
                                 "args": &tc_args,
                             }))

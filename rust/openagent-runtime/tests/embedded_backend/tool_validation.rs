@@ -235,6 +235,8 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
         }
     );
     let mut retries = 0;
+    let mut live_calls = Vec::new();
+    let mut live_results = 0;
     loop {
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
             .await
@@ -247,11 +249,30 @@ async fn run_validation_case(failure: ValidationFailure, always_invalid: bool) {
                 assert!(event.payload["error"].as_str().unwrap().contains("call_id"));
             }
         }
+        if event.name == "chat-tool-call" {
+            live_calls.push(
+                event.payload["tool_use_id"]
+                    .as_str()
+                    .expect("live tool identity is a string")
+                    .to_owned(),
+            );
+        }
+        if event.name == "chat-tool-result" {
+            let id = event.payload["tool_use_id"].as_str().unwrap();
+            assert!(
+                live_calls.iter().any(|call| call == id),
+                "tool feedback must have a preceding live call: {id}"
+            );
+            live_results += 1;
+        }
         if event.name == "chat-done" {
             break;
         }
     }
     assert_eq!(retries, usize::from(failure.protocol_failure()));
+    if !always_invalid {
+        assert!(live_results > 0, "recovery must retain live tool feedback");
+    }
     let checkpoints = facade
         .renderable_checkpoints("validation-rewind".into())
         .await
