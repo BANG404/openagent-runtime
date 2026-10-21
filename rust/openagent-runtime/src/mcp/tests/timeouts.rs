@@ -32,6 +32,7 @@ async fn composed_tool_server_strips_execution_timeout_before_dispatch() {
         .is_some());
 
     let result = composed
+        .toolset()
         .execute(
             "bounded_tool",
             r#"{"value":"kept","execution_timeout_secs":1}"#,
@@ -63,6 +64,7 @@ async fn composed_tool_server_stops_a_tool_at_its_selected_timeout() {
     let composed = compose_tool_server(base, &[]).await;
 
     let result = composed
+        .toolset()
         .execute(
             "slow_tool",
             r#"{"execution_timeout_secs":1}"#,

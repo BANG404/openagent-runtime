@@ -61,6 +61,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
             let connections = std::slice::from_ref(&connection);
             let composed = compose_tool_server(base(), connections).await;
             let loaded = composed
+                .toolset()
                 .execute(
                     TOOL_LOAD_NAME,
                     r#"{"server_id":"ui-server","semantic":false}"#,
@@ -84,6 +85,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
                 assert!(Arc::ptr_eq(&mounted.peer, &entry.peer));
             }
             let rendered = composed
+                .toolset()
                 .execute(mounted_name, "{}", &mut ToolContext::new())
                 .await;
             assert!(rendered.is_success());
@@ -99,6 +101,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
                 .iter()
                 .any(|definition| definition.name == TOOL_LOAD_NAME));
             let loaded_again = next
+                .toolset()
                 .execute(
                     TOOL_LOAD_NAME,
                     r#"{"server_id":"ui-server","semantic":false}"#,
@@ -107,6 +110,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
                 .await;
             assert!(loaded_again.is_success());
             let rendered = next
+                .toolset()
                 .execute(mounted_name, "{}", &mut ToolContext::new())
                 .await;
             assert!(rendered.is_success());
@@ -120,6 +124,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
             )
             .await;
             let rendered = restored
+                .toolset()
                 .execute(mounted_name, "{}", &mut ToolContext::new())
                 .await;
             assert!(rendered.is_success());
@@ -132,7 +137,7 @@ async fn deferred_ui_tool_mounts_leave_the_shared_catalog_available() {
 
 #[test]
 fn ui_metadata_accepts_standard_and_openai_resource_aliases() {
-    let mut standard = rmcp::model::Meta::new();
+    let mut standard = rmcp::model::MetaObject::new();
     standard.insert(
         "ui".to_string(),
         serde_json::json!({"resourceUri": "ui://widget/standard.html"}),
@@ -142,7 +147,7 @@ fn ui_metadata_accepts_standard_and_openai_resource_aliases() {
         Some("ui://widget/standard.html")
     );
 
-    let mut openai = rmcp::model::Meta::new();
+    let mut openai = rmcp::model::MetaObject::new();
     openai.insert(
         "openai/outputTemplate".to_string(),
         serde_json::json!("ui://widget/legacy.html"),
@@ -238,7 +243,7 @@ async fn app_only_mcp_ui_tools_are_hidden_from_model_catalog() {
         .await
         .expect("tool definitions")
         .into_iter()
-        .map(|definition| definition.name)
+        .map(|definition| definition.name.clone())
         .collect::<Vec<_>>();
     assert_eq!(names, vec![TOOL_LOAD_NAME]);
 }

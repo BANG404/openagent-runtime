@@ -238,7 +238,10 @@ async fn approved_load_continuation(load_first: bool, approve_load: bool, missin
             }
         }
         let mut request = ModelRequest::new("continue");
-        request.chat_history = messages_from_checkpoint(&snapshot.messages);
+        request.chat_history = messages_from_checkpoint(&snapshot.messages)
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         responses_body(request);
     }
     let checkpoints = facade.renderable_checkpoints(conv_id.into()).await.unwrap();

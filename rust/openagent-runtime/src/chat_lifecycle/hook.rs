@@ -3,16 +3,12 @@
 use super::*;
 
 impl ChatLifecycleHook {
-    pub(super) async fn persist_request_checkpoint(
-        &self,
-        prompt: &rig::completion::Message,
-        history: &[rig::completion::Message],
-    ) -> Result<(), String> {
+    pub(super) async fn persist_request_checkpoint(&self) -> Result<(), String> {
         let Some(writer) = &self.checkpoint_writer else {
             return Ok(());
         };
         let previous = writer.latest_checkpoint_id().await;
-        writer.persist(prompt, history).await?;
+        writer.persist_current_snapshot().await?;
         if let Some(checkpoint_id) = writer.latest_checkpoint_id().await {
             if previous.as_ref() != Some(&checkpoint_id) {
                 let memory = writer.conversation_memory.lock().await;

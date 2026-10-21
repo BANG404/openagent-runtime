@@ -230,6 +230,7 @@ pub(super) async fn resume_interrupted_chat_impl(
                         branch_id.clone(),
                         crate::tools::ACTIVE_WORKSPACE.scope(workspace.clone(), async {
                             let result = tool_server
+                                .toolset()
                                 .execute(
                                     &tool_call.name,
                                     &args,

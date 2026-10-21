@@ -16,6 +16,7 @@ fn call(arguments: serde_json::Value) -> rig::message::ToolCall {
 
 fn definitions() -> Vec<rig::completion::ToolDefinition> {
     vec![rig::completion::ToolDefinition {
+        annotations: Default::default(),
         name: rig::message::ToolName::new("host_echo").unwrap(),
         description: "echo".into(),
         parameters: json!({

@@ -928,9 +928,9 @@ pub(super) async fn build_user_prompt(
                 text: format!("PDF attachment: {name}"),
             });
             content.push(UserContent::Document(rig::message::Document {
-                data: rig::message::DocumentSourceKind::Base64(
+                data: rig::message::DocumentData::File(rig::message::DocumentSourceKind::Base64(
                     base64::engine::general_purpose::STANDARD.encode(&bytes),
-                ),
+                )),
                 media_type: Some(DocumentMediaType::PDF),
                 additional_params: None,
             }));

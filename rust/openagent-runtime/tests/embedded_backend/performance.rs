@@ -98,7 +98,7 @@ impl FixtureBackend for LoadModel {
             let preamble = request
                 .chat_history
                 .iter()
-                .find_map(|message| match message {
+                .find_map(|message| match message.as_ref() {
                     rig::completion::Message::System { content } => Some(content.as_str()),
                     _ => None,
                 })

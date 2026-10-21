@@ -166,7 +166,7 @@ fn images(request: &ModelRequest) -> Vec<&str> {
     request
         .chat_history
         .iter()
-        .flat_map(|message| match message {
+        .flat_map(|message| match message.as_ref() {
             Message::User { content } => content
                 .iter()
                 .filter_map(|part| match part {

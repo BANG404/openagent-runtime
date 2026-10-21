@@ -104,7 +104,7 @@ pub(super) async fn mount_deferred_tools(
             let source_name = tool.definition.name.to_string();
             let mounted_name = disambiguated_tool_name(&source_name, &tool.server_id, &exposed);
             if !mounted.contains(&key) {
-                let mut definition = tool.definition.clone();
+                let mut definition = tool.definition.as_ref().clone();
                 definition.name = rig::message::ToolName::new(mounted_name.clone())
                     .expect("disambiguated tool name is nonempty");
                 if mounted_name != source_name {

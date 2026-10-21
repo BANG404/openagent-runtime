@@ -18,7 +18,7 @@ serde_json = "1"
 language-tags = "0.3.2"
 serde_yaml = "0.9"
 schemars = "1"
-rig = { version = "=0.44.0", features = ["rmcp"] }
+rig = { version = "=0.45.0", features = ["rmcp"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio-tungstenite = "0.29"
@@ -50,13 +50,13 @@ opentelemetry-langfuse = "0.6"
 tracing-opentelemetry = "0.32"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-rmcp = { version = "2.2.0", features = [
+rmcp = { version = "3.5", features = [
     "client", "macros",
     "transport-streamable-http-client-reqwest",
     "transport-child-process",
     "which-command",
 ] }
-# rmcp 2.2.0 calls `from_bytes_stream`, which is only available from 0.2.5.
+# rmcp's SSE transport calls `from_bytes_stream`, available from 0.2.5.
 sse-stream = "=0.2.5"
 regex = "1"
 http = "1"
@@ -93,7 +93,7 @@ codex-sandboxing = { git = "https://github.com/openai/codex.git", rev = "2b5bdcf
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-rig = { version = "=0.44.0", features = ["test-utils"] }
+rig = { version = "=0.45.0", features = ["test-utils"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor = "1"

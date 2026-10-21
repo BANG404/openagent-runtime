@@ -846,7 +846,6 @@ pub(super) async fn probe_provider(
             rig::providers::chatgpt::GPT_5_3_CODEX,
             rig::providers::chatgpt::GPT_5_3_CODEX_SPARK,
             rig::providers::chatgpt::GPT_5_3_INSTANT,
-            rig::providers::chatgpt::GPT_5_3_CHAT_LATEST,
         ]
         .into_iter()
         .map(str::to_string);

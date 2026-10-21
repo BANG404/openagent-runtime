@@ -30,7 +30,7 @@ async fn one_mcp_connection_registers_tools_in_both_tool_servers() {
         service.waiting().await.expect("server failed");
     });
 
-    let handler = McpClientHandler::new(ClientInfo::default(), normal.clone());
+    let handler = McpClientHandler::new(ClientConfig::default(), normal.clone());
     let _service = handler
         .connect((client_from_server, client_to_server))
         .await
@@ -48,7 +48,7 @@ async fn one_mcp_connection_registers_tools_in_both_tool_servers() {
 async fn plugin_tool_can_reenter_the_connection_registry() {
     struct ReentrantTool(Arc<Mutex<Vec<McpConnectionHandle>>>);
     impl ServerHandler for ReentrantTool {
-        fn get_info(&self) -> ServerInfo {
+        fn get_info(&self) -> ServerConfig {
             SingleToolServer.get_info()
         }
 
@@ -56,11 +56,14 @@ async fn plugin_tool_can_reenter_the_connection_registry() {
             &self,
             _request: rmcp::model::CallToolRequestParams,
             _context: RequestContext<RoleServer>,
-        ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
             let registry = self.0.lock().await;
-            Ok(rmcp::model::CallToolResult::success(vec![
-                rmcp::model::ContentBlock::text(registry.len().to_string()),
-            ]))
+            Ok(
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    registry.len().to_string(),
+                )])
+                .into(),
+            )
         }
     }
     let registry = Arc::new(Mutex::new(Vec::new()));
@@ -112,21 +115,30 @@ async fn plugin_tool_can_reenter_the_connection_registry() {
 
 #[tokio::test]
 async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_dispatch() {
+    let mut annotations = rig::completion::ToolAnnotations::default();
+    annotations.read_only_hint = Some(true);
+    annotations.idempotent_hint = Some(true);
     let base = ToolServer::new()
-        .dynamic_tool(DynamicTool::new_with_context(
-            rig::message::ToolName::new("built_in").unwrap(),
-            "Built in",
-            serde_json::json!({"type": "object"}),
-            |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
-        ))
+        .dynamic_tool(
+            DynamicTool::new_with_context(
+                rig::message::ToolName::new("built_in").unwrap(),
+                "Built in",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("base")) }),
+            )
+            .with_annotations(annotations.clone()),
+        )
         .run();
     let mcp_tools = ToolServer::new()
-        .dynamic_tool(DynamicTool::new_with_context(
-            rig::message::ToolName::new("allowed_tool").unwrap(),
-            "Allowed",
-            serde_json::json!({"type": "object"}),
-            |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("allowed")) }),
-        ))
+        .dynamic_tool(
+            DynamicTool::new_with_context(
+                rig::message::ToolName::new("allowed_tool").unwrap(),
+                "Allowed",
+                serde_json::json!({"type": "object"}),
+                |_context, _arguments| Box::pin(async { Ok(ToolOutput::text("allowed")) }),
+            )
+            .with_annotations(annotations.clone()),
+        )
         .dynamic_tool(DynamicTool::new_with_context(
             rig::message::ToolName::new("blocked_tool").unwrap(),
             "Blocked",
@@ -188,6 +200,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         vec!["built_in", "load_tool"]
     );
     let loaded = composed
+        .toolset()
         .execute(
             TOOL_LOAD_NAME,
             r#"{"query":"allowed"}"#,
@@ -214,6 +227,16 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         vec!["allowed_tool", "other_tool"]
     );
     let definitions = composed.tool_defs(None).await.expect("loaded definitions");
+    for name in ["built_in", "allowed_tool"] {
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap();
+        assert_eq!(
+            definition.annotations, annotations,
+            "proxy changed {name} hints"
+        );
+    }
     assert!(definitions
         .iter()
         .any(|definition| definition.name == "allowed_tool"));
@@ -224,11 +247,13 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         .iter()
         .any(|definition| definition.name == "blocked_tool"));
     let allowed = composed
+        .toolset()
         .execute("allowed_tool", "{}", &mut ToolContext::new())
         .await;
     assert!(allowed.is_success());
     assert_eq!(allowed.output().render(), "allowed");
     let blocked = composed
+        .toolset()
         .execute("blocked_tool", "{}", &mut ToolContext::new())
         .await;
     assert!(blocked.is_error());
@@ -305,6 +330,7 @@ async fn composed_tool_server_excludes_disabled_mcp_tools_from_definition_and_di
         vec!["plugin_tool", "load_tool"]
     );
     let plugin = role_tools
+        .toolset()
         .execute("plugin_tool", "{}", &mut ToolContext::new())
         .await;
     assert!(plugin.is_success());
@@ -361,6 +387,7 @@ async fn plugin_owned_tool_replaces_a_legacy_builtin_with_the_same_name() {
         "the package owns the name without a disambiguated legacy copy"
     );
     let result = composed
+        .toolset()
         .execute("legacy_tool", "{}", &mut ToolContext::new())
         .await;
     assert!(result.is_success());
@@ -401,11 +428,13 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
     let base = ToolServer::new().run();
     let direct = compose_tool_server(base.clone(), &connections).await;
     assert!(direct
+        .toolset()
         .execute("leased_tool", "{}", &mut ToolContext::new())
         .await
         .is_success());
     gate.unmount();
     assert!(!direct
+        .toolset()
         .execute("leased_tool", "null", &mut ToolContext::new())
         .await
         .is_success());
@@ -425,6 +454,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .iter()
         .any(|definition| definition.name == "leased_tool"));
     assert!(relay
+        .toolset()
         .execute(
             "load_tool",
             r#"{"server_id":"plugin:lease:separate-server"}"#,
@@ -433,6 +463,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .await
         .is_success());
     assert!(relay
+        .toolset()
         .execute("leased_tool", "{}", &mut ToolContext::new())
         .await
         .is_success());
@@ -454,6 +485,7 @@ async fn dynamic_leases_control_composition_and_existing_proxies() {
         .agent_plugins_enabled
         .insert("lease".into(), false);
     assert!(!overridden
+        .toolset()
         .execute("leased_tool", "{}", &mut ToolContext::new())
         .await
         .is_success());

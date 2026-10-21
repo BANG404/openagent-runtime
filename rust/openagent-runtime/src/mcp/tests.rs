@@ -14,8 +14,8 @@ use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::ToolServer;
 use rig::tool::{DynamicTool, ToolContext, ToolOutput};
 use rmcp::model::{
-    ClientInfo, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, ServerInfo, Tool as McpTool,
+    ClientConfig, Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ServerCapabilities, ServerConfig, Tool as McpTool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt};
@@ -70,8 +70,8 @@ fn assert_no_empty_provider_types(schema: &serde_json::Value, path: &str) {
 struct SingleToolServer;
 
 impl ServerHandler for SingleToolServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_server_info(Implementation::new("mirror-test", "0.1.0"))
     }
