@@ -5,7 +5,7 @@ have access to this repository. The crate is Tauri-independent and does not
 start a transport, inspect the process environment, choose a global data root,
 or install OpenAgent product defaults when constructed with `RuntimeBuilder`.
 
-The crate is currently private and `publish = false`. Integrators must use a
+The crate is public source and remains `publish = false`. Integrators must use a
 pinned Git revision, a vendored checkout, or a path dependency under the
 project's GPL/commercial licensing terms. There is no crates.io stability or
 availability promise while the API remains at `0.1.x`.

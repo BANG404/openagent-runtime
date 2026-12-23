@@ -1,6 +1,6 @@
 # OpenAgent Runtime contributor guide
 
-The private `BANG404/openagent-runtime` repository owns OpenAgent's execution
+The public `BANG404/openagent-runtime` repository owns OpenAgent's execution
 Runtime, conversation storage, and server transport implementations. It is checked out as the public host's `runtime/`
 submodule. The public TypeScript SDK belongs to the host's `sdk/typescript/`;
 keep Runtime implementation knowledge, diagnostics, and invariants here.
