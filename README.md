@@ -1,11 +1,10 @@
-# OpenAgent SDK
+# OpenAgent Runtime
 
-Private Runtime implementation shared by OpenAgent hosts. The public TypeScript
-SDK and desktop/browser client transports live in
+OpenAgent's Rust execution engine, supervised server, and transport SDK. The
+TypeScript SDK and desktop/browser client transports live in
 [the host repository](https://github.com/BANG404/openagent/tree/main/sdk/typescript).
 
-This repository remains private and is pinned at the host's `runtime/` submodule.
-Its Rust implementation and history are not imported into the public repository.
+This repository is public and is pinned at the host's `runtime/` submodule.
 
 ## Packages
 
@@ -23,7 +22,7 @@ Its Rust implementation and history are not imported into the public repository.
 - `docs/architecture.md`: protocol boundary and transport invariants.
 - `docs/rust-embedding.md`: supported Rust host extension and lifecycle API.
 
-Contributor instructions and private runtime skills live in `AGENTS.md` and
+Contributor instructions and runtime skills live in `AGENTS.md` and
 `.agents/skills/`. Keep SDK implementation documentation here rather than
 duplicating it in the public host repository.
 
@@ -34,13 +33,13 @@ cargo test --workspace
 ```
 
 The desktop host links public App and protocol libraries and supervises the
-private server binary over authenticated HTTP. The server binds public policy
-to private execution and storage. Other Rust applications can
+server binary over authenticated HTTP. The server binds public policy to
+execution and storage. Other Rust applications can
 depend on the runtime directly and construct it with `RuntimeBuilder`.
 
 ## Runtime and transport boundary
 
-The Rust crates are private implementation packages and set `publish = false`.
+The Rust crates are source-available GPL packages and set `publish = false`.
 The Tauri desktop host starts a checksummed `openagent-server` process as its
 supervised Runtime sidecar. The sidecar exposes only the typed internal
 `/api/desktop/*` operations over a loopback Bearer-authenticated channel. It is
@@ -87,7 +86,7 @@ desktop sidecar uses only the internal Bearer-authenticated API.
 ## CI and releases
 
 Ordinary changes are pushed directly to `main` after local verification; pull
-requests and per-push CI are intentionally not part of the private SDK flow.
+requests and per-push CI are intentionally not part of the Runtime flow.
 The nightly schedule and manual CI dispatch run complete qualification through
 the host repository's trusted runners.
 
@@ -95,15 +94,15 @@ Run **Prepare SDK Release** with an exact SemVer to push the synchronized
 version commit directly to `main`, then create immutable tag `sdk-vX.Y.Z` at
 that commit. The tag dispatches complete qualification. The Release workflow
 waits for that exact full result before it stamps artifact versions, synchronizes
-the workspace package entries in `Cargo.lock`, builds checksummed private Runtime
+the workspace package entries in `Cargo.lock`, builds checksummed Runtime
 sidecar binaries for Windows, Linux, and macOS, and creates a release in this
-private repository. Each release includes `openagent-sdk-manifest.json`, which
+repository. Each release includes `openagent-sdk-manifest.json`, which
 records the SDK protocol version, target files, byte sizes, and SHA-256 digests
 used by supervised desktop hosts. Windows x64, Linux x64, macOS arm64, and macOS
 x64 are first-class binary targets.
 
-The execution, server and benchmark crates remain private. App, configuration,
-protocol and TypeScript clients are public in the host repository. Runtime
-releases stamp only private Rust workspace metadata. Distribution of
-Runtime sidecar binaries follows the existing GPL/commercial-license policy;
+The execution, server and benchmark crates are public source under the GPL-3.0-or-later
+license. App, configuration, protocol and TypeScript clients are public in the
+host repository. Runtime releases stamp Rust workspace metadata. Distribution
+of Runtime sidecar binaries follows the existing GPL/commercial-license policy;
 this repository's release workflow does not publish an npm client.
