@@ -24,7 +24,7 @@ use base64::Engine;
 use rig::tool::rmcp::McpClientHandler;
 use rig::tool::server::{ToolServer, ToolServerHandle};
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rmcp::model::{ClientCapabilities, ClientInfo, ExtensionCapabilities, ResourceContents};
+use rmcp::model::{ClientCapabilities, ClientConfig, ExtensionCapabilities, ResourceContents};
 use rmcp::service::{Peer, RoleClient};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess, Transport};
@@ -296,7 +296,7 @@ struct DeferredTool {
     connection_id: String,
     mount_gate: crate::plugin_mcp_lifecycle::MountGate,
     locale_config: Option<Arc<Mutex<Config>>>,
-    definition: rig::completion::ToolDefinition,
+    definition: Arc<rig::completion::ToolDefinition>,
     source: ToolServerHandle,
     server_id: String,
     ui_tools: Arc<Mutex<HashMap<String, McpUiToolEntry>>>,

@@ -44,6 +44,16 @@ are revalidated against current connections and policy. A mode change to direct
 does not remount the old deferred copy. Ordinary MCP entries still default to
 relay; a missing field preserves existing configuration behavior.
 
+Deferred MCP App mounts copy the source UI descriptor and peer to any exposed
+tool alias under one short UI-catalog lock. Never reacquire that mutex inside
+an `if let` whose scrutinee holds its guard: the temporary guard lives through
+the body and deadlocks the loader. Catalog readers for other conversations
+and checkpoint restoration share that mutex, so a stalled mount also blocks
+their tool assembly. The regression
+`mcp::tests::apps::deferred_ui_tool_mounts_leave_the_shared_catalog_available`
+covers ordinary and colliding names, subsequent conversation dispatch, and
+restored mounts with a bounded deadline.
+
 Plugin IDs and translated display names are independent. The i18n `display_name`
 key controls presentation; it never changes MCP server IDs, tool names or
 checkpoint identities. Public kit validation and templates mirror this contract.

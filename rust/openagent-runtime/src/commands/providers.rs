@@ -188,16 +188,15 @@ pub(super) async fn make_provider_completion_model(
         }
         "chatgpt" => {
             use rig::providers::chatgpt::{
-                auth::{AuthSource, Authenticator, DeviceCodeHandler},
+                auth::{AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore},
                 DIALECT,
             };
             let config = openai::OpenAIConfig::with_key(&DIALECT, api_key);
-            let config = if base_url.trim().is_empty() {
+            let mut config = if base_url.trim().is_empty() {
                 config
             } else {
                 config.with_base_url(base_url.trim())
             };
-            let mut client = config.connect(OpenAiCompatibilityHttpClient::default());
             if api_key.trim().is_empty() {
                 let allow_device_flow = auth_events.is_some();
                 let handler = auth_events
@@ -213,16 +212,21 @@ pub(super) async fn make_provider_completion_model(
                         })
                     })
                     .unwrap_or_default();
-                client = client
-                    .authenticate(&Authenticator::new(
-                        AuthSource::OAuth,
-                        None,
-                        handler,
-                        allow_device_flow,
-                    ))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let context = Authenticator::new(
+                    AuthSource::OAuth,
+                    MemoryTokenStore::default(),
+                    handler,
+                    allow_device_flow,
+                )
+                .auth_context(&OpenAiCompatibilityHttpClient::default())
+                .await
+                .map_err(|error| error.to_string())?;
+                config.api_key = context.api_key;
+                if let Some(account_id) = context.account_id {
+                    config = config.with_account_id(account_id);
+                }
             }
+            let client = config.connect(OpenAiCompatibilityHttpClient::default());
             Ok(client.responses(model_name).erase())
         }
         "ollama" => {
@@ -256,18 +260,15 @@ pub(super) async fn make_provider_completion_model(
             if other == "azure" && base_url.trim().is_empty() {
                 return Err("Azure OpenAI requires its resource endpoint URL".to_string());
             }
-            let reference =
-                rig::providers::registry::ProviderRef::parse(&format!("{vendor}:{model_name}"))
-                    .map_err(|error| error.to_string())?;
-            let config = reference.config(api_key);
-            let config = if base_url.trim().is_empty() {
-                config
-            } else {
-                config.with_base_url(base_url.trim())
-            };
-            let reference = rig::providers::registry::ProviderRef::configured(config, model_name)
-                .map_err(|error| error.to_string())?;
-            Ok(reference.completion_model_with(api_key, OpenAiCompatibilityHttpClient::default()))
+            let mut options = rig::providers::registry::ConnectOptions::new()
+                .api_key(api_key)
+                .http(OpenAiCompatibilityHttpClient::default());
+            if !base_url.trim().is_empty() {
+                options = options.base_url(base_url.trim());
+            }
+            rig::catalog::Catalog::builtin()
+                .connect_with(format!("{vendor}/{model_name}").as_str(), options)
+                .map_err(|error| error.to_string())
         }
     }
 }
@@ -494,7 +495,7 @@ macro_rules! stream_chat_agent_tracked {
         $config:expr, $fallback_agent:expr, $system_prompt:expr,
         $context_compaction_threshold:expr, $checkpoint_writer:expr, $lifecycle_hook:expr
     ) => {{
-        // Keep the provider/tool streaming state on the heap. This macro is
+        // Keep the provider/tool streaming state on the heap. This macro
         // retains tool, compaction and recovery futures; polling
         // their combined state inline can exceed Tokio's default
         // worker-thread stack in debug builds before the first network await.
@@ -623,7 +624,7 @@ macro_rules! stream_chat_agent_tracked {
                                 history_to_compact.push(boundary_prompt);
                             }
                             let durable_uncompacted = history_to_compact.clone();
-                            let (compacted, did_compact, compaction_was_cancelled, compaction_error) = compact_history_middleware(
+                            let (compacted, did_compact, compaction_was_cancelled, compaction_error) = Box::pin(compact_history_middleware(
                                 Some(&runtime_events),
                                 Some($cid),
                                 $config,
@@ -635,7 +636,7 @@ macro_rules! stream_chat_agent_tracked {
                                 $context_compaction_threshold,
                                 $lifecycle_hook.compaction_reserved_tokens(true).await,
                                 Some($cancel.clone()),
-                            ).await;
+                            )).await;
                             if compaction_was_cancelled {
                                 was_cancelled = true;
                                 break 'after_compaction;
@@ -1088,11 +1089,11 @@ macro_rules! stream_chat_agent_tracked {
                     continue 'after_compaction;
                 }
                 if let Some(turn) = $lifecycle_hook.take_response_compaction() {
-                    let (compacted, cancelled, error) = compact_completed_response(
+                    let (compacted, cancelled, error) = Box::pin(compact_completed_response(
                         &runtime_events, $cid, $config, $fallback_agent, $system_prompt,
                         $context_compaction_threshold, &$checkpoint_writer, &$lifecycle_hook,
                         $cancel.clone(), turn,
-                    ).await?;
+                    )).await?;
                     was_runtime_compacted |= compacted;
                     was_cancelled = cancelled;
                     stream_error = error;
@@ -1203,6 +1204,7 @@ mod tests {
         model: rig::DynModel<rig::operation::Completion>,
     ) -> serde_json::Value {
         let request = CompletionRequest::new("weather in Paris?").tool(ToolDefinition {
+            annotations: Default::default(),
             name: ToolName::new("get_weather").unwrap(),
             description: "Get the weather for a city".to_string(),
             parameters: serde_json::json!({

@@ -35,9 +35,15 @@ impl PromptCheckpointWriter {
     pub(crate) async fn stage_compaction(
         &self,
         prompt: &rig::completion::Message,
-        history: &[rig::completion::Message],
+        history: &[Arc<rig::completion::Message>],
     ) {
-        self.state.lock().await.pending_compaction = Some((history.to_vec(), prompt.clone()));
+        self.state.lock().await.pending_compaction = Some((
+            history
+                .iter()
+                .map(|message| message.as_ref().clone())
+                .collect(),
+            prompt.clone(),
+        ));
     }
 
     pub(crate) async fn take_staged_compaction(

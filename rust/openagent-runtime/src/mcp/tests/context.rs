@@ -27,7 +27,7 @@ async fn builtin_proxy_preserves_strict_spawn_arguments_with_active_context() {
                 Some("parent-branch".into()),
                 crate::tools::ACTIVE_WORKSPACE.scope(Some("workspace".into()), async {
                     let result = server
-                        .execute(
+                        .toolset().execute(
                             "spawn_agent",
                             r#"{"message":"Inspect the workspace","task_name":"research","execution_timeout_secs":5}"#,
                             &mut ToolContext::new(),
@@ -36,7 +36,7 @@ async fn builtin_proxy_preserves_strict_spawn_arguments_with_active_context() {
                     assert!(result.is_success(), "{result:?}");
                     assert_eq!(result.output().render(), "research");
                     let rejected = server
-                        .execute(
+                        .toolset().execute(
                             "spawn_agent",
                             r#"{"message":"Inspect the workspace","task_name":"research","unexpected":true}"#,
                             &mut ToolContext::new(),
@@ -94,6 +94,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
     .await;
     assert_eq!(composed.tool_defs(None).await.unwrap().len(), 1);
     let loaded = composed
+        .toolset()
         .execute(
             "load_tool",
             r#"{"server_id":"plugin:relay:tools"}"#,
@@ -121,6 +122,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
     for language in ["en", "zh"] {
         config.lock().await.language = language.into();
         let result = restored
+            .toolset()
             .execute("relay_probe", "{}", &mut ToolContext::new())
             .await;
         assert!(result.is_success(), "{result:?}");
@@ -145,6 +147,7 @@ async fn relay_plugin_loads_and_restores_with_live_locale_and_role_exemption() {
     );
     assert_eq!(defs.len(), 2);
     assert!(direct
+        .toolset()
         .execute("relay_probe", "{}", &mut ToolContext::new())
         .await
         .is_success());
@@ -210,6 +213,7 @@ async fn mcp_proxy_preserves_active_context_and_live_locale_for_direct_and_defer
                         for language in ["zh", "en", "zh"] {
                             config.lock().await.language = language.into();
                             let result = server
+                                .toolset()
                                 .execute(
                                     "locale_probe",
                                     r#"{"value":"payload","execution_timeout_secs":5}"#,

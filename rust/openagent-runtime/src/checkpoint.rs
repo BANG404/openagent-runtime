@@ -1431,9 +1431,9 @@ pub(crate) fn attachment_user_content(
         }
         AttachmentKind::Document if mime_type == "application/pdf" => {
             UserContent::Document(Document {
-                data: DocumentSourceKind::Base64(
+                data: rig::message::DocumentData::File(DocumentSourceKind::Base64(
                     base64::engine::general_purpose::STANDARD.encode(data),
-                ),
+                )),
                 media_type: Some(DocumentMediaType::PDF),
                 additional_params: None,
             })
@@ -3000,9 +3000,10 @@ mod checkpoint_message_tests {
                 call.clone(),
             )]));
         let result = Message::User {
-            content: vec![UserContent::ToolResult(
-                call.error_result(vec![ToolResultContent::text("actionable failure")]),
-            )],
+            content: vec![UserContent::ToolResult(rig::message::ToolResult {
+                is_error: true,
+                ..call.result(vec![ToolResultContent::text("actionable failure")])
+            })],
         };
         let (history, prompt) = materialize_provider_request(
             vec![to_serializable(&assistant)],

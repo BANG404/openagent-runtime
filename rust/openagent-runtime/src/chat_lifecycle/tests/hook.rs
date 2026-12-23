@@ -34,8 +34,7 @@ async fn request_checkpoint_publishes_readable_files_before_terminal_output() {
     let mut hook = test_hook();
     hook.events = bus.emitter();
     hook.checkpoint_writer = Some(writer);
-    let prompt = rig::completion::Message::user("continue");
-    hook.persist_request_checkpoint(&prompt, &[])
+    hook.persist_request_checkpoint()
         .await
         .expect("persist request");
     let event = receiver.try_recv().expect("live file event");
@@ -81,13 +80,13 @@ async fn request_checkpoint_publishes_readable_files_before_terminal_output() {
         snapshots.lock().await["conversation"].phase,
         Some(CheckpointPhase::BeforeCompletion)
     );
-    hook.persist_request_checkpoint(&prompt, &[]).await.unwrap();
+    hook.persist_request_checkpoint().await.unwrap();
     assert!(
         receiver.try_recv().is_err(),
         "duplicate request published a second tip"
     );
     snapshots.lock().await.clear();
-    assert!(hook.persist_request_checkpoint(&prompt, &[]).await.is_err());
+    assert!(hook.persist_request_checkpoint().await.is_err());
     assert!(
         receiver.try_recv().is_err(),
         "failed persistence published a tip"

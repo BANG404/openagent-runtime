@@ -436,11 +436,11 @@ impl AgentHook for ChatLifecycleHook {
             crate::checkpoint::to_serializable(message)
                 .has_same_payload(&crate::checkpoint::to_serializable(prompt))
         }) {
-            messages.push(prompt.clone());
+            messages.push(Arc::new(prompt.clone()));
         }
         let runtime_messages = messages
             .iter()
-            .map(crate::checkpoint::to_serializable)
+            .map(|message| crate::checkpoint::to_serializable(message))
             .collect::<Vec<_>>();
         let tool_defs = match self.tool_server_handle.as_ref() {
             Some(server) => server
@@ -520,7 +520,7 @@ impl AgentHook for ChatLifecycleHook {
             let _ = self
                 .run_automation_event(AutomationHookEvent::PreCompact, &run_id, event.turn)
                 .await;
-            if let Err(error) = self.persist_request_checkpoint(prompt, history).await {
+            if let Err(error) = self.persist_request_checkpoint().await {
                 return CompletionCallAction::stop(format!(
                     "openagent:checkpoint-persistence-failed: {error}"
                 ));
@@ -533,7 +533,7 @@ impl AgentHook for ChatLifecycleHook {
                 .await;
             return CompletionCallAction::stop(CONTEXT_COMPACTION_INTERRUPT_REASON);
         }
-        if let Err(error) = self.persist_request_checkpoint(prompt, history).await {
+        if let Err(error) = self.persist_request_checkpoint().await {
             return CompletionCallAction::stop(format!(
                 "openagent:checkpoint-persistence-failed: {error}"
             ));

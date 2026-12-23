@@ -259,6 +259,44 @@ async fn branch_should_select_active_tip(
     })
 }
 
+// All entry points, including scheduled and child-conversation wakes, must
+// construct the concrete turn state outside their own async polling frame.
+pub(crate) fn send_chat_message_inner_with_profile<'a>(
+    runtime: Arc<OpenAgentRuntime>,
+    state: &'a AppState,
+    conv_id: String,
+    run_kind: &'static str,
+    text: String,
+    parent_checkpoint_id: Option<String>,
+    branch_id: Option<String>,
+    attachment_paths: Vec<String>,
+    contexts: Vec<UserMessageContext>,
+    model_binding: Option<ChatModelBinding>,
+    backend_persistence: BackendChatMessagePersistence,
+    user_message_id: Option<String>,
+    flow_override: Option<FlowState>,
+    tool_choice: Option<ToolChoice>,
+    run_profile: ChatRunProfile,
+) -> impl std::future::Future<Output = Result<ChatTurnOutcome, String>> + Send + 'a {
+    Box::pin(send_chat_message_inner_with_profile_impl(
+        runtime,
+        state,
+        conv_id,
+        run_kind,
+        text,
+        parent_checkpoint_id,
+        branch_id,
+        attachment_paths,
+        contexts,
+        model_binding,
+        backend_persistence,
+        user_message_id,
+        flow_override,
+        tool_choice,
+        run_profile,
+    ))
+}
+
 #[tracing::instrument(name = "chat_run", skip_all, fields(
     conv_id = %conv_id,
     chat.run.kind = run_kind,
@@ -269,7 +307,7 @@ async fn branch_should_select_active_tip(
     gen_ai.prompt = tracing::field::Empty,
     gen_ai.completion = tracing::field::Empty,
 ))]
-pub(crate) async fn send_chat_message_inner_with_profile(
+async fn send_chat_message_inner_with_profile_impl(
     runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,

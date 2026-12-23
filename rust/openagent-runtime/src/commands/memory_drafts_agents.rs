@@ -1500,6 +1500,7 @@ where
         + 'static,
 {
     let tools = serde_json::to_string_pretty(&vec![rig::completion::ToolDefinition {
+        annotations: Default::default(),
         name: rig::message::ToolName::new("submit").expect("static tool name"),
         description: "Submit the structured data you extracted from the provided text.".to_string(),
         parameters: serde_json::to_value(schemars::schema_for!(T))

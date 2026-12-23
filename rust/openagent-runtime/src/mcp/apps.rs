@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn mcp_apps_client_info() -> ClientInfo {
+pub(super) fn mcp_apps_client_info() -> ClientConfig {
     let mut extensions = ExtensionCapabilities::new();
     extensions.insert(
         MCP_APPS_EXTENSION.to_string(),
@@ -11,7 +11,7 @@ pub(super) fn mcp_apps_client_info() -> ClientInfo {
             .cloned()
             .unwrap_or_default(),
     );
-    let mut info = ClientInfo::default();
+    let mut info = ClientConfig::default();
     info.capabilities = ClientCapabilities::builder()
         .enable_extensions_with(extensions)
         .build();
@@ -35,7 +35,7 @@ pub(super) fn ui_tool_visible_to_model(entry: &McpUiToolEntry) -> bool {
         .any(|value| value == "model")
 }
 
-pub(super) fn ui_resource_uri(meta: &rmcp::model::Meta) -> Option<String> {
+pub(super) fn ui_resource_uri(meta: &rmcp::model::MetaObject) -> Option<String> {
     let nested = meta
         .get("ui")
         .and_then(serde_json::Value::as_object)

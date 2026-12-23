@@ -92,12 +92,15 @@ pub(super) fn tool_call_protocol_complete(
 /// Validate against the current composed registry before approval or execution.
 /// The caller returns this diagnostic as a paired tool result, never a rewind.
 pub(super) fn tool_argument_validation_error(
-    definitions: &[rig::completion::ToolDefinition],
+    definitions: &[impl std::borrow::Borrow<rig::completion::ToolDefinition>],
     tool_name: &str,
     args: &str,
 ) -> Option<String> {
     // Unknown and restricted tools use Rig's unavailable-tool feedback path.
-    let definition = definitions.iter().find(|tool| tool.name == tool_name)?;
+    let definition = definitions
+        .iter()
+        .map(|tool| tool.borrow())
+        .find(|tool| tool.name == tool_name)?;
     let error = match serde_json::from_str(args) {
         Ok(arguments) => crate::mcp::validate_tool_arguments(&definition.parameters, &arguments)
             .err()?

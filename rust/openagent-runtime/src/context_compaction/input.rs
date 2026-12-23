@@ -1,8 +1,6 @@
 use super::{CompactionPlan, SerializableContent, SerializableMessage};
 use crate::config::{AgentConfig, OpenAiApiMode};
-use rig::message::{
-    DocumentMediaType, DocumentSourceKind, Message, ToolResultContent, UserContent,
-};
+use rig::message::{DocumentData, DocumentMediaType, Message, ToolResultContent, UserContent};
 
 fn text(content: &mut Vec<UserContent>, value: impl Into<String>) {
     content.push(UserContent::text(value));
@@ -314,7 +312,7 @@ impl CompactionPlan {
             // Text attachments do not require a provider-specific document input.
             if let UserContent::Document(document) = part {
                 if document.media_type.as_ref() == Some(&DocumentMediaType::TXT) {
-                    if let DocumentSourceKind::String(value) = &document.data {
+                    if let DocumentData::Text(value) = &document.data {
                         text(&mut content, value);
                         continue;
                     }

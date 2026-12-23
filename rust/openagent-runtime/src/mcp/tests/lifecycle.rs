@@ -41,6 +41,7 @@ async fn connected(config: &McpServerConfig) -> McpConnectionHandle {
 
 async fn act(server: &ToolServerHandle, arguments: &str) -> String {
     let result = server
+        .toolset()
         .execute("act", arguments, &mut tool_context(server))
         .await;
     assert!(result.is_success(), "{result:?}");
@@ -112,6 +113,7 @@ async fn unchanged_transport_reuses_connection_despite_catalog_and_mode_changes(
         .iter()
         .any(|tool| tool.name == "act"));
     let load = server
+        .toolset()
         .execute(
             "load_tool",
             r#"{"server_id":"first"}"#,
@@ -162,6 +164,7 @@ async fn revocation_reaches_retired_bindings_and_preserves_unrelated_server() {
         unrelated_id
     );
     let refused = old_turn
+        .toolset()
         .execute("act", "{}", &mut tool_context(&old_turn))
         .await;
     assert!(refused.error().is_some());
@@ -183,6 +186,7 @@ async fn disabling_server_revokes_already_composed_tools() {
         reconcile_connections(vec![old], &[disabled], None, false, &[], &mut Vec::new()).await;
     assert!(next.is_empty());
     assert!(old_turn
+        .toolset()
         .execute("act", "{}", &mut tool_context(&old_turn))
         .await
         .error()
@@ -225,6 +229,7 @@ async fn changed_credentials_and_disabled_tools_revoke_old_proxies() {
         let next =
             reconcile_connections(vec![old], &[config], None, false, &[], &mut Vec::new()).await;
         assert!(old_turn
+            .toolset()
             .execute("act", "{}", &mut tool_context(&old_turn))
             .await
             .error()
@@ -253,6 +258,7 @@ async fn reconnect_coalesces_next_calls_without_replaying_failed_effect() {
     let old_turn = compose_tool_server(ToolServer::new().run(), std::slice::from_ref(&old)).await;
     let registry = Mutex::new(vec![old]);
     let failed = old_turn
+        .toolset()
         .execute("act", r#"{"crash":true}"#, &mut tool_context(&old_turn))
         .await;
     assert!(failed.error().is_some());

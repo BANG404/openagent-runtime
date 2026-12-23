@@ -63,19 +63,20 @@ pub(super) fn take_execution_timeout(
 }
 
 pub(super) fn proxy_tool(
-    definition: rig::completion::ToolDefinition,
+    definition: impl Into<Arc<rig::completion::ToolDefinition>>,
     source: ToolServerHandle,
 ) -> Result<DynamicTool, String> {
     proxy_tool_with_source_name(definition, source, None, false, ToolProxyContext::BuiltIn)
 }
 
 pub(super) fn proxy_tool_with_source_name(
-    mut definition: rig::completion::ToolDefinition,
+    definition: impl Into<Arc<rig::completion::ToolDefinition>>,
     source: ToolServerHandle,
     source_name: Option<String>,
     validate_arguments: bool,
     proxy_context: ToolProxyContext,
 ) -> Result<DynamicTool, String> {
+    let mut definition = Arc::unwrap_or_clone(definition.into());
     add_execution_timeout_parameter(&mut definition)?;
     let exposed_name = definition.name.to_string();
     let source_name = source_name.unwrap_or_else(|| exposed_name.clone());
@@ -177,7 +178,8 @@ pub(super) fn proxy_tool_with_source_name(
                     ))
                     .with_source(error)
                 })?;
-                let execute = source.execute(&source_name, &arguments, context);
+                let toolset = source.toolset();
+                let execute = toolset.execute(&source_name, arguments, context);
                 let result = if let Some(timeout) = timeout {
                     tokio::time::timeout(timeout, execute).await.map_err(|_| {
                         ToolExecutionError::timeout(format!(
@@ -208,5 +210,5 @@ pub(super) fn proxy_tool_with_source_name(
                 }
             })
         },
-    ))
+    ).with_annotations(definition.annotations))
 }

@@ -113,7 +113,7 @@ pub fn connect_mcp_servers(
                             "[MCP] '{}' connected", name
                         );
                         *task_peer.lock().await = Some(service.peer().clone());
-                        let tools_result = service.list_all_tools().await;
+                        let tools_result = service.peer().list_all_tools().await;
                         if tools_result.is_err() {
                             tracing::warn!(
                                 %connection_id, %server_id, failure_stage = "list_tools",
@@ -166,17 +166,13 @@ pub fn connect_mcp_servers(
                             }
                             readiness.0.send_replace(Readiness::Ready);
                         } else {
-                            service.cancellation_token().cancel();
-                            let _ = service.waiting().await;
+                            service.close().await;
                             return;
                         }
-                        let cancellation = service.cancellation_token();
-                        let mut waiting = Box::pin(service.waiting());
                         let disconnect_reason = tokio::select! {
-                            _ = &mut waiting => "transport_ended",
+                            _ = service.closed() => "transport_ended",
                             _ = &mut shutdown_rx => {
-                                cancellation.cancel();
-                                let _ = waiting.await;
+                                service.close().await;
                                 "shutdown_requested"
                             }
                         };

@@ -78,7 +78,7 @@ impl ContextUsageTracker {
 
 pub(crate) fn request_overhead_tokens(
     system_prompt: &str,
-    tools: &[rig::completion::ToolDefinition],
+    tools: &[std::sync::Arc<rig::completion::ToolDefinition>],
 ) -> usize {
     estimate_text_tokens(system_prompt).saturating_add(estimate_text_tokens(
         &serde_json::to_string(tools).unwrap_or_default(),

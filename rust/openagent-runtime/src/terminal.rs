@@ -1696,19 +1696,22 @@ fn is_matching_terminal_poll_call(
 /// ToolCall in history; only older polling pairs are omitted. Once the prompt
 /// reports a terminal status, this returns `None` and Rig sends the complete
 /// durable chain again.
-pub(crate) fn cache_stable_terminal_poll_history(
-    history: &[Message],
+pub(crate) fn cache_stable_terminal_poll_history<M>(
+    history: &[M],
     prompt: &Message,
-) -> Option<Vec<Message>> {
+) -> Option<Vec<M>>
+where
+    M: std::borrow::Borrow<Message> + Clone + From<Message>,
+{
     let current_result_ids = temporary_terminal_result_ids(prompt)?;
-    let current_call = projected_terminal_poll_call(history.last()?, &current_result_ids)?;
+    let current_call = projected_terminal_poll_call(history.last()?.borrow(), &current_result_ids)?;
 
     let mut omit = vec![false; history.len()];
     for index in 1..history.len() {
-        let Some(result_ids) = temporary_terminal_result_ids(&history[index]) else {
+        let Some(result_ids) = temporary_terminal_result_ids(history[index].borrow()) else {
             continue;
         };
-        if is_matching_terminal_poll_call(&history[index - 1], &result_ids) {
+        if is_matching_terminal_poll_call(history[index - 1].borrow(), &result_ids) {
             omit[index - 1] = true;
             omit[index] = true;
         }
@@ -1723,7 +1726,7 @@ pub(crate) fn cache_stable_terminal_poll_history(
                 if omit {
                     None
                 } else if index == current_index {
-                    Some(current_call.clone())
+                    Some(current_call.clone().into())
                 } else {
                     Some(message.clone())
                 }
@@ -2712,6 +2715,21 @@ mod tests {
         assert_eq!(projected.len(), 2);
         assert_eq!(projected[0], original_prompt);
         assert_eq!(projected[1], terminal_poll_call("poll-3"));
+
+        let shared_history = history.into_iter().map(Arc::new).collect::<Vec<_>>();
+        let shared = cache_stable_terminal_poll_history(
+            &shared_history,
+            &terminal_poll_result("poll-3", true),
+        )
+        .expect("shared temporary prompt");
+        assert!(
+            Arc::ptr_eq(&shared[0], &shared_history[0]),
+            "unchanged history must stay shared"
+        );
+        assert_eq!(
+            shared.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            projected.iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -1,13 +1,36 @@
 # Rig integration
 
-The Runtime pins `rig = 0.44.0`. Rig owns provider wires, native transports,
-stream assembly and the agent loop. OpenAgent owns the canonical conversation
+The Runtime pins `rig = 0.45.0` and uses the same rmcp 3.x SDK as Rig. Rig owns
+provider wires, native transports, stream assembly and the agent loop.
+OpenAgent owns the canonical conversation
 snapshot, tool policy and approval, cancellation, and request recovery. A
 registered embedding `ModelBackend` returns `DynModel<Completion>` and uses
 these same boundaries; see [Rust embedding](rust-embedding.md).
 
+Rig request histories and tool definitions are shared through `Arc`. Keep them
+shared while projecting terminal polling, estimating request overhead and
+publishing bounded model observations. Copy message payloads only when an
+actual compaction hands the request to OpenAgent's owned recovery state.
+Checkpoint persistence reads the canonical snapshot directly, never Rig's
+provider-only history. Provider construction uses the catalog's `connect_with`
+so explicit credentials, endpoint overrides and the compatibility HTTP client
+reach every registered wire, including models absent from the built-in catalog.
+
+MCP handlers return an owned `McpConnection`. The connection task retains it,
+uses its peer for protocol requests and awaits `closed()` or explicit `close()`
+before releasing the process cleanup lease. Execute registered tools through
+`ToolServerHandle::toolset()` while retaining the scoped tool context.
+Composed and deferred proxies retain source tool annotations as metadata; those
+hints never replace OpenAgent's own argument validation or approval policy.
+
 Keep request/resume execution and optional Flash/automation futures behind heap
-boundaries. Their combined polling stack must fit the default 2 MiB worker stack
+boundaries, including both compaction branches inside the streaming driver.
+Input routing also returns a small, lazy boxed turn future, so constructing the
+turn does not inflate every enclosing submission frame before Rig is polled.
+The shared turn entry point boxes its concrete implementation for every caller,
+including scheduled and child-conversation wakes that bypass ordinary input.
+An inactive branch still contributes to the driver's concrete future and debug
+polling frame. Their combined polling stack must fit the default 2 MiB worker stack
 in debug builds, including an actual tool loop rather than just provider errors.
 
 ## Provider models and options

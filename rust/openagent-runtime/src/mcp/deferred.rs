@@ -104,7 +104,7 @@ pub(super) async fn mount_deferred_tools(
             let source_name = tool.definition.name.to_string();
             let mounted_name = disambiguated_tool_name(&source_name, &tool.server_id, &exposed);
             if !mounted.contains(&key) {
-                let mut definition = tool.definition.clone();
+                let mut definition = tool.definition.as_ref().clone();
                 definition.name = rig::message::ToolName::new(mounted_name.clone())
                     .expect("disambiguated tool name is nonempty");
                 if mounted_name != source_name {
@@ -128,13 +128,11 @@ pub(super) async fn mount_deferred_tools(
                 ) {
                     Ok(dynamic_tool) => {
                         server.add_dynamic_tool(dynamic_tool);
-                        if let Some(ui_entry) =
-                            tool.ui_tools.lock().await.get(&source_name).cloned()
                         {
-                            tool.ui_tools
-                                .lock()
-                                .await
-                                .insert(mounted_name.clone(), ui_entry);
+                            let mut ui_tools = tool.ui_tools.lock().await;
+                            if let Some(ui_entry) = ui_tools.get(&source_name).cloned() {
+                                ui_tools.insert(mounted_name.clone(), ui_entry);
+                            }
                         }
                         mounted.insert(key);
                         exposed.insert(mounted_name);

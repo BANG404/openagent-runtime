@@ -21,12 +21,12 @@ fn bounded_arguments(value: &Value, truncated: &mut bool) -> Value {
     }
 }
 
-pub(super) fn project(messages: &[rig::completion::Message]) -> Value {
+pub(super) fn project(messages: &[impl std::borrow::Borrow<rig::completion::Message>]) -> Value {
     let mut truncated = messages.len() > 128;
     let mut remaining = 32768;
     let mut output = Vec::new();
     for message in messages.iter().rev().take(128) {
-        let (role, content) = match to_serializable(message) {
+        let (role, content) = match to_serializable(message.borrow()) {
             SerializableMessage::System { .. } => continue,
             SerializableMessage::User { content, .. } => ("user", content),
             SerializableMessage::Assistant { content, .. } => ("assistant", content),
@@ -74,7 +74,7 @@ pub(super) fn project(messages: &[rig::completion::Message]) -> Value {
 impl ChatLifecycleHook {
     pub(super) async fn begin_model_observation(
         &self,
-        messages: &[rig::completion::Message],
+        messages: &[Arc<rig::completion::Message>],
     ) -> (String, Value) {
         let id = uuid::Uuid::new_v4().to_string();
         *self.model_request_id.lock().await = Some(id.clone());

@@ -9,7 +9,7 @@ pub(super) async fn submit_agent_input_impl(
     state: &AppState,
     request: AgentInputRequest,
 ) -> Result<SubmissionOutcome, String> {
-    submit_agent_input_with_guard(runtime, state, request, None)
+    Box::pin(submit_agent_input_with_guard(runtime, state, request, None))
         .await
         .map(|(submission, _)| submission)
 }
@@ -482,7 +482,7 @@ async fn run_plugin_chat_input(
     .await
 }
 
-async fn run_chat_input_with_options(
+fn run_chat_input_with_options(
     runtime: Arc<OpenAgentRuntime>,
     state: &AppState,
     conv_id: String,
@@ -496,110 +496,115 @@ async fn run_chat_input_with_options(
     assistant_message_id: Option<String>,
     plugin_options: Option<PluginAgentOptions>,
     queued_guard: Option<crate::state::ConversationRunGuard>,
-) -> Result<ChatTurnOutcome, String> {
-    let user_msg_id = user_message_id
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let display_text = plugin_options
-        .as_ref()
-        .and_then(|options| options.display_text.clone())
-        .unwrap_or_else(|| text.clone());
-    let display_is_plugin_command = plugin_options
-        .as_ref()
-        .filter(|options| options.display_text.is_some())
-        .is_some();
-    // A slash command is a user-selected turn on the active branch. Bridge
-    // submissions are package-owned continuations and must keep background
-    // child branches from moving the visible tip implicitly.
-    let plugin_owned = plugin_options
-        .as_ref()
-        .is_some_and(|options| options.display_text.is_none());
-    let user_msg = ChatMessageRecord {
-        id: user_msg_id.clone(),
-        conv_id: conv_id.clone(),
-        checkpoint_id: None,
-        role: "user".to_string(),
-        content: display_text,
-        items: None,
-        aborted: false,
-        timestamp: now_millis(),
-        first_token_at: None,
-        completed_at: None,
-        system_prompt: None,
-        tools: None,
-        tags: if display_is_plugin_command {
-            vec![crate::checkpoint::AgentMessageTag::PluginCommandInput]
-        } else {
-            Vec::new()
-        },
-        plugin_tags: Vec::new(),
-    };
-    let mut run_profile = child_run_profile(state, &conv_id).await;
-    if queued_guard.is_some() {
-        let cancellation = Arc::new(crate::state::ChatCancellation::new());
-        let mut flags = state.cancel_flags.lock().await;
-        let memory = state.conversation_memory.lock().await.clone();
-        if let Some(memory) = memory {
-            if memory
-                .input_queue(conv_id.clone())
-                .await
-                .map_err(|error| error.to_string())?
-                .paused
-            {
-                cancellation.cancel();
+) -> impl std::future::Future<Output = Result<ChatTurnOutcome, String>> + Send + '_ {
+    // Construct the large turn future only when this small heap-backed future
+    // is polled. Keeping it inline multiplies debug stack frames through input
+    // routing before Rig can yield its first streamed item.
+    Box::pin(async move {
+        let user_msg_id = user_message_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let display_text = plugin_options
+            .as_ref()
+            .and_then(|options| options.display_text.clone())
+            .unwrap_or_else(|| text.clone());
+        let display_is_plugin_command = plugin_options
+            .as_ref()
+            .filter(|options| options.display_text.is_some())
+            .is_some();
+        // A slash command is a user-selected turn on the active branch. Bridge
+        // submissions are package-owned continuations and must keep background
+        // child branches from moving the visible tip implicitly.
+        let plugin_owned = plugin_options
+            .as_ref()
+            .is_some_and(|options| options.display_text.is_none());
+        let user_msg = ChatMessageRecord {
+            id: user_msg_id.clone(),
+            conv_id: conv_id.clone(),
+            checkpoint_id: None,
+            role: "user".to_string(),
+            content: display_text,
+            items: None,
+            aborted: false,
+            timestamp: now_millis(),
+            first_token_at: None,
+            completed_at: None,
+            system_prompt: None,
+            tools: None,
+            tags: if display_is_plugin_command {
+                vec![crate::checkpoint::AgentMessageTag::PluginCommandInput]
+            } else {
+                Vec::new()
+            },
+            plugin_tags: Vec::new(),
+        };
+        let mut run_profile = child_run_profile(state, &conv_id).await;
+        if queued_guard.is_some() {
+            let cancellation = Arc::new(crate::state::ChatCancellation::new());
+            let mut flags = state.cancel_flags.lock().await;
+            let memory = state.conversation_memory.lock().await.clone();
+            if let Some(memory) = memory {
+                if memory
+                    .input_queue(conv_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .paused
+                {
+                    cancellation.cancel();
+                }
             }
+            flags.insert(conv_id.clone(), cancellation.clone());
+            run_profile.cancellation = Some(cancellation);
         }
-        flags.insert(conv_id.clone(), cancellation.clone());
-        run_profile.cancellation = Some(cancellation);
-    }
-    run_profile.run_guard = queued_guard;
-    let (plugin_message, flow_override) = plugin_options
-        .map(|options| {
-            if options.run_guard.is_some() {
-                run_profile.run_guard = options.run_guard;
-            }
-            if options.cancellation.is_some() {
-                run_profile.cancellation = options.cancellation;
-            }
-            (
-                options.hidden.then(|| PluginMessageProfile {
-                    tag: format!("plugin:{}:control", options.plugin_id),
-                    user_visible: false,
-                    model_visible: true,
-                }),
-                options.flow,
-            )
-        })
-        .unwrap_or((None, None));
-    let run_profile = ChatRunProfile {
-        plugin_message,
-        plugin_owned,
-        ..run_profile
-    };
+        run_profile.run_guard = queued_guard;
+        let (plugin_message, flow_override) = plugin_options
+            .map(|options| {
+                if options.run_guard.is_some() {
+                    run_profile.run_guard = options.run_guard;
+                }
+                if options.cancellation.is_some() {
+                    run_profile.cancellation = options.cancellation;
+                }
+                (
+                    options.hidden.then(|| PluginMessageProfile {
+                        tag: format!("plugin:{}:control", options.plugin_id),
+                        user_visible: false,
+                        model_visible: true,
+                    }),
+                    options.flow,
+                )
+            })
+            .unwrap_or((None, None));
+        let run_profile = ChatRunProfile {
+            plugin_message,
+            plugin_owned,
+            ..run_profile
+        };
 
-    send_chat_message_inner_with_profile(
-        runtime.clone(),
-        state,
-        conv_id,
-        "chat",
-        text,
-        parent_checkpoint_id,
-        branch_id,
-        attachment_paths,
-        contexts,
-        model_binding,
-        BackendChatMessagePersistence {
-            user_msg: Some(user_msg),
-            assistant_msg_id: Some(
-                assistant_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
-        },
-        Some(user_msg_id),
-        flow_override,
-        None,
-        run_profile,
-    )
-    .await
+        send_chat_message_inner_with_profile(
+            runtime.clone(),
+            state,
+            conv_id,
+            "chat",
+            text,
+            parent_checkpoint_id,
+            branch_id,
+            attachment_paths,
+            contexts,
+            model_binding,
+            BackendChatMessagePersistence {
+                user_msg: Some(user_msg),
+                assistant_msg_id: Some(
+                    assistant_message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                ),
+            },
+            Some(user_msg_id),
+            flow_override,
+            None,
+            run_profile,
+        )
+        .await
+    })
 }
 
 async fn child_run_profile(state: &AppState, conv_id: &str) -> ChatRunProfile {

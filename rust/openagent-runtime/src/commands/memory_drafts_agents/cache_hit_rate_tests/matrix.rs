@@ -3,6 +3,7 @@ use super::*;
 use rig::completion::{Message, ToolDefinition};
 use rig::message::ToolName;
 use serde_json::json;
+use std::sync::Arc;
 
 const OPTIONAL_CASES: &[&str] = &["image_add", "image_remove", "image_position"];
 const PNG: &str =
@@ -70,12 +71,12 @@ fn requests(case: &str, run: &str) -> (CompletionRequest, CompletionRequest) {
     let mut variant = baseline.clone();
     match case {
         "identical" | "short_prompt" | "size_8" | "size_16" | "size_32" | "size_64" | "size_128" => {}
-        "system_start" => variant.chat_history[0] = Message::system(format!("Changed policy.\n{system}")),
-        "system_middle" => variant.chat_history[0] = Message::system(system.replacen("Record 0256:", "Changed 0256:", 1)),
-        "system_tail" => variant.chat_history[0] = Message::system(format!("{system}Tail context changed.")),
-        "user_tail" => *variant.chat_history.last_mut().unwrap() = Message::user("Reply only CACHE_PROBE_OK. This is a new turn. Do not call tools."),
+        "system_start" => variant.chat_history[0] = Message::system(format!("Changed policy.\n{system}")).into(),
+        "system_middle" => variant.chat_history[0] = Message::system(system.replacen("Record 0256:", "Changed 0256:", 1)).into(),
+        "system_tail" => variant.chat_history[0] = Message::system(format!("{system}Tail context changed.")).into(),
+        "user_tail" => *variant.chat_history.last_mut().unwrap() = Message::user("Reply only CACHE_PROBE_OK. This is a new turn. Do not call tools.").into(),
         "history_append" => variant = variant.messages([Message::user("Remember marker BETA."), Message::assistant("BETA recorded.")]),
-        "history_edit" => variant.chat_history[1] = Message::user("Remember marker GAMMA."),
+        "history_edit" => variant.chat_history[1] = Message::user("Remember marker GAMMA.").into(),
         "history_reorder" => {
             // Preserve valid user/assistant alternation while changing history order.
             let pair = [Message::user("Remember marker BETA."), Message::assistant("BETA recorded.")];
@@ -84,14 +85,14 @@ fn requests(case: &str, run: &str) -> (CompletionRequest, CompletionRequest) {
             variant.chat_history[1..5].rotate_left(2);
             return (baseline, variant);
         }
-        "compaction" => variant.chat_history.splice(1..3, [Message::user("Summary: marker ALPHA is recorded.")]).for_each(drop),
-        "tool_add" => variant.tools.push(tool("lookup_gamma")),
+        "compaction" => variant.chat_history.splice(1..3, [Message::user("Summary: marker ALPHA is recorded.").into()]).for_each(drop),
+        "tool_add" => variant.tools.push(tool("lookup_gamma").into()),
         "tool_remove" => { variant.tools.pop(); }
         "tool_order" => variant.tools.reverse(),
-        "tool_description" => variant.tools[0].description.push_str(" Return the exact record."),
-        "tool_schema" => variant.tools[0].parameters["properties"]["key"]["description"] = json!("An exact archive key"),
+        "tool_description" => Arc::make_mut(&mut variant.tools[0]).description.push_str(" Return the exact record."),
+        "tool_schema" => Arc::make_mut(&mut variant.tools[0]).parameters["properties"]["key"]["description"] = json!("An exact archive key"),
         "output_budget" => variant.max_tokens = Some(128),
-        "user_metadata" => *variant.chat_history.last_mut().unwrap() = Message::user("<openagent-message-metadata>local_date=2030-01-02 utc_offset=+08:00</openagent-message-metadata>\nReply only CACHE_PROBE_OK. Do not call tools."),
+        "user_metadata" => *variant.chat_history.last_mut().unwrap() = Message::user("<openagent-message-metadata>local_date=2030-01-02 utc_offset=+08:00</openagent-message-metadata>\nReply only CACHE_PROBE_OK. Do not call tools.").into(),
         "tool_result" => {
             let name = ToolName::new("lookup_alpha").unwrap();
             let call = rig::message::AssistantContent::tool_call("cache-call", name.clone(), json!({"key": "ALPHA"}));
@@ -102,17 +103,17 @@ fn requests(case: &str, run: &str) -> (CompletionRequest, CompletionRequest) {
             ]);
             variant = baseline.clone();
             let last = variant.chat_history.len() - 2;
-            variant.chat_history[last] = Message::tool_result(call.id.clone(), name, "ALPHA changed");
+            variant.chat_history[last] = Message::tool_result(call.id.clone(), name, "ALPHA changed").into();
             return (baseline, variant);
         }
         "image_add" | "image_remove" | "image_position" => {
             let image = rig::message::UserContent::image_base64(PNG, Some(rig::message::ImageMediaType::PNG), None);
             let text = rig::message::UserContent::text("Reply only CACHE_PROBE_OK. Do not call tools.");
-            *variant.chat_history.last_mut().unwrap() = Message::from(vec![image, text]);
+            *variant.chat_history.last_mut().unwrap() = Message::from(vec![image, text]).into();
             if case == "image_remove" { return (variant, baseline); }
             if case == "image_position" {
                 let baseline = variant.clone();
-                if let Message::User { content } = variant.chat_history.last_mut().unwrap() { content.reverse(); }
+                if let Message::User { content } = Arc::make_mut(variant.chat_history.last_mut().unwrap()) { content.reverse(); }
                 return (baseline, variant);
             }
         }
